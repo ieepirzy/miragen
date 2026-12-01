@@ -262,7 +262,7 @@ async def test_malformed_credentials_are_refused_without_echo(client, holder):
 
 async def test_every_validation_error_drops_its_input(client):
     c, _ = client
-    r = await c.post("/executor-runs", json={"prompt": "p", "context": {"secrets": TOKEN}})
+    r = await c.post("/runs", json={"prompt": "p", "context": {"secrets": TOKEN}})
     assert r.status_code == 422 and TOKEN not in r.text and "input" not in r.text
 
 

@@ -28,7 +28,7 @@ from typing import Any, Iterator
 
 from miragen.models import RunUsage, ToolCallRecord
 
-EVENT_SCHEMA = "miragen/executor-event/v1"
+EVENT_SCHEMA = "miragen/run-event/v1"
 
 EVENTS_SUFFIX = ".events.jsonl"
 

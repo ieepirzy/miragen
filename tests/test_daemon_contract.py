@@ -42,7 +42,7 @@ class AgentTransport(httpx.MockTransport):
         self.calls.append((agent, path))
         assert request.headers["X-Miragen-Token"] == INTERNAL
         owned = self.runs_by_agent.get(agent, set())
-        if path == "/executor-runs":
+        if path == "/runs":
             return httpx.Response(
                 202,
                 json={
@@ -148,7 +148,7 @@ def test_launch_routes_by_the_edfs_metadata_name(tmp_path) -> None:
     client = _client(tmp_path, transport=transport)
 
     response = client.post(
-        "/executor-runs",
+        "/runs",
         json={
             "prompt": "do the thing",
             "idempotency_key": "k-1",
@@ -161,7 +161,7 @@ def test_launch_routes_by_the_edfs_metadata_name(tmp_path) -> None:
 
     assert response.status_code == 202, response.text
     assert response.json()["run_id"] == "r-new"
-    assert ("scribe", "/executor-runs") in transport.calls
+    assert ("scribe", "/runs") in transport.calls
 
 
 def test_launch_without_an_edf_is_refused_with_the_reason(tmp_path) -> None:
@@ -170,7 +170,7 @@ def test_launch_without_an_edf_is_refused_with_the_reason(tmp_path) -> None:
     client = _client(tmp_path)
 
     response = client.post(
-        "/executor-runs",
+        "/runs",
         json={"prompt": "x", "idempotency_key": "k"},
         headers={"X-Miragen-Token": INTERNAL},
     )
@@ -183,7 +183,7 @@ def test_launch_to_an_unmanaged_agent_is_a_404(tmp_path) -> None:
     client = _client(tmp_path)
 
     response = client.post(
-        "/executor-runs",
+        "/runs",
         json={
             "prompt": "x",
             "idempotency_key": "k",
@@ -202,7 +202,7 @@ def test_run_reads_route_to_the_launching_agent_without_probing(tmp_path) -> Non
     transport = AgentTransport({"scribe": {"r-new"}})
     client = _client(tmp_path, transport=transport)
     client.post(
-        "/executor-runs",
+        "/runs",
         json={"prompt": "x", "idempotency_key": "k", "edf": _model_edf("scribe")},
         headers={"X-Miragen-Token": INTERNAL},
     )

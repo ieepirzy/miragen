@@ -1712,7 +1712,7 @@ _internal_auth = Depends(_require_internal_token)
 # (otherwise POST returns 400). See health["publication"] for config readiness.
 CONTRACT_CAPABILITIES = [
     "edf-resolve/mirarun.io-v1alpha1",   # POST /profiles/resolve
-    "executor-launch/v1",                # POST /executor-runs (idempotency + provenance)
+    "run-launch/v1",                     # POST /runs (idempotent, provenance-carrying run launch)
     "run-snapshot/v1",                   # GET /runs/{id}/snapshot
     "events-cursor/v1",                  # GET /runs/{id}/events?after=
     "run-events-unified/v1",             # /runs/{id}/events serves BOTH tiers
@@ -1721,7 +1721,6 @@ CONTRACT_CAPABILITIES = [
     "interventions/v1",                  # structured question suspension + answered resume
     "ask-human-mcp/v1",                  # /mcp/ask-human MCP tool (writes the sentinel)
     "reviewed-publication/v1",           # POST /runs/{id}/publications (endpoint; backend config required)
-    "model-tier-launch/v1",              # /executor-runs accepts model-tier EDFs (spec.executor.kind: model)
     "instances/v1",                      # named instances: per-instance history + admission control
     "voice/v1",                          # speak tool + /mcp/voice mount + on_complete.speak
     "memory/v1",                         # memory lifecycle: boundary injection + tools + /mcp/memory
@@ -2294,7 +2293,7 @@ async def get_run_events(run_id: str, limit: int = 200, after: Optional[int] = N
 @app.get("/runs/{run_id}/snapshot", dependencies=[_internal_auth])
 async def get_run_snapshot(run_id: str):
     """The immutable resolved-EDF snapshot persisted when the run was
-    launched via POST /executor-runs — canonical document, hash, resolved
+    launched via POST /runs — canonical document, hash, resolved
     profile, and repository/secret plans. 404 for runs launched without an
     EDF."""
     record = _get_executor_record(run_id)
@@ -2343,7 +2342,7 @@ class ExecutorLaunchRequest(BaseModel):
 
 def _edf_compatibility(resolved: ResolvedEDF) -> dict | None:
     """Compare a resolved EDF against the agent this service actually runs.
-    Informational on /profiles/resolve; enforced (409) on /executor-runs —
+    Informational on /profiles/resolve; enforced (409) on /runs —
     Stage 1 keeps the current one-agent-per-service topology, so a launch
     executes with the CONFIGURED executor spec and an EDF that resolves to a
     different executor/model/sandbox belongs to a different deployment."""
@@ -2499,7 +2498,7 @@ class TurnRequest(BaseModel):
 async def start_turn(name: str, raw: Request, response: Response):
     """Start a turn in a conversation instance, with its history.
 
-    The base tier's name for what /executor-runs does for it: the same
+    The base tier's name for what /runs does for it: the same
     durable, idempotent acceptance (a retried idempotency_key returns the
     original turn with 200 and duplicate: true), the same admission, and the
     turn's record is readable at GET /instances/{name}/turns/{turn_id} (or
@@ -2508,7 +2507,7 @@ async def start_turn(name: str, raw: Request, response: Response):
     _check_instance_name(name)
     if _executor is not None:
         raise HTTPException(status_code=409, detail="an executor-tier agent has no "
-                            "conversation instances; use /executor-runs")
+                            "conversation instances; use /runs")
     # Read raw: `credentials` is taken off before the rest is validated, and
     # validated on its own, so no error about any field ever carries a secret.
     try:
@@ -2568,7 +2567,7 @@ async def get_turn(name: str, turn_id: str):
     return record
 
 
-@app.post("/executor-runs", status_code=202, dependencies=[_internal_auth])
+@app.post("/runs", status_code=202, dependencies=[_internal_auth])
 async def launch_executor_run(request: ExecutorLaunchRequest, response: Response):
     """Idempotent, provenance-carrying executor launch (see `_launch_run`).
     Run-scoped credentials reach this route only through the EDF's secret
@@ -2598,14 +2597,14 @@ async def _launch_run(
     true) instead of launching twice, and the caller decides how to proceed
     with full knowledge of its status.
     """
-    # Both tiers launch here (capability model-tier-launch/v1). The endpoint
+    # Both tiers launch here (capability run-launch/v1). The endpoint
     # name is executor-era and kept for compatibility; what it actually means
     # is "durable, idempotent, provenance-carrying launch", which is not
     # tier-specific. A profile with neither backend cannot run at all.
     if _executor is None and not _model_ready():
         raise HTTPException(
             status_code=400,
-            detail="this agent has no backend configured; /executor-runs requires "
+            detail="this agent has no backend configured; /runs requires "
             "an executor-tier or model-tier profile",
         )
     if _run_store is None or _profile is None:
@@ -2712,7 +2711,7 @@ async def _launch_run(
             agent_name=_profile.name,
             trigger="launch",
             prompt=request.prompt,
-            # Guarded: model-tier launches (model-tier-launch/v1) reach here
+            # Guarded: model-tier launches (run-launch/v1) reach here
             # with no executor block.
             executor=_profile.executor.executor if _profile.executor else None,
             model=_profile.executor.model if _profile.executor else None,

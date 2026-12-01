@@ -647,7 +647,7 @@ Every agent container exposes:
 | `/approvals/{request_id}` | POST | Resolve a pending approval request |
 | `/approvals/{request_id}/outcome` | GET | A resolved async approval's outcome (`approval_delivery: async`) |
 | `/profiles/resolve` | POST | Validate + resolve an EDF (canonical doc, SHA-256, executable profile) without starting a run |
-| `/executor-runs` | POST | Idempotent, provenance-carrying executor launch (durable before ack) |
+| `/runs` | POST | Idempotent, provenance-carrying executor launch (durable before ack) |
 | `/runs/{run_id}/snapshot` | GET | Immutable resolved-EDF snapshot persisted at launch |
 | `/runs/{run_id}/events` | GET | Executor event stream: tail read, or cursor replay with `?after=&limit=` |
 | `/runs/{run_id}/diff` | GET | Harvested diff (executor tier, 404 until success) |
@@ -990,7 +990,7 @@ substrate contracts (design record:
   Environment Definition File, expands defaults/presets deterministically, and
   returns the canonical document, its SHA-256, the executable profile, and
   repository/secret binding plans — without starting a run.
-- **`POST /executor-runs`** — launches one executor run with a caller
+- **`POST /runs`** — launches one executor run with a caller
   `idempotency_key` and product `provenance`, persisted durably *before* the
   launch is acknowledged. A repeated key returns the original run instead of
   launching twice; if the process dies mid-dispatch, the swept `interrupted`
