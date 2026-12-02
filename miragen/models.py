@@ -342,7 +342,7 @@ RunStatus = Literal[
     "suspended", "abandoned",
 ]
 
-# "launch" = POST /executor-runs: an idempotent, provenance-carrying launch
+# "launch" = POST /runs: an idempotent, provenance-carrying launch
 # from an external control plane (issue #33 Phase B). "managed" = a fire
 # from an API-owned schedule binding (Phase F), distinct from profile-driven
 # "cron" so projections can tell them apart.
@@ -553,7 +553,7 @@ class RunRecord(BaseModel):
     # Advisory only — the diff on disk is the source of truth either way.
     artifact_stored: Optional[bool] = None
     # Execution provenance (issue #33 Phases A/B) — None for runs launched
-    # outside POST /executor-runs. snapshot_sha256 is the canonical EDF hash;
+    # outside POST /runs. snapshot_sha256 is the canonical EDF hash;
     # the full snapshot document lives beside the record (RunStore snapshots).
     executor: Optional[str] = None
     model: Optional[str] = None

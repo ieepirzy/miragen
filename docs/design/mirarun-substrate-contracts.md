@@ -96,7 +96,7 @@ Validates and resolves without starting a run. 422 carries structured
 `{loc, message}` errors. The response includes `agent_compatibility` —
 informational here, enforced at launch (see below).
 
-### `POST /executor-runs` (Phase B)
+### `POST /runs` (Phase B)
 
 Idempotent, provenance-carrying launch of one executor run:
 
@@ -162,7 +162,7 @@ One durable sequenced stream, two read modes:
 
 Now advertises `version` (installed distribution) and `capabilities` — the
 versioned contract surfaces this build serves (`edf-resolve/…`,
-`executor-launch/v1`, `run-snapshot/v1`, `events-cursor/v1`) — so clients
+`run-launch/v1`, `run-snapshot/v1`, `events-cursor/v1`) — so clients
 (miragen-mcp, MiraRun) can feature-detect instead of guessing from version
 numbers.
 
@@ -174,7 +174,7 @@ payload fields:
 | Field | Meaning |
 |---|---|
 | `seq` | per-run monotonic sequence, 1-based; continues across resume |
-| `schema` | `miragen/executor-event/v1` |
+| `schema` | `miragen/run-event/v1` |
 | `ts` | ISO-8601 UTC timestamp (pre-existing) |
 | `type` | event type (pre-existing) |
 

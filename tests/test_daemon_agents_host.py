@@ -492,8 +492,8 @@ def test_an_isolated_daemon_serves_no_contract_and_no_schedules(tmp_path):
                      internal_token="shared-secret")
     client = TestClient(app)
     caps = client.get("/health").json()["capabilities"]
-    assert "schedules/v1" not in caps and "executor-launch/v1" not in caps
-    for method, path in (("post", "/executor-runs"), ("post", "/profiles/resolve"),
+    assert "schedules/v1" not in caps and "run-launch/v1" not in caps
+    for method, path in (("post", "/runs"), ("post", "/profiles/resolve"),
                          ("get", "/runs/x"), ("post", "/runs/x/resume")):
         response = client.request(method.upper(), path,
                                   headers={"X-Miragen-Token": "shared-secret"}, json={})
@@ -505,8 +505,12 @@ def test_an_isolated_daemon_serves_no_contract_and_no_schedules(tmp_path):
 def test_a_normal_daemon_still_serves_the_contract(tmp_path):
     core = _core(tmp_path, {})
     client = TestClient(create_app(core, token="daemon-token", internal_token="shared-secret"))
-    assert "executor-launch/v1" in client.get("/health").json()["capabilities"]
+    caps = client.get("/health").json()["capabilities"]
+    assert "run-launch/v1" in caps and "executor-launch/v1" not in caps
     assert client.post("/profiles/resolve", json={}).status_code == 401
+    # the retired launch path is gone, not aliased
+    retired = client.post("/executor-runs", headers={"X-Miragen-Token": "shared-secret"}, json={})
+    assert retired.status_code in (404, 405)
 
 
 def test_contract_calls_and_agent_reads_are_audited(tmp_path):

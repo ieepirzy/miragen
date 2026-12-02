@@ -90,7 +90,7 @@ Any executor event MAY carry a `target` object; none is required in v1:
 
 ```json
 {
-  "type": "item.completed", "seq": 41, "schema": "miragen/executor-event/v1",
+  "type": "item.completed", "seq": 41, "schema": "miragen/run-event/v1",
   "item": { "type": "command_execution", "command": "psql …" },
   "target": {
     "target_id": "tgt_1",
