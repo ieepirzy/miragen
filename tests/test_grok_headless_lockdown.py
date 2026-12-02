@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from miragen.executor.grok_hermetic import (
+from miragen.harness.grok_hermetic import (
     OWNER_MARKER,
     PRE_HERMETIC_BACKUP,
     HermeticHomeError,
@@ -315,7 +315,7 @@ def test_hermetic_preserves_auth_and_rewrites_every_start(tmp_path):
 
 def test_hermetic_write_is_atomic(tmp_path, monkeypatch):
     """A failed write leaves the previous file intact (tmp + os.replace)."""
-    from miragen.executor import grok_hermetic
+    from miragen.harness import grok_hermetic
 
     _, executor, home = _hermetic(tmp_path)
     executor.prepare()

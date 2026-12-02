@@ -48,7 +48,7 @@ def test_model_tier_resolves_to_a_model_tier_profile() -> None:
     assert profile["spec"]["instructions"] == DEFAULT_INSTRUCTIONS
     # The tier is carried by which key is populated, not by which is present:
     # AgentProfile.model_dump() emits both, one of them None.
-    assert profile["executor"] is None
+    assert "executor" not in profile  # executor tier retired
 
 
 def test_capabilities_are_derived_from_tools_not_declared() -> None:
@@ -196,20 +196,6 @@ def test_defaulted_executor_fields_do_not_warn() -> None:
     warnings = resolve_edf(model_tier_edf()).warnings
 
     assert not [w for w in warnings if "spec.executor." in w], warnings
-
-
-def test_executor_tier_resolution_is_unchanged() -> None:
-    """The additive claim, asserted rather than assumed: adding the model kind
-    must not perturb an existing document's resolution or its hash. This is
-    what makes skipping the apiVersion bump defensible."""
-    from tests.test_edf import default_dev_edf
-
-    before = resolve_edf(copy.deepcopy(default_dev_edf()))
-
-    assert before.resolved_profile["spec"] is None
-    assert before.resolved_profile["executor"]["executor"] == "codex"
-    # Same document, same hash — the canonical form did not move.
-    assert resolve_edf(copy.deepcopy(default_dev_edf())).sha256 == before.sha256
 
 
 def test_instructions_come_from_the_resolution_context() -> None:
