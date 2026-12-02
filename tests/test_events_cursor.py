@@ -104,6 +104,54 @@ async def test_writer_continues_after_legacy_lines(tmp_path):
     assert events[5]["schema"] == EVENT_SCHEMA and events[5]["seq"] == 6
 
 
+_OLD_SCHEMA = "miragen/executor-event/v1"
+
+
+def _write_old_schema_events(runs_root, run_id, count=3):
+    """Envelope-era lines stamped with the schema name used before the rename:
+    how runs created before the upgrade look on disk."""
+    path = runs_root / f"{run_id}.events.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as f:
+        for i in range(count):
+            f.write(json.dumps({
+                "type": "item.completed", "item": {"n": i}, "ts": f"t{i}",
+                "seq": i + 1, "schema": _OLD_SCHEMA,
+            }) + "\n")
+    return path
+
+
+async def test_old_schema_lines_are_served_under_the_current_name(tmp_path):
+    executor = make_executor(_executor_profile(), tmp_path)
+    path = _write_old_schema_events(executor.runs_root, "run-old", count=3)
+    events = executor.read_events("run-old")
+    assert [e["schema"] for e in events] == [EVENT_SCHEMA] * 3
+    # payload and sequence unchanged; only the schema name is normalised
+    assert [e["item"] for e in events] == [{"n": 0}, {"n": 1}, {"n": 2}]
+    assert [e["seq"] for e in events] == [1, 2, 3]
+    page = executor.read_events_page("run-old", after=1, limit=10)
+    assert [e["schema"] for e in page.events] == [EVENT_SCHEMA] * 2
+    # normalised on read: the durable file is never rewritten
+    assert all(json.loads(line)["schema"] == _OLD_SCHEMA for line in path.read_text().splitlines())
+
+
+async def test_run_resumed_across_the_rename_serves_one_schema(tmp_path):
+    executor = make_executor(_executor_profile(), tmp_path)
+    path = _write_old_schema_events(executor.runs_root, "run-span", count=3)
+    path.write_text(path.read_text().replace(
+        '"item": {"n": 0}', '"thread_id": "thr_old", "item": {"n": 0}'
+    ))
+    await executor.run_job(
+        "resume old run", "run-span", thread_id="thr_old", first_turn=False,
+    )
+    on_disk = {json.loads(line)["schema"] for line in path.read_text().splitlines()}
+    assert on_disk == {_OLD_SCHEMA, EVENT_SCHEMA}  # a genuinely mixed file
+    events = executor.read_events("run-span", limit=1000)
+    assert len(events) > 3
+    assert {e["schema"] for e in events} == {EVENT_SCHEMA}
+    assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
+
+
 def test_unparsable_lines_occupy_a_sequence_slot(tmp_path):
     path = tmp_path / "x.events.jsonl"
     with path.open("w") as f:
@@ -193,6 +241,24 @@ async def test_events_endpoint_cursor_mode(executor_client):
     assert [e["seq"] for e in replayed] == [e["seq"] for e in tail["events"]]
     # tail mode keeps the original shape (no cursor fields)
     assert "next_after" not in tail and "count" in tail
+
+
+async def test_events_endpoint_serves_a_mixed_file_under_one_schema(executor_client):
+    run_id = (await executor_client.post("/run", json={"prompt": "go"})).json()["run_id"]
+    path = app_module._executor._events_path(run_id)
+    lines = path.read_text().splitlines()
+    # the first half as a pre-upgrade writer stamped it
+    half = len(lines) // 2
+    rewritten = [
+        json.dumps({**json.loads(line), "schema": _OLD_SCHEMA}) if i < half else line
+        for i, line in enumerate(lines)
+    ]
+    path.write_text("\n".join(rewritten) + "\n")
+
+    for params in ({}, {"after": 0, "limit": 1000}):
+        body = (await executor_client.get(f"/runs/{run_id}/events", params=params)).json()
+        assert body["events"]
+        assert {e["schema"] for e in body["events"]} == {EVENT_SCHEMA}
 
 
 async def test_events_endpoint_after_restart_replays_from_any_cursor(executor_client, tmp_path):

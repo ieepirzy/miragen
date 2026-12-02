@@ -2597,10 +2597,9 @@ async def _launch_run(
     true) instead of launching twice, and the caller decides how to proceed
     with full knowledge of its status.
     """
-    # Both tiers launch here (capability run-launch/v1). The endpoint
-    # name is executor-era and kept for compatibility; what it actually means
-    # is "durable, idempotent, provenance-carrying launch", which is not
-    # tier-specific. A profile with neither backend cannot run at all.
+    # Both tiers launch here (capability run-launch/v1): a durable,
+    # idempotent, provenance-carrying launch, which is not tier-specific.
+    # A profile with neither backend cannot run at all.
     if _executor is None and not _model_ready():
         raise HTTPException(
             status_code=400,

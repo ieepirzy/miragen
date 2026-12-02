@@ -279,6 +279,18 @@ async def test_health_advertises_version_and_contract_capabilities(executor_clie
     # executor_client fixture has no artifact_sink by default
     assert body["publication"]["backend_configured"] is False
 
+async def test_retired_executor_launch_name_is_gone(executor_client):
+    """The rename is a clean break on this side: no /executor-runs alias and
+    no executor-era capability names (callers tolerate both during the
+    transition, so MiraGen carries no compatibility shim)."""
+    resp = await executor_client.post("/executor-runs", json={
+        "prompt": "x", "idempotency_key": "retired-1",
+    })
+    assert resp.status_code in (404, 405)
+    caps = (await executor_client.get("/health")).json()["capabilities"]
+    assert "executor-launch/v1" not in caps
+    assert "model-tier-launch/v1" not in caps
+
 # ── model tier: both tiers launch through /runs ─────────────────────
 
 
