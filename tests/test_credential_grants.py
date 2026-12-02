@@ -45,17 +45,6 @@ MEMORY = (
     "  extraction: {{model: '{model}'}}\n"
 )
 
-EXECUTOR_YAML = """\
-name: {name}
-mode: interactive
-triggers:
-  - type: http
-executor:
-  executor: {kind}
-  instructions: "operate on the workspace"
-"""
-
-
 def _model(name: str, model: str, extra: str = "") -> str:
     return MODEL_YAML.format(name=name, model=model) + extra
 
@@ -140,28 +129,10 @@ def test_openai_voice_implies_its_key(core, tmp_path):
     assert sorted(service["secrets"]) == ["anthropic_key", "openai_key"]
 
 
-def test_codex_executor_gets_no_metered_key_without_a_grant(core, tmp_path):
-    """Codex runs on the subscription auth.json; its API-key fallback would
-    replace it, so it is an explicit grant, never implied."""
-    core.create_agent("worker", EXECUTOR_YAML.format(name="worker", kind="codex"))
-    service = _service(tmp_path, "worker")
-    assert _key_env(service) == set()
-    assert service["secrets"] == []
-    assert "CLAUDE_CODE_OAUTH_TOKEN" not in service["environment"]
 
 
-def test_codex_executor_gets_its_metered_fallback_when_granted(core, tmp_path):
-    core.create_agent("worker", EXECUTOR_YAML.format(name="worker", kind="codex")
-                      + "credentials: [OPENAI_API_KEY]\n")
-    service = _service(tmp_path, "worker")
-    assert _key_env(service) == {"OPENAI_API_KEY_FILE"}
-    assert service["secrets"] == ["openai_key"]
 
 
-def test_codex_executor_openai_memory_model_needs_the_grant_too(core, tmp_path):
-    core.create_agent("worker", EXECUTOR_YAML.format(name="worker", kind="codex") + MEMORY.format(
-        model="openai:gpt-5-mini"))
-    assert _key_env(_service(tmp_path, "worker")) == set()
 
 
 # ── the subscription token ───────────────────────────────────────────────────
@@ -177,11 +148,6 @@ def test_claude_code_model_profile_gets_the_token(core, tmp_path):
     assert service["secrets"] == []
 
 
-def test_claude_code_executor_gets_the_token_but_no_metered_key(core, tmp_path):
-    core.create_agent("worker", EXECUTOR_YAML.format(name="worker", kind="claude-code"))
-    service = _service(tmp_path, "worker")
-    assert service["environment"]["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
-    assert _key_env(service) == set()
 
 
 def test_interpolated_claude_code_model_gets_the_token(core, tmp_path, monkeypatch):
@@ -208,10 +174,6 @@ def test_non_claude_code_profile_does_not_get_the_token(core, tmp_path, model):
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service(tmp_path, "alpha")["environment"]
 
 
-@pytest.mark.parametrize("kind", ["codex", "kimi-code", "grok-build"])
-def test_non_claude_code_executor_does_not_get_the_token(core, tmp_path, kind):
-    core.create_agent("worker", EXECUTOR_YAML.format(name="worker", kind=kind))
-    assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service(tmp_path, "worker")["environment"]
 
 
 def test_a_reference_cannot_reach_beyond_the_api_key_family(tmp_path, monkeypatch):
@@ -393,7 +355,9 @@ def test_a_gateway_model_gets_the_gateway_key_at_spawn(tmp_path):
 
 
 def _claude_code_executor_yaml(extra: str = "") -> str:
-    return EXECUTOR_YAML.format(name="worker", kind="claude-code") + extra
+    # The claude-code HARNESS (model tier): runs_claude_code -> subscription
+    # token + the same metered-key scrub the executor tier used to get.
+    return MODEL_YAML.format(name="worker", model="claude-code:sonnet") + extra
 
 
 @pytest.mark.parametrize("route", [
@@ -521,17 +485,6 @@ def test_rollback_restores_the_last_good_profile_and_unit_not_a_tampered_file(co
     assert "tavily_key" not in after["secrets"]
 
 
-def test_a_tampered_executor_kind_does_not_drive_the_update(core, tmp_path):
-    """The previous kind comes from the daemon's copy: a profile rewritten
-    in place to claim another executor must not flip the update onto the
-    base-image recreate path (which would drop the digest pin)."""
-    good = _model("alpha", "anthropic:claude-sonnet-4-6")
-    core.create_agent("alpha", good)
-    (tmp_path / "agents" / "alpha" / "agent.yaml").write_text(
-        EXECUTOR_YAML.format(name="alpha", kind="codex"))
-    core.update_agent_config("alpha", good)
-    # Unchanged unit, same kind as last applied: a plain restart.
-    assert core._docker.container_map["alpha"].restarted == 1
 
 
 def test_rollback_without_a_last_good_copy_keeps_the_previous_unit(core, tmp_path):

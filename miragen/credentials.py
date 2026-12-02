@@ -239,11 +239,11 @@ def credential_plan(profile: AgentProfile, raw_document: Any = None) -> Credenti
     names.update(_env_field_names(profile.model_dump(mode="json")))
     if raw_document is not None:
         names.update(_env_references(raw_document))
-    if runs_claude_code(profile):
-        # Only an explicit grant may hand a subscription claude-code harness
-        # the key that would outrank its subscription token: an anthropic:
-        # memory model, a ${ANTHROPIC_API_KEY} reference or a bearer_token_env
-        # naming it implies nothing here.
+    if profile.spec is not None and profile.spec.model.startswith(CLAUDE_CODE_MODEL_PREFIX):
+        # Only when the PRIMARY harness is claude-code (it bills over the
+        # subscription token). A claude-code *memory selector* on an otherwise
+        # non-claude-code agent does not scrub the primary model's key. Only an
+        # explicit grant may hand it the key that would outrank the subscription.
         explicit = set(profile.credentials)
         names -= set(SUBSCRIPTION_OVERRIDING_KEYS.get("claude-code", ())) - explicit
     tokens = {CLAUDE_CODE_TOKEN_ENV} if runs_claude_code(profile) else set()
@@ -267,7 +267,7 @@ def scrub_subscription_overrides(
     server) is spawned — children inherit this environment, and the SDKs can
     override a variable but not unset it. Returns the names removed."""
     env = os.environ if environ is None else environ
-    if not runs_claude_code(profile):
+    if profile.spec is None or not profile.spec.model.startswith(CLAUDE_CODE_MODEL_PREFIX):
         return []
     granted = set(profile.credentials)
     names = [k for k in SUBSCRIPTION_OVERRIDING_KEYS.get("claude-code", ()) if k not in granted]
