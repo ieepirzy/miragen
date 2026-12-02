@@ -6,7 +6,6 @@ without an apiVersion bump because it is additive: existing documents resolve
 unchanged, and an older resolver rejects a model-tier document on its own.
 """
 
-import copy
 import json
 
 import pytest

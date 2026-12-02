@@ -284,20 +284,6 @@ def test_create_agent_rejects_too_many_labels(core):
         core.create_agent("alpha", _yaml("alpha"), labels=labels)
 
 
-def test_labels_persist_across_a_kind_change_recreate(core, tmp_path):
-    core.create_agent("alpha", _yaml("alpha"), labels={"team": "platform"})
-    core.update_agent_config(
-        "alpha",
-        _yaml("alpha").replace(
-            'spec:\n  model: "test:whatever"\n  instructions: "be helpful"\n',
-            'executor:\n  executor: claude-code\n  instructions: "be helpful"\n',
-        ),
-    )
-
-    import yaml as pyyaml
-
-    compose = pyyaml.safe_load((tmp_path / "compose.yml").read_text())
-    assert compose["services"]["alpha"]["labels"]["team"] == "platform"
 
 
 def test_env_passthrough_forwards_named_variables_only(tmp_path):
@@ -675,15 +661,6 @@ def _service_env(tmp_path, name):
     ]
 
 
-def test_subscription_token_auto_forwarded_to_claude_code_executor(tmp_path):
-    """A set CLAUDE_CODE_OAUTH_TOKEN reaches an `executor: claude-code`
-    agent with NO passthrough entry — the profile names the consuming
-    runtime, so the operator surface is just setting the variable."""
-    core = _executor_kind_core(
-        tmp_path, {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-auto"}
-    )
-    core.create_agent("worker", EXECUTOR_CLAUDE_YAML.format(name="worker"))
-    assert _service_env(tmp_path, "worker")["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-auto"
 
 
 def test_subscription_token_not_forwarded_to_other_kinds(tmp_path):
@@ -697,36 +674,6 @@ def test_subscription_token_not_forwarded_to_other_kinds(tmp_path):
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service_env(tmp_path, "alpha")
 
 
-@pytest.mark.parametrize("forwarded", [True, False])
-def test_subscription_token_resolved_through_profile_interpolation(
-    tmp_path, monkeypatch, forwarded
-):
-    """The kind is read through the loader, not the raw file: a profile
-    naming its executor via ${VAR:-default} interpolates before validation,
-    so the credential lookup must see the resolved kind, not the literal.
-
-    And it must resolve as the CONTAINER will: against what the daemon
-    forwards, not the daemon's whole environment. EXECUTOR_KIND forwarded
-    (passthrough) -> claude-code there, so the token goes; held by the
-    daemon but not forwarded -> the container takes the default (codex), so
-    it does not. The injected environ is what is read: os.environ carries a
-    decoy that would flip both answers."""
-    monkeypatch.setenv("EXECUTOR_KIND", "codex" if forwarded else "claude-code")
-    environ = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-auto", "EXECUTOR_KIND": "claude-code"}
-    if forwarded:
-        environ["MIRAGEND_AGENT_ENV_PASSTHROUGH"] = "EXECUTOR_KIND"
-    core = _executor_kind_core(tmp_path, environ)
-    interpolated = EXECUTOR_CLAUDE_YAML.format(name="worker").replace(
-        "executor: claude-code", "executor: ${EXECUTOR_KIND:-codex}"
-    )
-    core.create_agent("worker", interpolated)
-    env = _service_env(tmp_path, "worker")
-    if forwarded:
-        assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-auto"
-        assert env["EXECUTOR_KIND"] == "claude-code"
-    else:
-        assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
-        assert "EXECUTOR_KIND" not in env
 
 
 def test_update_config_to_claude_code_recreates_with_token(tmp_path):

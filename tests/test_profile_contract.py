@@ -188,10 +188,6 @@ class TestAgentTypeSerialization:
         assert again.agent_type == value
         assert again.required_contract() == 3
 
-    def test_executor_profile_round_trip_stays_contract_2(self):
-        _, dumped, again = self._round_trip(EXECUTOR_TIER)
-        assert "agent_type" not in dumped
-        assert again.required_contract() == 2
 
     def test_serialization_schema_stays_intact(self):
         # A model-level serializer would collapse this schema to an opaque

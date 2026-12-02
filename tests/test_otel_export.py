@@ -8,7 +8,7 @@ and the factory wiring pydantic-ai instrumentation to miragen's provider.
 """
 
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -22,7 +22,6 @@ from miragen.app import app
 from miragen.runs import RunStore
 from miragen.telemetry import MiragenTelemetry, telemetry_from_env
 
-from tests.test_executor import _executor_profile, default_events, make_executor
 from tests.test_model_tier_stub import StubAgent, model_profile
 
 
@@ -122,144 +121,14 @@ def _stamped(events, start):
     return out
 
 
-def test_emit_executor_turn_translates_events():
-    telemetry, exporter = make_telemetry()
-    start = datetime(2026, 8, 7, 12, 0, tzinfo=timezone.utc)
-    events = _stamped(
-        [
-            {"type": "lifecycle.setup.started", "phase": "workspace"},
-            {"type": "lifecycle.setup.completed", "phase": "workspace", "duration_ms": 900},
-            *default_events(),
-            {"type": "lifecycle.harvest.completed", "duration_ms": 40, "diff_bytes": 512,
-             "change_categories": ["code"], "affected_repositories": []},
-        ],
-        start,
-    )
-    from miragen.models import RunUsage
-
-    telemetry.emit_executor_turn(
-        events,
-        run_id="runX",
-        trigger="launch",
-        executor="codex",
-        status="succeeded",
-        usage=RunUsage(requests=1, input_tokens=100, output_tokens=50),
-        started_at=start,
-        finished_at=start + timedelta(seconds=10),
-    )
-    telemetry.provider.force_flush()
-
-    spans = spans_by_name(exporter)
-    assert set(spans) == {"executor turn", "workspace setup", "executor tool", "diff harvest"}
-
-    (root,) = spans["executor turn"]
-    assert root.attributes["gen_ai.usage.input_tokens"] == 100
-    assert root.attributes["gen_ai.usage.output_tokens"] == 50
-    assert root.attributes["miragen.run.status"] == "succeeded"
-    assert root.attributes["miragen.executor"] == "codex"
-    # Root spans the real turn interval, from the caller's clock.
-    assert root.end_time - root.start_time == int(10e9)
-
-    (tool,) = spans["executor tool"]
-    assert tool.attributes["miragen.tool.type"] == "command_execution"
-    # §18.2: raw command text stays out of default export — identity and
-    # result codes only, and an unreported duration is declared unknown.
-    assert "miragen.tool.command" not in tool.attributes
-    assert tool.attributes["miragen.tool.duration_unknown"] is True
-    assert tool.end_time == tool.start_time
-    assert tool.parent.span_id == root.context.span_id
-
-    # Run identity on every synthesized span too.
-    for group in spans.values():
-        for span in group:
-            assert span.attributes["mira.run.id"] == "runX"
-            assert span.attributes["mira.agent.tier"] == "executor"
-
-    # Duration-bearing events get their duration back-dated from ts.
-    (setup,) = spans["workspace setup"]
-    assert setup.end_time - setup.start_time == int(0.9e9)
 
 
-def test_emit_executor_turn_marks_failures():
-    telemetry, exporter = make_telemetry()
-    start = datetime(2026, 8, 7, 12, 0, tzinfo=timezone.utc)
-    events = _stamped(
-        [
-            {"type": "item.completed", "item": {"type": "command_execution",
-                                                "command": "pytest", "exit_code": 1}},
-            {"type": "turn.failed", "error": {"message": "boom"}},
-        ],
-        start,
-    )
-    telemetry.emit_executor_turn(
-        events, run_id="runY", trigger="http", executor="codex",
-        status="failed", exit_reason="crash",
-        started_at=start, finished_at=start + timedelta(seconds=2),
-    )
-    telemetry.provider.force_flush()
-    spans = spans_by_name(exporter)
-    (root,) = spans["executor turn"]
-    assert root.status.status_code == StatusCode.ERROR
-    assert root.attributes["miragen.run.exit_reason"] == "crash"
-    (tool,) = spans["executor tool"]
-    assert tool.status.status_code == StatusCode.ERROR
-    assert "turn failed" in spans
 
 
-def test_emit_executor_turn_never_raises(caplog):
-    telemetry, _ = make_telemetry()
-    # Garbage events must degrade to a warning, not break the run path.
-    telemetry.emit_executor_turn(
-        [{"type": "item.completed", "item": 42, "ts": object()}],
-        run_id="r", trigger=None, executor="codex", status="succeeded",
-    )
 
 
-def test_agent_message_content_stays_out_of_spans():
-    telemetry, exporter = make_telemetry()
-    start = datetime(2026, 8, 7, 12, 0, tzinfo=timezone.utc)
-    events = _stamped(
-        [{"type": "item.completed", "item": {"type": "agent_message", "text": "secret sauce"}}],
-        start,
-    )
-    telemetry.emit_executor_turn(
-        events, run_id="r", trigger=None, executor="codex", status="succeeded",
-        started_at=start, finished_at=start,
-    )
-    telemetry.provider.force_flush()
-    spans = exporter.get_finished_spans()
-    assert [s.name for s in spans] == ["executor turn"]
-    assert not any("secret sauce" in str(v) for s in spans for v in s.attributes.values())
 
 
-def test_intervention_question_stays_out_of_spans():
-    telemetry, exporter = make_telemetry()
-    start = datetime(2026, 8, 7, 12, 0, tzinfo=timezone.utc)
-    question = "prod DB found at 10.0.0.5 with creds in .env — drop it?"
-    events = _stamped(
-        [{
-            "type": "intervention.requested",
-            "intervention_id": "iv-1",
-            "kind": "approval",
-            "question": question,
-            "source": "ask_human",
-        }],
-        start,
-    )
-    telemetry.emit_executor_turn(
-        events, run_id="r", trigger=None, executor="codex", status="suspended",
-        started_at=start, finished_at=start,
-    )
-    telemetry.provider.force_flush()
-    spans = spans_by_name(exporter)
-    (span,) = spans["intervention requested"]
-    # Mechanical facts stay; the human-facing question is payload.
-    assert span.attributes["miragen.intervention.id"] == "iv-1"
-    assert span.attributes["miragen.intervention.kind"] == "approval"
-    assert span.attributes["miragen.intervention.source"] == "ask_human"
-    assert not any(
-        question in str(v) for s in exporter.get_finished_spans() for v in s.attributes.values()
-    )
 
 
 # ── Env wiring ───────────────────────────────────────────────────────────────
@@ -332,26 +201,6 @@ async def test_model_instrumentation_captures_no_content():
 # ── App integration, both tiers ──────────────────────────────────────────────
 
 
-async def test_executor_run_exports_turn_spans(tmp_path):
-    profile = _executor_profile()
-    executor = make_executor(profile, tmp_path)
-    telemetry, exporter = make_telemetry()
-    app_module._profile = profile
-    app_module._executor = executor
-    app_module._run_store = RunStore(root=tmp_path / "runs", retention=50)
-    app_module._telemetry = telemetry
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.post("/run", json={"prompt": "fix it"})
-    assert resp.status_code == 200
-    run_id = resp.json()["run_id"]
-
-    telemetry.provider.force_flush()
-    spans = spans_by_name(exporter)
-    (root,) = spans["executor turn"]
-    assert root.attributes["mira.run.id"] == run_id
-    assert root.attributes["miragen.run.status"] == "succeeded"
-    assert "executor tool" in spans
 
 
 async def test_model_run_exports_run_span(tmp_path):

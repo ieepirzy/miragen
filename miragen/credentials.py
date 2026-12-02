@@ -138,8 +138,6 @@ def runs_claude_code(profile: AgentProfile) -> bool:
     """`executor: claude-code`, or any model the profile names with the
     `claude-code:` prefix: spec.model (the harness) or a memory model (the
     recall selector / extraction run headless `claude -p` in the agent)."""
-    if profile.executor is not None and profile.executor.executor == "claude-code":
-        return True
     return any(m.startswith(CLAUDE_CODE_MODEL_PREFIX) for m in _model_strings(profile))
 
 
@@ -238,20 +236,16 @@ def credential_plan(profile: AgentProfile, raw_document: Any = None) -> Credenti
             names.add(profile.voice.api_key_env)
         elif profile.voice.provider == "openai":
             names.add("OPENAI_API_KEY")
-    if profile.executor is not None:
-        kind = profile.executor.executor
-        if not (kind == "grok-build" and profile.executor.grok_auth == "subscription"):
-            names.update(EXECUTOR_FALLBACK_CREDENTIAL_ENV.get(kind, ()))
     names.update(_env_field_names(profile.model_dump(mode="json")))
     if raw_document is not None:
         names.update(_env_references(raw_document))
-    if profile.executor is not None:
-        # Only an explicit grant may hand a subscription executor the key
-        # that would outrank its subscription: an anthropic: memory model,
-        # a ${ANTHROPIC_API_KEY} reference or a bearer_token_env naming it
-        # implies nothing here.
+    if runs_claude_code(profile):
+        # Only an explicit grant may hand a subscription claude-code harness
+        # the key that would outrank its subscription token: an anthropic:
+        # memory model, a ${ANTHROPIC_API_KEY} reference or a bearer_token_env
+        # naming it implies nothing here.
         explicit = set(profile.credentials)
-        names -= set(SUBSCRIPTION_OVERRIDING_KEYS.get(profile.executor.executor, ())) - explicit
+        names -= set(SUBSCRIPTION_OVERRIDING_KEYS.get("claude-code", ())) - explicit
     tokens = {CLAUDE_CODE_TOKEN_ENV} if runs_claude_code(profile) else set()
     return CredentialPlan(
         api_keys=frozenset(n for n in names if GRANTABLE_RE.fullmatch(n)),
@@ -273,13 +267,11 @@ def scrub_subscription_overrides(
     server) is spawned — children inherit this environment, and the SDKs can
     override a variable but not unset it. Returns the names removed."""
     env = os.environ if environ is None else environ
-    if profile.executor is None:
+    if not runs_claude_code(profile):
         return []
-    kind = profile.executor.executor
     granted = set(profile.credentials)
-    names = [k for k in SUBSCRIPTION_OVERRIDING_KEYS.get(kind, ()) if k not in granted]
-    if kind == "claude-code":
-        names += CLAUDE_CODE_ALWAYS_SCRUBBED
+    names = [k for k in SUBSCRIPTION_OVERRIDING_KEYS.get("claude-code", ()) if k not in granted]
+    names += CLAUDE_CODE_ALWAYS_SCRUBBED
     removed = [k for k in names if k in env]
     for key in removed:
         del env[key]

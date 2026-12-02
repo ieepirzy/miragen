@@ -145,9 +145,6 @@ def test_harness_model_fails_even_when_listed(tmp_path, public, model):
         _load(tmp_path, _profile(public, model=model), allowed=allowed)
 
 
-def test_executor_profile_fails(tmp_path, public):
-    with pytest.raises(ValueError, match=r"executor: .*base tier"):
-        _load(tmp_path, {**EXECUTOR, "agent_type": public})
 
 
 def test_memory_block_fails(tmp_path, public):

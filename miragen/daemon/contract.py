@@ -67,28 +67,18 @@ def _compatibility(resolved: Any, profile: AgentProfile | None, name: str) -> di
         }
     issues: list[str] = []
     wants_model_tier = resolved.resolved_profile.get("spec") is not None
-    if wants_model_tier:
-        if profile.spec is None:
-            issues.append(
-                "EDF resolves to the model tier but this agent is executor-tier"
-            )
-        else:
-            want_model = resolved.resolved_profile["spec"]["model"]
-            if want_model != profile.spec.model:
-                issues.append(
-                    f"EDF resolves to model '{want_model}' but this agent is "
-                    f"configured for '{profile.spec.model}'"
-                )
-    elif profile.executor is None:
+    if not wants_model_tier:
         issues.append(
-            "EDF resolves to an executor tier but this agent is model-tier"
+            "EDF does not resolve to a model-tier `spec` (the executor tier is retired)"
         )
+    elif profile.spec is None:
+        issues.append("this agent has no model-tier `spec`")
     else:
-        want = resolved.resolved_profile["executor"]
-        if want["executor"] != profile.executor.executor:
+        want_model = resolved.resolved_profile["spec"]["model"]
+        if want_model != profile.spec.model:
             issues.append(
-                f"EDF resolves to executor '{want['executor']}' but this agent "
-                f"runs '{profile.executor.executor}'"
+                f"EDF resolves to model '{want_model}' but this agent is "
+                f"configured for '{profile.spec.model}'"
             )
     return {"compatible": not issues, "issues": issues}
 

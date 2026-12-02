@@ -2,7 +2,6 @@
 over a real LifecycleCore wired to fakes (see test_daemon_core)."""
 
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
