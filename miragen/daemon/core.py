@@ -380,11 +380,8 @@ def validate_profile_text(source: str, *, environ: Mapping[str, str] | None = No
             if name
         ],
     }
-    if profile.is_executor:
-        summary["executor"] = profile.executor.executor
-    else:
-        summary["model"] = profile.spec.model
-        summary["capabilities"] = list(profile.spec.capabilities or [])
+    summary["model"] = profile.spec.model
+    summary["capabilities"] = list(profile.spec.capabilities or [])
     # The contract level a runtime must support to execute this profile —
     # what miragend checks the spawn image against (#75).
     summary["profile_contract"] = profile.required_contract()
@@ -1063,13 +1060,10 @@ class LifecycleCore:
         )
 
     def _profile_kind(self, name: str, text: str) -> str:
-        """Executor kind `text` declares; "" for model tier or a profile that
-        does not load."""
-        try:
-            profile = self._load_profile_text(name, text)
-        except Exception:
-            return ""
-        return profile.executor.executor if profile.executor is not None else ""
+        """Retired with the executor tier: every agent is model tier and
+        declares no kind, so this is always "". Kept so the update path's
+        kind-change check stays a harmless no-op."""
+        return ""
 
     def _credentials_for(self, name: str, text: str | None) -> CredentialPlan:
         """What the profile `text` entitles the agent to

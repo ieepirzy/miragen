@@ -161,7 +161,6 @@ class TestLoadProfile:
         assert p.on_complete.log_to == "miradb"
 
     def test_full_example_yaml(self, tmp_path):
-        import os
         example = (
             (tmp_path.parent.parent / "example.yaml")
             if (tmp_path.parent.parent / "example.yaml").exists()

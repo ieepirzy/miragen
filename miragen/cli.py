@@ -311,13 +311,8 @@ def validate(profiles: tuple[str, ...], tools: str, allowed_providers: str | Non
         click.echo(click.style(f"✓ '{p.name}' is valid", fg="green"))
         click.echo(f"  mode:         {p.mode}")
         click.echo(f"  agent_type:   {p.agent_type}")
-        if p.is_executor:
-            click.echo(f"  executor:     {p.executor.executor} (sandbox: {p.executor.sandbox_mode}, "
-                       f"approval: {p.executor.approval_policy})")
-            click.echo(f"  mcp servers:  {[s.name for s in p.executor.mcp_servers or []]}")
-        else:
-            click.echo(f"  model:        {p.spec.model}")
-            click.echo(f"  capabilities: {_capability_labels(p.spec.capabilities)}")
+        click.echo(f"  model:        {p.spec.model}")
+        click.echo(f"  capabilities: {_capability_labels(p.spec.capabilities)}")
         click.echo(f"  triggers:     {[t.type for t in p.triggers]}")
         click.echo(f"  tools:        {p.tools or []}")
     if len(paths) > 1:

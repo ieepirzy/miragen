@@ -30,7 +30,7 @@ a `POST` to the source's configured answer URL, with the decision id as
 - **Executor runs** raise a structured intervention (`ask_human`, or the
   `.miragen/intervention.json` file). The run suspends; the answer arrives
   as `POST /runs/{id}/resume` with the intervention id.
-  `docs/design/structured-interventions.md`. A control plane learns of the
+  the (retired) structured-interventions design. A control plane learns of the
   question by polling the run.
 - **Model-tier agents** gate tools through `/approvals`, held in memory
   and lost on restart (`docs/design/run-records-and-approvals.md`).

@@ -487,7 +487,7 @@ At least one of `tokens_per_run` / `tokens_per_day` must be set — an empty `li
 | cache writes, 5-minute TTL | `cache_write / input` (1 when the source gives no write rate, logged once per model) |
 | cache writes, 1-hour TTL | `cache_write_1h / input` (when absent, the dearest known write weight: the 5-minute weight or 1, whichever is higher; the dearer of the two TTL weights when the run doesn't report the split) |
 
-When a run reports per-request usage (`usage.calls`), each request is weighted by the model it reports; usage the requests don't account for is weighted by the run's model: the model its run record names, else the profile's (`spec.model`, or `<executor>:<executor.model>` on the executor tier). Rates are always the source's current table, so today's spend follows today's rates. Each request rounds up, so the result is always a whole number.
+When a run reports per-request usage (`usage.calls`), each request is weighted by the model it reports; usage the requests don't account for is weighted by the run's model: the model its run record names, else the profile's (`spec.model`). Rates are always the source's current table, so today's spend follows today's rates. Each request rounds up, so the result is always a whole number.
 
 A reported model is matched to a rates entry by, in order: the exact string (or without a provider snapshot date such as `-20260901`); the run's model when the reported id is its id without the `provider:` prefix (`anthropic:claude-x` ↔ `claude-x`); the reported id under the run model's provider prefix; then any entry whose id without the prefix is the reported id (a harness reports the API model behind its selector). When several entries match, each weight is the highest among them.
 
@@ -592,7 +592,7 @@ memory:
     default_write: profile:my-agent
   hooks:
     mode: boundary_only                 # native_required refuses to boot on
-                                        # executor tier until the hook bridge lands
+                                        # (reserved)
 ```
 
 **External sessions** (Claude Code / Codex / Grok Build launched from a shell or by mirarun, not by MiraGen) join the same substrate through `miragend`'s session plane and the stdlib-only `miragen-hook` adapter; the local `miragend` writes the Codex and Grok Build hooks, Codex hook trust and the bridge MCP entry itself (`harness_setup`) — see [docs/external-sessions.md](docs/external-sessions.md).
@@ -607,7 +607,7 @@ The wire contract is the miragen-owned **[memory backend protocol](docs/memory-b
 
 ## Runtime tool library
 
-Default tools every agent gets across harnesses (`runtime_tools:` block; capability `runtime-tools/v1`). First member: **scheduling** — `schedule_wakeup(prompt, in_minutes|at|cron|every_minutes)` books a future run of the agent itself as a managed schedule binding (one-shots fire once then delete themselves; fires land on the same instance with full provenance/budget/admission), plus `list_schedules` and `cancel_schedule` (an agent can only cancel schedules it created). Model tier gets them as tools; executor tier via the `/mcp/schedule` mount. Interactive-mode agents never get them — a self-scheduled fire is self-activation.
+Default tools every agent gets across harnesses (`runtime_tools:` block; capability `runtime-tools/v1`). First member: **scheduling** — `schedule_wakeup(prompt, in_minutes|at|cron|every_minutes)` books a future run of the agent itself as a managed schedule binding (one-shots fire once then delete themselves; fires land on the same instance with full provenance/budget/admission), plus `list_schedules` and `cancel_schedule` (an agent can only cancel schedules it created). The agent gets them as tools. Interactive-mode agents never get them — a self-scheduled fire is self-activation.
 
 ---
 
@@ -650,7 +650,6 @@ Every agent container exposes:
 | `/runs` | POST | Idempotent, provenance-carrying executor launch (durable before ack) |
 | `/runs/{run_id}/snapshot` | GET | Immutable resolved-EDF snapshot persisted at launch |
 | `/runs/{run_id}/events` | GET | Executor event stream: tail read, or cursor replay with `?after=&limit=` |
-| `/runs/{run_id}/diff` | GET | Harvested diff (executor tier, 404 until success) |
 | `/runs/{run_id}/resume` | POST | Give a suspended/failed executor run another turn |
 | `/runs/{run_id}/abandon` | POST | Human-terminal state; `?discard_workspace=true` to drop the workspace |
 | `/schedules` | GET | List managed schedule bindings with versions and next fire times |
@@ -907,82 +906,9 @@ A multitude of tutorials exist for hardening docker containers, one I found that
 
 ---
 
-## Executor backend tier
+## Control-plane contracts (EDF, idempotent launch, event replay)
 
-A second backend tier for self-harnessed executors: the executor owns its own agent loop and the contract inverts to **workspace-in / diff-and-events-out**. A profile declares exactly one of `spec` (model tier) or `executor` (executor tier); executor runs land in the same run store with resumable `suspended`/`failed` states, a persistent per-run workspace, a wall-clock `turn_timeout_s` enforced by miragen itself, and a diff harvested exactly once on success.
-
-Backends implement the contract (`executor.executor`):
-
-- **`codex`** — via the openai-codex App Server SDK. Install with `pip install miragen[codex]`.
-- **`claude-code`** — via claude-agent-sdk. Install with `pip install miragen[claude-code]`.
-- **`kimi-code`** — via kimi-agent-sdk. Install with `pip install miragen[kimi-code]`.
-- **`grok-build`** — Grok Build via MIT `grok-build-client` (`headless` or `acp` transport; image installs CLI + client). See [docs/design/kimi-and-grok-executors.md](docs/design/kimi-and-grok-executors.md) and [packages/grok-build-client](packages/grok-build-client). A locked-down headless mode (`grok_tools`, `grok_permission_mode`, `grok_allow`/`grok_deny`, `grok_hermetic`, `grok_auth: subscription`) runs Grok with only the profile's MCP servers and no shell/file/web/subagent tools — see §6 Phase C of that doc.
-- **`spawn`** — no-SDK fallback: an argv template (`executor.command`) is spawned in the workspace, stdout becomes the event stream, exit 0 harvests. No resume, no usage reporting.
-
-Auth is per backend and always spawn-time state, never profile content. **Subscription OAuth is the primary path** for Codex, Kimi, and Grok: authenticate **once** into a shared home volume; agent containers mount it and never log in. Codex: `miragen codex-login --codex-home <volume>` or `CODEX_API_KEY`/`OPENAI_API_KEY` (metered, granted in the profile's `credentials:`) — [docs/design/codex-auth.md](docs/design/codex-auth.md). Kimi: `miragen kimi-login --kimi-home <volume>` or `KIMI_API_KEY`/`MOONSHOT_API_KEY`. Grok: `miragen grok-login --grok-home <volume>` (device-code) or `XAI_API_KEY` — [docs/design/subscription-homes.md](docs/design/subscription-homes.md). Claude Code: `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), mounted `~/.claude`, or `ANTHROPIC_API_KEY` granted in `credentials:` ([docs/credential-grants.md](docs/credential-grants.md)). Persistent volumes for homes + `workspace_root` keep credentials and suspended runs alive across container restarts; see `compose.example.yml`.
-
-Optionally, `executor.artifact_sink` names a **publication backend** for
-reviewed whole-run graduation (`POST /runs/{id}/publications`). Capability
-`reviewed-publication/v1` means the **endpoint is supported** in this build;
-a successful publish still requires the backend configured (otherwise 400).
-`GET /health` exposes `publication.backend_configured` for readiness. Not
-auto-called on executor success. Full reference:
-[docs/design/reviewed-publication.md](docs/design/reviewed-publication.md).
-
-### Example profiles
-
-A Claude Code worker with a publication backend (reviewed graduation only):
-
-```yaml
-name: claude-worker
-mode: interactive
-triggers:
-  - type: http
-limits:
-  tokens_per_run: 500000       # exceeded -> suspended (budget), resumable
-executor:
-  executor: claude-code
-  instructions: |
-    You operate on the repository mounted in your workspace.
-    Make the change, run the tests, leave the tree clean.
-  approval_policy: never       # -> bypassPermissions; unattended runs must not stall
-  turn_timeout_s: 1800         # wall-clock cap per turn -> suspended (timeout), resumable
-  workspace_root: /agent/workspaces
-  mcp_servers:                 # injected into the executor's own session
-    - name: loimi
-      url: https://loimi.mesh/mcp/
-      bearer_token_env: LOIMI_TOKEN
-  artifact_sink:               # backend for POST /runs/{id}/publications only
-    kind: loimi
-    url: https://loimi.mesh/mcp/
-    bearer_token_env: LOIMI_TOKEN
-```
-
-A Codex worker looks the same with `executor: codex` plus `codex_home: /agent/codex-home` (see the auth note above). A spawn fallback needs only an argv template — `{workspace}` and `{prompt}` are substituted per element; with no `{prompt}` placeholder the prompt arrives on stdin:
-
-```yaml
-executor:
-  executor: spawn
-  instructions: "One-shot batch job."
-  command: ["my-agent-cli", "--repo", "{workspace}", "--task", "{prompt}"]
-  turn_timeout_s: 600
-```
-
-Driving it is the same HTTP surface as the model tier, plus the executor endpoints:
-
-```bash
-curl -X POST localhost:8000/run -d '{"prompt": "fix the failing test in tests/test_api.py"}'
-# -> {"run_id": "abc123...", "output": "..."}
-
-curl localhost:8000/runs/abc123/diff        # the harvested diff (404 until success)
-curl localhost:8000/runs/abc123/events      # the executor's event stream
-curl -X POST localhost:8000/runs/abc123/resume -d '{"prompt": "keep going"}'   # suspended/failed only
-curl -X POST "localhost:8000/runs/abc123/abandon?discard_workspace=true"       # human-terminal
-```
-
-### Control-plane contracts (EDF, idempotent launch, event replay)
-
-For an external control plane (MiraRun), the executor tier also speaks three
+For an external control plane (MiraRun), miragen speaks three
 substrate contracts (design record:
 [docs/design/mirarun-substrate-contracts.md](docs/design/mirarun-substrate-contracts.md)):
 
@@ -990,7 +916,7 @@ substrate contracts (design record:
   Environment Definition File, expands defaults/presets deterministically, and
   returns the canonical document, its SHA-256, the executable profile, and
   repository/secret binding plans — without starting a run.
-- **`POST /runs`** — launches one executor run with a caller
+- **`POST /runs`** — launches one run with a caller
   `idempotency_key` and product `provenance`, persisted durably *before* the
   launch is acknowledged. A repeated key returns the original run instead of
   launching twice; if the process dies mid-dispatch, the swept `interrupted`

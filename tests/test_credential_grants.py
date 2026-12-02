@@ -8,7 +8,6 @@ the env forwarding and the Docker secret mount are each checked."""
 from __future__ import annotations
 
 import json
-import os
 
 import pytest
 import yaml as pyyaml
@@ -45,17 +44,6 @@ MEMORY = (
     "  scopes: {{read: [s], propose: [s], default_write: s}}\n"
     "  extraction: {{model: '{model}'}}\n"
 )
-
-EXECUTOR_YAML = """\
-name: {name}
-mode: interactive
-triggers:
-  - type: http
-executor:
-  executor: {kind}
-  instructions: "operate on the workspace"
-"""
-
 
 def _model(name: str, model: str, extra: str = "") -> str:
     return MODEL_YAML.format(name=name, model=model) + extra
@@ -141,28 +129,10 @@ def test_openai_voice_implies_its_key(core, tmp_path):
     assert sorted(service["secrets"]) == ["anthropic_key", "openai_key"]
 
 
-def test_codex_executor_gets_no_metered_key_without_a_grant(core, tmp_path):
-    """Codex runs on the subscription auth.json; its API-key fallback would
-    replace it, so it is an explicit grant, never implied."""
-    core.create_agent("worker", EXECUTOR_YAML.format(name="worker", kind="codex"))
-    service = _service(tmp_path, "worker")
-    assert _key_env(service) == set()
-    assert service["secrets"] == []
-    assert "CLAUDE_CODE_OAUTH_TOKEN" not in service["environment"]
 
 
-def test_codex_executor_gets_its_metered_fallback_when_granted(core, tmp_path):
-    core.create_agent("worker", EXECUTOR_YAML.format(name="worker", kind="codex")
-                      + "credentials: [OPENAI_API_KEY]\n")
-    service = _service(tmp_path, "worker")
-    assert _key_env(service) == {"OPENAI_API_KEY_FILE"}
-    assert service["secrets"] == ["openai_key"]
 
 
-def test_codex_executor_openai_memory_model_needs_the_grant_too(core, tmp_path):
-    core.create_agent("worker", EXECUTOR_YAML.format(name="worker", kind="codex") + MEMORY.format(
-        model="openai:gpt-5-mini"))
-    assert _key_env(_service(tmp_path, "worker")) == set()
 
 
 # ── the subscription token ───────────────────────────────────────────────────
@@ -178,11 +148,6 @@ def test_claude_code_model_profile_gets_the_token(core, tmp_path):
     assert service["secrets"] == []
 
 
-def test_claude_code_executor_gets_the_token_but_no_metered_key(core, tmp_path):
-    core.create_agent("worker", EXECUTOR_YAML.format(name="worker", kind="claude-code"))
-    service = _service(tmp_path, "worker")
-    assert service["environment"]["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
-    assert _key_env(service) == set()
 
 
 def test_interpolated_claude_code_model_gets_the_token(core, tmp_path, monkeypatch):
@@ -209,10 +174,6 @@ def test_non_claude_code_profile_does_not_get_the_token(core, tmp_path, model):
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service(tmp_path, "alpha")["environment"]
 
 
-@pytest.mark.parametrize("kind", ["codex", "kimi-code", "grok-build"])
-def test_non_claude_code_executor_does_not_get_the_token(core, tmp_path, kind):
-    core.create_agent("worker", EXECUTOR_YAML.format(name="worker", kind=kind))
-    assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service(tmp_path, "worker")["environment"]
 
 
 def test_a_reference_cannot_reach_beyond_the_api_key_family(tmp_path, monkeypatch):
@@ -341,14 +302,6 @@ def test_memory_and_fallback_models_imply_their_keys():
         "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY"}
 
 
-def test_grok_subscription_auth_gets_no_metered_key():
-    from miragen.credentials import credential_plan
-
-    prof = AgentProfile.model_validate({
-        "name": "g", "mode": "interactive", "triggers": [{"type": "http"}],
-        "executor": {"executor": "grok-build", "instructions": "x",
-                     "grok_auth": "subscription"}})
-    assert credential_plan(prof).api_keys == frozenset()
 
 
 # ── review round: bare and gateway model names ──────────────────────────────
@@ -402,7 +355,9 @@ def test_a_gateway_model_gets_the_gateway_key_at_spawn(tmp_path):
 
 
 def _claude_code_executor_yaml(extra: str = "") -> str:
-    return EXECUTOR_YAML.format(name="worker", kind="claude-code") + extra
+    # The claude-code HARNESS (model tier): runs_claude_code -> subscription
+    # token + the same metered-key scrub the executor tier used to get.
+    return MODEL_YAML.format(name="worker", model="claude-code:sonnet") + extra
 
 
 @pytest.mark.parametrize("route", [
@@ -419,15 +374,6 @@ def test_claude_code_executor_gets_no_anthropic_key_through_an_implied_route(
     assert service["environment"]["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
 
 
-def test_claude_code_executor_bearer_token_env_does_not_imply_the_anthropic_key():
-    from miragen.credentials import credential_plan
-
-    prof = AgentProfile.model_validate({
-        "name": "w", "mode": "interactive", "triggers": [{"type": "http"}],
-        "executor": {"executor": "claude-code", "instructions": "x", "mcp_servers": [
-            {"name": "m", "url": "https://mcp.example.com/mcp",
-             "bearer_token_env": "ANTHROPIC_API_KEY"}]}})
-    assert credential_plan(prof).api_keys == frozenset()
 
 
 def test_claude_code_executor_with_an_explicit_grant_gets_the_anthropic_key(core, tmp_path):
@@ -439,33 +385,8 @@ def test_claude_code_executor_with_an_explicit_grant_gets_the_anthropic_key(core
     assert service["secrets"] == ["anthropic_key"]
 
 
-def _executor_profile(kind: str, credentials: list[str] | None = None) -> AgentProfile:
-    body = {"name": "w", "mode": "interactive", "triggers": [{"type": "http"}],
-            "executor": {"executor": kind, "instructions": "x"}}
-    if credentials is not None:
-        body["credentials"] = credentials
-    return AgentProfile.model_validate(body)
 
 
-@pytest.mark.parametrize("granted", [False, True])
-def test_claude_code_executor_child_env_drops_an_ungranted_metered_key(
-    tmp_path, monkeypatch, granted
-):
-    """The Claude Code child inherits this process's environment (the SDK
-    can override a variable but not unset one), so prepare() removes the
-    metered key unless the profile grants it — whatever delivered it
-    (passthrough, a hand-run container). ANTHROPIC_AUTH_TOKEN is never
-    grantable and always goes."""
-    from miragen.executor.claude_code import ClaudeCodeExecutor
-
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-metered")
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sk-ant-bearer")
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
-    profile = _executor_profile("claude-code", ["ANTHROPIC_API_KEY"] if granted else None)
-    ClaudeCodeExecutor(profile, runs_root=tmp_path / "runs").prepare()
-    assert ("ANTHROPIC_API_KEY" in os.environ) is granted
-    assert "ANTHROPIC_AUTH_TOKEN" not in os.environ
-    assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
 
 
 # ── review round: codex logs in with an API key only when granted ───────────
@@ -479,41 +400,8 @@ class _FakeCodex:
         self.logins.append(key)
 
 
-@pytest.mark.parametrize("granted, expected", [
-    (None, []),
-    (["OPENAI_API_KEY"], ["sk-openai"]),
-    (["CODEX_API_KEY", "OPENAI_API_KEY"], ["sk-codex"]),
-])
-async def test_codex_logs_in_with_an_api_key_only_when_granted(
-    tmp_path, monkeypatch, granted, expected
-):
-    """A key that is merely present — OPENAI_API_KEY forwarded for an
-    openai: memory model, say — never replaces the subscription auth.json."""
-    from miragen.executor import CodexExecutor
-
-    monkeypatch.setenv("CODEX_API_KEY", "sk-codex")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
-    executor = CodexExecutor(_executor_profile("codex", granted),
-                             runs_root=tmp_path / "runs", session_factory=None)
-    codex = _FakeCodex()
-    await executor._login(codex)
-    assert codex.logins == expected
 
 
-@pytest.mark.parametrize("granted", [False, True])
-def test_codex_prepare_withholds_ungranted_keys_from_the_app_server(
-    tmp_path, monkeypatch, granted
-):
-    from miragen.executor import CodexExecutor
-
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "inherited"))
-    monkeypatch.setenv("CODEX_API_KEY", "sk-codex")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
-    profile = _executor_profile("codex", ["OPENAI_API_KEY"] if granted else None)
-    profile.executor.codex_home = str(tmp_path / "codex-home")
-    CodexExecutor(profile, runs_root=tmp_path / "runs", session_factory=None).prepare()
-    assert "CODEX_API_KEY" not in os.environ
-    assert ("OPENAI_API_KEY" in os.environ) is granted
 
 
 # ── review round: updates compare against the unit as it runs ──────────────
@@ -597,17 +485,6 @@ def test_rollback_restores_the_last_good_profile_and_unit_not_a_tampered_file(co
     assert "tavily_key" not in after["secrets"]
 
 
-def test_a_tampered_executor_kind_does_not_drive_the_update(core, tmp_path):
-    """The previous kind comes from the daemon's copy: a profile rewritten
-    in place to claim another executor must not flip the update onto the
-    base-image recreate path (which would drop the digest pin)."""
-    good = _model("alpha", "anthropic:claude-sonnet-4-6")
-    core.create_agent("alpha", good)
-    (tmp_path / "agents" / "alpha" / "agent.yaml").write_text(
-        EXECUTOR_YAML.format(name="alpha", kind="codex"))
-    core.update_agent_config("alpha", good)
-    # Unchanged unit, same kind as last applied: a plain restart.
-    assert core._docker.container_map["alpha"].restarted == 1
 
 
 def test_rollback_without_a_last_good_copy_keeps_the_previous_unit(core, tmp_path):
@@ -698,14 +575,6 @@ def test_passthrough_of_a_credential_warns_at_startup(tmp_path, caplog, listed, 
     assert bool(hits) is warned
 
 
-def test_spawn_executor_gets_no_key_unless_granted():
-    from miragen.credentials import credential_plan
-
-    body = {"name": "s", "mode": "interactive", "triggers": [{"type": "http"}],
-            "executor": {"executor": "spawn", "instructions": "x", "command": ["true"]}}
-    assert credential_plan(AgentProfile.model_validate(body)).api_keys == frozenset()
-    granted = AgentProfile.model_validate({**body, "credentials": ["TAVILY_API_KEY"]})
-    assert credential_plan(granted).api_keys == {"TAVILY_API_KEY"}
 
 
 def test_a_failed_last_good_save_does_not_fail_a_booted_create_or_update(

@@ -3,7 +3,6 @@ from pydantic import ValidationError
 
 from miragen.models import (
     AgentProfile,
-    AgentSpec,
     CronTrigger,
     HttpTrigger,
     IntervalTrigger,

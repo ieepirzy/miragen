@@ -87,27 +87,6 @@ def sdk_hooks_available() -> bool:
         return False
 
 
-def executor_hook_support(executor_kind: str) -> dict:
-    """What native-hook integration each executor kind has TODAY. The
-    native_required gate consults this; /health reports it verbatim."""
-    if executor_kind == "claude-code":
-        if sdk_hooks_available():
-            return {"native_hooks": True, "mechanism": "sdk_callbacks"}
-        return {
-            "native_hooks": False,
-            "mechanism": "sdk_callbacks",
-            "detail": "claude-agent-sdk not installed or lacks hook support",
-        }
-    if executor_kind == "codex":
-        return {"native_hooks": True, "mechanism": "hooks_json_bridge"}
-    return {
-        "native_hooks": False,
-        "detail": f"no verified hook contract for '{executor_kind}' yet (§18.7: "
-        "kimi/grok are next capability-tested targets; status unverified, "
-        "not unsupported)",
-    }
-
-
 # ── Claude Code in-process SDK callbacks ─────────────────────────────────────
 
 # Events the in-process path subscribes to. Context injection is NOT here:

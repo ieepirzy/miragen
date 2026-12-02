@@ -42,7 +42,6 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 if TYPE_CHECKING:  # imported lazily at call time to avoid cycles
-    from miragen.executor import ExecutorBackend
     from miragen.runs import RunStore
 
 logger = logging.getLogger("miragen.intervention_mcp")
@@ -58,7 +57,7 @@ class AskHumanError(Exception):
 def record_ask_human(
     *,
     run_store: "RunStore",
-    executor: "ExecutorBackend",
+    executor: Any,  # executor tier retired; kept inert (always None) pending mount removal
     question: str,
     kind: str | None = None,
     options: list[dict[str, Any]] | None = None,

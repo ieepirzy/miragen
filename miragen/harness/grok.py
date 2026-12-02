@@ -50,7 +50,7 @@ from urllib.parse import quote
 
 from grok_build_client import AcpSession
 
-from miragen.executor.grok_hermetic import hermetic_home_dir, write_hermetic_home
+from miragen.harness.grok_hermetic import hermetic_home_dir, write_hermetic_home
 from miragen.harness.base import (
     HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, parse_harness_model,
 )

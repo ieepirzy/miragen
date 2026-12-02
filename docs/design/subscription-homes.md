@@ -3,7 +3,6 @@
 **Status:** design generalization of the shipped Codex model
 ([codex-auth.md](codex-auth.md)). Applies to new `kimi-code` and `grok-build`
 executors; Codex behaviour is unchanged.
-**Companion:** [kimi-and-grok-executors.md](kimi-and-grok-executors.md).
 
 ## 1. Through-line
 

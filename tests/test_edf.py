@@ -6,23 +6,16 @@ The valid/invalid fixtures mirror mirarun's docs/contracts/edf fixtures so
 both sides of the contract validate the same corpus.
 """
 
-import copy
 import json
 
 import pytest
 
 from miragen.edf import (
-    DEFAULT_INSTRUCTIONS,
-    EDF_API_VERSION,
     EDFValidationError,
-    RESOLVER_VERSION,
-    ResolutionContext,
-    build_run_snapshot,
     canonical_document,
     canonical_json,
     canonical_sha256,
     parse_duration,
-    resolve_edf,
     validate_edf,
 )
 
@@ -256,26 +249,8 @@ DEFAULT_DEV_SHA256 = "016aafa26ddc4841f32a1aa330be3d76b170fe432038bb2ff5802acc8d
 MINIMAL_SHA256 = "c92a3f62ec624107920c2c9b20a5efd1d2493a60ce82f80fdbfd6ff5cae706ee"
 
 
-def test_golden_hash_vectors():
-    assert resolve_edf(default_dev_edf()).sha256 == DEFAULT_DEV_SHA256
-    assert resolve_edf(minimal_edf()).sha256 == MINIMAL_SHA256
 
 
-def test_canonical_hash_is_deterministic_and_key_order_independent():
-    doc = default_dev_edf()
-    shuffled = json.loads(canonical_json(doc))  # round-trip with sorted keys
-
-    def reversed_keys(obj):
-        if isinstance(obj, dict):
-            return {k: reversed_keys(obj[k]) for k in reversed(list(obj))}
-        if isinstance(obj, list):
-            return [reversed_keys(v) for v in obj]
-        return obj
-
-    h1 = resolve_edf(doc).sha256
-    h2 = resolve_edf(shuffled).sha256
-    h3 = resolve_edf(reversed_keys(copy.deepcopy(doc))).sha256
-    assert h1 == h2 == h3
 
 
 def test_canonical_json_form():
@@ -296,99 +271,18 @@ def test_preset_expansion_is_part_of_the_hash_and_explicit_flags_win():
 # ── Resolution ───────────────────────────────────────────────────────────────
 
 
-def test_resolve_default_dev_maps_to_executable_profile():
-    resolved = resolve_edf(default_dev_edf())
-    assert resolved.resolver_version == RESOLVER_VERSION
-    assert resolved.api_version == EDF_API_VERSION
-    assert resolved.name == "default-dev"
-    assert len(resolved.sha256) == 64
-
-    profile = resolved.resolved_profile
-    assert profile["name"] == "default-dev"
-    executor = profile["executor"]
-    assert executor["executor"] == "codex"
-    assert executor["instructions"] == DEFAULT_INSTRUCTIONS
-    assert executor["turn_timeout_s"] == 1800
-    assert executor["sandbox_mode"] == "workspace-write"
-    assert executor["approval_policy"] == "never"
-    assert executor["network_access"] is True  # outbound: allowlist
-    assert executor["web_search"] is True
-    assert executor["reasoning_effort"] == "medium"
-    assert profile["limits"]["tokens_per_run"] == 500000
-
-    (mcp,) = executor["mcp_servers"]
-    assert mcp["name"] == "project-context"
-    assert mcp["url"] == "https://example.internal/mcp"
-    # secret reference resolves to the env var NAME — never a value
-    assert mcp["bearer_token_env"] == "PROJECT_CONTEXT_TOKEN"
-
-    assert [(r.name, r.ref, r.mount_path, r.writable, r.commit) for r in resolved.repository_plan] == [
-        ("app", "refs/heads/main", "app", True, None),
-        ("contracts", "refs/tags/v2.1.0", "contracts", False, None),
-    ]
-    assert [(s.name, s.environment_variable) for s in resolved.secret_bindings] == [
-        ("github-token", "GITHUB_TOKEN"),
-        ("project-context-token", "PROJECT_CONTEXT_TOKEN"),
-    ]
-    assert resolved.preset_versions == {"mirarun-default": "1"}
-    assert resolved.workspace_plan["variables"] == {"LOG_LEVEL": "info"}
-    assert any("Phase D" in w for w in resolved.warnings)
 
 
-def test_resolution_mapping_edges():
-    edf = minimal_edf(sandbox={"mode": "full-access"}, approvals={"unattended": False})
-    executor = resolve_edf(edf).resolved_profile["executor"]
-    assert executor["sandbox_mode"] == "danger-full-access"
-    assert executor["approval_policy"] == "on-request"
-    assert executor["network_access"] is False  # default network: deny
-    assert resolve_edf(edf).resolved_profile.get("limits") is None  # no budget → no limits block
 
 
-def test_resolution_is_deterministic():
-    a = resolve_edf(default_dev_edf())
-    b = resolve_edf(default_dev_edf())
-    assert a.model_dump() == b.model_dump()
 
 
-def test_context_instructions_override():
-    resolved = resolve_edf(minimal_edf(), context=ResolutionContext(instructions="Be careful."))
-    assert resolved.resolved_profile["executor"]["instructions"] == "Be careful."
-    # instructions are resolution context, not desired state: the hash is unchanged
-    assert resolved.sha256 == resolve_edf(minimal_edf()).sha256
 
 
-@pytest.mark.parametrize("mutator,match", [
-    (lambda d: d["spec"]["executor"].__setitem__("kind", "spawn"), "not expressible"),
-    (lambda d: d["spec"]["executor"].__setitem__("kind", "gemini"), "unsupported executor kind"),
-    (lambda d: d["spec"]["tools"]["mcpServers"][0].__setitem__("transport", "stdio"),
-     "only 'streamable-http'"),
-    (lambda d: d["spec"]["tools"]["mcpServers"][0].__setitem__("name", "Bad Name"),
-     "must match"),
-])
-def test_resolution_rejects_unmappable_documents(mutator, match):
-    import re
-    with pytest.raises(EDFValidationError) as e:
-        resolve_edf(invalidate(mutator))
-    assert re.search(match, errors_of(e)), errors_of(e)
 
 
-def test_claude_code_kind_resolves():
-    executor = resolve_edf(minimal_edf(kind="claude-code")).resolved_profile["executor"]
-    assert executor["executor"] == "claude-code"
 
 
 # ── Run snapshot ─────────────────────────────────────────────────────────────
 
 
-def test_run_snapshot_document_shape():
-    resolved = resolve_edf(default_dev_edf())
-    snapshot = build_run_snapshot(resolved, run_id="abc123", created_at="2026-07-19T00:00:00+00:00")
-    assert snapshot["snapshot_schema"] == "miragen/run-snapshot/v1"
-    assert snapshot["run_id"] == "abc123"
-    assert snapshot["sha256"] == resolved.sha256
-    assert snapshot["canonical"] == resolved.canonical
-    # the snapshot must round-trip: re-hashing its canonical doc reproduces sha256
-    assert canonical_sha256(snapshot["canonical"]) == snapshot["sha256"]
-    # secret VALUES can never appear; only reference identity
-    dumped = json.dumps(snapshot)
-    assert "GITHUB_TOKEN" in dumped and "secret-provider://" in dumped
