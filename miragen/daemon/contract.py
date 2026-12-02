@@ -286,6 +286,22 @@ def register_contract_routes(
                 },
             )
         response = _forward("POST", name, "/runs", raw, {})
+        if response.status_code in (404, 405):
+            # TRANSITIONAL (ieepirzy/mirarun#460): an agent still on a
+            # pre-rename image (it advertises executor-launch/v1) has no
+            # POST /runs; it answers 405, as GET /runs exists, without
+            # touching the request. Retrying at its old path is therefore one
+            # launch, not two, and the body carries a required
+            # idempotency_key besides. The daemon itself still neither serves
+            # nor advertises the old name. Remove once no managed agent
+            # advertises executor-launch/v1.
+            legacy = _forward("POST", name, "/executor-runs", raw, {})
+            if legacy.status_code not in (404, 405):
+                logger.info(
+                    "agent '%s' predates run-launch/v1; launched through "
+                    "/executor-runs", name,
+                )
+                response = legacy
         if response.status_code in (200, 202):
             try:
                 run_id = json.loads(bytes(response.body)).get("run_id")

@@ -164,6 +164,80 @@ def test_launch_routes_by_the_edfs_metadata_name(tmp_path) -> None:
     assert ("scribe", "/runs") in transport.calls
 
 
+class PreRenameAgentTransport(AgentTransport):
+    """An agent still on a pre-#245 image: it launches at POST /executor-runs
+    and has only GET /runs, so POST /runs is a 405 that touches nothing."""
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path == "/runs":
+            self.calls.append((request.url.host, path))
+            return httpx.Response(405, json={"detail": "Method Not Allowed"})
+        if request.method == "POST" and path == "/executor-runs":
+            self.calls.append((request.url.host, path))
+            assert json.loads(request.content)["idempotency_key"] == "k-old"
+            return httpx.Response(202, json={
+                "run_id": "r-old", "status": "running",
+                "snapshot_sha256": "0" * 64, "duplicate": False,
+            })
+        return super()._handle(request)
+
+
+def _launch(client, key: str):
+    return client.post(
+        "/runs",
+        json={"prompt": "do the thing", "idempotency_key": key,
+              "edf": _model_edf("scribe"), "provenance": {}},
+        headers={"X-Miragen-Token": INTERNAL},
+    )
+
+
+def test_launch_to_a_current_agent_uses_runs_only(tmp_path) -> None:
+    transport = AgentTransport({"scribe": set()})
+    response = _launch(_client(tmp_path, transport=transport), "k-new")
+    assert response.status_code == 202, response.text
+    assert [path for _, path in transport.calls] == ["/runs"]
+
+
+def test_launch_to_a_pre_rename_agent_falls_back_to_executor_runs(tmp_path) -> None:
+    """Transitional (ieepirzy/mirarun#460): the daemon still launches on an
+    agent whose image predates run-launch/v1, once, at its old path, and
+    indexes the run for the reads that follow."""
+    transport = PreRenameAgentTransport({"scribe": {"r-old"}})
+    client = _client(tmp_path, transport=transport)
+
+    response = _launch(client, "k-old")
+
+    assert response.status_code == 202, response.text
+    assert response.json()["run_id"] == "r-old"
+    assert transport.calls == [("scribe", "/runs"), ("scribe", "/executor-runs")]
+    # the launch indexed the owner: the read goes straight to it, no probing
+    transport.calls.clear()
+    read = client.get("/runs/r-old/events", headers={"X-Miragen-Token": INTERNAL})
+    assert read.status_code == 200
+    assert transport.calls == [("scribe", "/runs/r-old/events")]
+    # the daemon's own surface still carries only the new name
+    caps = client.get("/health").json()["capabilities"]
+    assert "run-launch/v1" in caps and "executor-launch/v1" not in caps
+
+
+def test_launch_to_an_agent_with_neither_route_returns_the_runs_answer(tmp_path) -> None:
+    """The fallback never masks /runs' own answer with the old path's 404."""
+
+    class NoLaunchTransport(AgentTransport):
+        def _handle(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                self.calls.append((request.url.host, request.url.path))
+                status = 405 if request.url.path == "/runs" else 404
+                return httpx.Response(status, json={"detail": request.url.path})
+            return super()._handle(request)
+
+    transport = NoLaunchTransport({"scribe": set()})
+    response = _launch(_client(tmp_path, transport=transport), "k-none")
+    assert response.status_code == 405
+    assert response.json() == {"detail": "/runs"}
+
+
 def test_launch_without_an_edf_is_refused_with_the_reason(tmp_path) -> None:
     """EDF-less launches have no routing information; the daemon says so
     rather than guessing an agent."""
