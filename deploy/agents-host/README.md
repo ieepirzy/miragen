@@ -104,7 +104,7 @@ The stack runs miragend with `MIRAGEND_ISOLATED_AGENTS=on`.
 
 Run these once steps 1–7 are done. Each line is something to see, not assume. `L` is a running lane container. `L2` is a second one; create a throwaway `lane-probe` if there is only one.
 
-1. **miragend responds and is guarded.** From the VPS, `curl -s http://AGENTS_WG:8000/health` returns `"service":"miragend"`, and its capabilities include neither `schedules/v1` nor `executor-launch/v1`. `GET /agents` without the bearer returns 401. **If it does not return 401, stop the stack at once.** The usual cause is a `miragend_token` file that uid 1000 cannot read: the loader then logs an error, and the daemon serves unguarded on the WireGuard address.
+1. **miragend responds and is guarded.** From the VPS, `curl -s http://AGENTS_WG:8000/health` returns `"service":"miragend"`, and its capabilities include neither `schedules/v1` nor `run-launch/v1` (the agents host runs without `MIRAGEN_INTERNAL_TOKEN`, so it must not offer run launches). `GET /agents` without the bearer returns 401. **If it does not return 401, stop the stack at once.** The usual cause is a `miragend_token` file that uid 1000 cannot read: the loader then logs an error, and the daemon serves unguarded on the WireGuard address.
 2. From any other mesh peer, ports 8000 and 8001 on `AGENTS_WG` don't answer (the link is point-to-point).
 3. `curl http://AGENTS_WG:8001/healthz` returns `ok` from the VPS, and 403 from anywhere else.
 4. MiraRun's agent list shows the lane agent. Its `endpoint` is `http://AGENTS_WG:8001/a/lane-<key>`, and a turn from MiraRun succeeds.
