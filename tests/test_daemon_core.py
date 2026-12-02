@@ -100,7 +100,7 @@ class FakeDocker:
         self.networks_created: list[str] = []
         self.image_map: dict[str, FakeImage] = {
             DEFAULT_IMAGE: FakeImage(
-                labels={"io.miragen.profile-contracts": "1 2"},
+                labels={"io.miragen.profile-contracts": "1 2 3"},
                 repo_digests=[DEFAULT_DIGEST],
             )
         }
@@ -627,13 +627,13 @@ def test_validate_profile_text_reads_the_given_environ(monkeypatch):
         validate_profile_text(text, environ={"MIRAGEN_EXTERNAL_ALLOWED_PROVIDERS": "anthropic"})
 
 
-EXECUTOR_CLAUDE_YAML = """\
+CLAUDE_HARNESS_YAML = """\
 name: {name}
 mode: interactive
 triggers:
   - type: http
-executor:
-  executor: claude-code
+spec:
+  model: claude-code:sonnet
   instructions: "operate on the workspace"
 """
 
@@ -670,6 +670,9 @@ def test_subscription_token_not_forwarded_to_other_kinds(tmp_path):
     core = _executor_kind_core(
         tmp_path, {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-auto"}
     )
+    core._docker.image_map[DEFAULT_DIGEST] = FakeImage(
+        labels={"io.miragen.profile-contracts": "1 2 3"}, repo_digests=[DEFAULT_DIGEST]
+    )
     core.create_agent("alpha", _yaml("alpha"))
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service_env(tmp_path, "alpha")
 
@@ -683,10 +686,13 @@ def test_update_config_to_claude_code_recreates_with_token(tmp_path):
     core = _executor_kind_core(
         tmp_path, {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-auto"}
     )
+    core._docker.image_map[DEFAULT_DIGEST] = FakeImage(
+        labels={"io.miragen.profile-contracts": "1 2 3"}, repo_digests=[DEFAULT_DIGEST]
+    )
     core.create_agent("alpha", _yaml("alpha"))
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service_env(tmp_path, "alpha")
 
-    core.update_agent_config("alpha", EXECUTOR_CLAUDE_YAML.format(name="alpha"))
+    core.update_agent_config("alpha", CLAUDE_HARNESS_YAML.format(name="alpha"))
     assert _service_env(tmp_path, "alpha")["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-auto"
 
 
@@ -696,7 +702,10 @@ def test_update_config_away_from_claude_code_drops_token(tmp_path):
     core = _executor_kind_core(
         tmp_path, {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-auto"}
     )
-    core.create_agent("worker", EXECUTOR_CLAUDE_YAML.format(name="worker"))
+    core._docker.image_map[DEFAULT_DIGEST] = FakeImage(
+        labels={"io.miragen.profile-contracts": "1 2 3"}, repo_digests=[DEFAULT_DIGEST]
+    )
+    core.create_agent("worker", CLAUDE_HARNESS_YAML.format(name="worker"))
     assert _service_env(tmp_path, "worker")["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-auto"
 
     core.update_agent_config("worker", _yaml("worker"))
@@ -707,7 +716,7 @@ def test_subscription_token_absent_forwards_nothing(tmp_path):
     """An unset or empty token forwards nothing to a claude-code agent —
     never an empty string."""
     core = _executor_kind_core(tmp_path, {"CLAUDE_CODE_OAUTH_TOKEN": ""})
-    core.create_agent("worker", EXECUTOR_CLAUDE_YAML.format(name="worker"))
+    core.create_agent("worker", CLAUDE_HARNESS_YAML.format(name="worker"))
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service_env(tmp_path, "worker")
 
 
@@ -1283,13 +1292,14 @@ class TestCreateAgentRequiresSatisfiableTools:
 # ── profile↔runtime contract (#75) ───────────────────────────────────────────
 
 
-EXECUTOR_YAML = """\
+CONTRACT3_YAML = """\
 name: {name}
 mode: interactive
 triggers:
   - type: http
-executor:
-  executor: claude-code
+agent_type: internal
+spec:
+  model: anthropic:claude-sonnet-4-6
   instructions: "review things"
 """
 
@@ -1307,8 +1317,8 @@ def test_create_refused_when_image_lacks_required_contract(
     from miragen.daemon.core import ImageContractUnsupported
 
     with pytest.raises(ImageContractUnsupported) as exc:
-        core.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
-    assert "requires contract 2" in str(exc.value)
+        core.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
+    assert "requires contract 3" in str(exc.value)
     assert DEFAULT_IMAGE in str(exc.value)
     # Nothing half-created: no workspace, no compose service, no container.
     assert not (tmp_path / "agents" / "alpha").exists()
@@ -1352,7 +1362,7 @@ def test_unlabeled_image_reads_as_contract_1_only(core, docker_client):
 
     core.create_agent("modeltier", _yaml("modeltier"))  # contract 1: fine
     with pytest.raises(ImageContractUnsupported):
-        core.create_agent("exectier", EXECUTOR_YAML.format(name="exectier"))
+        core.create_agent("exectier", CONTRACT3_YAML.format(name="exectier"))
 
 
 def test_absent_image_is_pulled_before_judgement(core, docker_client):
@@ -1364,7 +1374,7 @@ def test_absent_image_is_pulled_before_judgement(core, docker_client):
         docker_client.image_map[ref] = image
 
     docker_client.images.pull = pull
-    core.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
+    core.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
     assert "alpha" in docker_client.container_map
 
 
@@ -1428,15 +1438,15 @@ def test_update_refused_when_new_profile_exceeds_image_contract(
 
     container = docker_client.container_map["alpha"]
     with pytest.raises(ImageContractUnsupported):
-        core.update_agent_config("alpha", EXECUTOR_YAML.format(name="alpha"))
+        core.update_agent_config("alpha", CONTRACT3_YAML.format(name="alpha"))
     assert container.restarted == 0  # the running agent was never touched
 
 
 def test_validate_summary_reports_the_required_contract():
     assert validate_profile_text(_yaml("alpha"))["profile_contract"] == 1
     assert (
-        validate_profile_text(EXECUTOR_YAML.format(name="alpha"))["profile_contract"]
-        == 2
+        validate_profile_text(CONTRACT3_YAML.format(name="alpha"))["profile_contract"]
+        == 3
     )
 
 
@@ -1452,13 +1462,13 @@ def test_stale_cached_tag_is_refreshed_before_refusing(core, docker_client):
     def pull(ref):
         docker_client.pulled.append(ref)
         docker_client.image_map[ref] = FakeImage(
-            labels={"io.miragen.profile-contracts": "1 2"},
+            labels={"io.miragen.profile-contracts": "1 2 3"},
             repo_digests=[DEFAULT_DIGEST],
         )
 
     docker_client.images.pull = pull
 
-    core.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
+    core.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
     assert docker_client.pulled == [DEFAULT_IMAGE]
     assert "alpha" in docker_client.container_map
 
@@ -1476,7 +1486,7 @@ def test_refusal_survives_the_refresh_when_the_registry_agrees(
     from miragen.daemon.core import ImageContractUnsupported
 
     with pytest.raises(ImageContractUnsupported) as exc:
-        core.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
+        core.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
     assert docker_client.pulled == [DEFAULT_IMAGE]  # tried exactly once
     assert "registry's current answer" in str(exc.value)
     assert not (tmp_path / "agents" / "alpha").exists()
@@ -1501,7 +1511,7 @@ def test_digest_pinned_base_image_is_never_re_pulled(tmp_path, docker_client, ru
     from miragen.daemon.core import ImageContractUnsupported
 
     with pytest.raises(ImageContractUnsupported):
-        pinned.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
+        pinned.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
     assert docker_client.pulled == []
 
 
@@ -1520,7 +1530,7 @@ def test_import_is_gated_by_the_contract_too(core, docker_client, tmp_path):
     # An import is a create by another door. Before this, import validated
     # the profile, discarded the contract result, and started the container
     # anyway — landing exactly the crash loop the gate exists to prevent.
-    archive = _export_of(core, "exectier", EXECUTOR_YAML.format(name="exectier"))
+    archive = _export_of(core, "exectier", CONTRACT3_YAML.format(name="exectier"))
     docker_client.image_map[DEFAULT_IMAGE] = FakeImage(
         labels={"io.miragen.profile-contracts": "1"}
     )
@@ -1593,7 +1603,7 @@ def test_update_validates_the_image_the_agent_actually_runs(core, docker_client)
         labels={"io.miragen.profile-contracts": "1"}
     )
     docker_client.image_map[DEFAULT_IMAGE] = FakeImage(
-        labels={"io.miragen.profile-contracts": "1 2"},
+        labels={"io.miragen.profile-contracts": "1 2 3"},
         repo_digests=[DEFAULT_DIGEST],
     )
     from miragen.daemon.core import ImageContractUnsupported
@@ -1609,31 +1619,19 @@ def test_update_accepted_when_the_pinned_image_supports_it(core, docker_client):
     # The mirror case: the base tag now points at something incapable, but
     # the image this agent actually runs supports the profile. Refusing that
     # update would be a lie about what would happen.
-    core.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
+    core.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
     docker_client.image_map[DEFAULT_DIGEST] = FakeImage(
-        labels={"io.miragen.profile-contracts": "1 2"}
+        labels={"io.miragen.profile-contracts": "1 2 3"}
     )
     docker_client.image_map[DEFAULT_IMAGE] = FakeImage(
         labels={"io.miragen.profile-contracts": "1"}
     )
     docker_client.images.pull = lambda ref: None
 
-    revised = EXECUTOR_YAML.format(name="alpha").replace(
+    revised = CONTRACT3_YAML.format(name="alpha").replace(
         "review things", "review things carefully"
     )
     core.update_agent_config("alpha", revised)
     assert docker_client.container_map["alpha"].restarted == 1
 
 
-def test_kind_change_recreates_on_a_validated_pin(core, docker_client, tmp_path):
-    # An executor-kind change regenerates the compose service (the recreate
-    # path). Regenerating without the validated reference would rewrite the
-    # mutable tag and quietly discard the digest pin the contract check
-    # established — so the recreate carries it forward.
-    import yaml as _yaml_mod
-
-    core.create_agent("alpha", _yaml("alpha"))  # model tier
-    core.update_agent_config("alpha", EXECUTOR_YAML.format(name="alpha"))
-
-    data = _yaml_mod.safe_load((tmp_path / "compose.yml").read_text())
-    assert data["services"]["alpha"]["image"] == DEFAULT_DIGEST
