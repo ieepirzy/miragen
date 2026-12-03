@@ -273,8 +273,12 @@ miragend                       # serves on :8000
 ```
 
 The published image is `ghcr.io/ieepirzy/miragend:latest`
-(`Dockerfile.miragend`); it detects the docker socket's GID at runtime, so no
-`DOCKER_GID` build argument is needed. Configuration:
+(`Dockerfile.miragend`). It runs as uid/gid 10001 from the start, with no root
+entrypoint, so the deployment grants what it needs: the docker socket's group
+(`group_add` with `DOCKER_GID=$(stat -c %g /var/run/docker.sock)` in
+compose.yaml, or `docker run --group-add`) and a workspace owned by 10001
+(`sudo install -d -o 10001 -g 10001 /opt/miragen`). The entrypoint checks both
+and exits with the fix if either is missing. Configuration:
 
 | Env var | Meaning |
 | --- | --- |

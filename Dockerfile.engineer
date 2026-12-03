@@ -1,8 +1,9 @@
 # ── miragen-engineer: the engineer-lane agent image (mirarun ADR-041) ───────
 # The miragen runtime plus what an unattended engineer needs, for profiles in
 # the Claude Code harness's engineer posture (docs/design/harnesses.md):
-#   - Claude Code from the native installer, pinned, and selected with
-#     CLAUDE_BIN (otherwise the SDK's bundled CLI would run);
+#   - Claude Code, the native release binary at a pinned version checked
+#     against its sha256, and selected with CLAUDE_BIN (otherwise the SDK's
+#     bundled CLI would run);
 #   - git and gh (from the base image), with no GitHub token anywhere: the
 #     harness points both at MiraRun's GitHub broker;
 #   - the miragen-memory plugin as a directory marketplace in the image;
@@ -11,7 +12,7 @@
 #     is not, and the daemon's own bundle always matches its protocol);
 #   - an entrypoint that turns granted credentials into files and configures
 #     both plugins from the environment before `miragen run`.
-# Non-root (agentuser). Each instance works in its own git worktree under
+# Non-root (agentuser, uid 10000). Each instance works in its own git worktree under
 # /agent/claude-home/workspaces/<instance>/<repo>, from one shared bare
 # clone per repository in /agent/claude-home/repos (the harness does this).
 #
@@ -21,21 +22,40 @@
 # No default tag: CI passes the miragen image by digest (publish.yml: the one
 # it has just built; engineer-image.yml: a pinned digest).
 ARG MIRAGEN_IMAGE
-FROM ${MIRAGEN_IMAGE}
 
 # The version the plugin setup was checked against (`claude plugin
-# configure --values-stdin`, user-scope marketplaces). Bump deliberately.
+# configure --values-stdin`, user-scope marketplaces). Bump deliberately,
+# together with both digests (the release manifest lists them).
 ARG CLAUDE_CODE_VERSION=2.1.302
+ARG CLAUDE_CODE_SHA256_AMD64=60d7eb7f12fbb28a52533fe8be5884097403562aa02dc73991a021c7067e29a5
+ARG CLAUDE_CODE_SHA256_ARM64=2bd4f4e5ed5cb09955b490098f745321cb5491e7ea8c752ba1e3bb010cdadb10
+
+# ── download: the pinned Claude Code release binary, verified ────────────────
+# curl lives only in this stage; the image gets the checked binary.
+FROM python:3.12-slim-trixie AS claude-code
+ARG CLAUDE_CODE_VERSION
+ARG CLAUDE_CODE_SHA256_AMD64
+ARG CLAUDE_CODE_SHA256_ARM64
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu \
+    && case "$(dpkg --print-architecture)" in \
+         amd64) platform=linux-x64; sha="$CLAUDE_CODE_SHA256_AMD64" ;; \
+         arm64) platform=linux-arm64; sha="$CLAUDE_CODE_SHA256_ARM64" ;; \
+         *) echo "unsupported architecture for Claude Code" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/${platform}/claude" -o /claude \
+    && echo "${sha}  /claude" | sha256sum -c - \
+    && chmod 0755 /claude
+
+# ── the engineer image ───────────────────────────────────────────────────────
+FROM ${MIRAGEN_IMAGE}
+ARG CLAUDE_CODE_VERSION
 
 USER root
 
-RUN set -o pipefail \
-    && curl -fsSL https://claude.ai/install.sh -o /tmp/claude-install.sh \
-    && bash /tmp/claude-install.sh "$CLAUDE_CODE_VERSION" \
-    && cp -L /root/.local/bin/claude /usr/local/bin/claude \
-    && chmod 0755 /usr/local/bin/claude \
-    && rm -rf /root/.local/share/claude /root/.local/bin/claude /tmp/claude-install.sh \
-    && /usr/local/bin/claude --version | grep -F "$CLAUDE_CODE_VERSION"
+COPY --from=claude-code /claude /usr/local/bin/claude
+RUN /usr/local/bin/claude --version | grep -F "$CLAUDE_CODE_VERSION"
 
 # miragen-memory, as the directory marketplace the repository publishes.
 COPY .claude-plugin/marketplace.json /opt/engineer/marketplaces/miragen/.claude-plugin/marketplace.json
@@ -48,9 +68,13 @@ COPY deploy/engineer/engineer_setup.py /opt/engineer/engineer_setup.py
 # (sudo, docker group), and an agent's files on the host must not look like
 # that user's. miragend gives isolated agents its own gid as a supplementary
 # group for their secret files and workspace (AgentIsolation.shared_gid).
-RUN usermod -u 10000 agentuser \
+# (The uid is miragend's AGENT_UID, daemon/spawn/docker_compose.py.) The
+# base image's agentuser uid/gid is read, not assumed: 10001 now, 1000 in
+# miragen images built before it moved.
+RUN old_uid="$(id -u agentuser)" && old_gid="$(id -g agentuser)" \
+    && usermod -u 10000 agentuser \
     && groupmod -g 10000 agentuser \
-    && find / -xdev \( -user 1000 -o -group 1000 \) -exec chown -h 10000:10000 {} + \
+    && find / -xdev \( -user "$old_uid" -o -group "$old_gid" \) -exec chown -h 10000:10000 {} + \
     && test "$(id -u agentuser)" = 10000
 
 # No setuid/setgid binaries: nothing in a lane container may gain privileges
@@ -72,7 +96,7 @@ ENV CLAUDE_BIN=/usr/local/bin/claude \
     ENGINEER_SETUP_STRICT=1 \
     MIRAGEN_CLAUDE_HOME=/agent/claude-home
 
-USER agentuser
+USER 10000:10000
 
 # The agent user can run the pinned CLI, and the entrypoint parses.
 RUN claude --version \

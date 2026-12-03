@@ -1,7 +1,6 @@
-# Both images in this repo do `COPY . /build/`, so anything not excluded here
-# does not just get uploaded to the daemon as build context — it is baked into
-# the published image and stays there. .git alone was ~820 KB of image weight
-# that no runtime code path reads.
+# The images copy only named paths into a build stage, never the whole
+# context into the runtime image. Excluding the rest keeps the build context
+# small and keeps secrets and repo history out of the daemon's hands.
 
 .git
 .github
@@ -30,6 +29,7 @@ __pycache__
 .ruff_cache
 .venv
 venv
+node_modules
 *.egg-info
 build
 dist

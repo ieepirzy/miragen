@@ -51,7 +51,7 @@ The stack runs miragend with `MIRAGEND_ISOLATED_AGENTS=on`.
 
 **Accepted for v1**
 - Instances in one lane container share a uid (miragen#198, "Isolation").
-- **Uids:** agents run as uid 10000, never host uid 1000 (`ila`, sudo and docker). miragend still runs as uid 1000 (its image), so its workspace files are 1000-owned on the host.
+- **Uids:** agents run as uid 10000, never host uid 1000 (`ila`, sudo and docker). miragend runs as uid/gid 10001 (its image, no root entrypoint), so its workspace files are 10001-owned on the host, and agents get gid 10001 as a supplementary group.
 - **Never run git (or any tool that reads repository config) in an agent's directory on the host,** as `ila` or root. A lane writes its own hooks and config there. Inspect with `cat`/`less`, or copy the files out first.
 - Egress to the internet is open.
 
@@ -61,7 +61,7 @@ The stack runs miragend with `MIRAGEND_ISOLATED_AGENTS=on`.
    - `AGENTS_WG`: this host's address;
    - `VPS_WG`: the VPS end.
 2. **Claude token.** Run `claude setup-token` with the subscription the lanes should use (mirarun#180's open decision). Put the token in the secrets file below, never in stack.env.
-3. **Secrets directory** on the agents host, for example `/opt/agents-host-secrets`. Each file has mode `0400` and owner `1000:1000` (miragend's unprivileged user). Every token here is **new**; none is copied from the VPS.
+3. **Secrets directory** on the agents host, for example `/opt/agents-host-secrets`. Each file has mode `0400` and owner `10001:10001` (miragend's unprivileged user). Also create the workspace owned by that user: `sudo install -d -o 10001 -g 10001 /opt/miragen-lanes`. Every token here is **new**; none is copied from the VPS.
 
    | File | Content |
    |---|---|
@@ -88,6 +88,7 @@ The stack runs miragend with `MIRAGEND_ISOLATED_AGENTS=on`.
    | `MIRARUN_SOURCE_ADDRESS` | `VPS_WG` |
    | `BROKER_UPSTREAM` | `VPS_WG:<broker agent port>` |
    | `AGENTS_HOST_SECRETS_DIR` | `/opt/agents-host-secrets` |
+   | `DOCKER_GID` | the docker socket's gid on this host: `stat -c %g /var/run/docker.sock` |
    | `ENGINEER_IMAGE` | `ghcr.io/ieepirzy/miragen-engineer@sha256:…` (publish.yml prints the digest) |
    | `MIRAGEND_IMAGE` | `ghcr.io/ieepirzy/miragend@sha256:…` from the same commit |
    | `MIRADESIGN_URL` | `https://design.muutto365.fi` |
@@ -104,7 +105,7 @@ The stack runs miragend with `MIRAGEND_ISOLATED_AGENTS=on`.
 
 Run these once steps 1–7 are done. Each line is something to see, not assume. `L` is a running lane container. `L2` is a second one; create a throwaway `lane-probe` if there is only one.
 
-1. **miragend responds and is guarded.** From the VPS, `curl -s http://AGENTS_WG:8000/health` returns `"service":"miragend"`, and its capabilities include neither `schedules/v1` nor `run-launch/v1` (the agents host runs isolated, `MIRAGEND_ISOLATED_AGENTS=on`, so it serves neither, even though it holds the master token). `GET /agents` without the bearer returns 401. **If it does not return 401, stop the stack at once.** The usual cause is a `miragend_token` file that uid 1000 cannot read: the loader then logs an error, and the daemon serves unguarded on the WireGuard address.
+1. **miragend responds and is guarded.** From the VPS, `curl -s http://AGENTS_WG:8000/health` returns `"service":"miragend"`, and its capabilities include neither `schedules/v1` nor `run-launch/v1` (the agents host runs isolated, `MIRAGEND_ISOLATED_AGENTS=on`, so it serves neither, even though it holds the master token). `GET /agents` without the bearer returns 401. **If it does not return 401, stop the stack at once.** The usual cause is a `miragend_token` file that uid 10001 cannot read: the loader then logs an error, and the daemon serves unguarded on the WireGuard address.
 2. From any other mesh peer, ports 8000 and 8001 on `AGENTS_WG` don't answer (the link is point-to-point).
 3. `curl http://AGENTS_WG:8001/healthz` returns `ok` from the VPS, and 403 from anywhere else.
 4. MiraRun's agent list shows the lane agent. Its `endpoint` is `http://AGENTS_WG:8001/a/lane-<key>`, and a turn from MiraRun succeeds.

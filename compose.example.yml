@@ -36,6 +36,13 @@ services:
     image: ghcr.io/ieepirzy/miragend:latest
     container_name: miragend
     restart: unless-stopped
+    # miragend runs as uid/gid 10001 (no root entrypoint): it reaches the
+    # socket through its group. DOCKER_GID is the socket's gid on this host:
+    #   DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+    # and the workspace below must be owned by 10001 on the host:
+    #   sudo install -d -o 10001 -g 10001 /opt/miragen
+    group_add:
+      - "${DOCKER_GID:?set DOCKER_GID to the docker socket's gid: stat -c %g /var/run/docker.sock}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /opt/miragen:/opt/miragen

@@ -86,7 +86,8 @@ jobs:
             -e MIRAGEN_INTERNAL_TOKEN=fake-agent-token -e OPENAI_API_KEY=sk-fake-check miragen-engineer:check
           ok=0
           for i in $(seq 1 30); do
-            if docker exec engineer-check curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; then ok=1; break; fi
+            # No curl in the image (build-only since image hardening).
+            if docker exec engineer-check python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)" >/dev/null 2>&1; then ok=1; break; fi
             sleep 2
           done
           docker logs engineer-check 2>&1 | tail -40

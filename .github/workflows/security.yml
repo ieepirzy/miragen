@@ -108,8 +108,12 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/workspace" "$RUNNER_TEMP/zap"
           chmod 0777 "$RUNNER_TEMP/zap"
+          # miragend runs as uid/gid 10001: it owns its workspace and gets
+          # the socket's group, as a deployment grants them.
+          sudo chown 10001:10001 "$RUNNER_TEMP/workspace"
           docker run --detach --name miragend-dast \
             --publish 127.0.0.1:8000:8000 \
+            --group-add "$(stat -c %g /var/run/docker.sock)" \
             --volume /var/run/docker.sock:/var/run/docker.sock \
             --volume "$RUNNER_TEMP/workspace:$RUNNER_TEMP/workspace" \
             --env MIRAGEND_HOST=0.0.0.0 --env MIRAGEND_PORT=8000 \

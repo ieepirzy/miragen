@@ -41,13 +41,18 @@ services:
     depends_on:
       # Agent networks get the gateway attached when miragend starts.
       - lanes-gateway
+    # miragend runs as uid/gid 10001 (no root entrypoint) and reaches the
+    # socket through its group: DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+    # in stack.env. The workspace below is owned by 10001 on the host.
+    group_add:
+      - "${DOCKER_GID:?set DOCKER_GID (the docker socket's gid on this host)}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # Identical path inside and outside: agent compose files bind
       # ./agents/<name> relative to it on the HOST (see ../../compose.yaml).
       - ${MIRAGEN_WORKSPACE:-/opt/miragen-lanes}:${MIRAGEN_WORKSPACE:-/opt/miragen-lanes}
       - miragend-state:/var/lib/miragend
-      # Secret files on the host, owned by uid 1000 (miragend's unprivileged
+      # Secret files on the host, owned by uid 10001 (miragend's unprivileged
       # user), mode 0400. Never in git, never in stack.env.
       - type: bind
         source: ${AGENTS_HOST_SECRETS_DIR:?set AGENTS_HOST_SECRETS_DIR (host directory of secret files)}

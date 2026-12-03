@@ -1,4 +1,4 @@
-FROM python:3.14-slim
+FROM python:3.14-slim-trixie
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
@@ -15,9 +15,10 @@ COPY agents/ ./agents/
 # or use a multi-stage build that conditionally includes it.
 COPY tools.py ./tools.py
 
-# Non-root user
-RUN adduser --disabled-password --gecos "" agentuser
-USER agentuser
+# Non-root user (uid/gid 10001, like the published miragen image)
+RUN groupadd --gid 10001 agentuser \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash agentuser
+USER 10001:10001
 
 # Overridden per-container in compose
 ENV AGENT_PROFILE=agents/agent.yaml \
