@@ -26,9 +26,16 @@ Runs as the unprivileged agent user every time the container starts, before
    volume is rebuilt from scratch: a session could otherwise persist hooks,
    ``env``, ``apiKeyHelper``, MCP servers or plugins across restarts.
    Only ``projects/`` (session resume) and miragen's own harness files stay.
-   Options (URL, token) go through ``claude plugin configure --values-stdin``,
-   so no token is ever on a command line. MiraDesign's idle wake is turned
-   off: MiraRun's lane supervisor is the only thing that starts turns.
+   Options go through ``claude plugin configure --values-stdin``, so no token
+   is ever on a command line. MiraDesign's idle wake is turned off: MiraRun's
+   lane supervisor is the only thing that starts turns. MiraDesign gets no
+   ``token`` option (the plugin is dropping it, miradesign#188): its hooks
+   read ``MIRADESIGN_TOKEN``, which the user settings' ``env`` carries
+   (``MIRADESIGN_API_KEY``'s value) because the harness's exec wrapper
+   passes no credential through the process environment. A MiraRun run
+   token for audience ``miradesign`` would take its place, but none reaches
+   an engineer container today (run tokens are minted only for spoke
+   launches, into a turn's ``secret_env``).
 4. Every remaining credential value in the environment (``*_TOKEN``,
    ``*_API_KEY``, ``*_SECRET``) becomes a file and a ``NAME_FILE`` path, so
    PID 1's environment (``/proc/1/environ``) holds no secret. miragen reads
@@ -430,6 +437,29 @@ def install_plugin(cli: ClaudeCLI, marketplace: Path, plugin_id: str,
     cli("configure", plugin_id, "--values-stdin", stdin=json.dumps(dict(options)))
 
 
+# The MiraDesign hooks' bearer (miradesign plugin client.TOKEN_ENV_VARS).
+DESIGN_TOKEN_ENV = "MIRADESIGN_TOKEN"
+
+
+def set_settings_env(config_dir: Path, values: Mapping[str, str]) -> None:
+    """Add `values` to the user settings' ``env``, keeping everything the
+    CLI wrote there (enabled plugins, marketplaces). Claude Code applies that
+    ``env`` to the session and every hook and tool it runs. 0600: it holds a
+    credential (the harness later makes it read-only)."""
+    path = config_dir / "settings.json"
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("settings.json is not an object")
+    env = data.get("env")
+    if not isinstance(env, dict):
+        env = {}
+    data["env"] = {**env, **values}
+    _write_private(path, json.dumps(data), mode=0o600)
+
+
 def setup_plugins(environ: Mapping[str, str], secrets: Mapping[str, Path], cli: ClaudeCLI,
                   *, opener: Callable | None = None,
                   marketplace_dir: Path | None = None) -> dict:
@@ -463,9 +493,10 @@ def setup_plugins(environ: Mapping[str, str], secrets: Mapping[str, Path], cli: 
             unpack_marketplace(data, marketplace, "miradesign")
             source = "daemon"
             options: dict[str, object] = {"daemon_url": design_url, "wake_idle_sessions": "false"}
-            if design_token:
-                options["token"] = design_token.read_text()
             install_plugin(cli, marketplace, "miradesign@miradesign", options)
+            if design_token:
+                # After the CLI, which rewrites settings.json.
+                set_settings_env(cli.config_dir, {DESIGN_TOKEN_ENV: design_token.read_text()})
             status["miradesign"] = {
                 "installed": True, "source": source,
                 "version": plugin_version(marketplace, "miradesign"), "token": bool(design_token)}

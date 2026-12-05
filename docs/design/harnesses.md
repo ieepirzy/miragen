@@ -364,7 +364,9 @@ loadable):
 Plugins need their own configuration (MiraDesign URL and token, the memory
 bridge's URL and token). The exec wrapper's allowlist strips everything else.
 - **Credentials** go in the deployment-written `settings.json` (`env`) or in
-  files the plugin reads, never through `env_passthrough`.
+  files the plugin reads, never through `env_passthrough`. The engineer
+  image's entrypoint (deploy/engineer/engineer_setup.py) sets MiraDesign's
+  `MIRADESIGN_TOKEN` there; it no longer sets the plugin's `token` option.
 - **`env_passthrough`** is for non-secret configuration such as
   `MIRADESIGN_URL`. It refuses `ANTHROPIC_*`, `CLAUDE_*`, `MIRAGEN_*`, `MIRARUN_*`, `GIT_*`
   (`GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT` could add a credential helper

@@ -203,9 +203,65 @@ def test_plugins_are_configured_with_tokens_on_stdin_only(tmp_path, monkeypatch)
         assert call["env"]["CLAUDE_CONFIG_DIR"] == str(tmp_path / "home")
     configures = [json.loads(c["stdin"]) for c in run.calls if c["argv"][2] == "configure"]
     assert {"daemon_url": "https://memory.example", "token": "bridge-tok"} in configures
-    # MiraRun's supervisor is the only thing that starts turns.
-    assert {"daemon_url": "https://design.example", "wake_idle_sessions": "false",
-            "token": "design-tok"} in configures
+    # MiraRun's supervisor is the only thing that starts turns. No `token`
+    # option: the plugin is dropping it (miradesign#188).
+    assert {"daemon_url": "https://design.example", "wake_idle_sessions": "false"} in configures
+    assert not any("design-tok" in json.dumps(c) for c in configures)
+    # The hooks read MIRADESIGN_TOKEN from the user settings' env instead.
+    settings = tmp_path / "home" / "settings.json"
+    assert json.loads(settings.read_text())["env"]["MIRADESIGN_TOKEN"] == "design-tok"
+    assert settings.stat().st_mode & 0o777 == 0o600
+
+
+class SettingsWritingRun(FakeRun):
+    """A CLI that rewrites settings.json on install/configure, as the real
+    one does (enabledPlugins, marketplaces)."""
+
+    def __init__(self, settings: Path):
+        super().__init__()
+        self.settings = settings
+
+    def __call__(self, argv, **kwargs):
+        result = super().__call__(argv, **kwargs)
+        data = json.loads(self.settings.read_text()) if self.settings.exists() else {}
+        if argv[2] == "install":
+            data.setdefault("enabledPlugins", {})[argv[3]] = True
+        if argv[2] == "marketplace":
+            data.setdefault("extraKnownMarketplaces", {})["miradesign"] = {"source": "dir"}
+        self.settings.write_text(json.dumps(data))
+        return result
+
+
+def test_the_design_token_joins_the_settings_the_cli_wrote(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    settings = home / "settings.json"
+    settings.write_text(json.dumps(es.BASE_SETTINGS))
+    cli = es.ClaudeCLI("claude", home, run=SettingsWritingRun(settings))
+    secrets = _secrets(tmp_path, MIRADESIGN_API_KEY="design-tok")
+
+    status = es.setup_plugins({"MIRADESIGN_URL": "https://design.example"}, secrets, cli,
+                              marketplace_dir=tmp_path / "run",
+                              opener=lambda r, timeout: Response(_bundle(_marketplace())))
+
+    assert status["miradesign"]["installed"] is True
+    data = json.loads(settings.read_text())
+    assert data["enabledPlugins"] == {"miradesign@miradesign": True}
+    assert data["extraKnownMarketplaces"] == {"miradesign": {"source": "dir"}}
+    assert data["env"] == {**es.BASE_SETTINGS["env"], "MIRADESIGN_TOKEN": "design-tok"}
+
+
+def test_no_design_token_leaves_the_settings_env_alone(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    settings = home / "settings.json"
+    settings.write_text(json.dumps(es.BASE_SETTINGS))
+    cli = es.ClaudeCLI("claude", home, run=FakeRun())
+    status = es.setup_plugins({"MIRADESIGN_URL": "https://design.example"}, {}, cli,
+                              marketplace_dir=tmp_path / "run",
+                              opener=lambda r, timeout: Response(_bundle(_marketplace())))
+    assert status["miradesign"]["token"] is False
+    assert json.loads(settings.read_text()) == es.BASE_SETTINGS
 
 
 def test_a_daemon_outage_fails_closed_with_no_cached_copy(tmp_path):

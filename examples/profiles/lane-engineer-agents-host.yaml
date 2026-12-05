@@ -11,6 +11,12 @@
 #   - the plugin tokens and this lane's broker credential reach it because
 #     `credentials:` lists them; the image's entrypoint writes each one to
 #     /run/engineer/secrets/<name> and removes it from the environment;
+#   - MIRADESIGN_API_KEY fetches the MiraDesign plugin bundle, and the
+#     entrypoint puts it in the Claude Code user settings' `env` as
+#     MIRADESIGN_TOKEN, which the plugin's hooks read. The plugin has no
+#     `token` option set (it is dropping it, miradesign#188). A MiraRun run
+#     token for audience `miradesign` would replace it; none reaches an
+#     engineer container yet;
 #   - git and gh reach GitHub only through MiraRun's broker
 #     (`github-broker`, the same name on both hosts). No GitHub token exists
 #     in the container.
@@ -21,7 +27,7 @@ mode: hybrid
 triggers:
   - type: http
 credentials:
-  - MIRADESIGN_API_KEY                         # MiraDesign plugin + ask_human
+  - MIRADESIGN_API_KEY                         # MiraDesign bundle + hooks + ask_human
   - MIRAGEN_BRIDGE_API_KEY                     # miragen-memory plugin
   - GH_BROKER_MIRARUN_HOUSEKEEPING_API_KEY     # this lane's broker credential
 spec:
