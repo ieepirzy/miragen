@@ -8,7 +8,6 @@ import contextlib
 
 import asyncio
 import json
-import os
 import socket
 import stat
 import time
@@ -258,6 +257,23 @@ async def test_turn_timeout_cancels_and_drops_the_process(env):
     assert h.status()["processes"] == []
     res = await h.run(turn("HISTORY", run_id="r2"))  # comes back via session/load
     assert res.output.startswith("turns=2")
+
+
+async def test_timed_out_turn_ends_before_its_process_is_killed(env):
+    # The session file is consistent only once the cancelled turn has ended
+    # (half a second after session/cancel here); a kill right after the
+    # cancel would leave it empty, and the next process could not load it.
+    h = env.harness()
+    await h.run(turn("one"))
+    h.settings.turn_timeout_s = 0.5
+    with pytest.raises(GrokHarnessError, match="exceeded"):
+        await h.run(turn("SLOWSAVE\nSLEEP", run_id="r2"))
+    assert h.status()["processes"] == []
+    sid = json.loads((env.home / "miragen-instances.json").read_text())["chat"]["session_id"]
+    assert json.loads(fake_session(env, sid).read_text())["turns"] == ["one", "SLOWSAVE\nSLEEP"]
+    h.settings.turn_timeout_s = 10
+    res = await h.run(turn("HISTORY", run_id="r3"))
+    assert res.output.startswith("turns=3")
 
 
 async def test_not_logged_in_fails_loudly(env):

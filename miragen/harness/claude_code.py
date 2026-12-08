@@ -57,11 +57,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import shutil
 import sys
+import tempfile
 import time
 import uuid
 from collections import deque
@@ -119,6 +121,37 @@ STATE_FILE = "miragen-instances.json"
 WRAPPER_FILE = "miragen-claude"
 KEEP_ENV = "MIRAGEN_ENV_KEEP"
 MIRADESIGN_AGENT_ENV = "MIRADESIGN_AGENT"
+# An agent MiraRun runs authenticates to MiraDesign with an audience-bound
+# run token (`mirarun-run-token://miradesign`, at most 900 s), handed over in
+# the turn's `secret_env` under this name. The MiraDesign plugin's hooks and
+# its MCP headersHelper read it from the file MIRADESIGN_RUN_FILE names
+# (from the plugin release with ieepirzy/miradesign#156, renamed to this
+# variable); a missing or empty file falls through to the
+# plugin's static token. Engineer posture only (the locked one loads no
+# plugins): the file exists only during a turn that carries a token, and the
+# value is never in the child's environment.
+#
+# The variable's name must not look like a credential: Claude Code strips
+# names containing TOKEN, SECRET, PASSWORD, KEY or AUTH (either case) from a
+# plugin headersHelper's environment (code.claude.com/docs/en/mcp, "Which
+# variables a helper can read"; checked on CLI 2.1.316: MIRADESIGN_RUN_FILE
+# reaches the helper, MIRADESIGN_TOKEN_FILE does not). Hooks see either.
+#
+# Hooks read the file on every call, but Claude Code runs a headersHelper
+# only when it connects the server (process start, a reconnect) or after a
+# tool call answered 401/403, and keeps sending those headers otherwise. So
+# the file is written before the process is spawned, and a reused process
+# whose turn brings a different token reconnects the plugin's server.
+MIRADESIGN_RUN_TOKEN_VAR = "MIRADESIGN_TOKEN"
+MIRADESIGN_RUN_FILE_ENV = "MIRADESIGN_RUN_FILE"
+# Claude Code's scoped name for the plugin's HTTP MCP server
+# (plugin:<plugin>:<server key in its .mcp.json>).
+MIRADESIGN_MCP_SERVER = "plugin:miradesign:miradesign"
+MCP_RECONNECT_TIMEOUT_S = 30.0
+# _Agent.mcp_run_token when what the MCP connection carries is not known
+# (never matches a digest, so the next turn reconnects).
+_MCP_UNKNOWN = "unknown"
+RUN_TOKEN_DIR = "run-tokens"
 # spec.harness.subagent_model: pin → every subagent runs the session's model.
 SUBAGENT_MODEL_ENV = "CLAUDE_CODE_SUBAGENT_MODEL"
 # Without it an Agent call's own `model` still wins over the variable above
@@ -194,10 +227,17 @@ class _Agent:
     last_used: float = field(default_factory=time.monotonic)
     reserved: int = 0
     dead: bool = False
+    # sha256 of the MiraDesign run token the plugin's MCP server last
+    # connected with (None: no token), or _MCP_UNKNOWN.
+    mcp_run_token: str | None = _MCP_UNKNOWN
 
     @property
     def busy(self) -> bool:
         return self.reserved > 0 or self.lock.locked()
+
+
+def _run_token_digest(token: str | None) -> str | None:
+    return hashlib.sha256(token.encode()).hexdigest() if token else None
 
 
 def bundled_cli() -> str | None:
@@ -300,6 +340,11 @@ class ClaudeCodeHarness(MiraRunEnv):
                            self.tool_timeout_s + 60)
             settings.turn_timeout_s = self.tool_timeout_s + 60
         self._agents: dict[str, _Agent] = {}
+        # engineer: one turn per instance from before its token file is
+        # written until it is removed, spawn and connect included, so
+        # concurrent turns never overwrite or remove each other's file.
+        # [lock, holders + waiters]; dropped when the count reaches 0.
+        self._turn_slots: dict[str, list] = {}
         self._spawn_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
         self._reaper: asyncio.Task | None = None
@@ -342,6 +387,7 @@ class ClaudeCodeHarness(MiraRunEnv):
             "       if k in keep or k.startswith('CLAUDE_AGENT_SDK_')}\n"
             f"os.execve({real!r}, [{real!r}, *sys.argv[1:]], env)\n")
         wrapper.chmod(0o700)
+        self._clear_run_tokens()
         if self.engineer:
             write_git_files(home, self.profile)
             # Read-only against accidental rewrites by a session (not a
@@ -462,6 +508,127 @@ class ClaudeCodeHarness(MiraRunEnv):
         env[KEEP_ENV] = " ".join(keep)
         return env
 
+    def _run_token_file(self, instance: str) -> Path:
+        """Where this instance's MiraDesign run token lives during a turn: one
+        0600 file per instance under a 0700 directory, named by a digest so no
+        instance name ever becomes a path."""
+        digest = hashlib.sha256(instance.encode()).hexdigest()[:32]
+        return self.settings.claude_home / RUN_TOKEN_DIR / f"{digest}.miradesign"
+
+    def _run_token_dir(self) -> Path:
+        """The 0700 directory of the run-token files, made if missing. A
+        symlink there is refused (here and in the startup sweep): the files
+        are never written or removed through one."""
+        root = self.settings.claude_home / RUN_TOKEN_DIR
+        if root.is_symlink():
+            raise OSError(f"{root} is a symlink")
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # O_NOFOLLOW: a symlink swapped in after the check is refused too.
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+        finally:
+            os.close(fd)
+        return root
+
+    @contextlib.asynccontextmanager
+    async def _turn_slot(self, instance: str):
+        slot = self._turn_slots.setdefault(instance, [asyncio.Lock(), 0])
+        slot[1] += 1
+        try:
+            async with slot[0]:
+                yield
+        finally:
+            slot[1] -= 1
+            if slot[1] == 0 and self._turn_slots.get(instance) is slot:
+                del self._turn_slots[instance]
+
+    @contextlib.contextmanager
+    def _run_token(self, instance: str, token: str | None):
+        """The turn's run token in its file for exactly the turn, removed at
+        turn end whatever happened. A turn without one removes any file, so
+        a token never outlives its turn for a later process to send. The
+        caller holds the instance's turn slot."""
+        try:
+            self._put_run_token(instance, token)
+        except OSError as exc:
+            # The exception type only, as on removal below.
+            raise ClaudeCodeHarnessError(
+                f"could not write the MiraDesign run file of '{instance}': "
+                f"{type(exc).__name__}") from exc
+        try:
+            yield
+        finally:
+            try:
+                self._put_run_token(instance, None)
+            except OSError as exc:
+                logger.warning("claude-code harness: could not remove the MiraDesign file of %s: %s",
+                               instance, type(exc).__name__)
+
+    def _put_run_token(self, instance: str, token: str | None) -> None:
+        """Write ``token`` to the instance's file atomically (0600, a fresh
+        O_EXCL temp name, so no planted name is followed), or remove the file
+        when there is none."""
+        root = self.settings.claude_home / RUN_TOKEN_DIR
+        if not token:
+            if root.is_symlink():
+                raise OSError(f"{root} is a symlink")
+            self._run_token_file(instance).unlink(missing_ok=True)
+            return
+        root = self._run_token_dir()
+        path = root / self._run_token_file(instance).name
+        fd, tmp = tempfile.mkstemp(dir=root, prefix=".tok-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(token)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    async def _sync_mcp_run_token(self, agent: _Agent, token: str | None) -> None:
+        """Make the MiraDesign MCP connection carry this turn's token. A
+        process this turn spawned connected (and ran the headersHelper) after
+        the file was written; a reused one keeps the headers it connected
+        with, so a different token (or none) reconnects the plugin's server,
+        which re-runs the helper. A failure is logged and retried next turn:
+        MiraDesign being unreachable must not fail the turn."""
+        digest = _run_token_digest(token)
+        if agent.mcp_run_token == digest:
+            return
+        # Unknown until the reconnect completes: a turn cancelled mid-reconnect
+        # (CancelledError is not an Exception) must not leave the old digest.
+        agent.mcp_run_token = _MCP_UNKNOWN
+        try:
+            async with asyncio.timeout(MCP_RECONNECT_TIMEOUT_S):
+                status = await agent.client.get_mcp_status()
+                names = {s.get("name"): s.get("status")
+                         for s in (status or {}).get("mcpServers") or []}
+                if names.get(MIRADESIGN_MCP_SERVER) not in (None, "disabled"):
+                    await agent.client.reconnect_mcp_server(MIRADESIGN_MCP_SERVER)
+        except Exception as exc:  # noqa: BLE001 — never the turn's failure
+            agent.mcp_run_token = _MCP_UNKNOWN
+            logger.warning("claude-code harness: could not reconnect %s for %s's new run "
+                           "token: %s", MIRADESIGN_MCP_SERVER, agent.instance,
+                           type(exc).__name__)
+            return
+        agent.mcp_run_token = digest
+
+    def _clear_run_tokens(self) -> None:
+        """Remove run tokens a killed process left mid-turn. The harness is
+        built once per process, before any turn, so none of them is live."""
+        root = self.settings.claude_home / RUN_TOKEN_DIR
+        if root.is_symlink():
+            logger.warning("claude-code harness: %s is a symlink; not following it", root)
+            return
+        if not root.is_dir():
+            return
+        for entry in root.iterdir():
+            with contextlib.suppress(OSError):
+                entry.unlink()
+
     def _check_scrubbed(self, keep: list[str]) -> None:
         allowed = _GATEWAY_ALLOWED if self._gateway_mode() else frozenset()
         leaked = (set(keep) & set(SCRUBBED_ENV)) - allowed
@@ -497,6 +664,9 @@ class ClaudeCodeHarness(MiraRunEnv):
             # actor_key), the name MiraRun's lane supervisor maps instances by.
             # A one-off run keeps the plugin's default per-session actor.
             env[MIRADESIGN_AGENT_ENV] = instance
+        # Where the plugin finds the turn's run token (_run_token); a path,
+        # never the token itself.
+        env[MIRADESIGN_RUN_FILE_ENV] = str(self._run_token_file(instance))
         if spec.subagent_model == "pin" and self.model:
             # Every subagent runs the session's model, whatever an agent
             # definition or an Agent call's `model` asks for. "inherit" sets
@@ -714,7 +884,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         prev = self.served.get(instance) if self.served is not None else None
         return int(prev.get("seq") or 0) + 1 if prev else 1
 
-    async def _agent_for(self, instance: str, *, ephemeral: bool) -> _Agent:
+    async def _agent_for(self, instance: str, *, ephemeral: bool,
+                         run_token: str | None = None) -> _Agent:
         if self.engineer and not ephemeral:
             check_miradesign_actor_name(self.profile, instance)
         cwd = None
@@ -729,6 +900,9 @@ class ClaudeCodeHarness(MiraRunEnv):
                 await self._drop(instance)
             await self._evict_for_capacity()
             agent = await self._spawn(instance, ephemeral=ephemeral, cwd=cwd)
+            # engineer: its plugin MCP servers connected with the run file as
+            # the turn wrote it (_turn, before this call).
+            agent.mcp_run_token = _run_token_digest(run_token)
             agent.reserved += 1
             self._agents[instance] = agent
             self._ensure_reaper()
@@ -776,15 +950,28 @@ class ClaudeCodeHarness(MiraRunEnv):
         return turn.prompt
 
     async def _turn(self, turn: HarnessTurn, on_text: Callable[[str], None] | None) -> HarnessResult:
+        instance, ephemeral = self._key(turn)
+        if not self.engineer:
+            return await self._turn_in(turn, instance, ephemeral, None, on_text)
+        # engineer: the run token is in its file before the process can be
+        # spawned and connect its plugin MCP servers (the headersHelper runs
+        # then), and stays the turn's own until it ends.
+        token = (turn.secret_env or {}).get(MIRADESIGN_RUN_TOKEN_VAR) or None
+        async with self._turn_slot(instance):
+            with self._run_token(instance, token):
+                return await self._turn_in(turn, instance, ephemeral, token, on_text)
+
+    async def _turn_in(self, turn: HarnessTurn, instance: str, ephemeral: bool,
+                       token: str | None,
+                       on_text: Callable[[str], None] | None) -> HarnessResult:
         from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
 
-        instance, ephemeral = self._key(turn)
         await self._remember_mirarun(instance, ephemeral, turn.mirarun)
         # A `lost` the client could see before this turn is now consumed; one
         # raised while starting this turn must survive it (next turn: fresh).
         lost_before = bool((self._load_state().get(instance) or {}).get("lost"))
         try:
-            agent = await self._agent_for(instance, ephemeral=ephemeral)
+            agent = await self._agent_for(instance, ephemeral=ephemeral, run_token=token)
         finally:
             self._forget_mirarun(instance)
         chunks: list[str] = []
@@ -797,6 +984,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         try:
             async with agent.lock:
                 agent.last_used = time.monotonic()
+                if self.engineer:
+                    await self._sync_mcp_run_token(agent, token)
                 with self.gateway.turn(instance, turn.run_id,
                                        secret_env=turn.secret_env) as log:
                     try:

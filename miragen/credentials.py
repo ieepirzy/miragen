@@ -12,12 +12,13 @@ could read (and spend, or leak) all of them. An agent now receives only:
     ``gpt-4o`` pydantic-ai still resolves) -> ``OPENAI_API_KEY``,
     ``gateway/...`` -> the gateway key. Subscription harness models
     (``claude-code:``, ``codex:``, ``grok-build:``) imply no key — they run
-    on the subscription, and a stray metered key would silently outrank it;
-  - an executor's own documented metered fallback (``kimi-code``,
-    ``grok-build`` — except with ``grok_auth: subscription``, which the
-    executor strips anyway). ``claude-code`` and ``codex`` run on the
-    subscription: their metered keys (SUBSCRIPTION_OVERRIDING_KEYS) reach
-    them only through an explicit grant, never through any implied route;
+    on the subscription. A ``claude-code:`` agent still gets
+    ``ANTHROPIC_API_KEY`` when something else in the profile implies it (an
+    ``anthropic:`` memory model, a reference, a ``*_env`` field): Claude Code
+    itself never sees it, because the harness starts the CLI with an
+    allowlisted environment (harness/claude_code.py ``ENV_ALLOWLIST``) and the
+    headless ``claude -p`` memory models scrub it (memory/claude_code.py
+    ``SCRUBBED_ENV``), so a stray metered key cannot outrank the subscription;
   - any ``*_env`` field naming a key (``voice.api_key_env``, which
     defaults to ``OPENAI_API_KEY`` for ``provider: openai``;
     ``bearer_token_env`` …) and any ``${..._API_KEY}`` reference in the
@@ -31,18 +32,15 @@ Everything else is withheld. Only names matching
 its way to a daemon variable outside the ``*_API_KEY`` family.
 
 The subscription token (``CLAUDE_CODE_OAUTH_TOKEN``) is separate: it goes
-to agents that run Claude Code — ``executor: claude-code``, a
-``claude-code:`` ``spec.model``, or a ``claude-code:`` memory recall /
-extraction model — and never to any other.
+to agents that run Claude Code — a ``claude-code:`` ``spec.model``, or a
+``claude-code:`` memory recall / extraction model — and never to any other.
 
 Docs: docs/credential-grants.md.
 """
 
 from __future__ import annotations
 
-import os
 import re
-from collections.abc import MutableMapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -86,29 +84,6 @@ PROVIDER_CREDENTIAL_ENV: dict[str, tuple[str, ...]] = {
     "gateway": ("PYDANTIC_AI_GATEWAY_API_KEY", "PAIG_API_KEY"),
 }
 
-# Executor kind -> its documented metered fallback (docs/design/
-# subscription-homes.md). claude-code and codex are absent on purpose: they
-# run on the subscription (the long-lived token / the mounted auth.json),
-# and a metered key outranks it — Claude Code prefers ANTHROPIC_API_KEY over
-# its token, the codex executor logs in with an API key over auth.json. So
-# their metered fallback is an explicit grant (`credentials:`), never implied.
-EXECUTOR_FALLBACK_CREDENTIAL_ENV: dict[str, tuple[str, ...]] = {
-    "kimi-code": ("KIMI_API_KEY", "MOONSHOT_API_KEY", "KIMI_CODE_API_KEY"),
-    "grok-build": ("XAI_API_KEY", "GROK_CODE_XAI_API_KEY"),
-}
-
-# Keys a subscription executor would let outrank its subscription, by kind:
-# they reach such an agent only when `credentials:` lists them, never through
-# an implied route (a memory model's provider, a ${VAR} reference, a *_env
-# field). The executors enforce the same rule on their child processes
-# (executor/claude_code.py, executor/codex.py), because the daemon's plan is
-# not the only way a key can reach a container (MIRAGEND_AGENT_ENV_PASSTHROUGH,
-# a hand-run container).
-SUBSCRIPTION_OVERRIDING_KEYS: dict[str, tuple[str, ...]] = {
-    "claude-code": ("ANTHROPIC_API_KEY",),
-    "codex": ("CODEX_API_KEY", "OPENAI_API_KEY"),
-}
-
 # The subscription token and who may receive it. Not a *_API_KEY: never
 # grantable through `credentials`, only through running Claude Code.
 CLAUDE_CODE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
@@ -125,7 +100,7 @@ _ENV_REF_RE = re.compile(r"\$\$\{|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}")
 class CredentialPlan:
     """What an agent may receive. `api_keys`: *_API_KEY names (each covers
     NAME and NAME_FILE plus the secret NAME_FILE points at). `env_tokens`:
-    executor credentials outside that family (the subscription token)."""
+    harness credentials outside that family (the subscription token)."""
 
     api_keys: frozenset[str] = frozenset()
     env_tokens: frozenset[str] = frozenset()
@@ -135,11 +110,9 @@ NO_CREDENTIALS = CredentialPlan()
 
 
 def runs_claude_code(profile: AgentProfile) -> bool:
-    """`executor: claude-code`, or any model the profile names with the
-    `claude-code:` prefix: spec.model (the harness) or a memory model (the
+    """Any model the profile names with the `claude-code:` prefix:
+    spec.model (the harness) or a memory model (the
     recall selector / extraction run headless `claude -p` in the agent)."""
-    if profile.executor is not None and profile.executor.executor == "claude-code":
-        return True
     return any(m.startswith(CLAUDE_CODE_MODEL_PREFIX) for m in _model_strings(profile))
 
 
@@ -238,54 +211,12 @@ def credential_plan(profile: AgentProfile, raw_document: Any = None) -> Credenti
             names.add(profile.voice.api_key_env)
         elif profile.voice.provider == "openai":
             names.add("OPENAI_API_KEY")
-    if profile.executor is not None:
-        kind = profile.executor.executor
-        if not (kind == "grok-build" and profile.executor.grok_auth == "subscription"):
-            names.update(EXECUTOR_FALLBACK_CREDENTIAL_ENV.get(kind, ()))
     names.update(_env_field_names(profile.model_dump(mode="json")))
     if raw_document is not None:
         names.update(_env_references(raw_document))
-    if profile.executor is not None:
-        # Only an explicit grant may hand a subscription executor the key
-        # that would outrank its subscription: an anthropic: memory model,
-        # a ${ANTHROPIC_API_KEY} reference or a bearer_token_env naming it
-        # implies nothing here.
-        explicit = set(profile.credentials)
-        names -= set(SUBSCRIPTION_OVERRIDING_KEYS.get(profile.executor.executor, ())) - explicit
     tokens = {CLAUDE_CODE_TOKEN_ENV} if runs_claude_code(profile) else set()
     return CredentialPlan(
         api_keys=frozenset(n for n in names if GRANTABLE_RE.fullmatch(n)),
         env_tokens=frozenset(tokens),
     )
 
-
-# Never grantable (not a *_API_KEY), and Claude Code bills it over the token.
-CLAUDE_CODE_ALWAYS_SCRUBBED = ("ANTHROPIC_AUTH_TOKEN",)
-
-
-def scrub_subscription_overrides(
-    profile: AgentProfile, environ: MutableMapping[str, str] | None = None
-) -> list[str]:
-    """Remove from `environ` (default: this process's) every key that would
-    outrank a subscription executor's own credential, unless the profile
-    grants it in `credentials:`. Runs in the agent at executor startup, after
-    *_FILE secrets resolve and before any child (Claude Code, the Codex app
-    server) is spawned — children inherit this environment, and the SDKs can
-    override a variable but not unset it. Returns the names removed."""
-    env = os.environ if environ is None else environ
-    if profile.executor is None:
-        return []
-    kind = profile.executor.executor
-    granted = set(profile.credentials)
-    names = [k for k in SUBSCRIPTION_OVERRIDING_KEYS.get(kind, ()) if k not in granted]
-    if kind == "claude-code":
-        names += CLAUDE_CODE_ALWAYS_SCRUBBED
-    removed = [k for k in names if k in env]
-    for key in removed:
-        del env[key]
-    return removed
-
-
-def granted_explicitly(profile: AgentProfile, key: str) -> bool:
-    """`key` is listed in the profile's `credentials:`."""
-    return key in profile.credentials

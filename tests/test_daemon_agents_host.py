@@ -308,7 +308,6 @@ def test_the_example_engineer_profile_validates():
 
 # ── isolated agents (MIRAGEND_ISOLATED_AGENTS, the agents host) ──────────────
 
-import hashlib as _hashlib  # noqa: E402
 
 from miragen.daemon.core import derive_agent_token  # noqa: E402
 from miragen.daemon.spawn.docker_compose import private_bridge  # noqa: E402

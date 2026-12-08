@@ -10,8 +10,6 @@ from typing import Any
 
 from miragen.models import (
     CallUsage,
-    InterventionRequest,
-    RepositoryRevision,
     RunProvenance,
     RunRecord,
     RunSummary,
@@ -54,11 +52,9 @@ class RunStore:
         prompt: str,
         use_history: bool = False,
         instance: str | None = None,
-        executor: str | None = None,
         model: str | None = None,
         snapshot_sha256: str | None = None,
         provenance: RunProvenance | None = None,
-        repositories: list[RepositoryRevision] | None = None,
     ) -> RunRecord:
         record = RunRecord(
             run_id=_new_run_id(),
@@ -69,11 +65,9 @@ class RunStore:
             started_at=datetime.now(timezone.utc),
             use_history=use_history,
             instance=instance,
-            executor=executor,
             model=model,
             snapshot_sha256=snapshot_sha256,
             provenance=provenance,
-            repositories=repositories,
         )
         self._write(record)
         return record
@@ -107,28 +101,23 @@ class RunStore:
         error: str | None = None,
         usage: RunUsage | None = None,
         tool_calls: Sequence[ToolCallRecord] = (),
-        thread_id: str | None = None,
-        workspace: str | None = None,
         exit_reason: str | None = None,
-        diff_path: str | None = None,
-        repositories: list[RepositoryRevision] | None = None,
-        affected_repositories: list[str] | None = None,
-        change_categories: list[str] | None = None,
-        setup_s: float | None = None,
         tool_call_count: int | None = None,
         tool_call_failures: int | None = None,
-        pending_intervention: InterventionRequest | None = None,
         timings: dict | None = None,
         session_rotated: str | None = None,
     ) -> RunRecord:
-        """Telemetry params (`setup_s`, tool-call counts) are the run's
-        ACCUMULATED values — callers sum across turns before passing; None
-        keeps whatever the record already carries (an executor that can't
-        report a metric never zeroes it)."""
+        """Tool-call counts are the run's ACCUMULATED values; None keeps
+        whatever the record already carries. Fields only the retired
+        executor tier wrote (thread and workspace handles, the harvested
+        diff, repositories, setup time, a pending intervention) are left as
+        the record has them: a record read back from before the retirement
+        keeps them."""
         finished_at = datetime.now(timezone.utc)
         duration_s = (finished_at - record.started_at).total_seconds()
-        # A resumed run keeps its first started_at (reopen): the gap to this
-        # turn would include the earlier turns and the blocked time.
+        # A resumed run (an executor-tier record from before the
+        # retirement) keeps its first started_at: the gap to this turn would
+        # include the earlier turns and the blocked time.
         if not record.resume_count:
             timings = _with_dispatch(timings, record.started_at)
         updated = record.model_copy(update={
@@ -138,35 +127,14 @@ class RunStore:
             "finished_at": finished_at,
             "duration_s": duration_s,
             # active = wall clock minus time spent suspended awaiting a human
-            # (blocked_s accumulates in reopen()).
+            # (blocked_s: only executor-tier records resumed before the
+            # retirement have any).
             "active_s": duration_s - (record.blocked_s or 0),
             "usage": usage,
             "tool_calls": list(tool_calls),
-            # Executor-tier handles: never clear an already-recorded value —
-            # thread/workspace bindings survive every state transition.
-            "thread_id": thread_id or record.thread_id,
-            "workspace": workspace or record.workspace,
             "exit_reason": exit_reason,
-            "diff_path": diff_path or record.diff_path,
-            "repositories": repositories or record.repositories,
-            # Outcome classification is only written when the caller supplies
-            # it (successful harvest). Keep prior values on non-harvest finishes.
-            "affected_repositories": (
-                affected_repositories
-                if affected_repositories is not None
-                else record.affected_repositories
-            ),
-            "change_categories": (
-                change_categories
-                if change_categories is not None
-                else record.change_categories
-            ),
-            "setup_s": setup_s if setup_s is not None else record.setup_s,
             "tool_call_count": tool_call_count if tool_call_count is not None else record.tool_call_count,
             "tool_call_failures": tool_call_failures if tool_call_failures is not None else record.tool_call_failures,
-            # set on suspension (exit_reason 'intervention'); cleared by reopen()
-            "pending_intervention": pending_intervention
-            if pending_intervention is not None else record.pending_intervention,
             # The finishing turn's own (None clears an earlier turn's).
             "timings": timings,
             "session_rotated": session_rotated,
@@ -177,33 +145,8 @@ class RunStore:
 
     def annotate(self, record: RunRecord, **updates) -> RunRecord:
         """Write advisory fields onto an already-finished record (e.g. the
-        artifact-sink outcome) without touching status or timing."""
+        run's audio artifacts) without touching status or timing."""
         updated = record.model_copy(update=updates)
-        self._write(updated)
-        return updated
-
-    def reopen(self, record: RunRecord) -> RunRecord:
-        """Executor resume: transition a suspended/failed run back to running,
-        preserving its thread/workspace bindings and accumulated usage.
-        Telemetry: counts the resume and accumulates the blocked interval —
-        the time this run sat suspended/failed awaiting a human decision."""
-        blocked_s = record.blocked_s
-        if record.finished_at is not None:
-            blocked_s = (blocked_s or 0) + (
-                datetime.now(timezone.utc) - record.finished_at
-            ).total_seconds()
-        updated = record.model_copy(update={
-            "status": "running",
-            "finished_at": None,
-            "duration_s": None,
-            "active_s": None,
-            "error": None,
-            "exit_reason": None,
-            "resume_count": record.resume_count + 1,
-            "blocked_s": blocked_s,
-            # answered or superseded either way — the event stream keeps history
-            "pending_intervention": None,
-        })
         self._write(updated)
         return updated
 
@@ -331,10 +274,9 @@ def tokens_used_since(store: RunStore, since: datetime, model: str | None = None
 
     Records with no usage (e.g. a run that failed before the model responded,
     or a fresh `running` record that hasn't finished a turn yet) contribute 0
-    — unknown usage counts as 0, not as unbounded. A *resumed* run
-    (`RunStore.reopen()`) is `running` again but keeps the `usage` it
-    accumulated before suspension, so it is NOT unknown here — this already
-    counts it. Callers enforcing a daily budget need `reserved_tokens_in_flight`
+    — unknown usage counts as 0, not as unbounded. A `running` record that
+    already carries usage (an executor-tier run resumed before the
+    retirement) is NOT unknown here — this already counts it. Callers enforcing a daily budget need `reserved_tokens_in_flight`
     alongside this to also account for runs that haven't finished a turn yet.
     """
     total = 0
@@ -359,8 +301,8 @@ def reserved_tokens_in_flight(
     see miragen#58. Each in-flight run reserves up to `per_run_reserve` tokens
     (a profile's `limits.tokens_per_run`, its own worst-case-per-run bound)
     when one is configured, MINUS whatever usage it has already recorded — a
-    resumed run (`RunStore.reopen()`) keeps its prior accumulated usage across
-    the status flip back to `running`, and `tokens_used_since` already counts
+    `running` record can carry usage from earlier turns (an executor-tier run
+    resumed before the retirement), and `tokens_used_since` already counts
     that; reserving the full `per_run_reserve` again on top of it would double
     -count and falsely exceed the budget for unrelated runs. Without
     `per_run_reserve` there is no bound to size a reservation on at all, so a

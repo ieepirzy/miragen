@@ -47,11 +47,12 @@ drivable by miragen it grows a miragen-schema route, not the reverse.)
    the deliverable. Routing cloud-synthesized audio onward to a playback
    endpoint is explicitly out of scope for v1 (open question below).
 
-4. **Exposure to the agent, both tiers:**
+4. **Exposure to the agent:**
    - Model tier: a built-in `speak` capability resolved like other
      `spec.capabilities` entries, available when the profile has `voice:`.
-   - Executor tier: a `/mcp/voice` mount beside `/mcp/ask-human`, same
-     token guard, exposing the same backend as an MCP `speak` tool.
+   - A `/mcp/voice` mount with the same token guard, exposing the same
+     backend as an MCP `speak` tool. (It was built for the executor tier,
+     retired in 2026-12; the mount stays.)
 
 5. **`on_complete.speak: true`** — voice the run output through the
    configured backend as an additional on_complete channel. Small and

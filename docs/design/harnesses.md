@@ -10,9 +10,9 @@ meant to be the only harness. A self-contained agent CLI such as Grok Build
 (on its subscription) is a harness the same way Claude Code is, even when it
 drives a single model family. Later candidates include Hermes.
 
-The executor tier is a different thing. It runs one-off worker jobs: a
-workspace, diff harvest, resumable threads, interventions. It is not the
-home for a persistent conversational agent.
+The executor tier, which ran one-off worker jobs (a workspace, diff
+harvest, resumable threads, interventions), was a different thing. It was
+retired in 2026-12; harnesses are now the only way to run a coding CLI.
 
 ## Decisions
 
@@ -307,9 +307,6 @@ precedence over the child environment is untested.
 Profiles that actually run live in the deployment repo, not in this public
 repository. The example here only illustrates the setting.
 
-The executor tier (`executor: {executor: claude-code, model: claude-opus-4-8}`) pins
-separately: `ExecutorSpec.model` goes to the SDK's `model` option the same way.
-
 ### Engineer posture
 
 Everything above is the default, `locked` posture. `spec.harness.posture:
@@ -387,7 +384,8 @@ bridge's URL and token). The exec wrapper's allowlist strips everything else.
   for any host), `GH_*`, `SSL_*`, `LD_*`, `*_KEY`, `*_TOKEN`, `*_SECRET`,
   `*_PASSWORD`, `*_CREDENTIALS`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`,
   `BASH_ENV`/`ENV`, `PYTHONPATH`/`PYTHONSTARTUP`, `PATH`, `HOME`,
-  `MIRADESIGN_AGENT` and the proxies (including `ALL_PROXY`).
+  `MIRADESIGN_AGENT`, `MIRADESIGN_RUN_FILE` and the proxies (including
+  `ALL_PROXY`).
 - **At spawn,** a passthrough never overrides a variable the harness set.
 
 The posture is subscription-only like the locked one (`CLAUDE_CODE_OAUTH_TOKEN`
@@ -493,6 +491,59 @@ change. So lane instance
 in every session it runs, which is the name MiraRun's lane supervisor maps
 instances by. The session key stays `claude-code:<session id>`.
 
+**MiraDesign run token (engineer posture).** An agent MiraRun runs
+authenticates to MiraDesign with an audience-bound run token
+(`mirarun-run-token://miradesign`, at most 900 s), delivered in each turn's
+`secret_env` as `MIRADESIGN_TOKEN`. The harness writes it to
+`<claude_home>/run-tokens/<sha256 of the instance>.miradesign` (0600, in a
+0700 directory, written atomically) when the turn starts, before it spawns or
+reuses the instance's `claude` process, and removes the file when the turn
+ends, whether it succeeded, failed or was cancelled. A turn without a token
+has no file. Turns of one instance hold a per-instance slot from the write to
+the removal, so a queued turn never overwrites or removes a running turn's
+file. The process gets `MIRADESIGN_RUN_FILE` (the path, never the value) at
+spawn. A missing or empty file falls through to the plugin's static token.
+Files that a killed process left behind are removed when the harness starts.
+A symlinked `run-tokens` directory is refused there and at every turn (the
+turn fails with a harness error, and nothing is written through the link).
+
+When the MiraDesign plugin reads the file (the plugin release that carries
+ieepirzy/miradesign#156 under this variable name; until it ships, the file is
+written and removed unused and the static token applies):
+- **Hooks** read it on every hook call.
+- **The MCP `headersHelper`** runs only when Claude Code connects the
+  plugin's server: at process start, on a reconnect, and after a tool call
+  answered 401 or 403 (code.claude.com/docs/en/mcp, "Use dynamic headers for
+  custom authentication"). In between, the process keeps sending the headers
+  it got. Checked on CLI 2.1.316: after the file changed, the next tool call
+  still carried the old token, and a reconnect carried the new one. So the
+  file is written before the process is spawned, and a reused process whose
+  turn brings a different token (or none) first reconnects
+  `plugin:miradesign:miradesign` (the SDK's `reconnect_mcp_server`), which
+  re-runs the helper. A failed reconnect is logged, does not fail the turn,
+  and is retried on the next turn.
+- **The variable's name** must not look like a credential. Claude Code
+  strips names containing `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `AUTH`
+  (either case) from a plugin `headersHelper`'s environment ("Which
+  variables a helper can read" on the same page). Checked on CLI 2.1.316:
+  `MIRADESIGN_RUN_FILE` reaches the helper and `MIRADESIGN_TOKEN_FILE` does
+  not. Hooks see both.
+
+Limits:
+- Nothing re-mints the token during a turn. A turn longer than the token's
+  lifetime loses MiraDesign access for the rest of that turn.
+- Work that runs after the turn ends, such as a background subagent, finds
+  no file. Its hooks fall back to the static token. Its MCP calls keep the
+  last turn's token until that token is refused, and then also fall back.
+- The file is not a boundary against the agent: the session runs as the same
+  uid and can read it. The token is the agent's own credential.
+- The file is not a boundary between instances either. Every instance in
+  the container runs as the same uid, so another instance's session can read
+  a running turn's file.
+
+The locked posture loads no plugins, so it neither writes the file nor sets
+the variable.
+
 **MiraRun execution refs (execution-refs/v1).** A launch
 (`POST /runs`) or a turn (`POST /instances/{name}/turns`) may carry a
 `mirarun` object: `run_id`, `agent_session_id`, `lane_id`, `lane_role`,
@@ -515,9 +566,6 @@ never has to look its ids up.
 - **A live process keeps the environment it started with.** Refs that change
   on a later turn are stored for the instance's next process; the running one
   is not restarted. Rotate the instance to apply them at once.
-- **Executor tier:** the claude-code and grok-build executors set them per
-  query, and so does `spawn`. The codex and kimi executors do not yet: they
-  have no per-turn child environment.
 - **Only the harness sets them.** `MIRARUN_*` is a never-passthrough prefix,
   so a profile cannot forward a host value that would make one run look like
   another. They are pointers for analysis, not authentication: like
@@ -575,8 +623,8 @@ returns the first answer without posting. A new session (rotation, restart)
 may ask it again. Remaining retry risk: if the reply to a successful post is
 lost and the tool's process then restarts, the question is asked twice.
 
-The executor tier's `ask_human` (`/mcp/ask-human`, the intervention sentinel)
-is a different tool on a different mount.
+The retired executor tier had a different `ask_human` (`/mcp/ask-human`,
+the intervention sentinel). That mount is gone.
 
 **Isolation between instances: the container is the only boundary.** All
 instances of a lane run as one uid in one container, so an instance can

@@ -1136,6 +1136,7 @@ class SessionPlane:
         else:
             self.stats.note_loimi(True)
         self._outage_announced.discard(session.key)
+        # Preparation counters only; external harness delivery has no acknowledgement.
         self._count_injection(session, envelope)
         if wants_recall:
             self._start_open_recall(session, lifecycle, envelope)
@@ -1166,6 +1167,11 @@ class SessionPlane:
             recall = f"searched{where}: nothing stored matches yet"
         elif status == "none_selected":
             recall = f"searched{where}: nothing relevant to this"
+        elif status == "omitted":
+            recall = (f"searched{where}: relevant memories found but none injected (over the "
+                      "recall budget or no longer current)" + (
+                          "; memory_recall / memory_read fetch them on demand"
+                          if self.config.mcp.enabled else ""))
         elif status == "no_query":
             recall = (f"automatic recall on; it runs on each prompt of {self.config.recall.min_prompt_chars}+ characters"
                       if self.config.recall.on_prompt else
@@ -1887,6 +1893,7 @@ class SessionPlane:
             "active_sessions": len(active),
             "active_by_harness": by_harness,
             "known_sessions": len(self.registry.list()),
+            "injection_accounting": "prepared_contexts; harness delivery unconfirmed",
             "loimi": {
                 "endpoint_configured": bool(self.environ.get(self.config.endpoint_env)),
                 "credential_configured": bool(self.environ.get(self.config.credential_env)),

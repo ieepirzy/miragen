@@ -260,16 +260,6 @@ def test_several_matching_entries_take_the_highest_weights():
     assert budget_tokens(usage, "c:other", rates=table) == 1000
 
 
-def test_an_executor_profiles_run_model_matches_its_bare_id():
-    profile = AgentProfile.model_validate({
-        "name": "w", "mode": "interactive", "triggers": [{"type": "http"}],
-        "executor": {"executor": "codex", "instructions": "x", "model": "gpt-x"},
-    })
-    assert budget_model(profile) == "codex:gpt-x"
-    assert budget_tokens(CACHE_HEAVY, budget_model(profile), rates=TABLE) == 600
-    profile.executor.model = None
-    assert budget_model(profile) is None
-    assert budget_tokens(CACHE_HEAVY, budget_model(profile), rates=TABLE) == 1050
 
 
 def test_a_model_tier_profiles_run_model_is_spec_model():

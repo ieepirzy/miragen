@@ -12,8 +12,8 @@ convention: ``spec.model: grok-build:grok-4.6`` picks the Grok Build
 harness, ``claude-code:sonnet`` the Claude Code harness, ``codex:gpt-5.5`` the
 Codex harness; any other string is a pydantic-ai model string.
 
-(The executor tier is a different thing: one-off worker jobs with a
-workspace, diff harvest and resumable threads. It does not go through here.)
+(The retired executor tier, one-off worker jobs with a workspace, diff
+harvest and resumable threads, never went through here.)
 """
 
 from __future__ import annotations

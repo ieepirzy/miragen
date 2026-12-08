@@ -1,9 +1,9 @@
-"""The MCP memory tools — the executor tier's door to the memory lifecycle
-(§18.8), mirroring voice_mcp's serving pattern.
+"""The MCP memory tools — the memory lifecycle (§18.8) as an MCP server,
+mirroring voice_mcp's serving pattern.
 
-Mounted at `/mcp/memory` behind the MIRAGEN_INTERNAL_TOKEN guard; executor
-profiles opt in via an `executor.mcp_servers` entry, exactly like
-/mcp/ask-human and /mcp/voice. Run binding follows ask_human's rule: an
+Mounted at `/mcp/memory` behind the MIRAGEN_INTERNAL_TOKEN guard. Model-tier
+agents have the in-process memory tools instead; this mount served the
+retired executor tier's `executor.mcp_servers` entries. Run binding: an
 explicit run_id, else the single running run — that run's instance is the
 state scope the tools act on.
 """
@@ -49,8 +49,11 @@ def build_memory_mcp(get_state) -> FastMCP:
         stateless_http=True,
         json_response=True,
         streamable_http_path="/",
-        # Same-deployment endpoint guarded by MIRAGEN_INTERNAL_TOKEN; see
-        # intervention_mcp for why Host-header checking is disabled.
+        # The SDK's DNS-rebinding protection admits only localhost Hosts,
+        # which 421s a client reaching miragen through a Docker service
+        # name. This endpoint is same-deployment by design and guarded by
+        # MIRAGEN_INTERNAL_TOKEN (the app-level ASGI guard); Host-header
+        # checking adds nothing a browser isn't involved in.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
 

@@ -287,6 +287,55 @@ class TestWorker:
         assert statuses == ["failed", "failed", "abandoned"]  # 4th sweep: nothing to claim
         assert job["status"] == "failed" and job["attempts"] == 3
 
+    async def test_a_stale_overlap_proposal_is_abandoned_without_retry(self, client, service):
+        """A candidate revision that moved cannot succeed on retry: the job is
+        failed for good at once, without waiting for the attempt cap."""
+        rid = str(uuid.uuid4())
+        service.records[rid] = {"record_id": rid, "revision": {"id": "rev-new"}}
+        stale = {"id": str(uuid.uuid4()), "kind": "consolidate_overlap", "status": "pending",
+                 "payload": {"candidates": [{"record_id": rid, "revision_id": "rev-old"}]},
+                 "scope_id": "profile:test-agent", "attempts": 0}
+        # A malformed overlap job is an ordinary failure: counted and retried.
+        malformed = {"id": str(uuid.uuid4()), "kind": "consolidate_overlap",
+                     "status": "pending", "payload": {"candidates": []},
+                     "scope_id": "profile:test-agent", "attempts": 0}
+        service.jobs += [stale, malformed]
+        results = await run_worker_once(client, extract=_extractor([]),
+                                        check=_checker(True), limit=5, max_attempts=3)
+        by_id = {r["job_id"]: r for r in results}
+        assert by_id[stale["id"]]["status"] == "abandoned"
+        assert stale["status"] == "failed"
+        assert "candidate revision changed" in stale["last_error"]
+        assert by_id[malformed["id"]]["status"] == "failed"
+        assert malformed["status"] == "pending"
+        assert malformed["last_error"].startswith("[failures=1] ")
+
+    async def test_a_refused_completion_after_consolidation_is_not_a_stale_proposal(
+            self, client, service, monkeypatch):
+        """Only process_overlap's own failures mean the proposal is stale. A
+        409 from complete_job after the consolidation went through is about
+        the job's lease: an ordinary, counted, retried failure."""
+        import miragen.memory.consolidation as consolidation
+        from miragen.memory.client import MemoryAPIError
+
+        async def consolidated(client, job, proposer=None):
+            return {"merged": 1}
+
+        async def refuse(job_id):
+            raise MemoryAPIError(409, {"error": {"code": "conflict", "message": "lease lost"}})
+
+        monkeypatch.setattr(consolidation, "process_overlap", consolidated)
+        monkeypatch.setattr(client, "complete_job", refuse)
+        job = {"id": str(uuid.uuid4()), "kind": "consolidate_overlap", "status": "pending",
+               "payload": {"candidates": [{"record_id": "r", "revision_id": "v"}]},
+               "scope_id": "profile:test-agent", "attempts": 0}
+        service.jobs.append(job)
+        results = await run_worker_once(client, extract=_extractor([]),
+                                        check=_checker(True), limit=5, max_attempts=3)
+        assert [r["status"] for r in results] == ["failed"]
+        assert job["status"] == "pending"  # retried, not failed for good
+        assert job["last_error"].startswith("[failures=1] ")
+
     async def test_a_usage_limit_never_counts_and_stops_the_sweep(self, client, service):
         from miragen.memory.claude_code import ClaudeCodeLimited
 
