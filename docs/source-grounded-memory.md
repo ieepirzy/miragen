@@ -174,8 +174,10 @@ new evidence root. A merged representative still depends on every original's
 roots and expected revision. Correction/root invalidation withholds it; erasure
 reaches duplicate representations and their retrieval projections. Chained or
 already-consolidated candidates are refused in this bounded first pass. A stale
-worker job fails without an endless retry; queue a new candidate set after
-rereading canonical revisions.
+worker job (a candidate revision moved, or Loimi answers 400/404/409) fails at
+once without retry and is reported `abandoned`; queue a new candidate set after
+rereading canonical revisions. Any other overlap failure counts toward the
+worker's per-job attempt cap, like an extraction job.
 
 ## Reproducible example and verification
 

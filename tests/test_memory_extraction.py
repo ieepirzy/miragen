@@ -287,6 +287,29 @@ class TestWorker:
         assert statuses == ["failed", "failed", "abandoned"]  # 4th sweep: nothing to claim
         assert job["status"] == "failed" and job["attempts"] == 3
 
+    async def test_a_stale_overlap_proposal_is_abandoned_without_retry(self, client, service):
+        """A candidate revision that moved cannot succeed on retry: the job is
+        failed for good at once, without waiting for the attempt cap."""
+        rid = str(uuid.uuid4())
+        service.records[rid] = {"record_id": rid, "revision": {"id": "rev-new"}}
+        stale = {"id": str(uuid.uuid4()), "kind": "consolidate_overlap", "status": "pending",
+                 "payload": {"candidates": [{"record_id": rid, "revision_id": "rev-old"}]},
+                 "scope_id": "profile:test-agent", "attempts": 0}
+        # A malformed overlap job is an ordinary failure: counted and retried.
+        malformed = {"id": str(uuid.uuid4()), "kind": "consolidate_overlap",
+                     "status": "pending", "payload": {"candidates": []},
+                     "scope_id": "profile:test-agent", "attempts": 0}
+        service.jobs += [stale, malformed]
+        results = await run_worker_once(client, extract=_extractor([]),
+                                        check=_checker(True), limit=5, max_attempts=3)
+        by_id = {r["job_id"]: r for r in results}
+        assert by_id[stale["id"]]["status"] == "abandoned"
+        assert stale["status"] == "failed"
+        assert "candidate revision changed" in stale["last_error"]
+        assert by_id[malformed["id"]]["status"] == "failed"
+        assert malformed["status"] == "pending"
+        assert malformed["last_error"].startswith("[failures=1] ")
+
     async def test_a_usage_limit_never_counts_and_stops_the_sweep(self, client, service):
         from miragen.memory.claude_code import ClaudeCodeLimited
 
