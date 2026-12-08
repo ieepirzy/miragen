@@ -45,8 +45,16 @@ It adds three things to the local picture above:
 - **The Loimi artifact store.** Each session gets a run; compaction and
   session-end episodes are filed as `session_episode` artifacts under it;
   the run closes at session end. The injected header carries `store_run=…`.
-- **The bridge MCP (`/mcp`).** `memory_*` and `store_*` tools for the model,
-  guarded by the daemon bearer and, optionally, origo OAuth for claude.ai.
+- **The bridge MCP (`/mcp`).** `memory_*` and `store_*` tools for the model.
+  With origo OAuth configured (`MCP_BASE_URL` + a client, optionally
+  `MCP_IDP_*`), `/mcp` accepts only an origo access token: people sign in,
+  and the daemon bearer is refused there while it keeps opening the session
+  API (`/sessions/v1/*`) and the other REST routes. Without any OAuth
+  configured (a local, bearer-only daemon) the daemon bearer opens `/mcp`
+  as it always did. Agents launched with no person behind them can open
+  `/mcp` with a **run token** (`MCP_RUN_TOKEN_*`, below), in either mode:
+  a short-lived ES256 JWT their control plane minted for this bridge's
+  audience. It never opens the session API.
 
 ### Deploy the daemon
 
@@ -56,12 +64,18 @@ Docker socket. Environment:
 | Variable | Meaning |
 |---|---|
 | `MIRAGEND_SESSIONS_CONFIG` | path to `sessions.yaml` (see `scripts/miragend-local/sessions.example.yaml`) |
-| `MIRAGEND_TOKEN` (`_FILE`) | the bridge bearer every client sends |
+| `MIRAGEND_TOKEN` (`_FILE`) | the bridge bearer the hooks and REST clients send; on `/mcp` only when no OAuth is configured |
 | `MIRAGEND_HOST` / `MIRAGEND_PORT` / `MIRAGEND_STATE_DIR` | bind + state (a volume: sessions, journal, the minted principal token, OAuth state) |
 | `LOIMI_MEMORY_URL` | Loimi base URL (`http://loimi:8400` on the shared network) |
 | `LOIMI_OPERATOR_TOKEN` (`_FILE`) | Loimi's store bearer: provisions the principal and scopes, and is the artifact store credential unless `LOIMI_STORE_TOKEN` is set |
 | `LOIMI_MEMORY_TOKEN` | optional — an operator-minted principal token; unset lets the daemon mint its own |
 | `MCP_BASE_URL`, `MCP_CLIENT_ID`, `MCP_CLIENT_SECRET`, `MCP_AUTO_APPROVE` | all together or none: origo OAuth on `/mcp` for claude.ai custom connectors |
+| `MCP_IDP_ISSUER`, `MCP_IDP_CLIENT_ID`, `MCP_IDP_CLIENT_SECRET_FILE`, `MCP_IDP_ALLOWED_GROUPS` | optional upstream OIDC sign-in (e.g. Keycloak) for that OAuth flow: people sign in there behind a group gate instead of the approve page. Any `MCP_IDP_*` set makes all four required (the secret comes from the file; miragend resolves it into `MCP_IDP_CLIENT_SECRET` at startup like every `*_FILE`), plus `MCP_BASE_URL` and a client (the static pair or `MCP_CIMD_ALLOWED_CLIENTS`); a half-set configuration refuses to start |
+| `MCP_IDP_GROUPS_CLAIM` / `MCP_IDP_SCOPES` / `MCP_IDP_MAX_GRANT_AGE` | the groups claim (default `groups`, dotted paths allowed); space-separated scopes, must include `openid` (unset: origo's default); hard cap in seconds on one sign-in, refreshes included (unset: origo's default) |
+| `MCP_IDP_RECHECK_ON_REFRESH`, `MCP_IDP_TOKEN_KEY_FILES` | re-check the person at the provider on every refresh; needs comma-separated paths to 32-byte keys that seal the kept upstream refresh tokens |
+| `MCP_CIMD_ALLOWED_CLIENTS` | with `MCP_IDP_*` only: comma-separated exact https client_id URLs (e.g. `https://claude.ai/oauth/mcp-oauth-client-metadata`) that may connect by Client ID Metadata Document; dynamic registration stays off |
+| `MCP_MANAGED_SIGNIN_ISSUER`, `MCP_MANAGED_SIGNIN_TENANT`, `MCP_MANAGED_SIGNIN_DIRECTORY_URL` | optional managed sign-in: a connector platform's organization members connect without a browser sign-in (ID-JAG assertion at `/token`, jwt-bearer grant), looked up at the upstream provider by verified email and gated by `MCP_IDP_ALLOWED_GROUPS`. The issuer is https, exactly the assertion's `iss`; the tenant, if set, must match its `aud_tenant`; the directory URL is the provider's admin API base for the lookup (https, or http to an in-cluster service name; default: the issuer's host). Needs `MCP_IDP_*` and `MCP_CIMD_ALLOWED_CLIENTS`; tenant or directory URL without the issuer refuses to start |
+| `MCP_RUN_TOKEN_JWKS_URL`, `MCP_RUN_TOKEN_ISSUER`, `MCP_RUN_TOKEN_AUDIENCE`, `MCP_RUN_TOKEN_TENANT`, `MCP_RUN_TOKEN_AGENTS` | optional: `/mcp` also accepts agent run tokens. ES256 only, key by `kid` from the JWKS (https; plain http only with `MCP_RUN_TOKEN_JWKS_ALLOW_HTTP=true`, e.g. an in-cluster service); `iss`, `aud` and `tenant` exact; `exp`/`iat` present, at most 900 s apart, 30 s leeway; `sub` equals `act.sub`, an agent principal `agent.<tenant>.<class>.<name>[.<slot>]` listed in the comma-separated `MCP_RUN_TOKEN_AGENTS`. The caller acts through the daemon's memory principal like a signed-in person; `bridge_status` shows the token's principal and run. Any of them set makes all five required; a half-set configuration refuses to start |
 
 `GET /health` → `sessions.principal_source` (`environment` / `state_dir` /
 `created` / `minted` / `missing`), `sessions.loimi.shared_scopes`,
@@ -74,9 +88,9 @@ Docker socket. Environment:
 /plugin install miragen-memory@miragen
 ```
 
-Enter the daemon URL and the bearer when asked. Hooks and the
-`miragen-bridge` MCP server are configured by the plugin; nothing is
-installed on the machine (the adapter is stdlib Python 3). For cloud
+Enter the daemon URL and the bearer when asked. The plugin configures the
+hooks only; for the `memory_*` / `store_*` tools add the daemon as a
+connector and sign in (below). Nothing is installed on the machine (the adapter is stdlib Python 3). For cloud
 sessions, enable the plugin for your claude.ai account or declare it in the
 repository's `.claude/settings.json` (`extraKnownMarketplaces` +
 `enabledPlugins`), allow the daemon's host in the environment's network
@@ -268,9 +282,11 @@ the daemon's server winning).
 
 ### Join from claude.ai / any MCP client
 
-Custom connector URL `https://<daemon>/mcp` (OAuth, the pre-registered
-client). From a terminal: `claude mcp add --transport http miragen-bridge
-https://<daemon>/mcp --header "Authorization: Bearer <token>"`.
+Custom connector URL `https://<daemon>/mcp` (OAuth: the pre-registered
+client, or a Client ID Metadata Document client with `MCP_IDP_*`). From a
+terminal: `claude mcp add --transport http miragen-bridge https://<daemon>/mcp`
+and sign in when asked. A `--header "Authorization: Bearer <token>"` works
+only on a daemon without OAuth configured.
 
 ## Enable it on the development machine (local daemon)
 

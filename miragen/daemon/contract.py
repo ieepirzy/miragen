@@ -5,7 +5,7 @@ capability missing at once — the daemon and the agent apps serve disjoint
 contracts, and the operator was expected to know which address was which.
 Rather than treating that as operator error forever, the daemon now serves
 the contract itself: `/profiles/resolve` natively (resolve_edf is a pure
-function in this same package), `/executor-runs` routed to the agent the
+function in this same package), `/runs` routed to the agent the
 EDF's `metadata.name` selects, and run-scoped reads proxied to the agent
 that owns the run. One control plane, one address, N agents.
 
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 # Advertised on /health only when MIRAGEN_INTERNAL_TOKEN is configured.
 CONTRACT_CAPABILITIES = (
     "edf-resolve/mirarun.io-v1alpha1",
-    "executor-launch/v1",
+    "run-launch/v1",
     "events-cursor/v1",
     "run-snapshot/v1",
     "reviewed-publication/v1",
@@ -235,7 +235,7 @@ def register_contract_routes(
         )
         return JSONResponse(content=payload)
 
-    @app.post("/executor-runs")
+    @app.post("/runs")
     async def launch_executor_run(request: Request):
         denied = _authorized(request)
         if denied is not None:
@@ -285,7 +285,23 @@ def register_contract_routes(
                     "code": "agent_not_running",
                 },
             )
-        response = _forward("POST", name, "/executor-runs", raw, {})
+        response = _forward("POST", name, "/runs", raw, {})
+        if response.status_code in (404, 405):
+            # TRANSITIONAL (ieepirzy/mirarun#460): an agent still on a
+            # pre-rename image (it advertises executor-launch/v1) has no
+            # POST /runs; it answers 405, as GET /runs exists, without
+            # touching the request. Retrying at its old path is therefore one
+            # launch, not two, and the body carries a required
+            # idempotency_key besides. The daemon itself still neither serves
+            # nor advertises the old name. Remove once no managed agent
+            # advertises executor-launch/v1.
+            legacy = _forward("POST", name, "/executor-runs", raw, {})
+            if legacy.status_code not in (404, 405):
+                logger.info(
+                    "agent '%s' predates run-launch/v1; launched through "
+                    "/executor-runs", name,
+                )
+                response = legacy
         if response.status_code in (200, 202):
             try:
                 run_id = json.loads(bytes(response.body)).get("run_id")

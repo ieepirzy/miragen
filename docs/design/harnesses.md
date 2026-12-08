@@ -199,7 +199,7 @@ a policy what to do (`miragen/harness/grok_lifecycle.py`):
 
 `POST /instances/{name}/turns {prompt, idempotency_key, provenance?}` → 202
 `{turn_id}` starts a turn with the instance's history. It is the base tier's
-name for an instance launch through `/executor-runs`, which stays for
+name for an instance launch through `/runs`, which stays for
 executor jobs, and it has the same durable, idempotent acceptance: a retried
 key returns the same turn (200, `duplicate: true`).
 
@@ -478,7 +478,7 @@ in every session it runs, which is the name MiraRun's lane supervisor maps
 instances by. The session key stays `claude-code:<session id>`.
 
 **MiraRun execution refs (execution-refs/v1).** A launch
-(`POST /executor-runs`) or a turn (`POST /instances/{name}/turns`) may carry a
+(`POST /runs`) or a turn (`POST /instances/{name}/turns`) may carry a
 `mirarun` object: `run_id`, `agent_session_id`, `lane_id`, `lane_role`,
 `lane_slot`. Only those keys are read, each a short id
 (`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`). A malformed value never costs the

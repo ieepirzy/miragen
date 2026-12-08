@@ -99,7 +99,7 @@ async def test_a_bad_variable_name_is_refused(client):
 
 async def test_the_executor_route_does_not_take_turn_credentials(client):
     c, seen, _ = client
-    r = await c.post("/executor-runs", json=_turn(
+    r = await c.post("/runs", json=_turn(
         instance="main", use_history=True,
         credentials={"secret_env": {"MIRARUN_MCP_TOKEN": SECRET}}))
     assert r.status_code == 202, r.text
