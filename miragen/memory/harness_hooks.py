@@ -32,10 +32,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-# The serializers, idempotency keys and installers live in the stdlib-only
-# adapter package (miragen_hook) so external hook invocations never import
-# the agent runtime; they are re-exported here for the in-process paths.
-from miragen_hook.install import install_codex_hooks  # noqa: F401
+# The serializers and idempotency keys live in the stdlib-only adapter
+# package (miragen_hook) so external hook invocations never import the agent
+# runtime; they are re-exported here for the in-process paths.
 from miragen_hook.normalize import (  # noqa: F401
     CAPTURED as _CAPTURED,
     CONTEXT_OPENING as _CONTEXT_OPENING,

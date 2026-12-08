@@ -134,9 +134,10 @@ def test_the_secret_value_never_appears_in_the_resolved_document() -> None:
 
 
 def test_repositories_are_refused_rather_than_ignored() -> None:
-    """Workspace checkout is executor-tier machinery the model tier does not
-    have yet. Refused rather than accepted-and-ignored: a plan nothing acts on
-    yields a run that looks successful while the agent never saw the code."""
+    """The model tier has no workspace checkout yet. Refused rather than
+    accepted-and-ignored: a plan nothing acts on yields a run that looks
+    successful while the agent never saw the code. The message must not send
+    the caller to the retired executor tier."""
     document = model_tier_edf()
     document["spec"]["workspace"]["repositories"] = [
         {
@@ -152,6 +153,7 @@ def test_repositories_are_refused_rather_than_ignored() -> None:
         resolve_edf(document)
 
     assert "does not prepare a workspace checkout yet" in str(caught.value)
+    assert "executor" not in str(caught.value)
 
 
 def test_model_is_required_on_the_model_tier() -> None:

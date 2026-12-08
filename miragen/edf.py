@@ -551,16 +551,17 @@ def _resolve_model_tier_spec(
         )
 
     if spec.workspace.repositories:
-        # Workspace checkout is executor-tier machinery the model tier does
-        # not have yet — not something about the tier that forbids it.
-        # Refused rather than accepted-and-ignored because a checkout plan
-        # nothing acts on yields a run that looks successful while the agent
-        # never saw the code.
+        # The model tier has no workspace checkout yet (the retired executor
+        # tier was the only one that had it) — not something about the tier
+        # that forbids it. Refused rather than accepted-and-ignored because a
+        # checkout plan nothing acts on yields a run that looks successful
+        # while the agent never saw the code.
         raise _error(
             "spec.workspace.repositories",
             "the model tier does not prepare a workspace checkout yet, so "
-            "declared repositories would never be materialised. Use an "
-            "executor-tier kind for runs that need a repository tree",
+            "declared repositories would never be materialised. Leave "
+            "spec.workspace.repositories empty; no kind that resolves today "
+            "checks out a repository tree for the run",
         )
 
     capabilities: list[Any] = []

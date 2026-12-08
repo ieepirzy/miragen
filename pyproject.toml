@@ -41,7 +41,7 @@ dependencies = [
     # package: `pydantic-ai` unconditionally pulls in a fixed 19-extra
     # bundle (including "fastmcp", which nothing in miragen imports) that
     # requires fastmcp>=3.3.0, conflicting with kimi-cli's fastmcp==2.12.5
-    # pin (the kimi-code executor backend). pydantic-ai-slim gives us only
+    # pin (the retired kimi-code executor backend). pydantic-ai-slim gives us only
     # the extras we actually use. `anthropic` is the provider for
     # `anthropic:*` model strings; without it such a profile fails at load
     # with an ImportError.
@@ -101,12 +101,6 @@ claude-code = [
     # CLI (2.1.316). Bump deliberately: diff the release, then regenerate the
     # golden only if the change leaves the posture's meaning intact.
     "claude-agent-sdk==0.2.176",
-]
-# Kimi Code executor backend (kimi-agent-sdk wraps the Kimi Code / kimi-cli
-# runtime; subscription OAuth lives under KIMI_CODE_HOME — see
-# docs/design/subscription-homes.md).
-kimi-code = [
-    "kimi-agent-sdk>=0.0.5",
 ]
 # Grok Build client (MIT, in-repo). Install from monorepo path; also baked into
 # the published Docker image. Optional if you only use other backends.

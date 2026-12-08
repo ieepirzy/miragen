@@ -284,6 +284,37 @@ def test_create_agent_rejects_too_many_labels(core):
         core.create_agent("alpha", _yaml("alpha"), labels=labels)
 
 
+def test_labels_persist_across_a_credential_change_recreate(core, docker_client, tmp_path):
+    """An update that changes what the agent may hold recreates the unit
+    (a restart would keep the old environment). The new unit must still carry
+    the access labels the agent was created with: they are what the
+    orchestrator's access policy matches on."""
+    # A recreate keeps the digest the agent runs: the daemon must see it.
+    docker_client.image_map[DEFAULT_DIGEST] = docker_client.image_map[DEFAULT_IMAGE]
+    labels = {"access.mirarun.io/hel1": "granted", "team": "platform"}
+    core.create_agent("alpha", _yaml("alpha"), labels=labels)
+    container = docker_client.container_map["alpha"]
+    ups = [c for c in core._spawn_driver._run.calls if c[:3] == ["docker", "compose", "up"]]
+
+    # A ${...} reference implies the daemon's Anthropic key: the credential
+    # plan grows, so the update must recreate rather than restart.
+    core.update_agent_config(
+        "alpha",
+        _yaml("alpha") + "on_complete:\n  post_to: 'https://example.com/${ANTHROPIC_API_KEY:-x}'\n",
+    )
+
+    import yaml as pyyaml
+
+    service = pyyaml.safe_load((tmp_path / "compose.yml").read_text())["services"]["alpha"]
+    assert service["environment"]["ANTHROPIC_API_KEY_FILE"] == "/run/secrets/anthropic_key"
+    recreated = [c for c in core._spawn_driver._run.calls if c[:3] == ["docker", "compose", "up"]]
+    assert len(recreated) == len(ups) + 1  # recreated…
+    assert container.restarted == 0  # …not merely restarted
+    for key, value in labels.items():
+        assert service["labels"][key] == value
+    assert service["labels"]["io.miragen.agent"] == "true"
+
+
 
 
 def test_env_passthrough_forwards_named_variables_only(tmp_path):

@@ -22,7 +22,7 @@ from miragen.edf import (
     validate_edf,
 )
 
-from tests.test_edf_model_tier import model_tier_edf
+from tests.test_edf_model_tier import _authenticated_mcp_edf, model_tier_edf
 
 
 def default_dev_edf() -> dict:
@@ -345,8 +345,11 @@ def test_resolution_rejects_unmappable_mcp_servers(server, match):
 # ── Run snapshot ─────────────────────────────────────────────────────────────
 
 
-def test_run_snapshot_document_shape():
-    resolved = resolve_edf(model_tier_edf())
+def test_run_snapshot_document_shape(monkeypatch):
+    # A run-scoped secret the deployment happens to hold: its value must never
+    # reach the snapshot, only the reference identity.
+    monkeypatch.setenv("MIRARUN_TOKEN", "s3cret-run-token-value")
+    resolved = resolve_edf(_authenticated_mcp_edf())
     snapshot = build_run_snapshot(resolved, run_id="abc123", created_at="2026-07-19T00:00:00+00:00")
     assert snapshot["snapshot_schema"] == "miragen/run-snapshot/v1"
     assert snapshot["run_id"] == "abc123"
@@ -355,4 +358,8 @@ def test_run_snapshot_document_shape():
     assert snapshot["resolved_profile"] == resolved.resolved_profile
     # the snapshot must round-trip: re-hashing its canonical doc reproduces sha256
     assert canonical_sha256(snapshot["canonical"]) == snapshot["sha256"]
+    # secret VALUES can never appear; only reference identity
+    dumped = json.dumps(snapshot)
+    assert "MIRARUN_TOKEN" in dumped and "mirarun-run-credential://self" in dumped
+    assert "s3cret-run-token-value" not in dumped
 

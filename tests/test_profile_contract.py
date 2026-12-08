@@ -83,10 +83,12 @@ class TestProfileRequirement:
         assert profile.required_contract() == 1
 
     def test_agent_type_cannot_understate(self):
-        with pytest.raises(ValidationError, match="understate"):
+        with pytest.raises(ValidationError, match="understate") as caught:
             AgentProfile.model_validate(
                 {**MODEL_TIER, "agent_type": "external", "apiVersion": "miragen/v2"}
             )
+        # The message lists live surfaces only: the executor tier is retired.
+        assert "executor" not in str(caught.value)
 
     def test_malformed_api_version_rejected(self):
         with pytest.raises(ValidationError):
