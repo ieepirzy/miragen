@@ -21,8 +21,8 @@ __all__ = [
 
 
 def profile_harness(profile: AgentProfile) -> str:
-    """Which harness runs this profile's base-tier turns ('pydantic-ai' for
-    executor-tier profiles too — they have no base-tier turns)."""
+    """Which harness runs this profile's base-tier turns ('pydantic-ai'
+    when the profile has no spec)."""
     if profile.spec is None:
         return PYDANTIC_AI
     return parse_harness_model(profile.spec.model)[0]

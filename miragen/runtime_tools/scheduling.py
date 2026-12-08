@@ -198,8 +198,8 @@ def build_scheduling_tools(
 
 
 def build_scheduling_mcp(get_state) -> Any:
-    """The executor-tier surface: /mcp/schedule, ask-human/voice/memory
-    pattern. `get_state` -> (SchedulingBackend | None, run_store | None)."""
+    """The MCP surface: /mcp/schedule, the voice/memory mount pattern
+    (built for the retired executor tier). `get_state` -> (SchedulingBackend | None, run_store | None)."""
     from mcp.server.fastmcp import FastMCP
     from mcp.server.transport_security import TransportSecuritySettings
 

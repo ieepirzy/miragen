@@ -784,8 +784,7 @@ class VoiceSpec(_ProfileModel):
 
     @model_validator(mode="after")
     def validate_provider_fields(self) -> "VoiceSpec":
-        # Same loud-rejection philosophy as the executor spec: dead config is
-        # a false sense of a guardrail.
+        # Loud rejection: dead config is a false sense of a guardrail.
         if self.provider == "http":
             if not self.url:
                 raise ValueError("voice provider 'http' requires `url`")
@@ -867,8 +866,7 @@ class MemoryExtractionSpec(_ProfileModel):
         description=(
             "Model for extraction/support-checking. Default: the profile's "
             "own spec.model (§17.2: use the main model initially, not an "
-            "unvalidated cheaper substitute). Executor-tier profiles must "
-            "set it explicitly."
+            "unvalidated cheaper substitute)."
         ),
     )
 
@@ -1328,7 +1326,7 @@ class Limits(_ProfileModel):
         default=None,
         ge=1,
         description=(
-            "Per-run token cap. Executors and the in-flight reserve count budget_tokens: "
+            "Per-run token cap. The in-flight reserve counts budget_tokens: "
             "uncached input + output 1:1, cache reads and writes weighted by the model's "
             "rates from the configured rates source (without one: cache reads left out, "
             "writes 1:1); the model tier also hands it to PydanticAI as "
@@ -1533,8 +1531,8 @@ class AgentProfile(_ProfileModel):
         default=None,
         description=(
             "Speech provider (docs/design/voice.md). Presence grants the "
-            "agent a `speak` tool (model tier) and the /mcp/voice mount "
-            "(executor tier), and enables on_complete.speak."
+            "agent a `speak` tool and the /mcp/voice mount, and enables "
+            "on_complete.speak."
         ),
     )
     runtime_tools: RuntimeToolsSpec = Field(
@@ -1575,13 +1573,11 @@ class AgentProfile(_ProfileModel):
             "(each must end in _API_KEY, e.g. TAVILY_API_KEY). The daemon "
             "forwards the variable and its *_API_KEY_FILE secret only when it "
             "holds them. Keys the profile already implies need no entry: each "
-            "pydantic-ai model's provider key (openai: -> OPENAI_API_KEY), a "
-            "kimi-code / grok-build executor's metered fallback, a voice "
+            "pydantic-ai model's provider key (openai: -> OPENAI_API_KEY), a voice "
             "api_key_env, any *_env field naming a key and any ${..._API_KEY} "
-            "reference. Exception: a claude-code executor gets ANTHROPIC_API_KEY, "
-            "and a codex executor CODEX_API_KEY / OPENAI_API_KEY, only when "
-            "listed here — they run on the subscription, which those keys would "
-            "outrank. Everything else is withheld (docs/credential-grants.md). "
+            "reference. Exception: an agent whose spec.model is claude-code: "
+            "gets ANTHROPIC_API_KEY only when listed here — it runs on the "
+            "subscription, which that key would outrank. Everything else is withheld (docs/credential-grants.md). "
             "Declaring the field implies profile contract v6."
         ),
     )
@@ -1594,7 +1590,8 @@ class AgentProfile(_ProfileModel):
 
     def inferred_contract(self) -> int:
         """The contract level this profile's FEATURES require, regardless
-        of what it declares. The executor tier is the v2 surface; declaring
+        of what it declares. The executor tier was the v2 surface (retired,
+        so nothing implies v2 now; the level stays reserved); declaring
         `agent_type` is v3; everything the model tier ever supported is v1.
 
         Keyed off the field being present in the source, not off its value:

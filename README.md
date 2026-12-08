@@ -404,7 +404,7 @@ An `external` or `hybrid` profile is refused at load (`miragen run`, `miragen va
 **Hosts.** Every outbound URL must have its host in `MIRAGEN_EXTERNAL_ALLOWED_HOSTS`: each MCP capability's `url`, an `http` voice provider's `url`, `approval_webhook` (it receives every gated tool call with its arguments, i.e. the public user's details) and `on_complete.post_to` (every run's output). Hostnames are comma-separated and matched exactly (no wildcards, so `mcp.example.com` does not admit `sub.mcp.example.com`). Unset or empty refuses a profile that has any of these URLs; a profile with none needs no host list.
 
 **Tier, capabilities and code.**
-- Base tier (`spec:`) only; an `executor:` profile is refused.
+- Base tier (`spec:`) only. (A profile with an `executor:` block is refused for every agent now: that tier is retired.)
 - Capabilities are an allowlist: `Thinking`, `ImageGeneration`, `MCP` (host-checked), and `WebFetch` with `local: false` (the provider's native fetch). Refused: `WebSearch` (it falls back to a local DuckDuckGo search when the model has no native search, and the profile cannot turn that off), `WebFetch` with its local fetcher (it would request any URL from inside the deployment), `Peer` (it forwards the public user's text to an agent that is not held to these rules), and every custom `register_capability` entry.
 - No local `tools:` and no custom code. miragend refuses, for these agents, a `tools_source` at create, live tool injection (`register_tool`/`edit_tool`), `write_file`/`edit_file` on any code file (`.py`, `.pyc`, `.so`, `.pyd`) or on `agent.yaml` (profile changes go through the validated config update), an import whose archive carries code, and a config update that makes an agent with tools external/hybrid. A code-free `tools.py` (the placeholder a new agent gets) is fine. `miragen run` checks this before it imports `tools.py`.
 
@@ -468,7 +468,7 @@ limits:
 
 At least one of `tokens_per_run` / `tokens_per_day` must be set — an empty `limits: {}` block fails `miragen validate` as dead config.
 
-- **`tokens_per_run`** caps a run's [budget tokens](#what-a-budget-token-is), checked by the executors and the in-flight reserve; the model tier also wires it into PydanticAI's `UsageLimits(total_tokens_limit=...)`, whose total counts cache reads in full. Exceeding it ends the run with PydanticAI's own usage-limit error; the [run record](#run-records) is written with `status: failed` and that error as `error`.
+- **`tokens_per_run`** caps a run's [budget tokens](#what-a-budget-token-is), checked by the in-flight reserve; the model tier also wires it into PydanticAI's `UsageLimits(total_tokens_limit=...)`, whose total counts cache reads in full. Exceeding it ends the run with PydanticAI's own usage-limit error; the [run record](#run-records) is written with `status: failed` and that error as `error`.
 - **`tokens_per_day`** is a rolling UTC-day sum of budget tokens across this agent's run records (a run with no recorded usage — e.g. one that failed before the model responded — counts as 0, not unbounded). Checked before every run starts:
   - A cron/interval/startup run over budget is **skipped**, with a log line. If `on_exceeded: notify`, the `on_complete.notify` handler fires with a budget-exceeded message (not `log_to` or `post_to` — there's no run output to log).
   - `POST /run` and `POST /run/async` return `429` with the used/limit counts and the UTC reset time in the message.
@@ -597,7 +597,7 @@ memory:
 
 **External sessions** (Claude Code / Codex / Grok Build launched from a shell or by mirarun, not by MiraGen) join the same substrate through `miragend`'s session plane and the stdlib-only `miragen-hook` adapter; the local `miragend` writes the Codex and Grok Build hooks, Codex hook trust and the bridge MCP entry itself (`harness_setup`) — see [docs/external-sessions.md](docs/external-sessions.md).
 
-Model-tier agents get `memory_checkpoint` / `memory_remember` / `memory_read` tools; executor-tier agents reach the same surface through the `/mcp/memory` mount (point an `executor.mcp_servers` entry at it). **Native harness hooks**: the claude-code executor captures prompts, turn ends, tool failures, compactions and subagent completions through in-process SDK callbacks (when `claude-agent-sdk` is installed); the codex executor gets miragen-owned entries installed into `CODEX_HOME/hooks.json` (user entries preserved) pointing at the `miragen memory-hook codex` bridge, which reads one hook event on stdin, captures it idempotently, answers session starts with the guidance + working-state packet as `additionalContext`, and fails open — a broken memory service never blocks the agent. `hooks.mode: native_required` refuses to boot on executor kinds without a verified hook contract (kimi/grok: unverified, not unsupported). A write counts as saved only when the tool answers `accepted` — outages degrade **explicitly** (`persistence_unavailable`, a degraded line in the injected guide, counters on `/health`), never as "no relevant memories". Deliver both env vars into managed containers via `MIRAGEND_AGENT_ENV_PASSTHROUGH`.
+Agents get `memory_checkpoint` / `memory_remember` / `memory_read` tools; the same surface is also served as the `/mcp/memory` MCP mount. **Native harness hooks**: Codex sessions get miragen-owned entries installed into `CODEX_HOME/hooks.json` (user entries preserved) pointing at the `miragen memory-hook codex` bridge, which reads one hook event on stdin, captures it idempotently, answers session starts with the guidance + working-state packet as `additionalContext`, and fails open — a broken memory service never blocks the agent. (`hooks.mode: native_required` is still accepted, but nothing enforces it since the executor tier, its only consumer, was retired.) A write counts as saved only when the tool answers `accepted` — outages degrade **explicitly** (`persistence_unavailable`, a degraded line in the injected guide, counters on `/health`), never as "no relevant memories". Deliver both env vars into managed containers via `MIRAGEND_AGENT_ENV_PASSTHROUGH`.
 
 The wire contract is the miragen-owned **[memory backend protocol](docs/memory-backend-protocol.md)** — Loimi is the blessed implementation, `backend: ephemeral` is the built-in in-process one (full lifecycle, zero durability, zero external services — dev/demo), and anything that passes `miragen memory-conformance <url>` (12 behavioral checks; `--ephemeral` self-tests the built-in) is a conforming backend.
 
@@ -624,7 +624,7 @@ voice:
   voice: alloy                    # default voice id, provider-defined
 ```
 
-The block grants three surfaces: a `speak(text, voice?)` tool on model-tier agents, the `/mcp/voice` MCP mount for executor-tier agents (point an `executor.mcp_servers` entry at it, like `/mcp/ask-human`), and `on_complete.speak: true` to voice a scheduled run's output. Credentials ride the daemon's `*_API_KEY` forwarding: the voice's `api_key_env` (default `OPENAI_API_KEY` for `openai`) is an implied grant ([docs/credential-grants.md](docs/credential-grants.md)).
+The block grants three surfaces: a `speak(text, voice?)` tool on the agent, the same tool served as the `/mcp/voice` MCP mount, and `on_complete.speak: true` to voice a scheduled run's output. Credentials ride the daemon's `*_API_KEY` forwarding: the voice's `api_key_env` (default `OPENAI_API_KEY` for `openai`) is an implied grant ([docs/credential-grants.md](docs/credential-grants.md)).
 
 ---
 
@@ -647,11 +647,10 @@ Every agent container exposes:
 | `/approvals/{request_id}` | POST | Resolve a pending approval request |
 | `/approvals/{request_id}/outcome` | GET | A resolved async approval's outcome (`approval_delivery: async`) |
 | `/profiles/resolve` | POST | Validate + resolve an EDF (canonical doc, SHA-256, executable profile) without starting a run |
-| `/runs` | POST | Idempotent, provenance-carrying executor launch (durable before ack) |
+| `/runs` | POST | Idempotent, provenance-carrying run launch from a resolved EDF (durable before ack) |
 | `/runs/{run_id}/snapshot` | GET | Immutable resolved-EDF snapshot persisted at launch |
-| `/runs/{run_id}/events` | GET | Executor event stream: tail read, or cursor replay with `?after=&limit=` |
-| `/runs/{run_id}/resume` | POST | Give a suspended/failed executor run another turn |
-| `/runs/{run_id}/abandon` | POST | Human-terminal state; `?discard_workspace=true` to drop the workspace |
+| `/runs/{run_id}/events` | GET | Run event stream: tail read, or cursor replay with `?after=&limit=` |
+| `/runs/{run_id}/resume`, `/abandon`, `/publications` (POST), `/diff` (GET) | | Run control of the retired executor tier. Kept so MiraRun's calls get a reasoned `400` (a model-tier run has no workspace, diff or intervention) rather than a `404`, which MiraRun reads as "the backend lost the run" |
 | `/schedules` | GET | List managed schedule bindings with versions and next fire times |
 | `/schedules/{name}` | PUT | Create/update a managed binding (compare-and-swap via `expected_version`) |
 | `/schedules/{name}` | DELETE | Remove a binding and unregister its job (optional `?expected_version=`) |
@@ -895,7 +894,7 @@ Without `register_*`, a prompt-injected agent could register a new tool at runti
 ## Security notes
 
 - API keys are mounted as Docker secrets and read into the environment at startup via the `*_API_KEY_FILE` → `*_API_KEY` pattern. Any env var ending in `_API_KEY_FILE` whose value is a readable path is resolved automatically — `ANTHROPIC_API_KEY_FILE`, `OPENAI_API_KEY_FILE`, `GEMINI_API_KEY_FILE`, etc. The `_FILE` var is removed after loading so keys are never visible in the agent's context window or environment dump.
-- miragend gives each managed agent only the keys its profile implies (its models' providers, a kimi-code or grok-build executor's metered fallback, its voice) or grants in `credentials:`, and gives `CLAUDE_CODE_OAUTH_TOKEN` only to agents that run Claude Code; none by default. See [docs/credential-grants.md](docs/credential-grants.md), including the migration steps.
+- miragend gives each managed agent only the keys its profile implies (its models' providers, its voice) or grants in `credentials:`, and gives `CLAUDE_CODE_OAUTH_TOKEN` only to agents that run Claude Code; none by default. See [docs/credential-grants.md](docs/credential-grants.md), including the migration steps.
 - Network egress is enforced at the container/firewall level, not in config files.
 - Set `MIRAGEN_INTERNAL_TOKEN` to require a matching `X-Miragen-Token` header on every `/run*` and `/approvals*` request — otherwise access to those endpoints relies entirely on Docker network isolation. Unset by default so single-container deployments stay zero-config; `/health` is never guarded.
 - `approval_required` globs suspend matching tool calls for human approval before execution.

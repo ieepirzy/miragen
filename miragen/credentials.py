@@ -36,9 +36,7 @@ Docs: docs/credential-grants.md.
 
 from __future__ import annotations
 
-import os
 import re
-from collections.abc import MutableMapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -86,13 +84,12 @@ PROVIDER_CREDENTIAL_ENV: dict[str, tuple[str, ...]] = {
 # harness: they reach such an agent only when `credentials:` lists them,
 # never through an implied route (a memory model's provider, a ${VAR}
 # reference, a *_env field). Claude Code prefers ANTHROPIC_API_KEY over its
-# token. The agent enforces the same rule on its own environment
-# (scrub_subscription_overrides), because the daemon's plan is not the only
-# way a key can reach a container (MIRAGEND_AGENT_ENV_PASSTHROUGH, a
-# hand-run container).
+# token. Inside the container the harnesses start their CLI with an
+# allowlisted environment (harness/claude_code.py ENV_ALLOWLIST), so a key
+# that arrives another way (MIRAGEND_AGENT_ENV_PASSTHROUGH, a hand-run
+# container) does not reach the CLI either.
 SUBSCRIPTION_OVERRIDING_KEYS: dict[str, tuple[str, ...]] = {
     "claude-code": ("ANTHROPIC_API_KEY",),
-    "codex": ("CODEX_API_KEY", "OPENAI_API_KEY"),
 }
 
 # The subscription token and who may receive it. Not a *_API_KEY: never
@@ -238,32 +235,3 @@ def credential_plan(profile: AgentProfile, raw_document: Any = None) -> Credenti
         env_tokens=frozenset(tokens),
     )
 
-
-# Never grantable (not a *_API_KEY), and Claude Code bills it over the token.
-CLAUDE_CODE_ALWAYS_SCRUBBED = ("ANTHROPIC_AUTH_TOKEN",)
-
-
-def scrub_subscription_overrides(
-    profile: AgentProfile, environ: MutableMapping[str, str] | None = None
-) -> list[str]:
-    """Remove from `environ` (default: this process's) every key that would
-    outrank the Claude Code harness's subscription, unless the profile
-    grants it in `credentials:`. Runs in the agent at startup, after
-    *_FILE secrets resolve and before any child (Claude Code, the Codex app
-    server) is spawned — children inherit this environment, and the SDKs can
-    override a variable but not unset it. Returns the names removed."""
-    env = os.environ if environ is None else environ
-    if profile.spec is None or not profile.spec.model.startswith(CLAUDE_CODE_MODEL_PREFIX):
-        return []
-    granted = set(profile.credentials)
-    names = [k for k in SUBSCRIPTION_OVERRIDING_KEYS.get("claude-code", ()) if k not in granted]
-    names += CLAUDE_CODE_ALWAYS_SCRUBBED
-    removed = [k for k in names if k in env]
-    for key in removed:
-        del env[key]
-    return removed
-
-
-def granted_explicitly(profile: AgentProfile, key: str) -> bool:
-    """`key` is listed in the profile's `credentials:`."""
-    return key in profile.credentials

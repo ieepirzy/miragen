@@ -1,4 +1,4 @@
-"""Hermetic GROK_HOME for the grok-build headless executor.
+"""Hermetic GROK_HOME for the grok-build harness.
 
 `grok_hermetic: true` makes miragen the owner of two files in the agent's
 GROK_HOME, rewritten atomically at start and before every turn:
@@ -19,7 +19,7 @@ Why both, and why an isolated HOME too (checked with ``grok inspect`` on
 grok 1.0.41): the compat cells alone still load Claude *plugins* from
 ``~/.claude/plugins`` (skills, command hooks, stdio MCP servers) and
 ``~/.agents/skills``; policy keys in ``config.toml`` are ignored — only
-``requirements.toml`` enforces the MCP allowlist. The executor therefore
+``requirements.toml`` enforces the MCP allowlist. miragen therefore
 also launches grok with ``HOME`` = ``<grok_home>/hermetic-home`` (empty).
 
 Every other file in GROK_HOME (auth.json, sessions/, logs/) is left alone.
