@@ -293,6 +293,9 @@ async def test_a_session_past_the_models_window_is_replaced_and_the_turn_retried
     opener = json.loads(fake_session(env, st["session_id"]).read_text())["turns"][0]
     assert opener.startswith("<handoff source=\"miragen\">")
     assert "rotated because: context_overflow" in opener and opener.rstrip().endswith("hello")
+    # the turn's timings cover both tries and the replacement between them
+    assert [sp["name"] for sp in res.timings["spans"]].count("prompt_sent") == 2
+    assert res.timings["summary"]["overflow_recovery_ms"] >= 0
 
 
 async def test_overflow_in_a_fresh_session_is_not_retried_again(env):
@@ -322,3 +325,15 @@ async def test_overflow_with_lifecycle_off_is_reported_not_handled(env):
     else:
         raise AssertionError("expected GrokContextOverflowError")
     assert state(env)["session_id"] == sid and not h.ledger.read("chat")
+
+
+async def test_turns_queued_in_an_overflowed_session_replace_it_once(env):
+    # Both turns fail in the old session before either replaces it: the
+    # second replacement must not throw away the first one's new session.
+    h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
+    await h.run(turn("x\nGROW 5000", run_id="r1"))
+    (env.home / "fake-window.txt").write_text("4000")
+    a, b = await asyncio.gather(h.run(turn("one", run_id="r2")), h.run(turn("two", run_id="r3")))
+    assert a.output.rstrip().endswith("echo: one") and b.output.rstrip().endswith("echo: two")
+    assert len([e for e in ledger(h) if e["event"] == "rotation"]) == 1
+    assert state(env)["seq"] == 2 and state(env)["turns"] == 2

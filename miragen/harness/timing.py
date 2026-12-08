@@ -82,6 +82,8 @@ class TurnTimer:
         total = self.ms()
         summary = {
             "lifecycle_wait_ms": self._sum("lifecycle_wait"),
+            # A session replaced mid-turn (it outgrew the model's window).
+            "overflow_recovery_ms": self._sum("overflow_recovery"),
             "agent_ms": self._sum("agent"),
             "spawn_ms": self._sum("spawn"),
             "initialize_ms": self._sum("initialize"),

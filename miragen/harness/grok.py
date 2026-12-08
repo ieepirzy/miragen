@@ -94,6 +94,11 @@ class GrokContextOverflowError(GrokHarnessError):
     fails before sampling, so the lifecycle policy (which runs after a turn
     that succeeded) never gets to compact or rotate it."""
 
+    def __init__(self, message: str, *, session_id: str | None = None):
+        super().__init__(message)
+        self.session_id = session_id  # the session that no longer fits
+
+
 def _new_lines(before: list[str], after: list[str]) -> list[str]:
     """The lines of a bounded stderr tail that arrived after `before` was
     taken (the tail may have scrolled in between)."""
@@ -610,12 +615,13 @@ class GrokHarness(MiraRunEnv):
 
         A turn refused because its session has outgrown the model's context
         window gets the session replaced and one more try (see
-        _recover_overflow)."""
+        _recover_overflow); the timings then cover both tries and the
+        replacement between them (span `overflow_recovery`)."""
         timer = TurnTimer()
         try:
             try:
                 result = await self._timed_turn(turn, on_text, timer)
-            except GrokContextOverflowError:
+            except GrokContextOverflowError as overflow:
                 instance, ephemeral = self._key(turn)
                 if ephemeral or not self.settings.lifecycle:
                     raise
@@ -624,8 +630,11 @@ class GrokHarness(MiraRunEnv):
                 # give the turn one more try there.
                 logger.warning("grok harness: %s outgrew the model's context window; "
                                "starting a new session", instance)
-                await self._recover_overflow(instance)
+                with timer.span("overflow_recovery"):
+                    await self._recover_overflow(instance, overflow.session_id)
+                cold = timer.cold
                 result = await self._timed_turn(turn, on_text, timer)
+                timer.cold = bool(cold or timer.cold)
         except Exception as exc:
             timings = self._safe_timings(timer, None, turn, failed=True)
             with contextlib.suppress(Exception):
@@ -762,10 +771,12 @@ class GrokHarness(MiraRunEnv):
                                 elif kind == "error":
                                     overflow, tail = await self._overflowed(
                                         agent, stderr_before, str(update.get("message")))
-                                    raise (GrokContextOverflowError if overflow
-                                           else GrokHarnessError)(
-                                        f"grok: {update.get('message')}; "
-                                        f"stderr: {' | '.join(tail[-5:])}")
+                                    message = (f"grok: {update.get('message')}; "
+                                               f"stderr: {' | '.join(tail[-5:])}")
+                                    if overflow:
+                                        raise GrokContextOverflowError(
+                                            message, session_id=agent.session_id)
+                                    raise GrokHarnessError(message)
                                 elif kind == "end":
                                     end = update
                                     timer.event("end", stop=update.get("stopReason"))
@@ -967,7 +978,9 @@ class GrokHarness(MiraRunEnv):
                           tokens_before=done.get("tokens_before"), tokens_after=after,
                           observed=bool(compacted))
 
-    async def _recover_overflow(self, instance: str) -> None:
+    async def _recover_overflow(self, instance: str, session_id: str | None) -> None:
+        """Replace `session_id`, which has outgrown the model's window, with a
+        new session, without the memory save and note it can no longer take."""
         pending = self._maintenance.get(instance)
         if pending is not None:
             with contextlib.suppress(Exception):
@@ -975,6 +988,10 @@ class GrokHarness(MiraRunEnv):
         agent = await self._agent_for(instance, ephemeral=False)
         try:
             async with agent.lock:
+                if session_id is not None and agent.session_id != session_id:
+                    # Another turn that failed in it replaced it first: a
+                    # second rotation would discard that new session.
+                    return
                 await self._rotate(
                     agent, f"maintenance-{os.urandom(6).hex()}",
                     Decision("rotate", "context_overflow"),
