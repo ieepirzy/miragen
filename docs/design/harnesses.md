@@ -169,6 +169,22 @@ a policy what to do (`miragen/harness/grok_lifecycle.py`):
   with facts about the previous session: its turns, its compactions, its
   context size at the end, why it rotated, and how many memory writes the
   plane accepted and when.
+- **A session past the model's window** fails every turn before sampling,
+  so the policy (which runs after a turn that succeeded) never gets to act.
+  grok answers such a turn with a JSON-RPC `Internal error` (-32603) and puts
+  the reason on stderr only, as an `ERROR error=Internal error: {` block whose
+  `"message"` reads `Failed to start sampling: [input_too_large] ... (N tokens
+  > M tokens)`. The harness treats a turn as an overflow only when both hold,
+  and only for stderr lines read since that turn began. It then rotates the
+  instance as maintenance (reason `context_overflow`), with no memory-save turn
+  and no note, since the old session can take no turn; the handoff says so and
+  gives grok's sizes. The turn is tried once more in the new session only if
+  the refused try had done nothing yet (no model response, text, or tool
+  call); otherwise it fails rather than act twice, and the next turn finds the
+  new session. Either way the result, or the failed run, carries
+  `session_rotated: "context_overflow"` (`RunRecord.session_rotated`). An
+  `Internal error` whose stderr is not that block is logged and ledgered
+  (`internal_error`), so a reworded report shows up.
 - **Grok's own auto-compaction** stays on as a safety net at 90% of the window
   (`MIRAGEN_GROK_NATIVE_COMPACT_PERCENT`). It emits the same
   `auto_compact_completed` notification, so it is counted and logged, but no

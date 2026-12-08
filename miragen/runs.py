@@ -119,6 +119,7 @@ class RunStore:
         tool_call_failures: int | None = None,
         pending_intervention: InterventionRequest | None = None,
         timings: dict | None = None,
+        session_rotated: str | None = None,
     ) -> RunRecord:
         """Telemetry params (`setup_s`, tool-call counts) are the run's
         ACCUMULATED values — callers sum across turns before passing; None
@@ -168,6 +169,7 @@ class RunStore:
             if pending_intervention is not None else record.pending_intervention,
             # The finishing turn's own (None clears an earlier turn's).
             "timings": timings,
+            "session_rotated": session_rotated,
         })
         self._write(updated)
         self._prune()

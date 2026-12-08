@@ -78,6 +78,12 @@ class TurnTimer:
     def _first(self, name: str) -> float | None:
         return self._firsts.get(name)
 
+    def reset_first(self, name: str) -> None:
+        """Measure the summary's first-of-`name` from the next such span on
+        (a turn tried again: its first update is the answering try's). The
+        earlier spans stay in the waterfall."""
+        self._firsts.pop(name, None)
+
     def as_dict(self, *, model_api_ms: float | None = None) -> dict[str, Any]:
         total = self.ms()
         summary = {
@@ -91,6 +97,8 @@ class TurnTimer:
             "list_tools_ms": self._sum("list_tools"),
             "lock_wait_ms": self._sum("lock_wait"),
             "compose_ms": self._sum("compose"),
+            # Turn start to the first update of the try that answered (after
+            # an overflow recovery, the second try's; see reset_first).
             "first_update_ms": self._first("first_update"),
             "model_api_ms": model_api_ms,
             "tools_ms": self._sum("tool_call"),
@@ -111,4 +119,5 @@ class TurnTimer:
                 f"init={f('initialize_ms')} session={f('session_open_ms')} "
                 f"list_tools={f('list_tools_ms')} lock={f('lock_wait_ms')} "
                 f"first_update={f('first_update_ms')} model_api={f('model_api_ms')} "
-                f"tools={f('tools_ms')} total={f('total_ms')} (ms)")
+                f"tools={f('tools_ms')} overflow_recovery={f('overflow_recovery_ms')} "
+                f"total={f('total_ms')} (ms)")

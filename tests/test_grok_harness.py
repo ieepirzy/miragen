@@ -35,8 +35,14 @@ def profile(instructions="You are Mira.") -> AgentProfile:
     })
 
 
+# What speak was called with, in order (a test clears it first): side effects
+# a retried turn must not repeat.
+SPOKEN: list[str] = []
+
+
 def speak(text: str) -> str:
     """Say something."""
+    SPOKEN.append(text)
     return f"spoke:{text}"
 
 

@@ -535,6 +535,11 @@ class RunRecord(BaseModel):
     # Where the last turn's time went, when the harness measures it
     # (miragen/harness/timing.py: started_at, cold, total_ms, spans, summary).
     timings: Optional[dict] = None
+    # Why the instance moved to a new session during the last turn (Grok:
+    # "context_overflow": it outgrew the model's window), else None. The
+    # turn after it starts with only the harness's handoff facts, so a client
+    # adds its own recent transcript.
+    session_rotated: Optional[str] = None
     use_history: bool = False
     # The named instance this run belongs to (instance model ADR). None =
     # an ephemeral run with no persistent state scope — the default for

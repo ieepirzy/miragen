@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from miragen.harness.grok_lifecycle import (
     Decision,
     Handoff,
@@ -275,6 +277,8 @@ async def test_gateway_records_result_status_never_content(env):
     await asyncio.sleep(0)
 
 
+# ── a session past the model's window ───────────────────────────────────────
+
 async def test_a_session_past_the_models_window_is_replaced_and_the_turn_retried(env):
     # Nothing but the window in play: the policy would never act on its own.
     h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
@@ -283,33 +287,78 @@ async def test_a_session_past_the_models_window_is_replaced_and_the_turn_retried
     (env.home / "fake-window.txt").write_text("4000")      # the session no longer fits
     res = await h.run(turn("hello", run_id="r2"))
     assert res.output.rstrip().endswith("echo: hello")
+    assert res.session_rotated == "context_overflow"
     st = state(env)
     assert st["seq"] == 2 and st["session_id"] != old_sid and st["turns"] == 1
+    assert st["handoff"] is None and not st["rotation_pending"]     # delivered by the retry
     # the old session was never asked for a memory save or a note: it can't take a turn
     assert json.loads(fake_session(env, old_sid).read_text())["turns"] == ["x\nGROW 5000"]
     rot = [e for e in ledger(h) if e["event"] == "rotation"]
     assert len(rot) == 1 and rot[0]["reason"] == "context_overflow"
     assert "outgrown the model's context window" in rot[0]["handoff_error"]
+    assert rot[0]["window_tokens"] == 4000 and rot[0]["overflow_tokens"] > 4000
     opener = json.loads(fake_session(env, st["session_id"]).read_text())["turns"][0]
     assert opener.startswith("<handoff source=\"miragen\">")
     assert "rotated because: context_overflow" in opener and opener.rstrip().endswith("hello")
-    # the turn's timings cover both tries and the replacement between them
-    assert [sp["name"] for sp in res.timings["spans"]].count("prompt_sent") == 2
+    # honest about why: no note, and the size that no longer fit
+    assert "handoff note: none (" in opener and "handoff note: missing" not in opener
+    assert f"{rot[0]['overflow_tokens']} tokens against a 4000-token window" in opener
+    # the turn's timings cover both tries and the replacement between them;
+    # first_update_ms is the try that answered, not the refused one
+    spans = res.timings["spans"]
+    assert [sp["name"] for sp in spans].count("prompt_sent") == 2
+    firsts = [sp for sp in spans if sp["name"] == "first_update"]
+    assert [sp["detail"]["type"] for sp in firsts] == ["error", "text"]
+    assert res.timings["summary"]["first_update_ms"] == firsts[1]["start_ms"]
     assert res.timings["summary"]["overflow_recovery_ms"] >= 0
 
 
-async def test_overflow_in_a_fresh_session_is_not_retried_again(env):
+async def test_an_overflow_mid_turn_does_not_repeat_what_the_turn_did(env):
+    # grok refuses a later model request in the turn (after a big tool
+    # result): the speak call and its streamed text already happened, so the
+    # turn fails instead of running again, and the session is replaced so the
+    # next turn works.
+    from miragen.harness.grok import GrokContextOverflowError
+    from tests.test_grok_harness import SPOKEN
+    h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
+    await h.run(turn("x", run_id="r1"))
+    old_sid = state(env)["session_id"]
+    (env.home / "fake-window.txt").write_text("4000")
+    SPOKEN.clear()
+    streamed: list[str] = []
+    with pytest.raises(GrokContextOverflowError) as err:
+        async with h.stream(turn('CALL speak {"text": "once"}\nGROW 5000\nOVERFLOWIF',
+                                 run_id="r2")) as s:
+            async for chunk in s:
+                streamed.append(chunk)
+    assert SPOKEN == ["once"]
+    assert "".join(streamed).count("spoke:once") == 1
+    assert err.value.progressed and err.value.session_rotated == "context_overflow"
+    assert [sp["name"] for sp in err.value.timings["spans"]].count("prompt_sent") == 1
+    st = state(env)
+    assert st["session_id"] != old_sid and st["handoff"]["reason"] == "context_overflow"
+    assert h.session_info("chat")["fresh"]                   # a client adds its own context
+    assert [e["reason"] for e in ledger(h) if e["event"] == "rotation"] == ["context_overflow"]
+    res = await h.run(turn("hello", run_id="r3"))
+    assert res.output.rstrip().endswith("echo: hello") and res.session_rotated is None
+    assert SPOKEN == ["once"]
+    turns = json.loads(fake_session(env, st["session_id"]).read_text())["turns"]
+    assert len(turns) == 1 and turns[0].startswith("<handoff")
+
+
+async def test_overflow_in_the_new_session_is_raised_after_one_retry(env):
+    # Nothing fits, ever: one replacement and one more try, then the error.
     from miragen.harness.grok import GrokContextOverflowError
     h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
     await h.run(turn("x", run_id="r1"))
-    (env.home / "fake-window.txt").write_text("1")          # nothing fits, ever
-    try:
+    (env.home / "fake-window.txt").write_text("1")
+    with pytest.raises(GrokContextOverflowError) as err:
         await h.run(turn("hello", run_id="r2"))
-    except GrokContextOverflowError as exc:
-        assert "input_too_large" in str(exc)
-    else:
-        raise AssertionError("expected GrokContextOverflowError")
+    assert "input_too_large" in str(err.value)
+    assert [sp["name"] for sp in err.value.timings["spans"]].count("prompt_sent") == 2
+    assert err.value.session_rotated == "context_overflow"
     assert len([e for e in ledger(h) if e["event"] == "rotation"]) == 1
+    assert state(env)["handoff"]["reason"] == "context_overflow"   # still to be delivered
 
 
 async def test_overflow_with_lifecycle_off_is_reported_not_handled(env):
@@ -318,18 +367,16 @@ async def test_overflow_with_lifecycle_off_is_reported_not_handled(env):
     await h.run(turn("x\nGROW 5000", run_id="r1"))
     sid = state(env)["session_id"]
     (env.home / "fake-window.txt").write_text("4000")
-    try:
+    with pytest.raises(GrokContextOverflowError) as err:
         await h.run(turn("hello", run_id="r2"))
-    except GrokContextOverflowError:
-        pass
-    else:
-        raise AssertionError("expected GrokContextOverflowError")
+    assert getattr(err.value, "session_rotated", None) is None
     assert state(env)["session_id"] == sid and not h.ledger.read("chat")
 
 
 async def test_turns_queued_in_an_overflowed_session_replace_it_once(env):
     # Both turns fail in the old session before either replaces it: the
-    # second replacement must not throw away the first one's new session.
+    # second replacement must not throw away the first one's new session,
+    # and only the first turn in the new session carries the handoff.
     h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
     await h.run(turn("x\nGROW 5000", run_id="r1"))
     (env.home / "fake-window.txt").write_text("4000")
@@ -337,3 +384,221 @@ async def test_turns_queued_in_an_overflowed_session_replace_it_once(env):
     assert a.output.rstrip().endswith("echo: one") and b.output.rstrip().endswith("echo: two")
     assert len([e for e in ledger(h) if e["event"] == "rotation"]) == 1
     assert state(env)["seq"] == 2 and state(env)["turns"] == 2
+    turns = json.loads(fake_session(env, state(env)["session_id"]).read_text())["turns"]
+    assert [t.startswith("<handoff") for t in turns] == [True, False]
+
+
+async def test_queued_turns_send_a_pending_handoff_once(env):
+    # Two turns queued on an instance whose next turn carries a handoff: the
+    # second one reads it after the first has delivered it.
+    h = env.harness(policy=SMALL)
+    await h.run(turn("x", run_id="r1"))
+    await h.rotate("chat")
+    assert state(env)["handoff"]
+    await asyncio.gather(h.run(turn("one", run_id="r2")), h.run(turn("two", run_id="r3")))
+    turns = json.loads(fake_session(env, state(env)["session_id"]).read_text())["turns"]
+    assert len(turns) == 2 and sum(t.startswith("<handoff") for t in turns) == 1
+    assert state(env)["handoff"] is None
+
+
+async def test_a_failed_replacement_is_ledgered_and_the_overflow_reported(env):
+    # Opening the new session fails: the turn reports the overflow (not the
+    # replacement's error), the ledger says what failed, the memory plane
+    # hears of no close, and the instance stays in its session.
+    from miragen.harness.grok import GrokContextOverflowError
+    h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
+    events = []
+
+    async def hook(instance, event, info):
+        events.append(event)
+    h.on_lifecycle = hook
+    await h.run(turn("x\nGROW 5000", run_id="r1"))
+    sid = state(env)["session_id"]
+
+    async def no_session(*_a, **_k):
+        raise RuntimeError("session/new refused")
+    h._agents["chat"].acp.session_new = no_session
+    (env.home / "fake-window.txt").write_text("4000")
+    with pytest.raises(GrokContextOverflowError):
+        await h.run(turn("hello", run_id="r2"))
+    failed = [e for e in ledger(h) if e["event"] == "maintenance_failed"]
+    assert len(failed) == 1 and failed[0]["reason"] == "context_overflow"
+    assert "session/new refused" in failed[0]["error"]
+    assert "closed" not in events
+    st = state(env)
+    assert st["session_id"] == sid and not st["rotation_pending"] and not st.get("handoff")
+
+
+async def test_a_client_leaving_mid_recovery_does_not_cut_the_replacement_short(env):
+    # The replacement is maintenance in its own task: cancelling the turn
+    # (stream() does when the client goes away) cancels only the wait on it.
+    h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
+    await h.run(turn("x\nGROW 5000", run_id="r1"))
+    old_sid = state(env)["session_id"]
+    acp = h._agents["chat"].acp
+    real = acp.session_new
+
+    async def slow_session(*a, **k):
+        await asyncio.sleep(0.3)
+        return await real(*a, **k)
+    acp.session_new = slow_session
+    (env.home / "fake-window.txt").write_text("4000")
+    async with h.stream(turn("hello", run_id="r2")):
+        for _ in range(500):
+            if "chat" in h._maintenance:
+                break
+            await asyncio.sleep(0.01)
+        assert h.session_info("chat")["maintenance_running"]
+    await settle(h)
+    st = state(env)
+    assert st["session_id"] != old_sid and st["session_id"] == h._agents["chat"].session_id
+    assert st["seq"] == 2 and st["handoff"]["reason"] == "context_overflow"
+    assert [e["reason"] for e in ledger(h) if e["event"] == "rotation"] == ["context_overflow"]
+
+
+async def test_the_run_record_says_the_session_was_replaced(env, tmp_path, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    import miragen.app as app_module
+    from miragen.runs import RunStore
+    from tests.test_grok_harness import profile
+    h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
+    monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path / "histories")
+    app_module._profile, app_module._agent, app_module._harness = profile(), None, h
+    app_module._run_store = store = RunStore(root=tmp_path / "runs")
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app_module.app), base_url="http://t") as c:
+            body = {"use_history": True, "instance": "chat"}
+            await c.post("/run", json={"prompt": "x\nGROW 5000", **body})
+            (env.home / "fake-window.txt").write_text("4000")
+            await c.post("/run", json={"prompt": "hello", **body})
+        records = {r.prompt: r for r in (store.get(s.run_id) for s in store.list(limit=5))}
+        assert records["hello"].status == "succeeded"
+        assert records["hello"].session_rotated == "context_overflow"
+        assert records["x\nGROW 5000"].session_rotated is None
+    finally:
+        app_module._harness = app_module._profile = app_module._run_store = None
+        app_module._busy_instances.clear()
+
+
+# ── telling an overflow from other errors ───────────────────────────────────
+
+GROK_OVERFLOW = [
+    "\x1b[2m2026-10-05T03:00:00Z\x1b[0m \x1b[31mERROR\x1b[0m error=Internal error: {",
+    '  "message": "API error (status 400 Bad Request): invalid-argument: Failed to start '
+    "sampling: [input_too_large] The prompt is too long for this model's context window "
+    '(1379801 tokens > 500000 tokens)",',
+    '  "http_status": 400',
+    "}",
+]
+INTERNAL = {"type": "error", "message": "Internal error", "code": -32603}
+
+
+class _Stderr:
+    """An agent's stderr as the harness reads it (AcpSession's mark API)."""
+
+    def __init__(self, lines=()):
+        self.lines = list(lines)
+
+    def stderr_mark(self):
+        return len(self.lines)
+
+    def stderr_since(self, mark):
+        return self.lines[mark:]
+
+    def stderr_tail(self):
+        return self.lines[-50:]
+
+
+def _agent(lines=()):
+    from types import SimpleNamespace
+    return SimpleNamespace(instance="chat", session_id="s1", acp=_Stderr(lines))
+
+
+async def _classify(h, agent, update, mark=0):
+    from miragen.harness.grok import GrokHarnessError
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(GrokHarnessError) as err:
+        await h._turn_failed(agent, update, mark, progressed=False, ephemeral=False)
+    return err.value, asyncio.get_running_loop().time() - started
+
+
+def test_context_overflow_reads_groks_block_and_nothing_else():
+    from miragen.harness.grok import context_overflow
+    assert context_overflow(GROK_OVERFLOW) == {"tokens": 1379801, "window": 500000}
+    assert context_overflow(["noise", *GROK_OVERFLOW[:2]]) == {"tokens": 1379801, "window": 500000}
+    # the marker outside grok's error block: echoed prompt or tool text
+    assert context_overflow([
+        "INFO tool result: Failed to start sampling: [input_too_large] is what it said",
+        '  "message": "Failed to start sampling: [input_too_large]"']) is None
+    # another error block
+    assert context_overflow(["ERROR error=Internal error: {", '  "message": "upstream timeout"',
+                             "}", '  "message": "Failed to start sampling: [input_too_large]"']) is None
+
+
+async def test_an_overflow_needs_groks_internal_error_and_its_block(env):
+    from miragen.harness.grok import GrokContextOverflowError
+    h = env.harness()
+    exc, _ = await _classify(h, _agent(GROK_OVERFLOW), INTERNAL)
+    assert isinstance(exc, GrokContextOverflowError)
+    assert (exc.tokens, exc.window, exc.session_id) == (1379801, 500000, "s1")
+    # a death message quoting an earlier, handled overflow's stderr: not one,
+    # and no wait for stderr either
+    stale = _agent(GROK_OVERFLOW)
+    death = {"type": "error", "code": None,
+             "message": "ACP agent closed (exit 137); stderr: " + " | ".join(GROK_OVERFLOW)}
+    exc, took = await _classify(h, stale, death, mark=len(GROK_OVERFLOW))
+    assert not isinstance(exc, GrokContextOverflowError) and took < 0.1
+    # the block from before this turn began is not this turn's
+    exc, _ = await _classify(h, _agent(GROK_OVERFLOW), INTERNAL, mark=len(GROK_OVERFLOW))
+    assert not isinstance(exc, GrokContextOverflowError)
+    # echoed text that mentions the marker
+    echo = _agent(["INFO tool result: the user asked what input_too_large means"])
+    exc, _ = await _classify(h, echo, INTERNAL)
+    assert not isinstance(exc, GrokContextOverflowError)
+    assert not [e for e in ledger(h) if e["event"] == "rotation"]
+
+
+async def test_a_late_overflow_block_is_waited_for(env):
+    # stderr is drained apart from the ACP stream: the block can land just
+    # after the "Internal error" it explains.
+    from miragen.harness.grok import GrokContextOverflowError
+    h = env.harness()
+    agent = _agent()
+
+    async def later():
+        await asyncio.sleep(0.08)
+        agent.acp.lines += GROK_OVERFLOW
+    task = asyncio.create_task(later())
+    exc, _ = await _classify(h, agent, INTERNAL)
+    await task
+    assert isinstance(exc, GrokContextOverflowError)
+
+
+async def test_an_internal_error_of_unknown_shape_is_ledgered(env, caplog):
+    # A reworded overflow report must show, not pass as a plain failure.
+    from miragen.harness.grok import GrokContextOverflowError
+    h = env.harness()
+    reworded = _agent(["ERROR [context_length_exceeded] prompt exceeds the context limit"])
+    with caplog.at_level("WARNING", logger="miragen.harness.grok"):
+        exc, _ = await _classify(h, reworded, INTERNAL)
+    assert not isinstance(exc, GrokContextOverflowError)
+    entry = [e for e in ledger(h) if e["event"] == "internal_error"]
+    assert entry and "context_length_exceeded" in entry[0]["stderr"][0]
+    assert "says no known reason" in caplog.text
+
+
+async def test_an_internal_error_turn_end_to_end_is_not_an_overflow(env):
+    # Through the real process: grok answers "Internal error" with the
+    # marker echoed on stderr. Nothing is rotated, and the ledger says so.
+    from miragen.harness.grok import GrokContextOverflowError, GrokHarnessError
+    h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
+    await h.run(turn("x", run_id="r1"))
+    sid = state(env)["session_id"]
+    with pytest.raises(GrokHarnessError) as err:
+        await h.run(turn("STDERR INFO echo: Failed to start sampling: [input_too_large]\nFAIL",
+                         run_id="r2"))
+    assert not isinstance(err.value, GrokContextOverflowError)
+    assert state(env)["session_id"] == sid
+    assert [e["event"] for e in ledger(h)].count("internal_error") == 1
+    assert not [e for e in ledger(h) if e["event"] == "rotation"]
