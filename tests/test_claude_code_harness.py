@@ -38,9 +38,13 @@ class FakeClient:
 
     instances: list["FakeClient"] = []
 
+    # What get_mcp_status reports for every client: [{"name", "status"}].
+    mcp_servers: tuple[dict, ...] = ()
+
     def __init__(self, options, home: Path, script):
         self.options, self.home, self.script = options, home, script
         self.prompts: list[str] = []
+        self.reconnects: list[str] = []
         self.connected = self.disconnected = False
         FakeClient.instances.append(self)
 
@@ -68,6 +72,12 @@ class FakeClient:
 
     async def interrupt(self):
         pass
+
+    async def get_mcp_status(self):
+        return {"mcpServers": [dict(s) for s in FakeClient.mcp_servers]}
+
+    async def reconnect_mcp_server(self, name):
+        self.reconnects.append(name)
 
     async def disconnect(self):
         self.disconnected = True

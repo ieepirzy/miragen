@@ -1009,7 +1009,7 @@ _NEVER_PASSTHROUGH = frozenset({
     "HOME", "PATH", "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP",
     # The MiraDesign plugin's actor name and run-token file: per instance,
     # set by the harness.
-    "MIRADESIGN_AGENT", "MIRADESIGN_TOKEN_FILE",
+    "MIRADESIGN_AGENT", "MIRADESIGN_RUN_FILE",
     "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
     "ALL_PROXY", "all_proxy", "NODE_EXTRA_CA_CERTS", "BASH_ENV", "ENV",
 })

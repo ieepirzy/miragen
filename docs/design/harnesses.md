@@ -371,7 +371,7 @@ bridge's URL and token). The exec wrapper's allowlist strips everything else.
   for any host), `GH_*`, `SSL_*`, `LD_*`, `*_KEY`, `*_TOKEN`, `*_SECRET`,
   `*_PASSWORD`, `*_CREDENTIALS`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`,
   `BASH_ENV`/`ENV`, `PYTHONPATH`/`PYTHONSTARTUP`, `PATH`, `HOME`,
-  `MIRADESIGN_AGENT`, `MIRADESIGN_TOKEN_FILE` and the proxies (including
+  `MIRADESIGN_AGENT`, `MIRADESIGN_RUN_FILE` and the proxies (including
   `ALL_PROXY`).
 - **At spawn,** a passthrough never overrides a variable the harness set.
 
@@ -483,20 +483,48 @@ authenticates to MiraDesign with an audience-bound run token
 (`mirarun-run-token://miradesign`, at most 900 s), delivered in each turn's
 `secret_env` as `MIRADESIGN_TOKEN`. The harness writes it to
 `<claude_home>/run-tokens/<sha256 of the instance>.miradesign` (0600, in a
-0700 directory, written atomically) when the turn starts and removes the file
-when the turn ends, whether it succeeded, failed or was cancelled. A turn
-without a token has no file. The instance's `claude` process gets
-`MIRADESIGN_TOKEN_FILE` (the path, never the value) at spawn, and the
-MiraDesign plugin (0.13.1 and later) re-reads the file on every hook and on
-every MCP `headersHelper` call. A missing or empty file falls through to the
-plugin's static token. Files that a killed process left behind are removed
-when the harness starts. Limits:
+0700 directory, written atomically) when the turn starts, before it spawns or
+reuses the instance's `claude` process, and removes the file when the turn
+ends, whether it succeeded, failed or was cancelled. A turn without a token
+has no file. Turns of one instance hold a per-instance slot from the write to
+the removal, so a queued turn never overwrites or removes a running turn's
+file. The process gets `MIRADESIGN_RUN_FILE` (the path, never the value) at
+spawn. A missing or empty file falls through to the plugin's static token.
+Files that a killed process left behind are removed when the harness starts.
+A symlinked `run-tokens` directory is refused there and at every turn (the
+turn fails with a harness error, and nothing is written through the link).
+
+When the MiraDesign plugin (0.13.1 and later) reads the file:
+- **Hooks** read it on every hook call.
+- **The MCP `headersHelper`** runs only when Claude Code connects the
+  plugin's server: at process start, on a reconnect, and after a tool call
+  answered 401 or 403 (code.claude.com/docs/en/mcp, "Use dynamic headers for
+  custom authentication"). In between, the process keeps sending the headers
+  it got. Checked on CLI 2.1.316: after the file changed, the next tool call
+  still carried the old token, and a reconnect carried the new one. So the
+  file is written before the process is spawned, and a reused process whose
+  turn brings a different token (or none) first reconnects
+  `plugin:miradesign:miradesign` (the SDK's `reconnect_mcp_server`), which
+  re-runs the helper. A failed reconnect is logged, does not fail the turn,
+  and is retried on the next turn.
+- **The variable's name** must not look like a credential. Claude Code
+  strips names containing `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `AUTH`
+  (either case) from a plugin `headersHelper`'s environment ("Which
+  variables a helper can read" on the same page). Checked on CLI 2.1.316:
+  `MIRADESIGN_RUN_FILE` reaches the helper and `MIRADESIGN_TOKEN_FILE` does
+  not. Hooks see both.
+
+Limits:
 - Nothing re-mints the token during a turn. A turn longer than the token's
   lifetime loses MiraDesign access for the rest of that turn.
-- Work that runs after the turn ends, such as a background subagent, has no
-  token.
+- Work that runs after the turn ends, such as a background subagent, finds
+  no file. Its hooks fall back to the static token. Its MCP calls keep the
+  last turn's token until that token is refused, and then also fall back.
 - The file is not a boundary against the agent: the session runs as the same
   uid and can read it. The token is the agent's own credential.
+- The file is not a boundary between instances either. Every instance in
+  the container runs as the same uid, so another instance's session can read
+  a running turn's file.
 
 The locked posture loads no plugins, so it neither writes the file nor sets
 the variable.
