@@ -210,27 +210,43 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         resources: explicit {path, symbol?} locators obtained from source inspection.
         inspect: include labelled historical/stale evidence for revalidation only.
         project must be a local session key; omitted, the connection's session
-        is used. Remote harness filesystems are unavailable.
+        is used. Remote harness filesystems are unavailable. Not available to
+        agent run tokens: it reads files on the daemon's host.
         """
         from miragen.memory.client import MemoryAPIError, MemoryUnavailable
         from miragen.memory.grounded import recall
-        from miragen.memory.resources import snapshot
-        from pathlib import Path
+        from miragen.memory.resources import repository_root, snapshot
         import asyncio
+        # Reading a checkout on this host is for the person (daemon bearer or
+        # sign-in) whose sessions these are, not for an agent run: a run
+        # token could otherwise name any local session from bridge_sessions.
+        if _caller(ctx) is not None:
+            return _dump({"status": "rejected", "detail": (
+                "local checkout inspection is not available to run-token callers")})
         plane = get_plane()
         project = project or _connection_session(ctx)
         # Require an observed local session, never a guessed or remote path.
         session = plane.registry.get(project) if project else None
         if session is None or session.remote:
             return _dump({"status": "unverified", "detail": "provide an observed local session key; remote checkout inspection unavailable"})
+        if session.project is None or not session.project.root:
+            # Resolving it would fall through to a name-derived identity and
+            # provision a scope for the session key itself.
+            return _dump({"status": "unverified",
+                          "detail": "the session has no resolved project checkout"})
         plane, identity, lifecycle, _, _ = await _lifecycle(project)
         try:
-            observed = await asyncio.to_thread(snapshot, Path(identity.root).resolve())
+            root = await asyncio.to_thread(repository_root, identity.root)
+            observed = await asyncio.to_thread(snapshot, root)
             if observed["repository"] != identity.id:
                 return _dump({"status": "unverified", "detail": "project/checkout identity mismatch"})
             return _dump(await recall(lifecycle, identity.root, resources, query=query, inspect=inspect))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            return _dump({"status": "unverified", "detail": str(exc)})
+            # Subprocess and OS errors carry the command line and paths on
+            # this host: the caller gets the type only.
+            logger.warning("memory_for_resources: checkout inspection failed: %s", exc)
+            return _dump({"status": "unverified",
+                          "detail": f"{type(exc).__name__}: checkout inspection unavailable"})
         # The inspection lookup calls Loimi directly (the current-recall path
         # degrades inside the lane): report an outage or a refusal as the
         # other memory tools do, never as a protocol-level tool failure.
