@@ -495,7 +495,8 @@ class ClaudeCodeHarness(MiraRunEnv):
             try:
                 self._put_run_token(instance, None)
             except OSError as exc:
-                logger.warning("claude-code harness: could not remove %s's run token file: %s",
+                # The path and the exception type only, never the value.
+                logger.warning("claude-code harness: could not remove the MiraDesign file of %s: %s",
                                instance, type(exc).__name__)
 
     def _put_run_token(self, instance: str, token: str | None) -> None:
