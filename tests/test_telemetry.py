@@ -38,26 +38,6 @@ def test_sum_usage_accumulates_cached_tokens_and_preserves_null():
 # ── Interval formulas: wall / blocked / active / setup, resume counts ────────
 
 
-def test_reopen_counts_resume_and_accumulates_blocked_interval(tmp_path):
-    store = RunStore(root=tmp_path / "runs")
-    record = store.start(agent_name="a", trigger="http", prompt="p")
-    record = store.finish(record, status="suspended", exit_reason="budget")
-    # simulate the run having sat suspended for 10 minutes
-    record = record.model_copy(update={
-        "finished_at": datetime.now(timezone.utc) - timedelta(minutes=10)
-    })
-    reopened = store.reopen(record)
-    assert reopened.resume_count == 1
-    assert 599 < reopened.blocked_s < 605
-    assert reopened.active_s is None  # unknown while running
-
-    # a second suspend/resume keeps accumulating
-    finished = store.finish(reopened, status="suspended", exit_reason="budget")
-    again = store.reopen(finished)
-    assert again.resume_count == 2
-    assert again.blocked_s >= reopened.blocked_s
-
-
 def test_finish_computes_active_as_wall_minus_blocked(tmp_path):
     store = RunStore(root=tmp_path / "runs")
     record = store.start(agent_name="a", trigger="http", prompt="p")
@@ -101,7 +81,6 @@ def reset_app_state():
     app_module._profile = None
     app_module._agent = None
     app_module._run_store = None
-    app_module._executor = None
 
 
 

@@ -442,9 +442,10 @@ class RepositoryRevision(BaseModel):
 
 # ── Structured interventions (issue #33 Phase G) ─────────────────────────────
 #
-# The executor-emitted question and the human's structured answer. Wire
-# models, lenient (extra="allow"): the question file is agent-authored and
-# the answer may carry product-side fields miragen stores verbatim.
+# The question a retired executor-tier run suspended on. Kept because
+# `RunRecord.pending_intervention` carries it: run records written before the
+# executor tier was retired are still read, and MiraRun reads the field.
+# Lenient (extra="allow"): the question file was agent-authored.
 
 class InterventionOption(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -468,27 +469,6 @@ class InterventionRequest(BaseModel):
     evidence: Optional[str] = None
     affected_repositories: Optional[list[str]] = None
     requested_at: str  # ISO-8601 UTC
-
-
-class InterventionAnswer(BaseModel):
-    """The structured answer/resume payload, bound to the pending
-    intervention by id. `approval_ref` is the server-side authorization
-    hook: recorded immutably in the event stream, never inferred from
-    prompt text."""
-
-    model_config = ConfigDict(extra="allow")
-
-    intervention_id: str = Field(min_length=1)
-    decision: Optional[str] = Field(default=None, description="Chosen option id, when options were offered.")
-    text: Optional[str] = Field(default=None, description="Free-text answer/guidance.")
-    approval_ref: Optional[str] = None
-    answered_by: Optional[str] = None
-
-    @model_validator(mode="after")
-    def validate_has_content(self) -> "InterventionAnswer":
-        if self.decision is None and self.text is None:
-            raise ValueError("an intervention answer requires at least one of `decision` or `text`")
-        return self
 
 
 class TargetOperationProvenance(BaseModel):
@@ -1394,138 +1374,6 @@ class Limits(_ProfileModel):
         return self
 
 
-# ── Executor spec (second backend tier) ─────────────────────────────────────
-#
-# Self-harnessed executors (Codex first) own their own agent loop; the
-# contract inverts from messages-in/completions-out to workspace-in /
-# diff-and-events-out. This is a SECOND TIER next to AgentSpec, not another
-# model backend inside it: profiles declare exactly one of `spec` / `executor`.
-
-class ExecutorMCPServer(_ProfileModel):
-    name: str = Field(
-        description="Server name as it appears in the executor's MCP config, e.g. 'loimi'.",
-        pattern=r"^[a-z0-9][a-z0-9_-]*$",
-    )
-    url: str = Field(
-        description="Streamable-HTTP MCP endpoint URL.",
-        min_length=1,
-    )
-    bearer_token_env: Optional[str] = Field(
-        default=None,
-        description=(
-            "Name of the env var holding this agent's bearer token for the server. "
-            "Per-agent Origo confidential-client credentials are supplied to the "
-            "container at spawn (env or mounted secret) and referenced here by NAME — "
-            "the token value never enters the profile."
-        ),
-    )
-
-
-class ArtifactSinkSpec(_ProfileModel):
-    """Publication backend configuration (reviewed graduation only).
-
-    Names the external document/provenance store used by
-    ``POST /runs/{id}/publications`` after human review. It is **not**
-    auto-invoked on executor success — miragen keeps the harvested diff as
-    the local source of truth until an orchestrator explicitly publishes.
-
-    Backend-agnostic: ``kind`` selects the implementation (first: Loimi's
-    plain REST v0 API — this is a backend process publishing on an
-    orchestrator's behalf, not an LLM agent making a tool call, so MCP does
-    not apply here). miragen does not hard-code product flows beyond the
-    registered backends; new kinds plug in without changing the HTTP
-    contract.
-    """
-
-    kind: Literal["loimi"] = Field(
-        default="loimi",
-        description=(
-            "Publication backend implementation. 'loimi' speaks "
-            "POST /v0/runs, POST /v0/artifacts, PATCH /v0/runs/{id} against "
-            "Loimi's plain REST v0 API. Additional kinds may be added "
-            "without changing the /publications contract."
-        ),
-    )
-    url: str = Field(
-        description="Base URL of the publication backend's REST API (e.g. Loimi's LOIMI_API_URL).",
-        min_length=1,
-    )
-    bearer_token_env: Optional[str] = Field(
-        default=None,
-        description="Env var NAME holding the bearer token; value injected at spawn, never in the profile.",
-    )
-    document_kind: str = Field(
-        default="executor_diff",
-        description="`kind` stamped on stored artifacts (backend-specific; Loimi store_put_artifact).",
-    )
-
-
-# ── Leash (host-imposed action gate, issue #38) ──────────────────────────────
-
-# Operation classes a leash may gate — the signals reliably recoverable from a
-# backend's approval request: a file write, a shell command, or network
-# egress. Open-ended shell danger (rm -rf, curl | sh) is caught by
-# deny_commands, not a class.
-GateClass = Literal["write", "command", "network"]
-
-
-class LeashSpec(_ProfileModel):
-    """Opt-in host-imposed action gate. When present, miragen answers the
-    executor's per-action approval requests itself: safe actions are accepted
-    instantly (no stall), gated ones are blocked (they never run) and escalate
-    into a Phase-G intervention for human review. Absent = today's behaviour
-    (no gating). The gate lives entirely in miragen — it costs the agent no
-    context. Deterministic and ~free; an optional classifier (later) handles
-    only the ambiguous shell residue."""
-
-    gate: Optional[list[GateClass]] = Field(
-        default=None,
-        description=(
-            "Operation classes to gate. None = default by agent mode: autonomous "
-            "gets a long leash (['network'] only — plus deny_commands); hybrid a "
-            "short one (['write','command','network'] — every escaping action)."
-        ),
-    )
-    deny_commands: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Regex patterns matched against a command string; a match is gated "
-            "regardless of class — the free-form-shell backstop (e.g. 'rm\\\\s+-rf', "
-            "'curl.*\\\\|\\\\s*sh')."
-        ),
-    )
-
-    @field_validator("deny_commands")
-    @classmethod
-    def validate_patterns(cls, v: list[str]) -> list[str]:
-        import re
-        for pattern in v:
-            try:
-                re.compile(pattern)
-            except re.error as e:
-                raise ValueError(f"invalid deny_commands regex {pattern!r}: {e}")
-        return v
-
-    def gated_classes(self, mode: str) -> set[str]:
-        if self.gate is not None:
-            return set(self.gate)
-        return {"network"} if mode == "autonomous" else {"write", "command", "network"}
-
-
-# grok-build fields that only the headless transport wires (argv flags or
-# the hermetic GROK_HOME it launches against). "Set" = not the default.
-_GROK_HEADLESS_ONLY_FIELDS = (
-    "grok_hermetic",
-    "grok_tools",
-    "grok_disallowed_tools",
-    "grok_permission_mode",
-    "grok_allow",
-    "grok_deny",
-    "grok_max_turns",
-)
-_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-
-
 class WatchSource(BaseModel):
     """One source the host polls outside turns, for the agent's inbox
     (miragen/watch.py): a read-only gateway tool called with fixed arguments,
@@ -1827,6 +1675,25 @@ class AgentProfile(_ProfileModel):
                 raise ValueError(
                     "subagent_model: pin with subagent_depth: 0 is dead config (no subagents)")
         return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_a_null_retired_executor_key(cls, data: Any) -> Any:
+        """A profile dumped before the executor tier was retired carries
+        `executor: null` (model_dump emitted the unused tier's key), and
+        control planes re-submit such dumps (an EDF resolved_profile, a
+        stored round trip). That null says nothing, so it is accepted and
+        dropped. An executor block that does say something is refused with
+        the reason rather than as an unknown key."""
+        if isinstance(data, dict) and "executor" in data:
+            if data["executor"] is not None:
+                raise ValueError(
+                    "the executor tier is retired: an `executor:` profile no longer "
+                    "runs. Declare a model-tier `spec` (spec.model; for Claude Code, "
+                    "`claude-code:<model>` with spec.harness)"
+                )
+            data = {key: value for key, value in data.items() if key != "executor"}
+        return data
 
     @model_validator(mode="after")
     def validate_has_backend(self) -> AgentProfile:

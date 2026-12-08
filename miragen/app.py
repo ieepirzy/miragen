@@ -25,7 +25,7 @@ from apscheduler.triggers.interval import IntervalTrigger as APIntervalTrigger
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.usage import UsageLimits
@@ -57,11 +57,8 @@ from miragen.models import (
     AgentProfile,
     ApprovalResponse,
     CronTrigger as ProfileCronTrigger,
-    InterventionAnswer,
-    InterventionRequest,
     IntervalTrigger as ProfileIntervalTrigger,
     MiraRunRefs,
-    RepositoryRevision,
     RunProvenance,
     RunRecord,
     RunSummary,
@@ -69,9 +66,6 @@ from miragen.models import (
     budget_model,
 )
 from miragen import model_rates
-from miragen.publication import (
-    PublicationStore,
-)
 from miragen.runs import (
     AmbiguousRunIdError,
     RunStore,
@@ -86,7 +80,6 @@ from miragen.schedules import (
     ScheduleSpec,
     ScheduleStore,
 )
-from miragen.intervention_mcp import build_ask_human_mcp
 from miragen.telemetry import MiragenTelemetry, telemetry_from_env
 from miragen.memory import MemoryClient, MemoryLifecycle
 from miragen.runtime_tools.scheduling import (
@@ -126,9 +119,6 @@ _speak_guidance: str | None = None
 _scheduler: AsyncIOScheduler = AsyncIOScheduler()
 _run_store: RunStore | None = None
 _schedule_store: ScheduleStore | None = None
-_publication_store: PublicationStore | None = None
-# Test seam: inject a PublicationBackend (or factory) without hitting the network.
-_publication_backend_override: object | None = None
 _telemetry: MiragenTelemetry | None = None
 _voice: "VoiceBackend | None" = None
 _memory: "MemoryLifecycle | None" = None
@@ -1063,7 +1053,7 @@ def _load_file_secrets() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _profile, _agent, _limits, _harness, _gateway, _inbox, _bridge_memory, _speak_guidance, _run_store, _schedule_store, \
-        _publication_store, _telemetry, _voice, _memory, _scheduling
+        _telemetry, _voice, _memory, _scheduling
 
     _load_file_secrets()
 
@@ -1079,7 +1069,6 @@ async def lifespan(app: FastAPI):
     _migrate_legacy_history()
 
     _run_store = RunStore(retention=run_retention_from_env())
-    _publication_store = PublicationStore(_run_store.root / "publications")
     interrupted = _run_store.sweep_interrupted()
     if interrupted:
         logger.warning(f"Marked {interrupted} stale 'running' record(s) as interrupted")
@@ -1215,13 +1204,11 @@ async def lifespan(app: FastAPI):
     if managed:
         logger.info(f"Registered {managed} managed schedule binding(s)")
 
-    # The mounted ask_human MCP sub-app doesn't get its own lifespan from
-    # FastAPI; its session manager must be running for the endpoint to serve —
-    # and it's once-per-instance, so each lifespan builds a fresh server.
-    # Entered BEFORE the scheduler starts: its startup awaits must not open a
-    # window in which an immediate startup trigger fires ahead of `yield`.
-    ask_human_mcp = build_ask_human_mcp(lambda: (_run_store, None))
-    _ask_human_guard.inner = ask_human_mcp.streamable_http_app()
+    # The mounted MCP sub-apps don't get their own lifespan from FastAPI;
+    # each session manager must be running for its endpoint to serve — and
+    # it's once-per-instance, so each lifespan builds fresh servers.
+    # Entered BEFORE the scheduler starts: their startup awaits must not open
+    # a window in which an immediate startup trigger fires ahead of `yield`.
     voice_mcp = build_voice_mcp(lambda: (_voice, _resolve_and_store_audio))
     _voice_mcp_guard.inner = voice_mcp.streamable_http_app()
     memory_mcp = build_memory_mcp(lambda: (_memory, _run_store))
@@ -1230,7 +1217,6 @@ async def lifespan(app: FastAPI):
     _schedule_mcp_guard.inner = schedule_mcp.streamable_http_app()
     try:
         async with (
-            ask_human_mcp.session_manager.run(),
             voice_mcp.session_manager.run(),
             memory_mcp.session_manager.run(),
             schedule_mcp.session_manager.run(),
@@ -1260,7 +1246,6 @@ async def lifespan(app: FastAPI):
     finally:
         # The workload's model token ends with the process (ADR-045 §5).
         model_token_holder().clear()
-        _ask_human_guard.inner = _mcp_not_ready
         _voice_mcp_guard.inner = _mcp_not_ready
         _memory_mcp_guard.inner = _mcp_not_ready
         _schedule_mcp_guard.inner = _mcp_not_ready
@@ -1293,11 +1278,7 @@ app = FastAPI(lifespan=lifespan)
 access_log.install()
 
 
-# ── ask_human MCP mount ──────────────────────────────────────────────────────
-#
-# The MCP-tool variant of structured interventions (design doc §5): writes the
-# same workspace sentinel the file mechanism uses. Executor profiles opt in by
-# pointing an executor.mcp_servers entry at /mcp/ask-human on this app.
+# ── MCP mounts (/mcp/voice, /mcp/memory, /mcp/schedule, /mcp/gateway) ─────
 
 
 def _internal_token_required() -> bool:
@@ -1310,7 +1291,7 @@ class _TokenGuardASGI:
     """Route-level `_internal_auth` doesn't reach a mounted sub-app, so the
     same MIRAGEN_INTERNAL_TOKEN contract is enforced here: unset means no
     enforcement (single-container zero-config), set means the header (or a
-    bearer token, which is how ExecutorMCPServer.bearer_token_env arrives)
+    bearer token, which is how an MCP client's bearer_token_env arrives)
     must match."""
 
     def __init__(self, inner):
@@ -1360,17 +1341,14 @@ async def _mcp_not_ready(scope, receive, send):
     })
     await send({
         "type": "http.response.body",
-        "body": b'{"error": "ask_human MCP not started (app lifespan not running)"}',
+        "body": b'{"error": "MCP mount not started (app lifespan not running)"}',
     })
 
 
 # The guard's inner app is swapped in by the lifespan: the MCP session manager
 # is once-per-instance, so each lifespan run (restarts, tests) builds a fresh
 # FastMCP rather than re-running a module-level one.
-_ask_human_guard = _TokenGuardASGI(_mcp_not_ready)
-app.mount("/mcp/ask-human", _ask_human_guard)
-
-# Voice front door (docs/design/voice.md) — same guard/lifespan pattern.
+# Voice front door (docs/design/voice.md).
 _voice_mcp_guard = _TokenGuardASGI(_mcp_not_ready)
 app.mount("/mcp/voice", _voice_mcp_guard)
 
@@ -1470,7 +1448,7 @@ _internal_auth = Depends(_require_internal_token)
 # the endpoint answers 400 (as it always did for a model-tier agent) and
 # health["publication"] reports backend_configured: false. It stays
 # advertised because MiraRun requires it among its MiraGen control
-# capabilities (readiness); see _inert_run_control.
+# capabilities (readiness); see publish_run.
 CONTRACT_CAPABILITIES = [
     "edf-resolve/mirarun.io-v1alpha1",   # POST /profiles/resolve
     "run-launch/v1",                     # POST /runs (idempotent, provenance-carrying run launch)
@@ -1512,6 +1490,7 @@ async def health():
         # Profile contract levels this runtime executes (#75) — the same
         # declaration the image label and `miragen contract` carry.
         "profile_contracts": list(SUPPORTED_PROFILE_CONTRACTS),
+        "publication": _publication_health(),
         # Honest readiness, same pattern as publication: configured ≠ healthy,
         # but a False here explains an empty backend before anyone debugs it.
         "telemetry": {
@@ -1696,41 +1675,61 @@ async def get_run(run_id: str):
     return record
 
 
-# ── Executor-tier routes ─────────────────────────────────────────────────────
+# ── Run control the model tier does not have (inert) ─────────────────────────
 #
-# Resume/abandon drive the executor state machine; diff/events expose the
-# workspace-in / diff-and-events-out contract to the layers above.
+# Resume, abandon, the harvested diff and reviewed publication belonged to
+# the executor tier: a suspended run resumed on its executor thread, and a
+# succeeded run's workspace diff could be graduated to a publication backend.
+# The model tier has none of that, and on a model-tier agent these routes
+# have always answered 400. MiraRun still calls them (its MiraGen client,
+# adapters/miragen/client.py) and maps a 400 to a rejected control, whereas a
+# 404 would read as "the backend no longer has the run"; it also requires
+# reviewed-publication/v1 among its MiraGen control capabilities. So the
+# routes stay, inert, with that same answer until the capabilities are
+# ported to the model tier or MiraRun stops calling them.
 
-class ResumeRequest(BaseModel):
-    prompt: Optional[str] = Field(default=None, min_length=1)
-    answer: Optional[InterventionAnswer] = Field(
-        default=None,
-        description="Structured answer to the run's pending intervention; bound by "
-        "intervention_id. May accompany or replace `prompt`.",
+
+def _no_run_control(what: str) -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail=f"this agent runs on the model tier, which has no {what} "
+        "(the executor tier that had it is retired)",
     )
 
-    @model_validator(mode="after")
-    def validate_has_input(self) -> "ResumeRequest":
-        if self.prompt is None and self.answer is None:
-            raise ValueError("resume requires `prompt`, `answer`, or both")
-        return self
+
+@app.post("/runs/{run_id}/resume", dependencies=[_internal_auth])
+async def resume_run(run_id: str):
+    """Inert: no model-tier run suspends on a thread it could resume."""
+    raise _no_run_control("resumable runs")
 
 
-def _render_intervention_answer(pending: InterventionRequest, answer: InterventionAnswer) -> str:
-    """Deterministic rendering of a structured answer into the resume prompt
-    when the caller supplies no prompt of their own. Mechanical, not
-    templated — real prompt rendering stays in the control plane."""
-    lines = [f"Your question (intervention {answer.intervention_id}) has been answered."]
-    if answer.decision is not None:
-        label = next(
-            (opt.label for opt in pending.options if opt.id == answer.decision and opt.label),
-            None,
-        )
-        lines.append(f"Decision: {answer.decision}" + (f" ({label})" if label else ""))
-    if answer.text is not None:
-        lines.append(answer.text)
-    lines.append("Continue the task accordingly.")
-    return "\n".join(lines)
+@app.post("/runs/{run_id}/abandon", dependencies=[_internal_auth])
+async def abandon_run(run_id: str):
+    """Inert: no model-tier run is ever suspended awaiting abandonment."""
+    raise _no_run_control("suspended runs to abandon")
+
+
+@app.get("/runs/{run_id}/diff", dependencies=[_internal_auth])
+async def get_run_diff(run_id: str):
+    """Inert: the model tier prepares no workspace, so it harvests no diff."""
+    raise _no_run_control("harvested diffs")
+
+
+@app.post("/runs/{run_id}/publications", dependencies=[_internal_auth])
+async def publish_run(run_id: str):
+    """Reviewed publication (capability reviewed-publication/v1), inert: the
+    endpoint exists, but no profile can configure a publication backend, so
+    every request answers 400, exactly like an executor agent without an
+    artifact_sink did. health["publication"] says so."""
+    if _run_store is None:
+        raise HTTPException(status_code=503, detail="Run store not ready")
+    raise _no_run_control("reviewed-publication backend")
+
+
+def _publication_health() -> dict:
+    """Capability is not configuration: the endpoint is served, no backend
+    ever is (see publish_run)."""
+    return {"endpoint_supported": True, "backend_configured": False, "backend_kind": None}
 
 
 def _get_run_record(run_id: str) -> RunRecord:
@@ -1817,7 +1816,7 @@ class ResolveRequest(BaseModel):
     context: Optional[ResolutionContext] = None
 
 
-class ExecutorLaunchRequest(BaseModel):
+class RunLaunchRequest(BaseModel):
     prompt: str = Field(
         description="COMPLETED prompt — persisted and dispatched verbatim: no "
         "timestamp stamping, no header_prompt. Prompt rendering is a "
@@ -2002,7 +2001,7 @@ async def start_turn(name: str, raw: Request, response: Response):
     if credentials is not None and credentials.model is not None:
         _take_model_token(credentials.model)
     result = await _launch_run(
-        ExecutorLaunchRequest(prompt=request.prompt, idempotency_key=request.idempotency_key,
+        RunLaunchRequest(prompt=request.prompt, idempotency_key=request.idempotency_key,
                               provenance=request.provenance, instance=name, use_history=True,
                               mirarun=request.mirarun),
         response,
@@ -2046,20 +2045,20 @@ async def get_turn(name: str, turn_id: str):
 
 
 @app.post("/runs", status_code=202, dependencies=[_internal_auth])
-async def launch_executor_run(request: ExecutorLaunchRequest, response: Response):
-    """Idempotent, provenance-carrying executor launch (see `_launch_run`).
+async def launch_run(request: RunLaunchRequest, response: Response):
+    """Idempotent, provenance-carrying run launch (see `_launch_run`).
     Run-scoped credentials reach this route only through the EDF's secret
     bindings (`context.secrets`); the base tier's turn credentials do not."""
     return await _launch_run(request, response)
 
 
 async def _launch_run(
-    request: ExecutorLaunchRequest,
+    request: RunLaunchRequest,
     response: Response,
     *,
     turn_secret_env: dict[str, str] | None = None,
 ):
-    """Idempotent, provenance-carrying executor launch.
+    """Idempotent, provenance-carrying run launch.
 
     `turn_secret_env` is a base-tier turn's run-scoped credentials
     (`TurnCredentials`), already keyed by environment variable name. It joins
@@ -2150,26 +2149,10 @@ async def _launch_run(
             agent_name=_profile.name,
             trigger="launch",
             prompt=request.prompt,
-            # Guarded: model-tier launches (run-launch/v1) reach here
-            # with no executor block.
-            executor=None,
-            model=None,
             snapshot_sha256=resolved.sha256 if resolved is not None else None,
             provenance=provenance,
             use_history=request.use_history,
             instance=request.instance,
-            repositories=[
-                RepositoryRevision(
-                    name=entry.name,
-                    ref=entry.ref,
-                    mount_path=entry.mount_path,
-                    writable=entry.writable,
-                    commit=entry.commit,
-                )
-                for entry in resolved.repository_plan
-            ]
-            if resolved is not None
-            else None,
         )
         if resolved is not None:
             _run_store.write_snapshot(

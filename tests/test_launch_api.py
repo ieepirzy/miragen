@@ -4,6 +4,7 @@ snapshot retrieval/reproduction, and the crash-recovery contract.
 """
 
 import asyncio
+import json
 import sys
 
 import pytest
@@ -24,7 +25,6 @@ def reset_app_state():
     app_module._profile = None
     app_module._agent = None
     app_module._run_store = None
-    app_module._executor = None
 
 
 
@@ -222,6 +222,21 @@ async def test_launch_refuses_invalid_edf(model_client):
     assert resp.status_code == 422
 
 
+@pytest.mark.parametrize("kind", ["codex", "claude-code"])
+async def test_launch_refuses_an_executor_tier_edf(model_client, kind):
+    """The EDF's spec.executor block is unchanged, but only its `model` kind
+    still resolves; an executor-tier kind is a 422 with the reason, and no
+    run is recorded."""
+    edf = _model_tier_edf()
+    edf["spec"]["executor"] = {"kind": kind}
+    resp = await model_client.post("/runs", json={
+        "prompt": "x", "idempotency_key": f"retired-{kind}", "edf": edf,
+    })
+    assert resp.status_code == 422
+    assert "executor tier is retired" in json.dumps(resp.json())
+    assert app_module._run_store.list() == []
+
+
 async def test_launch_refuses_expected_sha_without_edf(model_client):
     resp = await model_client.post("/runs", json={
         "prompt": "x", "idempotency_key": "sha-no-edf", "expected_sha256": "0" * 64,
@@ -236,7 +251,6 @@ async def test_launch_requires_some_backend(tmp_path):
     from unittest.mock import MagicMock
 
     app_module._profile = MagicMock()
-    app_module._executor = None
     app_module._agent = None
     app_module._run_store = RunStore(root=tmp_path / "runs")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
@@ -254,6 +268,35 @@ async def test_health_advertises_version_and_contract_capabilities(model_client)
     assert "run-launch/v1" in body["capabilities"]
     assert "events-cursor/v1" in body["capabilities"]
     assert "run-snapshot/v1" in body["capabilities"]
+    # MiraRun requires reviewed-publication/v1 among its MiraGen control
+    # capabilities; the endpoint stays, with no backend behind it.
+    assert "reviewed-publication/v1" in body["capabilities"]
+    assert body["publication"] == {
+        "endpoint_supported": True, "backend_configured": False, "backend_kind": None,
+    }
+    for retired in ("interventions/v1", "ask-human-mcp/v1"):
+        assert retired not in body["capabilities"]
+
+
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/runs/r1/resume"),
+    ("POST", "/runs/r1/abandon"),
+    ("GET", "/runs/r1/diff"),
+    ("POST", "/runs/r1/publications"),
+])
+async def test_executor_run_control_answers_400_not_404(model_client, method, path):
+    """MiraRun still calls these. A 400 is a rejected control there; a 404
+    would read as "the backend no longer has the run". Same answer a
+    model-tier agent always gave."""
+    resp = await model_client.request(method, path, json={"prompt": "go on"})
+    assert resp.status_code == 400, resp.text
+    assert "model tier" in resp.json()["detail"]
+
+
+async def test_the_ask_human_mount_is_gone(model_client):
+    resp = await model_client.post("/mcp/ask-human/", json={})
+    assert resp.status_code == 404
+
 
 async def test_retired_executor_launch_name_is_gone(model_client):
     """The rename is a clean break on this side: no /executor-runs alias and
@@ -296,7 +339,6 @@ async def model_client(tmp_path):
     from unittest.mock import MagicMock
 
     app_module._profile = _model_tier_profile()
-    app_module._executor = None
     from unittest.mock import AsyncMock
     _agent = MagicMock()
     _result = MagicMock()

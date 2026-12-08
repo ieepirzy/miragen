@@ -126,7 +126,7 @@ def contract() -> None:
 @click.option(
     "--codex-home", default=None, envvar="CODEX_HOME",
     help="Codex credential store to populate (default: /agent/codex-home). Point this at "
-         "the SHARED volume every codex agent container mounts (executor.codex_home).",
+         "the SHARED volume every codex agent container mounts (MIRAGEN_CODEX_HOME).",
 )
 def codex_login(codex_home: str | None) -> None:
     """Authenticate Codex with ChatGPT ONCE, into a shared credential store.
@@ -169,7 +169,8 @@ def codex_login(codex_home: str | None) -> None:
         raise SystemExit(1)
 
     click.echo(click.style(f"✓ Codex authenticated — credentials written to {home}", fg="green"))
-    click.echo("Mount this volume at executor.codex_home in every codex agent container.")
+    click.echo("Mount this volume at MIRAGEN_CODEX_HOME (default /agent/codex-home) "
+               "in every codex agent container.")
 
 
 @cli.command(name="kimi-login")
@@ -227,13 +228,13 @@ def kimi_login(kimi_home: str | None) -> None:
 @click.option(
     "--grok-home", default=None, envvar="GROK_HOME",
     help="Grok Build home to populate (default: /agent/grok-home). Point this at "
-         "the SHARED volume every grok-build agent container mounts (executor.grok_home).",
+         "the SHARED volume every grok-build agent container mounts (MIRAGEN_GROK_HOME).",
 )
 def grok_login(grok_home: str | None) -> None:
     """Authenticate Grok Build ONCE into a shared home (subscription path).
 
     Sets GROK_HOME and runs `grok login --device-auth` (device-code flow for
-    headless/remote hosts). Mount that same volume at executor.grok_home in
+    headless/remote hosts). Mount that same volume at MIRAGEN_GROK_HOME in
     every grok-build agent container — agents never log in themselves. See
     docs/design/subscription-homes.md.
     """
@@ -271,7 +272,8 @@ def grok_login(grok_home: str | None) -> None:
         raise SystemExit(1)
 
     click.echo(click.style(f"✓ Grok authenticated — credentials written under {home}", fg="green"))
-    click.echo("Mount this volume at executor.grok_home in every grok-build agent container.")
+    click.echo("Mount this volume at MIRAGEN_GROK_HOME (default /agent/grok-home) "
+               "in every grok-build agent container.")
 
 
 @cli.command()
@@ -451,8 +453,7 @@ def memory_worker(once: bool, interval: int, limit: int, embed_url: str | None,
     if not model:
         raise click.ClickException(
             "no extraction model: set memory.extraction.model (required on "
-            "executor-tier profiles, which have no spec.model, and on profiles "
-            "whose spec.model names a harness such as grok-build:)"
+            "profiles whose spec.model names a harness such as grok-build:)"
         )
 
     if principal and token_file:

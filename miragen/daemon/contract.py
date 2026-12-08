@@ -226,7 +226,7 @@ def register_contract_routes(
         return JSONResponse(content=payload)
 
     @app.post("/runs")
-    async def launch_executor_run(request: Request):
+    async def launch_run(request: Request):
         denied = _authorized(request)
         if denied is not None:
             return denied

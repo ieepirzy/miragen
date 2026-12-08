@@ -17,18 +17,12 @@ Run identity on EVERY span: `mira.run.id` (and trigger/tier attributes) are
 stamped by a span processor from a contextvar set for the duration of each
 run — not attached per-span by callers. Attaching them only to the root span
 is the mistake that breaks cross-span filtering and aggregation once the
-backend is in front of you (the executor-tier spans synthesized here get
-them explicitly, and every pydantic-ai-instrumented span inherits them via
-the processor).
+backend is in front of you (every pydantic-ai-instrumented span inherits
+them via the processor).
 
-Both tiers, one trace model:
-- model tier: pydantic-ai's own OTel instrumentation (GenAI semconv) is
-  wired with this provider via `InstrumentationSettings` in the factory;
-  `run_span()` wraps the run so those spans nest under one root.
-- executor tier: the self-harnessed loop can't be instrumented from here,
-  but its durable event stream is translated span-for-span after each turn
-  (`emit_executor_turn`) with the events' own timestamps — the harder tier
-  to observe live is the easier one to trace faithfully post-hoc.
+The trace model: pydantic-ai's own OTel instrumentation (GenAI semconv) is
+wired with this provider via `InstrumentationSettings` in the factory;
+`run_span()` wraps the run so those spans nest under one root.
 
 Deliberately absent (for now, by decision): any LLM-in-the-loop analytics —
 no judge scores, no model-authored classifications. Spans carry only

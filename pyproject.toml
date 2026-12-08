@@ -51,8 +51,8 @@ dependencies = [
     # pydantic-ai supports the 1.x SDK.
     "anthropic>=0.105.0,<1",
     # mcp 2.x (PyPI since 2026-07-28) renamed FastMCP to MCPServer and
-    # changed other APIs; miragen/intervention_mcp.py imports the v1
-    # `mcp.server.fastmcp.FastMCP` directly. pydantic-ai-slim's `mcp` extra
+    # changed other APIs; miragen/voice_mcp.py (and memory_mcp.py) import
+    # the v1 `mcp.server.fastmcp.FastMCP` directly. pydantic-ai-slim's `mcp` extra
     # does not itself upper-bound this, so an unconstrained resolver can
     # silently pick an incompatible mcp and break at import time instead of
     # at install time.
