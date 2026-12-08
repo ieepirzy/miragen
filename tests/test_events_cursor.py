@@ -168,6 +168,48 @@ def test_a_stream_spanning_the_rename_serves_one_schema(tmp_path):
     assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
 
 
+def test_target_provenance_model_contract():
+    from pydantic import ValidationError
+
+    from miragen.models import TargetOperationProvenance
+
+    target = TargetOperationProvenance.model_validate({
+        "target_id": "tgt_1",
+        "target_name": "staging-db",
+        "operation_class": "write",
+        "credential_grant_ref": "grant_9",
+        "approval_ref": "appr_3",
+        "adapter_specific": "kept",
+    })
+    assert target.operation_class == "write"
+    assert target.model_dump()["adapter_specific"] == "kept"
+    with pytest.raises(ValidationError):
+        TargetOperationProvenance.model_validate({"target_id": "t", "operation_class": "yolo"})
+
+
+def test_events_carry_target_provenance_through_the_envelope(tmp_path):
+    """Target provenance fields ride the flat envelope without requiring
+    targets to exist: any event MAY carry `target`."""
+    from miragen.models import TargetOperationProvenance
+
+    path = tmp_path / "t.events.jsonl"
+    with EventWriter(path) as sink:
+        sink.write({
+            "type": "item.completed",
+            "item": {"type": "command_execution", "command": "psql ..."},
+            "target": {
+                "target_id": "tgt_1",
+                "operation_class": "read",
+                "credential_grant_ref": "grant_9",
+            },
+        })
+    (line,) = path.read_text().splitlines()
+    event = json.loads(line)
+    assert event["seq"] == 1 and event["schema"] == EVENT_SCHEMA
+    parsed = TargetOperationProvenance.model_validate(event["target"])
+    assert parsed.target_id == "tgt_1" and parsed.operation_class == "read"
+
+
 def test_unparsable_lines_occupy_a_sequence_slot(tmp_path):
     path = tmp_path / "x.events.jsonl"
     with path.open("w") as f:

@@ -1,7 +1,7 @@
 """Hermetic GROK_HOME for the grok-build harness.
 
-`grok_hermetic: true` makes miragen the owner of two files in the agent's
-GROK_HOME, rewritten atomically at start and before every turn:
+miragen owns two files in the agent's GROK_HOME, rewritten atomically at
+start and before every turn:
 
 - ``config.toml`` — settings: compat discovery off, subagents / memory /
   managed MCPs / remote managed config / the shared leader / trace upload
@@ -206,14 +206,3 @@ def refresh_hermetic_files(grok_home: Path, agent: str, spec: Any) -> None:
     _atomic_write(grok_home / "config.toml", render_config(agent, spec))
     _atomic_write(grok_home / "requirements.toml", render_requirements(agent, spec))
     hermetic_home_dir(grok_home).mkdir(mode=0o700, exist_ok=True)
-
-
-def release_hermetic_home(grok_home: Path) -> None:
-    """Undo write_hermetic_home (grok_hermetic turned off): drop the policy
-    file and marker, restore the pre-hermetic config.toml if one was kept."""
-    for name in ("requirements.toml", "config.toml", OWNER_MARKER):
-        with contextlib.suppress(FileNotFoundError):
-            (grok_home / name).unlink()
-    backup = grok_home / PRE_HERMETIC_BACKUP
-    if backup.exists():
-        os.replace(backup, grok_home / "config.toml")
