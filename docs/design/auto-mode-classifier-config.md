@@ -1,4 +1,4 @@
-# Auto-mode classifier: letting agent session pairing through
+# Auto-mode classifier and MiraDesign pairing: making pairing not depend on the model
 
 Status: proposal for the claude.ai organization admin. Nothing here is applied.
 
@@ -57,6 +57,53 @@ traffic. Do not add blanket allows for the whole MCP server.
    rules that no CLI command prints; the denial text names the rule to extend.
 3. A hard boundary, if wanted, belongs in `permissions.deny` in managed
    settings, which is enforced before the classifier.
+
+## Second finding: this session's pairing was never completed
+
+`start_session` returned a `claude-ai:c-...` key session and told the model to
+pass `session` + `session_key` on later calls and to call `inbox`; nothing
+enforced it, and the harness pairing never happened. Cause (read from the
+miradesign plugin 0.14.2, not yet reproduced): the plugin's hooks and
+`pairing.START_SESSION_TOOL` only match tools named `mcp__claude_ai_<name>__`
+(`hooks.json` matcher `^mcp__claude_ai_.+__start_session$`, `connector_name`
+option). In cloud sessions the same service is mounted as
+`mcp__muutto365-agentic-pm-sys__*`, so the PostToolUse pairing hook never fires
+and the session stays unpaired (`[miradesign session] ... not paired yet`).
+`connector_name` cannot fix it: the prefix `mcp__claude_ai_` is fixed. The fix
+belongs in ieepirzy/miradesign (accept the `mcp__<server>__` form, or a
+configurable prefix); this repository is not where it can be done.
+
+## Taking the model out of the path
+
+What each layer can and cannot do:
+
+| Layer | Can | Cannot |
+| --- | --- | --- |
+| Managed settings (`enabledPlugins`, `permissions`, `autoMode`, `hooks`) | Force the plugin on, stop the classifier blocking the call, add org hooks that users cannot override | Call an MCP tool for the model |
+| Environment setup script | Install the plugin/config at container build, as root | Hold secrets; run again on resume |
+| Hooks (SessionStart / UserPromptSubmit / Stop) | Register the session at the daemon and inject context without the model; a Stop hook can return `decision: block` until `start_session` has happened | Call an MCP tool; the plugin's own hooks deliberately fail open |
+
+Recommended order: (1) fix the plugin's connector matching, (2) let the
+SessionStart hook pair with a token it reads from the environment (cloud
+environment secret), so no model call is needed, (3) only then consider a
+managed Stop hook that blocks until the session is paired. Step 3 stalls
+sessions whenever MiraDesign is down, so it needs a fail-open escape.
+
+## Managed settings to enter (claude.ai admin settings > Claude Code)
+
+```json
+{
+  "channelsEnabled": true,
+  "autoMode": { "...": "as in 'Proposed managed settings' above" }
+}
+```
+
+Optional, each needs a decision: `allowedChannelPlugins` (replaces Anthropic's
+default allowlist, so list every channel plugin you want, e.g.
+`{"marketplace": "<miradesign marketplace>", "plugin": "miradesign"}`) and
+`enabledPlugins` to force the plugin on. Channels also need the session to
+start with `--channels plugin:...`; whether a cloud session can do that is not
+confirmed.
 
 ## Decision owner
 

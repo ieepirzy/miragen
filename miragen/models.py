@@ -1119,8 +1119,9 @@ class AskHumanMiraDesignSpec(_ProfileModel):
         default=None, min_length=1,
         description="File holding a MiraDesign MCP bearer (a MIRADESIGN_MCP_TOKENS entry).")
     to: list[str] = Field(
-        default_factory=lambda: ["ilari"], min_length=1,
-        description="Handles (or actor keys) a question is directed at.")
+        min_length=1,
+        description=("Handles (or actor keys) a question is directed at. Required: there is "
+                     "no default person, because profiles are used across the organization."))
 
     @model_validator(mode="after")
     def _one_token_source(self) -> "AskHumanMiraDesignSpec":
