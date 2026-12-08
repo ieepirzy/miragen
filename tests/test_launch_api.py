@@ -77,6 +77,45 @@ async def test_resolve_hash_is_reproducible_from_snapshot_canonical(model_client
 # ── /runs: launch + provenance ──────────────────────────────────────
 
 
+async def test_launch_persists_snapshot_and_provenance(model_client):
+    edf = _model_tier_edf()
+    resolved = (await model_client.post("/profiles/resolve", json={"edf": edf})).json()
+    resp = await model_client.post("/runs", json={
+        "prompt": "fix the flaky test",
+        "idempotency_key": "mirarun:run-intent-001",
+        "edf": edf,
+        "expected_sha256": resolved["sha256"],
+        "provenance": {
+            "environment_id": "env_42",
+            "environment_revision": "7",
+            "invocation_id": "inv_9",
+            "requested_by": "user_1",
+            "custom_product_field": "kept-verbatim",
+        },
+    })
+    assert resp.status_code == 202, resp.text
+    body = resp.json()
+    assert body["duplicate"] is False
+    assert body["snapshot_sha256"] == resolved["sha256"]
+
+    record = await wait_terminal(body["run_id"])
+    assert record.status == "succeeded"
+    assert record.trigger == "launch"
+    assert record.executor is None  # the executor tier is retired
+    assert record.snapshot_sha256 == resolved["sha256"]
+    assert record.provenance.idempotency_key == "mirarun:run-intent-001"
+    assert record.provenance.environment_id == "env_42"
+    assert record.provenance.edf_api_version == "mirarun.io/v1alpha1"
+    # extra="allow": product-side fields survive the round trip verbatim
+    assert record.provenance.model_dump()["custom_product_field"] == "kept-verbatim"
+
+    # the immutable snapshot is retrievable and self-consistent
+    resp = await model_client.get(f"/runs/{body['run_id']}/snapshot")
+    assert resp.status_code == 200
+    snapshot = resp.json()
+    assert snapshot["sha256"] == resolved["sha256"]
+    assert snapshot["canonical"] == resolved["canonical"]
+    assert snapshot["run_id"] == body["run_id"]
 
 
 async def test_launch_prompt_is_dispatched_verbatim(model_client):
@@ -164,6 +203,14 @@ async def test_launch_refuses_hash_mismatch(model_client):
     assert app_module._run_store.list() == []
 
 
+async def test_launch_refuses_incompatible_edf(model_client):
+    resp = await model_client.post("/runs", json={
+        "prompt": "x", "idempotency_key": "incompat-1",
+        "edf": _model_tier_edf(model="openai:gpt-5"),
+    })
+    assert resp.status_code == 409
+    assert "issues" in resp.json()["detail"]
+    assert app_module._run_store.list() == []
 
 
 async def test_launch_refuses_invalid_edf(model_client):
@@ -207,6 +254,18 @@ async def test_health_advertises_version_and_contract_capabilities(model_client)
     assert "run-launch/v1" in body["capabilities"]
     assert "events-cursor/v1" in body["capabilities"]
     assert "run-snapshot/v1" in body["capabilities"]
+
+async def test_retired_executor_launch_name_is_gone(model_client):
+    """The rename is a clean break on this side: no /executor-runs alias and
+    no executor-era capability names (callers tolerate both during the
+    transition, so MiraGen carries no compatibility shim)."""
+    resp = await model_client.post("/executor-runs", json={
+        "prompt": "x", "idempotency_key": "retired-1",
+    })
+    assert resp.status_code in (404, 405)
+    caps = (await model_client.get("/health")).json()["capabilities"]
+    assert "executor-launch/v1" not in caps
+    assert "model-tier-launch/v1" not in caps
 
 # ── model tier: both tiers launch through /runs ─────────────────────
 

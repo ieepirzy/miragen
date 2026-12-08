@@ -1465,9 +1465,12 @@ _internal_auth = Depends(_require_internal_token)
 # (miragen-mcp / MiraRun): each entry is a versioned surface a caller may
 # rely on. Additions are backwards-compatible; removals/renames are breaking.
 #
-# reviewed-publication/v1 means the HTTP endpoint exists in this build.
-# A successful publish still requires executor.artifact_sink on the profile
-# (otherwise POST returns 400). See health["publication"] for config readiness.
+# reviewed-publication/v1 means the HTTP endpoint exists in this build. With
+# the executor tier retired no profile configures a publication backend, so
+# the endpoint answers 400 (as it always did for a model-tier agent) and
+# health["publication"] reports backend_configured: false. It stays
+# advertised because MiraRun requires it among its MiraGen control
+# capabilities (readiness); see _inert_run_control.
 CONTRACT_CAPABILITIES = [
     "edf-resolve/mirarun.io-v1alpha1",   # POST /profiles/resolve
     "run-launch/v1",                     # POST /runs (idempotent, provenance-carrying run launch)
@@ -1476,6 +1479,7 @@ CONTRACT_CAPABILITIES = [
     "run-events-unified/v1",             # /runs/{id}/events serves BOTH tiers
     "managed-schedules/v1",              # GET/PUT/DELETE /schedules (CAS reconciliation)
     "managed-schedules-external-fire/v1",  # bindings with externally_fired: recorded, never fired here
+    "reviewed-publication/v1",           # POST /runs/{id}/publications (endpoint; no backend on the model tier)
     "instances/v1",                      # named instances: per-instance history + admission control
     "voice/v1",                          # speak tool + /mcp/voice mount + on_complete.speak
     "memory/v1",                         # memory lifecycle: boundary injection + tools + /mcp/memory
@@ -2071,15 +2075,14 @@ async def _launch_run(
     true) instead of launching twice, and the caller decides how to proceed
     with full knowledge of its status.
     """
-    # Both tiers launch here (capability run-launch/v1). The endpoint
-    # name is executor-era and kept for compatibility; what it actually means
-    # is "durable, idempotent, provenance-carrying launch", which is not
-    # tier-specific. A profile with neither backend cannot run at all.
+    # Every run launches here (capability run-launch/v1): a durable,
+    # idempotent, provenance-carrying launch. A profile whose model tier is
+    # not ready cannot run at all.
     if not _model_ready():
         raise HTTPException(
             status_code=400,
             detail="this agent has no backend configured; /runs requires "
-            "an executor-tier or model-tier profile",
+            "a model-tier profile",
         )
     if _run_store is None or _profile is None:
         raise HTTPException(status_code=503, detail="Run store not ready")
