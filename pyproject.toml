@@ -45,7 +45,7 @@ dependencies = [
     # the extras we actually use. `anthropic` is the provider for
     # `anthropic:*` model strings; without it such a profile fails at load
     # with an ImportError.
-    "pydantic-ai-slim[web-fetch,duckduckgo,mcp,openai,anthropic]==1.106.0",
+    "pydantic-ai-slim[web-fetch,duckduckgo,mcp,openai,anthropic]==1.107.7",
     # anthropic 1.x moved to httpx2, and pydantic-ai-slim 1.106 hands the
     # SDK an httpx client ("Invalid `http_client` argument"). Hold 0.x until
     # pydantic-ai supports the 1.x SDK.
@@ -57,6 +57,10 @@ dependencies = [
     # silently pick an incompatible mcp and break at import time instead of
     # at install time.
     "mcp<2",
+    # The bridge MCP's run-token verifier (miragen/daemon/sessions/run_tokens.py,
+    # ES256). mcp already requires the same; declared because it is imported
+    # directly.
+    "pyjwt[crypto]>=2.10.1",
     # OTLP span export (miragen/telemetry.py). Same floor as mira-sdk's
     # telemetry module — the two must speak the same wire format and
     # attribute vocabulary (mira.* resource attributes, OTLP/HTTP).
@@ -73,8 +77,12 @@ dev = [
     # leaves a real gap in the series.
     "pytest-cov>=5.0",
     # The bridge MCP's OAuth guard is exercised by tests/test_hosted_bridge.py;
-    # CI installs `.[dev]` only.
-    "origo>=0.3.0",
+    # CI installs `.[dev]` only. 0.5.2 is the first origo with the upstream
+    # IdentityProvider's scopes, recheck_on_refresh and token_key_files.
+    "origo>=0.5.2",
+    # tests/test_observability.py sends a real event through the SDK; without
+    # it there the leak test would have nothing to exercise.
+    "sentry-sdk[fastapi]==2.66.1",
 ]
 # Executor backend tier (self-harnessed executors). `openai-codex` is OpenAI's
 # App Server JSON-RPC SDK (AsyncCodex → threads → turns → notifications), which
@@ -88,7 +96,11 @@ codex = [
 # Claude Code executor backend (claude-agent-sdk is the official Anthropic
 # package; the spawn backend needs no extra at all).
 claude-code = [
-    "claude-agent-sdk>=0.1.0",
+    # Pinned: the locked posture's options are snapshotted byte for byte
+    # (tests/test_claude_code_engineer.py), and the SDK also pins the bundled
+    # CLI (2.1.316). Bump deliberately: diff the release, then regenerate the
+    # golden only if the change leaves the posture's meaning intact.
+    "claude-agent-sdk==0.2.176",
 ]
 # Kimi Code executor backend (kimi-agent-sdk wraps the Kimi Code / kimi-cli
 # runtime; subscription OAuth lives under KIMI_CODE_HOME — see
@@ -110,13 +122,20 @@ daemon = [
     "sqlalchemy>=2.0",
     # The bridge MCP mount's OAuth credential class (claude.ai custom
     # connectors); the same drop-in provider Loimi/miradeploy/mirarun use.
-    "origo>=0.3.0",
+    # >=0.5.2: upstream OIDC sign-in (MCP_IDP_*) with scopes and re-check.
+    "origo>=0.5.2",
 ]
 # The session plane alone (docs/external-sessions.md): a hosted or local
 # miragend that serves Claude Code/Codex sessions and the bridge MCP without
 # Docker. `daemon` is a superset.
 bridge = [
-    "origo>=0.3.0",
+    "origo>=0.5.2",
+]
+# Optional error reporting for miragend and the memory worker
+# (miragen/observability.py). Inert without SENTRY_DSN. Pinned exactly: an SDK
+# upgrade changes what leaves the process, so it is a reviewed change.
+sentry = [
+    "sentry-sdk[fastapi]==2.66.1",
 ]
 
 [project.urls]
@@ -128,6 +147,8 @@ Documentation = "https://github.com/ieepirzy/miragen/blob/main/README.md"
 [project.scripts]
 miragen = "miragen.cli:cli"
 miragend = "miragen.daemon.api:main"
+# miragend's pull mode, the per-cluster spoke (docs/design/spoke-pull-mode.md).
+miragend-spoke = "miragen.daemon.spoke.main:main"
 # The stdlib-only harness adapter (miragen_hook/): what Claude Code / Codex
 # hook entries invoke. Imports nothing from `miragen` on purpose.
 miragen-hook = "miragen_hook.client:main"
@@ -135,6 +156,9 @@ miragen-hook = "miragen_hook.client:main"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+    "hub_contract: the spoke client against MiraRun's real spoke router (needs mirarun importable; MIRARUN_SRC=<checkout> adds it)",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["miragen", "miragen_hook"]

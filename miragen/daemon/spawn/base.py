@@ -36,6 +36,11 @@ class ServiceSpec:
     mem_limit: str
     workspace_dir: Path
     secret_names: tuple[str, ...] = field(default_factory=tuple)
+    # Credentials delivered as files rather than environment values
+    # (MIRAGEND_ISOLATED_AGENTS): env var name -> value. The environment then
+    # holds only NAME_FILE paths, so `docker inspect` and /proc/1/environ
+    # show no secret. Only the Docker Compose driver supports it.
+    secret_files: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +124,16 @@ class SpawnDriver(Protocol):
     def current_image(self, name: str) -> str | None:
         """The image reference `name`'s definition is currently pinned to,
         or None if `name` has no definition yet."""
+        ...
+
+    def current_spec(self, name: str) -> ServiceSpec | None:
+        """`name`'s stored definition, as the last define_service left it —
+        the environment and secrets its unit runs with — or None when there
+        is none or the driver cannot reconstruct it.
+
+        Optional: `LifecycleCore` treats a driver without this method as
+        reporting None, which makes every config update recreate the unit
+        (it cannot prove the running environment is still right)."""
         ...
 
     def endpoint(self, name: str) -> str:

@@ -62,6 +62,18 @@ logger = logging.getLogger("miragend.sessions")
 
 # Daemon-side bounds UNDER the adapter's (client.py: 10 s for context).
 RETRIEVAL_TIMEOUT_S = 8.0
+# Recall at the open (search + the selector model) runs in the background:
+# an open that waited on another model timed out, was never counted, and
+# every later prompt re-opened and waited RETRIEVAL_TIMEOUT_S again
+# (ieepirzy/Mira#86, miragen#211). The open answers with working state and
+# the guide; what recall finds arrives with the session's next prompt (or an
+# async-recall adapter's next claim).
+# The claim number of the open's background recall (an async-recall
+# adapter's marker; prompt recalls count from 1).
+OPEN_RECALL_SEQ = 0
+OPEN_RECALL_PREAMBLE = (
+    "[memory] Recall from this session's start finished in the background; "
+    "these memories may bear on the work:")
 WRITE_TIMEOUT_S = 15.0
 _PROVISION_VERBS = ["read", "propose", "resolve", "retract"]
 # The extraction worker reads events, proposes records and claims jobs.
@@ -120,6 +132,9 @@ class PlaneStats:
     async_recalls_empty: int = 0
     async_recalls_dropped: int = 0
     async_recall_failures: int = 0
+    open_recalls_started: int = 0
+    open_recalls_delivered: int = 0
+    open_recall_failures: int = 0
     recall_wait_timeouts: int = 0
     nudges_fired: int = 0
     nudges_reasked: int = 0
@@ -277,6 +292,9 @@ class SessionPlane:
         self._worker_ungranted: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
         self._recalls: dict[str, RecallJob] = {}
+        # The open's background recall: its own slot, so a prompt's recall
+        # (which supersedes the previous PROMPT's) never cancels it.
+        self._open_recalls: dict[str, RecallJob] = {}
         self._recall_seq: dict[str, int] = {}
         self._recall_failure_announced: set[str] = set()
         self.judgments = JudgmentLog(
@@ -516,6 +534,7 @@ class SessionPlane:
         async with self._lock(session.key):
             if event.name in CONTEXT_OPENING:
                 context, detail = await self._open_context(session, envelope)
+                recall_pending = self._open_recall_claimable(session, envelope)
             elif event.name == "input.received":
                 if session.nudge_state is not None:
                     # A new prompt instead of an answer: the ask is over (it
@@ -541,8 +560,16 @@ class SessionPlane:
                     context, detail = await self._open_context(session, envelope)
                 recalled, recall_detail, recall_pending = await self._prompt_recall(
                     session, envelope)
-                if recalled:
-                    context = f"{context}\n{recalled}" if context else recalled
+                opened = self._take_open_recall(session)
+                for part in (opened, recalled):
+                    if part:
+                        context = f"{context}\n{part}" if context else part
+                if recall_pending is None:
+                    # No recall for this prompt, but the open's may still be
+                    # running: the adapter's marker must point at it, or its
+                    # first tool result can't claim it (a one-prompt session
+                    # would never see it).
+                    recall_pending = self._open_recall_claimable(session, envelope)
                 detail = "; ".join(part for part in (detail, recall_detail) if part) or None
             elif event.name == "turn.finished":
                 session.note_turn(event.content)
@@ -556,6 +583,7 @@ class SessionPlane:
                 # A result prepared for the pre-compaction context must not
                 # land in the compacted one.
                 self._drop_recall(session.key)
+                self._drop_open_recall(session.key)
                 session.counters.compactions += 1
                 self.journal.append(envelope)
                 self._spawn(self._capture_then_finalize(
@@ -578,8 +606,10 @@ class SessionPlane:
                 self._journal_and_capture(session, envelope)
             elif event.name == "context.closed":
                 self._drop_recall(session.key)
+                self._drop_open_recall(session.key)
                 self._recall_seq.pop(session.key, None)
                 self._recall_failure_announced.discard(session.key)
+                self._recall_failure_announced.discard(f"{session.key}#open")
                 session.end(str(event.attributes.get("reason") or "session_end"))
                 self.journal.append(envelope)
                 self._spawn(self._capture_then_finalize(session, envelope, occurrence="end"))
@@ -1051,6 +1081,9 @@ class SessionPlane:
     async def _open_context(
         self, session: ExternalSession, envelope: EventEnvelope,
     ) -> tuple[str | None, str | None]:
+        # Whatever this open finds, a previous open's recall (another
+        # project's, or a pre-switch one) must not be delivered after it.
+        self._drop_open_recall(session.key)
         lifecycle, scope_detail = await self._lifecycle_for(session)
         self.stats.retrievals += 1
         if lifecycle is None:
@@ -1059,6 +1092,17 @@ class SessionPlane:
         store_detail = await self._ensure_run(session)
         if store_detail:
             scope_detail = "; ".join(part for part in (scope_detail, store_detail) if part)
+        # no-prompt-recall: the client takes no injected memories, at the
+        # open either.
+        if NO_PROMPT_RECALL_CAPABILITY in envelope.client.capabilities:
+            skipped = "declined"
+        elif not lifecycle.spec.recall.enabled:
+            skipped = "disabled"
+        elif self.selector is None:
+            skipped = "unconfigured"
+        else:
+            skipped = "background"
+        wants_recall = skipped == "background"
         started = time.monotonic()
         try:
             packet = await asyncio.wait_for(
@@ -1066,6 +1110,9 @@ class SessionPlane:
                     instance=session.project.slug if session.project else None,
                     run_id=session.key,
                     trigger=f"hook:{envelope.event.original_event.lower()}",
+                    # Never inline: recall at the open runs in the background.
+                    recall=False,
+                    skipped_status=skipped,
                 ),
                 timeout=RETRIEVAL_TIMEOUT_S,
             )
@@ -1090,6 +1137,8 @@ class SessionPlane:
             self.stats.note_loimi(True)
         self._outage_announced.discard(session.key)
         self._count_injection(session, envelope)
+        if wants_recall:
+            self._start_open_recall(session, lifecycle, envelope)
         detail = "; ".join(part for part in (scope_detail, packet.degraded) if part) or None
         status = self._status_line(packet, project_scope=lifecycle.spec.scopes.default_write)
         return f"{self._session_header(session)}\n{packet.text}\n{status}", detail
@@ -1121,6 +1170,16 @@ class SessionPlane:
             recall = (f"automatic recall on; it runs on each prompt of {self.config.recall.min_prompt_chars}+ characters"
                       if self.config.recall.on_prompt else
                       "automatic recall on, but only at session open (not per prompt)")
+        elif status == "background":
+            recall = ("automatic recall on: memories that bear on this session's goal (if "
+                      "it has one) are searched in the background and arrive with your next "
+                      "prompt; " + (
+                          f"it also runs on each prompt of {self.config.recall.min_prompt_chars}+ characters"
+                          if self.config.recall.on_prompt else
+                          "it runs only at session open (not per prompt)"))
+        elif status == "declined":
+            recall = "no recalled memories are injected into this session (its client opted out)" + (
+                "; memory_recall searches on demand" if self.config.mcp.enabled else "")
         elif status in ("unconfigured", "disabled"):
             recall = "automatic recall is OFF on this bridge — nothing is injected on its own" + (
                 "; memory_recall searches on demand" if self.config.mcp.enabled else "")
@@ -1265,6 +1324,9 @@ class SessionPlane:
         session lock — a Stop waiting here must not stall captures."""
         key = session_key(harness, session_id)
         job = self._recalls.get(key)
+        opening = self._open_recalls.get(key)
+        if opening is not None and opening.seq == seq and (job is None or job.seq != seq):
+            return self._claim_open_recall(key, opening, wait=wait)
         if job is None or job.seq != seq:
             return {"state": "stale"}
         if not job.done.is_set() and wait > 0:
@@ -1278,7 +1340,31 @@ class SessionPlane:
         if not job.done.is_set():
             return {"state": "pending"}
         if job.delivered is not None:
-            return {"state": "delivered"}
+            return self._point_at_open({"state": "delivered"}, key, wait=wait)
+        answer = self._claim_prompt_recall(key, job)
+        session = self.registry.get(key)
+        # A Stop claim (wait > 0) that found nothing for the prompt must not
+        # block the Stop for the open's memories: they wait for the next prompt.
+        opened = (self._take_open_recall(session)
+                  if session is not None and (wait <= 0 or answer["state"] == "ready") else None)
+        if opened:
+            prompt_context = answer.get("context") if answer["state"] in ("ready", "failed") else None
+            return {"state": "ready",
+                    "context": "\n".join(part for part in (opened, prompt_context) if part)}
+        return self._point_at_open(answer, key, wait=wait)
+
+    def _point_at_open(self, answer: dict[str, Any], key: str, *,
+                       wait: float) -> dict[str, Any]:
+        """A prompt's claim is over, but the open's recall still runs: the
+        answer names it, so the adapter's marker moves to it instead of being
+        cleared (in a one-prompt run both selectors start together, and the
+        open's often finishes second)."""
+        opening = self._open_recalls.get(key)
+        if wait <= 0 and opening is not None and not opening.done.is_set():
+            return {**answer, "recall_pending": opening.seq}
+        return answer
+
+    def _claim_prompt_recall(self, key: str, job: RecallJob) -> dict[str, Any]:
         selection = job.selection or RecallSelection("none_selected")
         if selection.status == "ok" and selection.section:
             job.delivered = "context"
@@ -1303,6 +1389,114 @@ class SessionPlane:
                 "were not checked. Use memory_recall if you need one. (Said once per session.)"
             )}
         return {"state": "empty"}
+
+    # ── recall at the open, in the background ──────────────────────────────────
+
+    def _start_open_recall(self, session: ExternalSession, lifecycle: MemoryLifecycle,
+                           envelope: EventEnvelope) -> None:
+        self._drop_open_recall(session.key)
+        job = RecallJob(
+            # OPEN_RECALL_SEQ: prompt recalls count from 1, and a newer open
+            # replaces this job, so 0 always names the session's current one.
+            seq=OPEN_RECALL_SEQ, key=session.key, scope=lifecycle.spec.scopes.default_write,
+            trigger=f"hook:{envelope.event.original_event.lower()}:open-async",
+            candidates=RecallCandidates("pending"), lifecycle=lifecycle,
+        )
+        self._open_recalls[session.key] = job
+        instance = session.project.slug if session.project else None
+        job.task = self._spawn(self._open_recall_in_background(job, instance))
+        self.stats.open_recalls_started += 1
+
+    async def _open_recall_in_background(self, job: RecallJob, instance: str | None) -> None:
+        """The open's recall lane, off the open's path: the search (the
+        working state's goal is the query), then the selector."""
+        try:
+            job.candidates = await asyncio.wait_for(
+                job.lifecycle.recall_candidates(instance=instance, prompt_hint=""),
+                timeout=self.config.recall.search_timeout_seconds,
+            )
+            if job.candidates.status == "ok":
+                job.selection = await job.lifecycle.recall_select(job.candidates, cached=True)
+            elif job.candidates.status.startswith("degraded"):
+                job.selection = RecallSelection(job.candidates.status)
+            else:
+                job.selection = RecallSelection("none_selected")
+        except asyncio.CancelledError:
+            job.selection = RecallSelection("cancelled")
+            job.done.set()
+            raise
+        except Exception as exc:  # noqa: BLE001 — the search timed out or failed; degrade
+            job.selection = RecallSelection(f"degraded: {str(exc) or type(exc).__name__}")
+        job.done.set()
+        if job.selection.status.startswith("degraded"):
+            self.stats.retrieval_failures += 1
+            self.stats.open_recall_failures += 1
+        elif job.candidates.cards and not job.selection.cached:
+            self.judgments.record(
+                session=job.key, scope=job.scope, recall_id=f"{job.key}#open",
+                query=job.candidates.query, cards=job.candidates.cards,
+                selected=job.selection.selected, status=job.selection.status,
+                model=self.config.recall.model,
+            )
+
+    def _take_open_recall(self, session: ExternalSession) -> str | None:
+        """A finished open recall, at most once: its section (counted and
+        manifested now, when it is really delivered), a one-time failure
+        notice, or None (nothing found, or still running)."""
+        job = self._open_recalls.get(session.key)
+        if job is None or not job.done.is_set():
+            return None
+        self._open_recalls.pop(session.key, None)
+        selection = job.selection or RecallSelection("none_selected")
+        if selection.status == "ok" and selection.section:
+            job.delivered = "context"
+            self._spawn(job.lifecycle.record_recall_manifest(
+                job.candidates, selection, run_id=session.key, trigger=job.trigger))
+            self.stats.injections += 1
+            session.counters.injections += 1
+            self.stats.open_recalls_delivered += 1
+            self.judgments.mark_delivered(recall_id=f"{session.key}#open", session=session.key,
+                                          state="context")
+            return f"{OPEN_RECALL_PREAMBLE}\n{selection.section}"
+        job.delivered = "empty"
+        # Its own once-per-session key: an open failure must not silence the
+        # first prompt-recall failure (or the other way round).
+        announced = f"{session.key}#open"
+        if selection.status.startswith("degraded") and announced not in self._recall_failure_announced:
+            self._recall_failure_announced.add(announced)
+            return ("[memory] background recall from this session's start failed: memories "
+                    "may exist that were not checked. Use memory_recall if you need one. "
+                    "(Said once per session.)")
+        return None
+
+    def _open_recall_claimable(self, session: ExternalSession,
+                               envelope: EventEnvelope) -> int | None:
+        """The running open recall's number, for an adapter that claims
+        background recall (its marker); None when there is nothing to claim."""
+        job = self._open_recalls.get(session.key)
+        if (job is None or job.done.is_set()
+                or ASYNC_RECALL_CAPABILITY not in envelope.client.capabilities):
+            return None
+        return job.seq
+
+    def _claim_open_recall(self, key: str, job: RecallJob, *, wait: float) -> dict[str, Any]:
+        """A claim for the open's own recall. Never waits and never answers a
+        Stop (wait > 0): blocking the end of a turn for memories nobody asked
+        for costs an extra turn; they go with the next prompt instead."""
+        if wait > 0:
+            return {"state": "deferred"}
+        if not job.done.is_set():
+            return {"state": "pending"}
+        session = self.registry.get(key)
+        opened = self._take_open_recall(session) if session is not None else None
+        if opened:
+            return {"state": "ready", "context": opened}
+        return {"state": "empty"}
+
+    def _drop_open_recall(self, key: str) -> None:
+        job = self._open_recalls.pop(key, None)
+        if job is not None and job.task is not None and not job.task.done():
+            job.task.cancel()  # the runner reaps its claude child on cancel
 
     def _count_injection(self, session: ExternalSession, envelope: EventEnvelope) -> None:
         self.stats.injections += 1
@@ -1637,13 +1831,16 @@ class SessionPlane:
             self.stats.finalized_by_sweep += 1
             logger.info(f"[{session.key}] finalizing: {session.end_reason}")
             self._drop_recall(session.key)
+            self._drop_open_recall(session.key)
             self._spawn(self._locked(session, self._finalize(session, occurrence="end")))
         for key in pruned:
             self.journal.clear(key)
             self._locks.pop(key, None)
             self._drop_recall(key)
+            self._drop_open_recall(key)
             self._recall_seq.pop(key, None)
             self._recall_failure_announced.discard(key)
+            self._recall_failure_announced.discard(f"{key}#open")
         if stale or pruned:
             self.registry.save()
         return len(stale)

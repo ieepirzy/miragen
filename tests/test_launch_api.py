@@ -1,4 +1,4 @@
-"""POST /profiles/resolve + POST /executor-runs (issue #33 Phases A/B) —
+"""POST /profiles/resolve + POST /runs (issue #33 Phases A/B) —
 resolve-without-run, durable idempotent launch, provenance persistence,
 snapshot retrieval/reproduction, and the crash-recovery contract.
 """
@@ -91,7 +91,7 @@ async def test_resolve_reports_agent_incompatibility(executor_client):
     assert any("claude-code" in issue for issue in compatibility["issues"])
 
 
-# ── /executor-runs: launch + provenance ──────────────────────────────────────
+# ── /runs: launch + provenance ──────────────────────────────────────
 
 
 async def test_launch_persists_snapshot_and_provenance(executor_client):
@@ -100,7 +100,7 @@ async def test_launch_persists_snapshot_and_provenance(executor_client):
     # tests/test_multi_repo.py.
     edf = minimal_edf()
     resolved = (await executor_client.post("/profiles/resolve", json={"edf": edf})).json()
-    resp = await executor_client.post("/executor-runs", json={
+    resp = await executor_client.post("/runs", json={
         "prompt": "fix the flaky test",
         "idempotency_key": "mirarun:run-intent-001",
         "edf": edf,
@@ -141,7 +141,7 @@ async def test_launch_persists_snapshot_and_provenance(executor_client):
 async def test_launch_prompt_is_dispatched_verbatim(executor_client):
     """A launch carries a COMPLETED prompt: no timestamp stamping, no
     header_prompt injection — prompt rendering is a control-plane concern."""
-    resp = await executor_client.post("/executor-runs", json={
+    resp = await executor_client.post("/runs", json={
         "prompt": "exact prompt", "idempotency_key": "verbatim-1",
     })
     assert resp.status_code == 202
@@ -152,17 +152,17 @@ async def test_launch_prompt_is_dispatched_verbatim(executor_client):
     assert resp.status_code == 404
 
 
-# ── /executor-runs: idempotency + recovery ───────────────────────────────────
+# ── /runs: idempotency + recovery ───────────────────────────────────
 
 
 async def test_duplicate_idempotency_key_returns_original_run(executor_client):
-    first = await executor_client.post("/executor-runs", json={
+    first = await executor_client.post("/runs", json={
         "prompt": "do it", "idempotency_key": "once-only",
     })
     assert first.status_code == 202
     await wait_terminal(first.json()["run_id"])
 
-    second = await executor_client.post("/executor-runs", json={
+    second = await executor_client.post("/runs", json={
         "prompt": "do it AGAIN", "idempotency_key": "once-only",
     })
     assert second.status_code == 200  # not 202: nothing was launched
@@ -180,7 +180,7 @@ async def test_idempotency_key_ignores_non_launch_runs(executor_client):
         agent_name="codex-worker", trigger="http", prompt="unrelated",
         provenance=RunProvenance(idempotency_key="shared-key"),
     )
-    resp = await executor_client.post("/executor-runs", json={
+    resp = await executor_client.post("/runs", json={
         "prompt": "the real launch", "idempotency_key": "shared-key",
     })
     assert resp.status_code == 202
@@ -201,7 +201,7 @@ async def test_recovery_after_crash_between_acceptance_and_dispatch(executor_cli
     # ...process restarts:
     assert app_module._run_store.sweep_interrupted() == 1
 
-    resp = await executor_client.post("/executor-runs", json={
+    resp = await executor_client.post("/runs", json={
         "prompt": "lost dispatch", "idempotency_key": "ambiguous-1",
     })
     assert resp.status_code == 200
@@ -210,11 +210,11 @@ async def test_recovery_after_crash_between_acceptance_and_dispatch(executor_cli
     assert body["status"] == "interrupted"  # caller decides how to proceed
 
 
-# ── /executor-runs: refusals ─────────────────────────────────────────────────
+# ── /runs: refusals ─────────────────────────────────────────────────
 
 
 async def test_launch_refuses_hash_mismatch(executor_client):
-    resp = await executor_client.post("/executor-runs", json={
+    resp = await executor_client.post("/runs", json={
         "prompt": "x", "idempotency_key": "hash-check",
         "edf": default_dev_edf(), "expected_sha256": "0" * 64,
     })
@@ -224,7 +224,7 @@ async def test_launch_refuses_hash_mismatch(executor_client):
 
 
 async def test_launch_refuses_incompatible_edf(executor_client):
-    resp = await executor_client.post("/executor-runs", json={
+    resp = await executor_client.post("/runs", json={
         "prompt": "x", "idempotency_key": "incompat-1",
         "edf": minimal_edf(kind="claude-code"),
     })
@@ -236,21 +236,21 @@ async def test_launch_refuses_incompatible_edf(executor_client):
 async def test_launch_refuses_invalid_edf(executor_client):
     edf = default_dev_edf()
     edf["unknownField"] = 1
-    resp = await executor_client.post("/executor-runs", json={
+    resp = await executor_client.post("/runs", json={
         "prompt": "x", "idempotency_key": "invalid-1", "edf": edf,
     })
     assert resp.status_code == 422
 
 
 async def test_launch_refuses_expected_sha_without_edf(executor_client):
-    resp = await executor_client.post("/executor-runs", json={
+    resp = await executor_client.post("/runs", json={
         "prompt": "x", "idempotency_key": "sha-no-edf", "expected_sha256": "0" * 64,
     })
     assert resp.status_code == 422
 
 
 async def test_launch_requires_some_backend(tmp_path):
-    """/executor-runs serves BOTH tiers (capability model-tier-launch/v1), so
+    """/runs serves BOTH tiers (capability run-launch/v1), so
     the 400 is about having no backend at all rather than about not being
     executor-tier. A profile with neither cannot run anything."""
     from unittest.mock import MagicMock
@@ -260,7 +260,7 @@ async def test_launch_requires_some_backend(tmp_path):
     app_module._agent = None
     app_module._run_store = RunStore(root=tmp_path / "runs")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
-        resp = await c.post("/executor-runs", json={"prompt": "x", "idempotency_key": "k"})
+        resp = await c.post("/runs", json={"prompt": "x", "idempotency_key": "k"})
     assert resp.status_code == 400
     assert "model-tier" in resp.json()["detail"]
 
@@ -271,7 +271,7 @@ async def test_launch_requires_some_backend(tmp_path):
 async def test_health_advertises_version_and_contract_capabilities(executor_client):
     body = (await executor_client.get("/health")).json()
     assert "edf-resolve/mirarun.io-v1alpha1" in body["capabilities"]
-    assert "executor-launch/v1" in body["capabilities"]
+    assert "run-launch/v1" in body["capabilities"]
     assert "events-cursor/v1" in body["capabilities"]
     assert "run-snapshot/v1" in body["capabilities"]
     assert "reviewed-publication/v1" in body["capabilities"]
@@ -279,7 +279,19 @@ async def test_health_advertises_version_and_contract_capabilities(executor_clie
     # executor_client fixture has no artifact_sink by default
     assert body["publication"]["backend_configured"] is False
 
-# ── model tier: both tiers launch through /executor-runs ─────────────────────
+async def test_retired_executor_launch_name_is_gone(executor_client):
+    """The rename is a clean break on this side: no /executor-runs alias and
+    no executor-era capability names (callers tolerate both during the
+    transition, so MiraGen carries no compatibility shim)."""
+    resp = await executor_client.post("/executor-runs", json={
+        "prompt": "x", "idempotency_key": "retired-1",
+    })
+    assert resp.status_code in (404, 405)
+    caps = (await executor_client.get("/health")).json()["capabilities"]
+    assert "executor-launch/v1" not in caps
+    assert "model-tier-launch/v1" not in caps
+
+# ── model tier: both tiers launch through /runs ─────────────────────
 
 
 def _model_tier_profile(model: str = "anthropic:claude-sonnet-4-6"):
@@ -317,7 +329,7 @@ async def model_client(tmp_path):
 
 async def test_health_advertises_model_tier_launch(executor_client):
     body = (await executor_client.get("/health")).json()
-    assert "model-tier-launch/v1" in body["capabilities"]
+    assert "run-launch/v1" in body["capabilities"]
 
 
 async def test_model_tier_edf_is_compatible_with_a_matching_model_agent(model_client):

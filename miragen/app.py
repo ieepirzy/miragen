@@ -14,7 +14,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 
@@ -22,9 +22,10 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger as APIntervalTrigger
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, model_validator
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.usage import UsageLimits
@@ -41,6 +42,9 @@ from miragen.edf import (
 )
 from miragen.executor import ExecutorBackend, ExecutorResult, RepositoryCheckout, build_executor
 from miragen.factory import build_agent, registered_handlers, registered_tools
+from miragen.file_secrets import load_file_secrets
+from miragen.model_token import ModelToken, ModelTokenInvalid
+from miragen.model_token import holder as model_token_holder
 from miragen.harness import (
     PYDANTIC_AI, Harness, HarnessTurn, InstanceBusyError, PydanticAIHarness, build_model_harness,
     forget_inactive_harnesses, profile_harness,
@@ -57,13 +61,17 @@ from miragen.models import (
     InterventionAnswer,
     InterventionRequest,
     IntervalTrigger as ProfileIntervalTrigger,
+    MiraRunRefs,
     RepositoryRevision,
     RunProvenance,
     RunRecord,
     RunSummary,
     StartupTrigger as ProfileStartupTrigger,
+    budget_model,
+    mirarun_env,
     sum_usage,
 )
+from miragen import model_rates
 from miragen.publication import (
     PublicationConfigError,
     PublicationError,
@@ -569,6 +577,16 @@ def _append_history_sidecar(instance: str, run_id: str | None, message_count: in
         logger.warning("Failed to append history sidecar entry")
 
 
+def _mirarun_refs(record: RunRecord | None) -> dict[str, str] | None:
+    """The run's MiraRun ids (execution-refs/v1), as its provenance holds
+    them — so a resumed or retried turn gets the same ones."""
+    provenance = record.provenance if record is not None else None
+    refs = getattr(provenance, "mirarun", None) if provenance is not None else None
+    if isinstance(provenance, dict):
+        refs = provenance.get("mirarun")
+    return refs if isinstance(refs, dict) and refs else None
+
+
 async def run_agent(
     prompt: str,
     use_history: bool = False,
@@ -651,6 +669,7 @@ async def run_agent(
         run_id=record.run_id if record is not None else None,
         secret_env=mcp_secret_env or None,
         extra_instructions=memory_packet.text if memory_packet is not None else None,
+        mirarun=_mirarun_refs(record),
     )
     harness = _model_harness()
 
@@ -682,7 +701,8 @@ async def run_agent(
                                            result.usage.cache_write_tokens)
     except Exception as e:
         if record is not None and _run_store is not None:
-            _run_store.finish(record, status="failed", error=str(e))
+            _run_store.finish(record, status="failed", error=str(e),
+                              timings=getattr(e, "timings", None))
             _write_model_run_events(record.run_id, error=str(e))
             _record_audio_artifacts(record.run_id)
             if _memory is not None:
@@ -713,6 +733,7 @@ async def run_agent(
             # which backend ran the agent.
             tool_call_count=len(tool_calls),
             tool_call_failures=sum(1 for c in tool_calls if not c.ok),
+            timings=getattr(result, "timings", None),
         )
         _write_model_run_events(record.run_id, tool_calls=tool_calls, usage=usage, output=output)
         _record_audio_artifacts(record.run_id)
@@ -800,6 +821,7 @@ async def _run_executor_turn(
         prior_usage=record.usage if record is not None else None,
         repositories=repositories,
         mcp_secret_env=mcp_secret_env,
+        execution_env=mirarun_env(_mirarun_refs(record)) or None,
     )
     timeout_s = _executor.spec.turn_timeout_s
     try:
@@ -950,9 +972,11 @@ def _daily_budget_status() -> tuple[int, int] | None:
         return None
     midnight_utc = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     limit = _profile.limits.tokens_per_day
-    used = tokens_used_since(_run_store, midnight_utc)
+    model = budget_model(_profile)
+    used = tokens_used_since(_run_store, midnight_utc, model)
     still_remaining = limit - used
-    used += reserved_tokens_in_flight(_run_store, midnight_utc, _profile.limits.tokens_per_run, still_remaining)
+    used += reserved_tokens_in_flight(
+        _run_store, midnight_utc, _profile.limits.tokens_per_run, still_remaining, model)
     return used, limit
 
 
@@ -1259,26 +1283,14 @@ def _load_file_secrets() -> None:
     """
     Resolve *_FILE env vars into their plain counterparts.
 
-    For every var named FOO_FILE whose value is a readable path, reads that
-    file and sets FOO to its contents (stripped). The _FILE var is then
-    removed so it is not visible to the agent process going forward.
-
     Example: ANTHROPIC_API_KEY_FILE=/run/secrets/anthropic_key
              → os.environ["ANTHROPIC_API_KEY"] = <file contents>
+
+    The _FILE var is removed so it is not visible to the agent process going
+    forward. Standard path variables (SSL_CERT_FILE, …) and files too large
+    to be a secret are left alone; see miragen.file_secrets.
     """
-    file_vars = {k: v for k, v in os.environ.items() if k.endswith("_FILE")}
-    for file_var, path in file_vars.items():
-        secret_path = Path(path)
-        if not secret_path.exists():
-            logger.warning(f"Secret file referenced by {file_var} not found: {path}")
-            continue
-        target_var = file_var[: -len("_FILE")]
-        try:
-            os.environ[target_var] = secret_path.read_text().strip()
-            del os.environ[file_var]
-            logger.info(f"Loaded secret {target_var} from {file_var}")
-        except OSError as e:
-            logger.error(f"Failed to read secret file {path} for {file_var}: {e}")
+    load_file_secrets()
 
 
 # ── Lifespan ────────────────────────────────────────────────────────────────────────────
@@ -1306,6 +1318,21 @@ async def lifespan(app: FastAPI):
     interrupted = _run_store.sweep_interrupted()
     if interrupted:
         logger.warning(f"Marked {interrupted} stale 'running' record(s) as interrupted")
+
+    # Model rates weight cache tokens in budgets (miragen/model_rates.py).
+    # A subdirectory: the runs root itself holds only run records.
+    rates_source = model_rates.source_from_env(os.environ, _run_store.root / "model-rates")
+    model_rates.configure(rates_source)
+    if isinstance(rates_source, model_rates.HttpRatesSource):
+        # With no copy on disk, one bounded synchronous fetch (off the loop)
+        # so the first budget check already has rates.
+        await asyncio.to_thread(rates_source.start)
+        logger.info(f"Model rates from {rates_source.url}, refreshed every {rates_source.refresh_s:.0f}s")
+    elif rates_source is not None:
+        logger.info(f"Model rates from {os.environ.get(model_rates.PATH_ENV)}")
+    else:
+        logger.info("No model rates source configured: budgets count as before rates "
+                    "(cache reads left out, cache writes 1:1)")
 
     # The schedule store exists before the agent is built: the scheduling
     # tools close over it (and managed-schedule registration reuses it
@@ -1390,7 +1417,10 @@ async def lifespan(app: FastAPI):
             prompt = trigger.default_prompt or "Run."
             _scheduler.add_job(
                 run_agent_scheduled,
-                CronTrigger.from_crontab(trigger.schedule),
+                # UTC by contract, like managed schedules above: the scheduler
+                # has no zone of its own, so without this the container's
+                # local zone decided when a profile's cron fired.
+                CronTrigger.from_crontab(trigger.schedule, timezone=timezone.utc),
                 args=[prompt],
                 kwargs={"instance": trigger.instance},
                 id=f"{_profile.name}:cron",
@@ -1453,14 +1483,25 @@ async def lifespan(app: FastAPI):
             inbox_stop = asyncio.Event()
             inbox_task = (asyncio.create_task(_inbox.run(inbox_stop), name="inbox")
                           if _inbox is not None else None)
+            # Harness processes started ahead of their first turn (Grok:
+            # MIRAGEN_GROK_PREWARM); it runs while the server starts serving.
+            prewarm = getattr(_harness, "prewarm", None)
+            prewarm_task = (asyncio.create_task(prewarm(), name="harness-prewarm")
+                            if prewarm is not None else None)
             try:
                 yield
             finally:
+                if prewarm_task is not None and not prewarm_task.done():
+                    prewarm_task.cancel()
+                    with suppress(BaseException):
+                        await prewarm_task
                 inbox_stop.set()
                 if inbox_task is not None:
                     with suppress(Exception):
                         await asyncio.wait_for(inbox_task, timeout=10)
     finally:
+        # The workload's model token ends with the process (ADR-045 §5).
+        model_token_holder().clear()
         _ask_human_guard.inner = _mcp_not_ready
         _voice_mcp_guard.inner = _mcp_not_ready
         _memory_mcp_guard.inner = _mcp_not_ready
@@ -1468,6 +1509,9 @@ async def lifespan(app: FastAPI):
 
     _scheduler.shutdown(wait=False)
     logger.info("Scheduler stopped")
+    if isinstance(rates_source, model_rates.HttpRatesSource):
+        rates_source.stop()
+    model_rates.configure(None)
     if _harness is not None:
         # Long-lived harnesses hold processes (e.g. one grok agent per
         # instance); stop them with the container.
@@ -1498,6 +1542,12 @@ access_log.install()
 # pointing an executor.mcp_servers entry at /mcp/ask-human on this app.
 
 
+def _internal_token_required() -> bool:
+    """miragend sets MIRAGEN_INTERNAL_AUTH=required on isolated agents (the
+    agents host): an empty token is then an error, never "no auth"."""
+    return os.environ.get("MIRAGEN_INTERNAL_AUTH", "").strip().lower() == "required"
+
+
 class _TokenGuardASGI:
     """Route-level `_internal_auth` doesn't reach a mounted sub-app, so the
     same MIRAGEN_INTERNAL_TOKEN contract is enforced here: unset means no
@@ -1510,6 +1560,15 @@ class _TokenGuardASGI:
 
     async def __call__(self, scope, receive, send):
         expected = os.environ.get("MIRAGEN_INTERNAL_TOKEN")
+        if scope["type"] == "http" and not expected and _internal_token_required():
+            await send({
+                "type": "http.response.start",
+                "status": 503,
+                "headers": [(b"content-type", b"application/json")],
+            })
+            await send({"type": "http.response.body",
+                        "body": b'{"error": "internal token required but not configured"}'})
+            return
         if scope["type"] == "http" and expected:
             headers = {
                 k.decode("latin-1").lower(): v.decode("latin-1")
@@ -1632,6 +1691,9 @@ def _require_internal_token(x_miragen_token: Optional[str] = Header(default=None
     a matching X-Miragen-Token header. Unset (the default) means no enforcement,
     keeping single-container deployments zero-config."""
     expected = os.environ.get("MIRAGEN_INTERNAL_TOKEN")
+    if not expected and _internal_token_required():
+        raise HTTPException(status_code=503,
+                            detail={"error": "internal token required but not configured"})
     if expected and not hmac.compare_digest(x_miragen_token or "", expected):
         raise HTTPException(status_code=401, detail={"error": "unauthorized"})
 
@@ -1650,7 +1712,7 @@ _internal_auth = Depends(_require_internal_token)
 # (otherwise POST returns 400). See health["publication"] for config readiness.
 CONTRACT_CAPABILITIES = [
     "edf-resolve/mirarun.io-v1alpha1",   # POST /profiles/resolve
-    "executor-launch/v1",                # POST /executor-runs (idempotency + provenance)
+    "run-launch/v1",                     # POST /runs (idempotent, provenance-carrying run launch)
     "run-snapshot/v1",                   # GET /runs/{id}/snapshot
     "events-cursor/v1",                  # GET /runs/{id}/events?after=
     "run-events-unified/v1",             # /runs/{id}/events serves BOTH tiers
@@ -1659,7 +1721,6 @@ CONTRACT_CAPABILITIES = [
     "interventions/v1",                  # structured question suspension + answered resume
     "ask-human-mcp/v1",                  # /mcp/ask-human MCP tool (writes the sentinel)
     "reviewed-publication/v1",           # POST /runs/{id}/publications (endpoint; backend config required)
-    "model-tier-launch/v1",              # /executor-runs accepts model-tier EDFs (spec.executor.kind: model)
     "instances/v1",                      # named instances: per-instance history + admission control
     "voice/v1",                          # speak tool + /mcp/voice mount + on_complete.speak
     "memory/v1",                         # memory lifecycle: boundary injection + tools + /mcp/memory
@@ -2232,7 +2293,7 @@ async def get_run_events(run_id: str, limit: int = 200, after: Optional[int] = N
 @app.get("/runs/{run_id}/snapshot", dependencies=[_internal_auth])
 async def get_run_snapshot(run_id: str):
     """The immutable resolved-EDF snapshot persisted when the run was
-    launched via POST /executor-runs — canonical document, hash, resolved
+    launched via POST /runs — canonical document, hash, resolved
     profile, and repository/secret plans. 404 for runs launched without an
     EDF."""
     record = _get_executor_record(run_id)
@@ -2274,11 +2335,14 @@ class ExecutorLaunchRequest(BaseModel):
         "refused (409) if re-resolution at this trust boundary disagrees.",
     )
     provenance: Optional[RunProvenance] = None
+    # MiraRun's ids for this run or session (execution-refs/v1): persisted in
+    # the run's provenance and set as MIRARUN_* in the agent's environment.
+    mirarun: Optional[MiraRunRefs] = None
 
 
 def _edf_compatibility(resolved: ResolvedEDF) -> dict | None:
     """Compare a resolved EDF against the agent this service actually runs.
-    Informational on /profiles/resolve; enforced (409) on /executor-runs —
+    Informational on /profiles/resolve; enforced (409) on /runs —
     Stage 1 keeps the current one-agent-per-service topology, so a launch
     executes with the CONFIGURED executor spec and an EDF that resolves to a
     different executor/model/sandbox belongs to a different deployment."""
@@ -2342,19 +2406,99 @@ async def resolve_profile(request: ResolveRequest):
     return body
 
 
+class TurnCredentials(BaseModel):
+    """A run's scoped credentials for one base-tier turn (MiraRun ADR-021,
+    ADR-045 §5), handed over by the control plane when the turn is launched.
+
+    `secret_env` is keyed by the environment variable a capability names in
+    `bearer_token_env`: a pydantic-ai profile resolves it in-process; a CLI
+    harness's tool gateway uses it for that upstream during this turn only.
+    Values are SecretStr so they never print. They are held in memory for
+    the one turn, never written to the run record, the workspace or the
+    conversation, and dropped when the turn ends.
+
+    `repositories` exists so a control plane's checkout bindings are refused
+    loudly rather than ignored: the base tier prepares no checkout (see
+    `run_agent`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Checked in `start_turn`, not by a validator here: a validation error
+    # echoes its input in the 422 body, and the input is the secret.
+    secret_env: dict[str, SecretStr] = Field(default_factory=dict)
+    repositories: dict[str, Any] = Field(default_factory=dict)
+    # The workload's model token {env, token, expires_at} (ADR-045 §5). Not a
+    # run's: it is held for the whole workload (`miragen.model_token`), and
+    # replaced by newer ones from turns or `PUT /credentials/model`.
+    model: dict[str, SecretStr] | None = None
+
+
+def _validated(model: type[BaseModel], data: Any, *, where: str | None = None):
+    """Validate without echoing: an error keeps where and what, never the input."""
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=_errors_without_input(exc.errors(), where)) \
+            from None
+
+
+def _errors_without_input(errors: Any, where: str | None = None) -> list[dict[str, Any]]:
+    prefix = [where] if where else []
+    return [{"loc": [*prefix, *(e.get("loc") or ())], "msg": e.get("msg"), "type": e.get("type")}
+            for e in errors]
+
+
+def _take_model_token(value: dict[str, SecretStr] | dict[str, Any]) -> None:
+    plain = {k: (v.get_secret_value() if isinstance(v, SecretStr) else v)
+             for k, v in value.items()}
+    try:
+        model_token_holder().set(ModelToken.parse(plain))
+    except ModelTokenInvalid as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+_SECRET_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
+
+
+def _turn_secret_env(credentials: TurnCredentials) -> dict[str, str] | None:
+    """A turn's credentials as plain values, checked without ever putting a
+    value into an error."""
+    if credentials.repositories:
+        raise HTTPException(status_code=422, detail="base-tier turns prepare no repository "
+                            "checkout; repository bindings are not accepted here")
+    if len(credentials.secret_env) > 32:
+        raise HTTPException(status_code=422, detail="secret_env: at most 32 entries")
+    out: dict[str, str] = {}
+    for name, value in credentials.secret_env.items():
+        if not _SECRET_ENV_NAME.fullmatch(name):
+            raise HTTPException(status_code=422, detail="secret_env: a name is not an "
+                                "environment variable name")
+        plain = value.get_secret_value()
+        if len(plain) > 8192:
+            raise HTTPException(status_code=422, detail=f"secret_env.{name}: value too long")
+        out[name] = plain
+    return out or None
+
+
 class TurnRequest(BaseModel):
     """One turn in a conversation instance (base tier)."""
 
     prompt: str = Field(min_length=1)
     idempotency_key: str = Field(min_length=1, max_length=200)
     provenance: RunProvenance | None = None
+    # The instance's MiraRun ids (execution-refs/v1). A long-lived instance's
+    # process keeps the refs it was started with; new ones apply from its
+    # next process (rotate the instance to apply them at once).
+    mirarun: MiraRunRefs | None = None
+    # This turn's run-scoped credentials (base tier only).
+    credentials: TurnCredentials | None = None
 
 
 @app.post("/instances/{name}/turns", status_code=202, dependencies=[_internal_auth])
-async def start_turn(name: str, request: TurnRequest, response: Response):
+async def start_turn(name: str, raw: Request, response: Response):
     """Start a turn in a conversation instance, with its history.
 
-    The base tier's name for what /executor-runs does for it: the same
+    The base tier's name for what /runs does for it: the same
     durable, idempotent acceptance (a retried idempotency_key returns the
     original turn with 200 and duplicate: true), the same admission, and the
     turn's record is readable at GET /instances/{name}/turns/{turn_id} (or
@@ -2363,13 +2507,52 @@ async def start_turn(name: str, request: TurnRequest, response: Response):
     _check_instance_name(name)
     if _executor is not None:
         raise HTTPException(status_code=409, detail="an executor-tier agent has no "
-                            "conversation instances; use /executor-runs")
-    result = await launch_executor_run(
+                            "conversation instances; use /runs")
+    # Read raw: `credentials` is taken off before the rest is validated, and
+    # validated on its own, so no error about any field ever carries a secret.
+    try:
+        body = json.loads(await raw.body())
+    except ValueError:
+        raise HTTPException(status_code=422, detail="body is not JSON") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="body must be an object")
+    raw_credentials = body.pop("credentials", None)
+    request = _validated(TurnRequest, body)
+    credentials = (_validated(TurnCredentials, raw_credentials, where="credentials")
+                   if raw_credentials is not None else None)
+    turn_secret_env = _turn_secret_env(credentials) if credentials is not None else None
+    if credentials is not None and credentials.model is not None:
+        _take_model_token(credentials.model)
+    result = await _launch_run(
         ExecutorLaunchRequest(prompt=request.prompt, idempotency_key=request.idempotency_key,
-                              provenance=request.provenance, instance=name, use_history=True),
-        response)
+                              provenance=request.provenance, instance=name, use_history=True,
+                              mirarun=request.mirarun),
+        response,
+        turn_secret_env=turn_secret_env)
     return {"turn_id": result["run_id"], "instance": name,
             **{k: v for k, v in result.items() if k in ("status", "duplicate")}}
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Every 422 keeps each error's location, message and type, and drops
+    `input` and `ctx`: a body can carry a credential (a turn's, a model
+    token), and an error about a sibling field would otherwise echo it."""
+    return JSONResponse(status_code=422, content={"detail": _errors_without_input(exc.errors())})
+
+
+@app.put("/credentials/model", status_code=204, dependencies=[_internal_auth])
+async def put_model_credential(request: Request):
+    """The workload's refreshed model token, from its spoke (ADR-045 §5).
+    Read raw and checked here, so an error never echoes the token."""
+    try:
+        body = json.loads(await request.body())
+    except ValueError:
+        raise HTTPException(status_code=422, detail="body is not JSON") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="body must be an object")
+    _take_model_token(body)
+    return Response(status_code=204)
 
 
 @app.get("/instances/{name}/turns/{turn_id}", response_model=RunRecord, dependencies=[_internal_auth])
@@ -2384,9 +2567,26 @@ async def get_turn(name: str, turn_id: str):
     return record
 
 
-@app.post("/executor-runs", status_code=202, dependencies=[_internal_auth])
+@app.post("/runs", status_code=202, dependencies=[_internal_auth])
 async def launch_executor_run(request: ExecutorLaunchRequest, response: Response):
+    """Idempotent, provenance-carrying executor launch (see `_launch_run`).
+    Run-scoped credentials reach this route only through the EDF's secret
+    bindings (`context.secrets`); the base tier's turn credentials do not."""
+    return await _launch_run(request, response)
+
+
+async def _launch_run(
+    request: ExecutorLaunchRequest,
+    response: Response,
+    *,
+    turn_secret_env: dict[str, str] | None = None,
+):
     """Idempotent, provenance-carrying executor launch.
+
+    `turn_secret_env` is a base-tier turn's run-scoped credentials
+    (`TurnCredentials`), already keyed by environment variable name. It joins
+    `mcp_secret_env` for this one run, is never persisted, and is cleared
+    when the run ends.
 
     Acceptance is DURABLE-FIRST: the run record (with provenance and, when an
     EDF is supplied, the resolved snapshot + hash) is persisted before this
@@ -2397,14 +2597,13 @@ async def launch_executor_run(request: ExecutorLaunchRequest, response: Response
     true) instead of launching twice, and the caller decides how to proceed
     with full knowledge of its status.
     """
-    # Both tiers launch here (capability model-tier-launch/v1). The endpoint
-    # name is executor-era and kept for compatibility; what it actually means
-    # is "durable, idempotent, provenance-carrying launch", which is not
-    # tier-specific. A profile with neither backend cannot run at all.
+    # Both tiers launch here (capability run-launch/v1): a durable,
+    # idempotent, provenance-carrying launch, which is not tier-specific.
+    # A profile with neither backend cannot run at all.
     if _executor is None and not _model_ready():
         raise HTTPException(
             status_code=400,
-            detail="this agent has no backend configured; /executor-runs requires "
+            detail="this agent has no backend configured; /runs requires "
             "an executor-tier or model-tier profile",
         )
     if _run_store is None or _profile is None:
@@ -2486,6 +2685,8 @@ async def launch_executor_run(request: ExecutorLaunchRequest, response: Response
                 if resolved is not None
                 else {}
             ),
+            **({"mirarun": refs} if (refs := (request.mirarun.present()
+                                               if request.mirarun else None)) else {}),
         }
     )
 
@@ -2509,7 +2710,7 @@ async def launch_executor_run(request: ExecutorLaunchRequest, response: Response
             agent_name=_profile.name,
             trigger="launch",
             prompt=request.prompt,
-            # Guarded: model-tier launches (model-tier-launch/v1) reach here
+            # Guarded: model-tier launches (run-launch/v1) reach here
             # with no executor block.
             executor=_profile.executor.executor if _profile.executor else None,
             model=_profile.executor.model if _profile.executor else None,
@@ -2553,6 +2754,8 @@ async def launch_executor_run(request: ExecutorLaunchRequest, response: Response
             value = request.context.secrets.get(binding.name)
             if value:
                 mcp_secret_env[binding.environment_variable] = value
+    if turn_secret_env:
+        mcp_secret_env.update(turn_secret_env)
 
     async def _background_run() -> None:
         try:
@@ -2569,6 +2772,8 @@ async def launch_executor_run(request: ExecutorLaunchRequest, response: Response
             # so a launch exception never propagates into a bare task error.
             logger.error(f"[{_profile.name}] launched run failed: {e}", exc_info=True)
         finally:
+            # This run's credentials end with it.
+            mcp_secret_env.clear()
             release()
 
     _spawn_background(_background_run())
@@ -3040,7 +3245,8 @@ async def run_stream(request: RunRequest):
                     stream_result = stream.result
             except Exception as e:
                 if record is not None and _run_store is not None:
-                    _run_store.finish(record, status="failed", error=str(e), output="".join(chunks) or None)
+                    _run_store.finish(record, status="failed", error=str(e), output="".join(chunks) or None,
+                                      timings=getattr(e, "timings", None))
                     _write_model_run_events(record.run_id, error=str(e))
                     if _memory is not None:
                         await _memory.finish_turn(
@@ -3058,6 +3264,7 @@ async def run_stream(request: RunRequest):
                     tool_calls=tool_calls,
                     tool_call_count=len(tool_calls),
                     tool_call_failures=sum(1 for c in tool_calls if not c.ok),
+                    timings=getattr(stream_result, "timings", None),
                 )
                 _write_model_run_events(
                     record.run_id, tool_calls=tool_calls, usage=usage, output="".join(chunks)

@@ -4,11 +4,14 @@ real tool gateway over HTTP, real session files on disk."""
 
 from __future__ import annotations
 
+import contextlib
+
 import asyncio
 import json
 import os
 import socket
 import stat
+import time
 import sys
 from pathlib import Path
 
@@ -265,10 +268,21 @@ async def test_stream_yields_deltas_then_result(env):
     assert deltas == ["echo: ", "stream me\n"] and stream.result.output == "echo: stream me\n"
 
 
-async def test_per_launch_credentials_are_refused_not_dropped(env):
+async def test_per_launch_credentials_reach_the_gateway_for_that_turn_only(env):
     h = env.harness()
-    with pytest.raises(GrokHarnessError, match="per-launch MCP credentials"):
-        await h.run(turn("hi", secret_env={"TOKEN": "x"}))
+    seen = []
+    original = h.gateway.turn
+
+    @contextlib.contextmanager
+    def spy(instance, run_id, *, secret_env=None):
+        with original(instance, run_id, secret_env=secret_env) as log:
+            seen.append(dict(log.secret_env or {}))
+            yield log
+        seen.append(log.secret_env)
+
+    h.gateway.turn = spy
+    await h.run(turn("hi", secret_env={"TOKEN": "x"}))
+    assert seen == [{"TOKEN": "x"}, None]
 
 
 # ── through the app tier ─────────────────────────────────────────────────────
@@ -471,13 +485,309 @@ async def test_http_delete_instance_discards_the_grok_conversation(app_with_grok
         assert (await c.delete("/instances/nope")).status_code == 404
 
 
+# ── MiraRun execution refs (execution-refs/v1) ─────────────────────────────
+
+MIRARUN_REFS = {"agent_session_id": "4f0c2a7e-1d2b-4c5e-9f00-112233445566",
+                "lane_id": "lane-1", "lane_role": "engineer", "lane_slot": "engineer-1"}
+MIRARUN_ENV = {"MIRARUN_AGENT_SESSION_ID": MIRARUN_REFS["agent_session_id"],
+               "MIRARUN_LANE_ID": "lane-1", "MIRARUN_LANE_ROLE": "engineer",
+               "MIRARUN_LANE_SLOT": "engineer-1"}
+
+
+def _spy_env(harness) -> list[dict]:
+    seen: list[dict] = []
+    original = harness._env
+
+    def spy(instance):
+        env = original(instance)
+        seen.append(env)
+        return env
+
+    harness._env = spy
+    return seen
+
+
+async def test_grok_spawns_with_refs_and_one_off_runs_keep_none(env):
+    h = env.harness()
+    seen = _spy_env(h)
+    await h.run(turn("hello", mirarun=MIRARUN_REFS))
+    assert seen and {k: seen[0][k] for k in MIRARUN_ENV} == MIRARUN_ENV
+    await h.run(turn("once", use_history=False, run_id="eph", mirarun={"run_id": "run-9"}))
+    assert seen[-1]["MIRARUN_RUN_ID"] == "run-9"
+    assert not h.__dict__.get("_mirarun_ephemeral")
+
+
+async def test_usage_counts_model_requests_and_records_context(env):
+    """requests = model requests the turn really made (response_completed per
+    call, at least one per tool round + 1), not a hard-coded 1; context_tokens
+    = the last request's prompt size."""
+    h = env.harness()
+    plain = await h.run(turn("hello", run_id="r1"))
+    assert plain.usage.requests == 1
+    assert plain.usage.context_tokens is not None and plain.usage.context_tokens > 0
+    # A tool round with no per-call usage of its own still costs a second request.
+    tool = await h.run(turn('SAY Checking.\nCALL speak {"text": "x"}\nSAY done', run_id="r2"))
+    assert tool.usage.requests == 2
+    # Three reported model calls in one turn are three requests.
+    rounds = await h.run(turn("ROUND\nROUND\nSAY ok", run_id="r3"))
+    assert rounds.usage.requests == 3
+    assert rounds.usage.context_tokens > plain.usage.context_tokens  # the context grew
+
+
+def _names(timings):
+    return [s["name"] for s in timings["spans"]]
+
+
+async def test_a_turn_records_where_its_time_went_cold_then_warm(env):
+    """Mira#86: spawn / initialize / session open on the turn that started
+    the agent, then prompt, first update, model responses, tool calls."""
+    h = env.harness()
+    cold = await h.run(turn('SAY Checking.\nCALL speak {"text": "x"}\nSAY done', run_id="r1"))
+    t = cold.timings
+    assert t["cold"] is True and t["total_ms"] > 0 and t["started_at"].endswith("Z")
+    names = _names(t)
+    for name in ("agent", "spawn", "initialize", "session_open", "lock_wait", "compose",
+                 "prompt_sent", "first_update", "model_response", "tool_call", "end"):
+        assert name in names, name
+    session = next(s for s in t["spans"] if s["name"] == "session_open")
+    assert session["detail"]["mode"] == "new"
+    call = next(s for s in t["spans"] if s["name"] == "tool_call")
+    assert call["detail"]["tool"] == "speak" and call["duration_ms"] is not None
+    assert [s["start_ms"] for s in t["spans"]] == sorted(s["start_ms"] for s in t["spans"])
+    s = t["summary"]
+    assert s["spawn_ms"] >= 0 and s["first_update_ms"] > 0 and s["total_ms"] == t["total_ms"]
+    assert s["tools_ms"] == call["duration_ms"]
+
+    warm = await h.run(turn("hello again", run_id="r2"))
+    assert warm.timings["cold"] is False
+    assert not {"spawn", "initialize", "session_open"} & set(_names(warm.timings))
+
+
+async def test_a_failed_turn_carries_its_timings_and_tool_calls_on_the_error(env):
+    """Review on #209: the timed-out turn with a slow tool is the one most
+    worth a waterfall, so its tool_call spans must survive the timeout."""
+    h = env.harness(turn_timeout_s=0.5)
+    with pytest.raises(GrokHarnessError) as err:
+        await h.run(turn('CALL speak {"text": "x"}\nSLEEP', run_id="r1"))
+    t = err.value.timings
+    assert t["cold"] is True and "prompt_sent" in _names(t) and "end" not in _names(t)
+    assert "tool_call" in _names(t) and t["summary"]["tools_ms"] >= 0
+
+
+async def test_another_instances_listing_is_not_claimed_by_this_turn(env):
+    """Review on #209 (probe): b's agent listing tools while a's turn runs
+    must not land in a's waterfall; a listing by a's own session does."""
+    import time as _time
+    h = env.harness()
+    await asyncio.gather(h.run(turn("hi", instance="a", run_id="a0")),
+                         h.run(turn("hi", instance="b", run_id="b0")))
+
+    async def listings_during_a():
+        while "a" not in h.gateway._active:
+            await asyncio.sleep(0)
+        for who in ("b", "a"):
+            now = _time.monotonic()
+            h.gateway.listings.append({"upstream": "home", "instance": who, "start": now,
+                                       "end": now + 0.01, "cached": False,
+                                       "backing_off": False, "ok": True})
+    ra, _ = await asyncio.gather(h.run(turn("hello", instance="a", run_id="a1")),
+                                 listings_during_a())
+    claimed = [sp for sp in ra.timings["spans"] if sp["name"] == "list_tools"]
+    assert len(claimed) == 1 and claimed[0]["detail"]["upstream"] == "home"
+    assert ra.timings["summary"]["list_tools_ms"] == claimed[0]["duration_ms"]
+
+
+async def test_timing_trouble_never_fails_a_turn_or_masks_its_error(env, monkeypatch):
+    h = env.harness()
+
+    def broken(*a, **kw):
+        raise RuntimeError("timing bug")
+    monkeypatch.setattr(h, "_finish_timings", broken)
+    ok = await h.run(turn("hello", run_id="r1"))
+    assert ok.output == "echo: hello\n" and ok.timings is None
+    h.settings.turn_timeout_s = 0.3
+    with pytest.raises(GrokHarnessError, match="exceeded"):   # the real error, not the timing one
+        await h.run(turn("SLEEP", run_id="r2"))
+
+
+async def test_spawn_spans_start_when_the_spawn_did_not_when_the_wait_began(env):
+    """Review on #209: _agent_for first waits on the spawn lock (another
+    instance spawning); the spawn spans sit after that wait."""
+    h = env.harness()
+
+    async def hold_spawn_lock():
+        async with h._spawn_lock:
+            await asyncio.sleep(0.4)
+    holder = asyncio.create_task(hold_spawn_lock())
+    await asyncio.sleep(0)
+    result = await h.run(turn("hello", run_id="r1"))
+    await holder
+    spans = {sp["name"]: sp for sp in result.timings["spans"]}
+    assert spans["spawn"]["start_ms"] - spans["agent"]["start_ms"] >= 300
+    assert spans["agent"]["duration_ms"] >= 400
+
+
+async def test_the_run_record_carries_the_turns_timings_over_http(app_with_grok):
+    """app.py wiring: /run's record has the harness timings (+ dispatch_ms),
+    a failed run's record has the error's, the stream path too."""
+    from httpx import ASGITransport, AsyncClient
+    app_module = app_with_grok
+    async with AsyncClient(transport=ASGITransport(app=app_module.app), base_url="http://t") as c:
+        body = (await c.post("/run", json={"prompt": "hi", "use_history": True,
+                                           "instance": "chat"})).json()
+        rec = (await c.get(f"/runs/{body['run_id']}")).json()
+        assert rec["timings"]["cold"] is True and "dispatch_ms" in rec["timings"]["summary"]
+        async with c.stream("POST", "/run/stream", json={"prompt": "streamed", "use_history": True,
+                                                         "instance": "chat"}) as resp:
+            [line async for line in resp.aiter_lines()]
+
+        async def by_prompt(text):
+            runs = (await c.get("/runs")).json()
+            runs = runs["runs"] if isinstance(runs, dict) else runs
+            rid = next(r["run_id"] for r in runs if text in (r.get("prompt_preview") or ""))
+            return (await c.get(f"/runs/{rid}")).json()
+        rec = await by_prompt("streamed")
+        assert rec["timings"]["cold"] is False
+        app_module._harness.settings.turn_timeout_s = 0.3
+        failed = await c.post("/run", json={"prompt": "SLEEP", "use_history": True,
+                                            "instance": "chat"})
+        assert failed.status_code >= 400
+        rec = await by_prompt("SLEEP")
+        assert rec["status"] == "failed" and "prompt_sent" in _names(rec["timings"])
+
+
+async def test_grok_end_usage_fills_model_calls_cache_reasoning_api_time_and_cost(env):
+    # grok 1.0.62's end usage keys, as logged live (2026-10-18).
+    (env.home / "fake-end-usage.json").write_text(json.dumps({
+        "inputTokens": 10442, "outputTokens": 34, "cachedReadTokens": 9856,
+        "cacheCreationTokens": 12, "reasoningTokens": 20, "apiDurationMs": 15123,
+        "costUsdTicks": 777, "modelCalls": 3, "numTurns": 1, "totalTokens": 10476}))
+    h = env.harness()
+    result = await h.run(turn("hello", run_id="r1"))
+    u = result.usage
+    assert (u.cached_input_tokens, u.cache_write_tokens, u.reasoning_tokens) == (9856, 12, 20)
+    assert (u.api_duration_ms, u.cost_usd_ticks, u.requests) == (15123, 777, 3)
+    assert result.timings["summary"]["model_api_ms"] == 15123
+
+
+async def test_reasoning_effort_is_set_per_instance(env):
+    # Mira (2026-10-18): chat on medium, heartbeats on low; grok's default
+    # for grok-4.6 is high.
+    h = env.harness(effort="medium", instance_effort={"mira-heartbeat": "low"})
+    chat = await h.run(turn("one", instance="chat"))
+    await h.run(turn("one", instance="mira-heartbeat", run_id="r2"))
+    argvs = {e["cwd"].rsplit("/", 1)[-1]: e["argv"] for e in env.log() if "argv" in e}
+    assert argvs["chat"][argvs["chat"].index("--reasoning-effort") + 1] == "medium"
+    assert argvs["mira-heartbeat"][argvs["mira-heartbeat"].index("--reasoning-effort") + 1] == "low"
+    assert argvs["chat"][-2:] == ["--no-leader", "stdio"]
+    spawn = next(sp for sp in chat.timings["spans"] if sp["name"] == "spawn")
+    assert spawn["detail"]["effort"] == "medium"
+
+
+async def test_no_effort_leaves_grok_its_default(env):
+    h = env.harness()
+    await h.run(turn("one"))
+    start = next(e for e in env.log() if "argv" in e)
+    assert "--reasoning-effort" not in start["argv"]
+
+
+def test_effort_settings_from_env(monkeypatch):
+    monkeypatch.setenv("MIRAGEN_GROK_EFFORT", "Medium")
+    monkeypatch.setenv("MIRAGEN_GROK_INSTANCE_EFFORT", "mira-heartbeat=low, other=xhigh")
+    s = GrokSettings.from_env(gateway_url="http://x/")
+    assert s.effort == "medium" and s.effort_for("chat") == "medium"
+    assert s.effort_for("mira-heartbeat") == "low" and s.effort_for("other") == "xhigh"
+    monkeypatch.setenv("MIRAGEN_GROK_INSTANCE_EFFORT", "mira-heartbeat=lowest")
+    with pytest.raises(ValueError, match="unknown reasoning effort 'lowest'"):
+        GrokSettings.from_env(gateway_url="http://x/")
+
+
+async def test_instance_idle_stops_a_background_lane_and_keeps_the_chat(env):
+    # Mira (2026-10-18): the chat stays warm for a week, the heartbeat's
+    # process stops as soon as its beat is done.
+    h = env.harness(idle_s=3600.0, instance_idle_s={"mira-heartbeat": 1.0})
+    await h.run(turn("one", instance="chat"))
+    await h.run(turn("one", instance="mira-heartbeat", run_id="r2"))
+    deadline = time.monotonic() + 10
+    while "mira-heartbeat" in h.status()["processes"] and time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+    assert h.status()["processes"] == ["chat"]
+
+
+def test_instance_idle_settings_from_env(monkeypatch):
+    monkeypatch.setenv("MIRAGEN_GROK_IDLE_S", "604800")
+    monkeypatch.setenv("MIRAGEN_GROK_INSTANCE_IDLE_S", "mira-heartbeat=120, mira-events=1800")
+    s = GrokSettings.from_env(gateway_url="http://x/")
+    assert s.idle_for("conv_x") == 604800 and s.idle_for("mira-heartbeat") == 120
+    assert s.idle_for("mira-events") == 1800
+    for bad in ("mira-heartbeat", "mira-heartbeat=soon", "=60", "x=-1", "x=nan"):
+        monkeypatch.setenv("MIRAGEN_GROK_INSTANCE_IDLE_S", bad)
+        with pytest.raises(ValueError, match="expected instance=seconds"):
+            GrokSettings.from_env(gateway_url="http://x/")
+
+
+async def test_prewarm_starts_the_most_recent_matching_instance_and_its_turn_is_warm(env):
+    # Mira#86: most of Ilari's messages came hours apart, after a deploy or an
+    # idle reap, and paid ~15 s of grok start + session/load.
+    h = env.harness()
+    await h.run(turn("one", instance="conv_old", run_id="r1"))
+    await h.run(turn("one", instance="mira-heartbeat", run_id="r2"))
+    await h.run(turn("one", instance="conv_new", run_id="r3"))
+    await h.aclose()
+    h2 = env.harness(prewarm=("conv_*",), prewarm_max=1)
+    assert await h2.prewarm() == ["conv_new"]
+    assert h2.status()["processes"] == ["conv_new"]
+    res = await h2.run(turn("HISTORY", instance="conv_new", run_id="r4"))
+    assert res.output.startswith("turns=2")          # the same conversation, resumed
+    assert res.timings["cold"] is False              # its process was already running
+
+
+async def test_prewarm_is_off_by_default_and_never_exceeds_the_process_cap(env):
+    h = env.harness()
+    await h.run(turn("one", instance="conv_a", run_id="r1"))
+    await h.run(turn("one", instance="conv_b", run_id="r2"))
+    await h.aclose()
+    assert await env.harness().prewarm() == []
+    capped = env.harness(prewarm=("conv_*",), prewarm_max=5, max_processes=1)
+    assert len(await capped.prewarm()) == 1
+
+
+def test_prewarm_settings_from_env(monkeypatch):
+    monkeypatch.setenv("MIRAGEN_GROK_PREWARM", "conv_*, chat")
+    monkeypatch.setenv("MIRAGEN_GROK_PREWARM_MAX", "2")
+    s = GrokSettings.from_env(gateway_url="http://x/")
+    assert s.prewarm == ("conv_*", "chat") and s.prewarm_max == 2
+
+
+async def test_a_warm_turn_never_waits_behind_another_spawn(env):
+    # Review of #215: a prewarm holds the spawn lock for a whole spawn
+    # (~15 s); a turn whose process is already running must not wait on it.
+    import asyncio
+
+    h = env.harness()
+    await h.run(turn("one", instance="warm", run_id="r1"))
+    async with h._spawn_lock:                  # someone else is spawning
+        res = await asyncio.wait_for(h.run(turn("two", instance="warm", run_id="r2")), 5)
+    assert res.timings["cold"] is False
+
+
+async def test_prewarm_skips_instances_with_mirarun_refs(env):
+    h = env.harness()
+    await h.run(turn("one", instance="conv_a", run_id="r1"))
+    await h._update_instance("conv_a", mirarun={"MIRARUN_RUN_ID": "x"})
+    await h.aclose()
+    assert await env.harness(prewarm=("conv_*",)).prewarm() == []
+
+
 async def test_a_grok_that_dies_at_startup_says_why(env):
+    # The process exits before answering initialize: its exit status and
+    # stderr are the only account of why, and the error carries both.
     (env.home / "fake-crash.txt").write_text(
         "thread 'main' panicked: failed to spawn thread: Resource temporarily unavailable\n")
     h = env.harness()
-    with pytest.raises(GrokHarnessError) as err:
+    with pytest.raises(ConnectionError) as err:
         await h.run(turn("hi"))
     msg = str(err.value)
-    assert "exited during startup" in msg
+    assert "exit 3" in msg
     assert "Resource temporarily unavailable" in msg
     assert h.status()["processes"] == []

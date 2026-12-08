@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import hashlib
 import json
 import logging
@@ -51,10 +52,11 @@ from grok_build_client import AcpSession
 
 from miragen.executor.grok_hermetic import hermetic_home_dir, write_hermetic_home
 from miragen.harness.base import (
-    HarnessResult, HarnessTurn, InstanceBusyError, TaskStream, parse_harness_model,
+    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, parse_harness_model,
 )
 from miragen.harness.gateway import ToolGateway
 from miragen.harness.served import ServedLedger
+from miragen.harness.timing import TurnTimer
 from miragen.harness.grok_lifecycle import (
     Decision, Handoff, Ledger, LifecyclePolicy, SessionStats, ThresholdPolicy,
     accepted_memory_writes, load_policy, memory_save_prompt, rotation_prompt,
@@ -74,6 +76,8 @@ ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"
 # Tool names that are dispatchers, not tools: allowed only when they carry a
 # gateway tool (checked via the call's content).
 DISPATCHERS = ("use_tool", "search_tool")
+# grok's reasoning-effort levels (grok 1.0.62: low, medium, high, xhigh).
+EFFORTS = ("low", "medium", "high", "xhigh")
 # How grok says a session no longer fits the model (observed live on
 # 2026-10-05: "[input_too_large] The prompt is too long for this model's
 # context window (1379801 tokens > 500000 tokens)"). It is on stderr only:
@@ -89,7 +93,6 @@ class GrokContextOverflowError(GrokHarnessError):
     """The session has outgrown the model's context window: every turn in it
     fails before sampling, so the lifecycle policy (which runs after a turn
     that succeeded) never gets to compact or rotate it."""
-
 
 def _new_lines(before: list[str], after: list[str]) -> list[str]:
     """The lines of a bounded stderr tail that arrived after `before` was
@@ -117,6 +120,26 @@ class GrokSettings:
     # grok's own auto-compaction, as a safety net above the policy (percent
     # of the model's window; grok-4.7: 500k). None leaves grok's default.
     native_compact_percent: int | None = 90
+    # Reasoning effort per process (`--reasoning-effort`): `effort` for every
+    # instance, `instance_effort` overriding it by instance name. None leaves
+    # grok's default for the model (grok-4.6: high).
+    effort: str | None = None
+    instance_effort: dict[str, str] = field(default_factory=dict)
+    # Instances (glob patterns) started in the background when miragen
+    # starts, most recently used first, at most `prewarm_max`: the first turn
+    # after a restart finds its process running (grok's start + session/load
+    # is ~15 s). No model call is made. Empty: none.
+    prewarm: tuple[str, ...] = ()
+    prewarm_max: int = 1
+    # Idle limit by instance name, overriding `idle_s`: a chat kept warm for
+    # days next to background lanes that stop as soon as their turn is done.
+    instance_idle_s: dict[str, float] = field(default_factory=dict)
+
+    def effort_for(self, instance: str) -> str | None:
+        return self.instance_effort.get(instance, self.effort)
+
+    def idle_for(self, instance: str) -> float:
+        return self.instance_idle_s.get(instance, self.idle_s)
 
     @classmethod
     def from_env(cls, *, gateway_url: str) -> "GrokSettings":
@@ -135,7 +158,50 @@ class GrokSettings:
             session_retention_days=float(env.get("MIRAGEN_GROK_SESSION_RETENTION_DAYS", "30")),
             native_compact_percent=(int(env["MIRAGEN_GROK_NATIVE_COMPACT_PERCENT"])
                                     if env.get("MIRAGEN_GROK_NATIVE_COMPACT_PERCENT") else 90),
+            effort=_effort(env.get("MIRAGEN_GROK_EFFORT") or None, "MIRAGEN_GROK_EFFORT"),
+            instance_effort=_instance_efforts(env.get("MIRAGEN_GROK_INSTANCE_EFFORT", "")),
+            prewarm=tuple(p.strip() for p in env.get("MIRAGEN_GROK_PREWARM", "").split(",")
+                          if p.strip()),
+            prewarm_max=int(env.get("MIRAGEN_GROK_PREWARM_MAX", "1")),
+            instance_idle_s=_instance_idles(env.get("MIRAGEN_GROK_INSTANCE_IDLE_S", "")),
         )
+
+
+def _effort(value: str | None, source: str) -> str | None:
+    """A known effort level or None; a typo fails at startup, not as an agent
+    that dies on every spawn."""
+    if value is None:
+        return None
+    value = value.strip().lower()
+    if value not in EFFORTS:
+        raise ValueError(f"{source}: unknown reasoning effort '{value}' (one of {', '.join(EFFORTS)})")
+    return value
+
+
+def _instance_efforts(raw: str) -> dict[str, str]:
+    """``MIRAGEN_GROK_INSTANCE_EFFORT=mira-heartbeat=low,other=medium``."""
+    efforts: dict[str, str] = {}
+    for item in filter(None, (part.strip() for part in raw.split(","))):
+        name, sep, level = item.partition("=")
+        if not sep or not name.strip():
+            raise ValueError(f"MIRAGEN_GROK_INSTANCE_EFFORT: expected instance=level, got '{item}'")
+        efforts[name.strip()] = _effort(level, f"MIRAGEN_GROK_INSTANCE_EFFORT ({name.strip()})")
+    return efforts
+
+
+def _instance_idles(raw: str) -> dict[str, float]:
+    """``MIRAGEN_GROK_INSTANCE_IDLE_S=mira-heartbeat=120,mira-events=1800``."""
+    idles: dict[str, float] = {}
+    for item in filter(None, (part.strip() for part in raw.split(","))):
+        name, sep, seconds = item.partition("=")
+        try:
+            value = float(seconds) if sep and name.strip() else -1.0
+        except ValueError:
+            value = -1.0
+        if not value >= 0:  # also NaN, which would never compare as idle
+            raise ValueError(f"MIRAGEN_GROK_INSTANCE_IDLE_S: expected instance=seconds, got '{item}'")
+        idles[name.strip()] = value
+    return idles
 
 
 @dataclass
@@ -149,6 +215,9 @@ class _Agent:
     # Turns that hold this agent (reserved under the spawn lock, before the
     # turn takes `lock`): eviction and the reaper never touch a reserved agent.
     reserved: int = 0
+    # How starting it went (spawn / initialize / session_open, ms; the
+    # session mode), until the turn it was started for records it.
+    startup: dict | None = None
 
     @property
     def busy(self) -> bool:
@@ -227,7 +296,7 @@ def builtin_tool_call(params: dict[str, Any], enabled: frozenset[str]) -> str | 
 NATIVE_CAPABILITIES: dict[str, str] = {"WebSearch": "web_search", "WebFetch": "web_fetch"}
 
 
-class GrokHarness:
+class GrokHarness(MiraRunEnv):
     name = NAME
     native_capabilities = frozenset(NATIVE_CAPABILITIES)
 
@@ -336,6 +405,7 @@ class GrokHarness:
             "GROK_HOME": str(self.settings.grok_home),
             GATEWAY_TOKEN_ENV: self.gateway.credential(instance),
         })
+        env.update(self._mirarun_env(instance))
         return env
 
     # ── processes ────────────────────────────────────────────────────────
@@ -348,6 +418,7 @@ class GrokHarness:
     async def _spawn(self, instance: str, *, ephemeral: bool) -> _Agent:
         workdir = self.settings.workdirs / instance
         workdir.mkdir(parents=True, exist_ok=True)
+        effort = self.settings.effort_for(instance)
         acp = self._session_factory(
             grok_bin=self.settings.grok_bin,
             grok_home=str(self.settings.grok_home),
@@ -355,41 +426,36 @@ class GrokHarness:
             model=self.model,
             env=self._env(instance),
             permission_handler=self._permission,
-            extra_args=["--agent-profile", str(self.settings.grok_home / PROFILE_FILE)],
+            extra_args=["--agent-profile", str(self.settings.grok_home / PROFILE_FILE),
+                        *(["--reasoning-effort", effort] if effort else [])],
             cwd=str(workdir),
             strict_auth=True,
         )
+        startup: dict = {"t_spawn": time.monotonic(), "effort": effort}
         try:
             await acp.start()
-            session_id = await self._open_session(acp, instance, str(workdir), ephemeral=ephemeral)
-        except ConnectionError as exc:
-            # The process exited before answering (it crashed, or could not
-            # start at all): its stderr is the only account of why.
-            tail = await self._stderr_after_exit(acp)
-            await acp.close()
-            raise GrokHarnessError(
-                f"grok exited during startup ({exc}); stderr: "
-                f"{' | '.join(tail[-8:]) or '(empty)'}") from exc
+            opened = time.monotonic()
+            session_id = await self._open_session(acp, instance, str(workdir), ephemeral=ephemeral,
+                                                  startup=startup)
+            startup.update(getattr(acp, "start_timings", None) or {})
+            startup["session_open_ms"] = round((time.monotonic() - opened) * 1000, 1)
         except BaseException:
+            if acp.close_reason:  # it died on its own: say why, not just "closed"
+                logger.warning("grok harness: agent for %s died while starting: %s",
+                               instance, acp.close_reason)
             await acp.close()  # never leave a half-started agent running
             raise
-        return _Agent(instance=instance, acp=acp, session_id=session_id, ephemeral=ephemeral)
-
-    @staticmethod
-    async def _stderr_after_exit(acp: AcpSession) -> list[str]:
-        # stdout's EOF can beat the last stderr lines: let the drain finish.
-        drain = getattr(acp, "_stderr_task", None)
-        if drain is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(asyncio.shield(drain), timeout=2)
-        return acp.stderr_tail()
+        return _Agent(instance=instance, acp=acp, session_id=session_id, ephemeral=ephemeral,
+                      startup=startup)
 
     async def _open_session(self, acp: AcpSession, instance: str, cwd: str, *,
-                            ephemeral: bool) -> str:
+                            ephemeral: bool, startup: dict | None = None) -> str:
+        startup = {} if startup is None else startup
         rules = {"rules": self.instructions} if self.instructions else {}
         known = None if ephemeral else self._load_state().get(instance)
         if known:
             if known.get("instructions_sha") == instructions_hash(self.instructions):
+                startup["session_mode"] = "load"
                 return await acp.session_load(known["session_id"], cwd, mcp_servers=[])
             # Instructions changed. Grok fixes a session's system rules at
             # session/new — neither fork nor load accepts new ones (verified
@@ -401,6 +467,7 @@ class GrokHarness:
                     "mcpServers": []})
                 session_id = str((forked or {}).get("newSessionId") or "")
                 if session_id:
+                    startup["session_mode"] = "fork"
                     await acp.session_load(session_id, cwd, mcp_servers=[])
                     await self._save_instance(instance, session_id, update_pending=True)
                     logger.info("grok harness: forked %s for new instructions", instance)
@@ -408,6 +475,7 @@ class GrokHarness:
             except Exception as exc:
                 logger.warning("grok harness: fork of %s failed (%s); starting a new session",
                                instance, exc)
+        startup["session_mode"] = "new"
         session_id = await acp.session_new(cwd, mcp_servers=[], yolo=False, meta=rules)
         if not ephemeral:
             await self._save_instance(instance, session_id)
@@ -418,6 +486,12 @@ class GrokHarness:
         return session_id
 
     async def _agent_for(self, instance: str, *, ephemeral: bool) -> _Agent:
+        # A running process needs no lock: a warm turn must never wait behind
+        # another instance's spawn (a prewarm holds the lock for ~15 s).
+        agent = self._agents.get(instance)
+        if agent is not None and agent.acp.alive:
+            agent.reserved += 1
+            return agent
         async with self._spawn_lock:
             agent = self._agents.get(instance)
             if agent is not None and agent.acp.alive:
@@ -434,11 +508,52 @@ class GrokHarness:
             self._ensure_reaper()
             return agent
 
+    async def prewarm(self) -> list[str]:
+        """Start the configured instances' processes ahead of their first
+        turn (see GrokSettings.prewarm). Best effort: a failure is logged and
+        the turn starts the process as it would have anyway."""
+        patterns = self.settings.prewarm
+        if not patterns or self.settings.prewarm_max <= 0:
+            return []
+        state = self._load_state()
+        ranked = sorted(
+            # Not an instance with MiraRun execution refs: its process must
+            # start with the refs of the turn that needs it.
+            (name for name, entry in state.items()
+             if entry.get("session_id") and not entry.get("mirarun")
+             and any(fnmatch.fnmatchcase(name, p) for p in patterns)),
+            key=lambda name: float(state[name].get("updated_at")
+                                   or state[name].get("session_started_at") or 0),
+            reverse=True)
+        # Never more than the process cap allows without evicting the others.
+        room = max(0, self.settings.max_processes - len(self._agents))
+        warmed: list[str] = []
+        for name in ranked[:min(self.settings.prewarm_max, room)]:
+            if name in self._agents:
+                continue
+            started = time.monotonic()
+            try:
+                agent = await self._agent_for(name, ephemeral=False)
+            except Exception as exc:  # noqa: BLE001 — best effort; the turn spawns it
+                logger.warning("grok harness: prewarm of %s failed: %s", name, exc)
+                continue
+            agent.reserved -= 1
+            # Started ahead of time: its first turn is warm, not this start's.
+            agent.startup = None
+            agent.last_used = time.monotonic()
+            warmed.append(name)
+            logger.info("grok harness: prewarmed %s in %.1f s", name, time.monotonic() - started)
+        return warmed
+
     async def _evict_for_capacity(self) -> None:
         idle = sorted((a for a in self._agents.values() if not a.busy),
                       key=lambda a: a.last_used)
         while len(self._agents) >= self.settings.max_processes and idle:
-            await self._drop(idle.pop(0).instance)
+            victim = idle.pop(0)
+            # Reserved since the list was made (the lock-free path above)?
+            if victim.busy or self._agents.get(victim.instance) is not victim:
+                continue
+            await self._drop(victim.instance)
 
     async def _drop(self, instance: str) -> None:
         agent = self._agents.pop(instance, None)
@@ -451,14 +566,17 @@ class GrokHarness:
             self._reaper = asyncio.create_task(self._reap_idle(), name="grok-harness-reaper")
 
     async def _reap_idle(self) -> None:
+        shortest = min([self.settings.idle_s, *self.settings.instance_idle_s.values()])
         while self._agents:
-            await asyncio.sleep(min(60.0, max(1.0, self.settings.idle_s / 4)))
+            await asyncio.sleep(min(60.0, max(1.0, shortest / 4)))
             now = time.monotonic()
             for agent in list(self._agents.values()):
-                if not agent.busy and now - agent.last_used > self.settings.idle_s:
+                if not agent.busy and now - agent.last_used > self.settings.idle_for(agent.instance):
                     logger.info("grok harness: stopping idle process for %s", agent.instance)
                     async with self._spawn_lock:
-                        await self._drop(agent.instance)
+                        # Re-checked under the lock: a turn may have taken it.
+                        if not agent.busy and self._agents.get(agent.instance) is agent:
+                            await self._drop(agent.instance)
 
     # ── turns ────────────────────────────────────────────────────────────
     def _key(self, turn: HarnessTurn) -> tuple[str, bool]:
@@ -487,19 +605,34 @@ class GrokHarness:
         return "\n\n".join(parts)
 
     async def _turn(self, turn: HarnessTurn, on_text: Callable[[str], None] | None) -> HarnessResult:
+        """One turn, timed (Mira#86): the result (or the error) carries where
+        the time went, and one INFO line says it.
+
+        A turn refused because its session has outgrown the model's context
+        window gets the session replaced and one more try (see
+        _recover_overflow)."""
+        timer = TurnTimer()
         try:
-            return await self._turn_once(turn, on_text)
-        except GrokContextOverflowError:
-            instance, ephemeral = self._key(turn)
-            if ephemeral or not self.settings.lifecycle:
-                raise
-            # Nothing can run in that session any more, a memory save
-            # included: open a new one without asking it for a note, then
-            # give the turn one more try there.
-            logger.warning("grok harness: %s outgrew the model's context window; "
-                           "starting a new session", instance)
-            await self._recover_overflow(instance)
-        return await self._turn_once(turn, on_text)
+            try:
+                result = await self._timed_turn(turn, on_text, timer)
+            except GrokContextOverflowError:
+                instance, ephemeral = self._key(turn)
+                if ephemeral or not self.settings.lifecycle:
+                    raise
+                # Nothing can run in that session any more, a memory save
+                # included: open a new one without asking it for a note, then
+                # give the turn one more try there.
+                logger.warning("grok harness: %s outgrew the model's context window; "
+                               "starting a new session", instance)
+                await self._recover_overflow(instance)
+                result = await self._timed_turn(turn, on_text, timer)
+        except Exception as exc:
+            timings = self._safe_timings(timer, None, turn, failed=True)
+            with contextlib.suppress(Exception):
+                exc.timings = timings  # type: ignore[attr-defined]
+            raise
+        result.timings = self._safe_timings(timer, result.usage, turn, failed=False)
+        return result
 
     @staticmethod
     async def _overflowed(agent: _Agent, stderr_before: list[str],
@@ -517,44 +650,104 @@ class GrokHarness:
                 return True, tail
         return False, tail
 
-    async def _turn_once(self, turn: HarnessTurn,
-                         on_text: Callable[[str], None] | None) -> HarnessResult:
-        if turn.secret_env:
-            raise GrokHarnessError(
-                "per-launch MCP credentials are not supported by the grok-build harness "
-                "yet (the gateway holds deployment-level upstream credentials)")
+    def _safe_timings(self, timer: TurnTimer, usage: RunUsage | None, turn: HarnessTurn, *,
+                      failed: bool) -> dict | None:
+        """The turn's timings and its log line; measurement never fails a
+        turn, nor replaces a failed turn's real error."""
+        try:
+            timings = self._finish_timings(timer, usage, timer.instance)
+            logger.info("grok harness: turn %s %s%s", turn.run_id,
+                        "failed after " if failed else "", timer.summary_line(timings["summary"]))
+            return timings
+        except Exception:  # measurement must never fail a turn
+            logger.debug("grok harness: timings for %s failed", turn.run_id, exc_info=True)
+            return None
+
+    def _finish_timings(self, timer: TurnTimer, usage: RunUsage | None,
+                        instance: str | None) -> dict:
+        # Tool listings THIS instance's agent ran during this turn (its
+        # tools/list on spawn); another instance's spawn is not this turn's.
+        for entry in list(self.gateway.listings):
+            if entry.get("instance") == instance and entry["start"] >= timer.t0:
+                timer.add("list_tools", entry["start"], entry.get("end"),
+                          upstream=entry["upstream"], ok=entry.get("ok"),
+                          cached=entry["cached"] or None, backing_off=entry["backing_off"] or None,
+                          error=entry.get("error"))
+        timer.spans.sort(key=lambda sp: sp["start_ms"])
+        api = usage.api_duration_ms if usage is not None else None
+        return timer.as_dict(model_api_ms=api)
+
+    async def _timed_turn(self, turn: HarnessTurn, on_text: Callable[[str], None] | None,
+                          timer: TurnTimer) -> HarnessResult:
         instance, ephemeral = self._key(turn)
+        timer.instance = instance
         # A compaction or rotation still running for this instance finishes
         # first: the turn must land in the session it leaves behind.
         pending = self._maintenance.get(instance)
         if pending is not None and not ephemeral:
-            with contextlib.suppress(Exception):
+            with timer.span("lifecycle_wait"), contextlib.suppress(Exception):
                 await asyncio.shield(pending)
-        agent = await self._agent_for(instance, ephemeral=ephemeral)
+        await self._remember_mirarun(instance, ephemeral, turn.mirarun)
+        acquired = time.monotonic()
+        try:
+            agent = await self._agent_for(instance, ephemeral=ephemeral)
+        finally:
+            self._forget_mirarun(instance)
+        timer.add("agent", acquired, time.monotonic())
+        startup, agent.startup = agent.startup, None
+        timer.cold = startup is not None
+        if startup is not None:
+            # Spawned for this turn: process, ACP initialize, then the session,
+            # from when the spawn really began (after any wait on the spawn
+            # lock and capacity eviction inside the `agent` span).
+            at = startup.get("t_spawn", acquired)
+            for name in ("spawn", "initialize", "session_open"):
+                ms = startup.get(f"{name}_ms")
+                if ms is not None:
+                    timer.add(name, at, at + ms / 1000,
+                              mode=startup.get("session_mode") if name == "session_open" else None,
+                              effort=startup.get("effort") if name == "spawn" else None)
+                    at += ms / 1000
         deliver_update = self._update_pending(instance, ephemeral)
         handoff = None if ephemeral else self._pending_handoff(instance)
         chunks: list[str] = []
         end: dict[str, Any] = {}
         context_tokens: int | None = None
+        responses: list[dict] = []  # one per model request (response_completed)
+        tool_rounds = 0
         native_compactions: list[dict] = []
         try:
+            waited = time.monotonic()
             async with agent.lock:
+                timer.add("lock_wait", waited, time.monotonic())
                 agent.last_used = time.monotonic()
                 stderr_before = agent.acp.stderr_tail()
-                with self.gateway.turn(instance, turn.run_id) as log:
+                with self.gateway.turn(instance, turn.run_id,
+                                       secret_env=turn.secret_env) as log:
                     try:
                         async with asyncio.timeout(self.settings.turn_timeout_s):
                             after_tool = False
-                            async for update in agent.acp.prompt(
-                                    agent.session_id, self._compose(
-                                        turn, instructions_update=deliver_update,
-                                        handoff=handoff)):
+                            with timer.span("compose"):
+                                text_in = self._compose(turn, instructions_update=deliver_update,
+                                                        handoff=handoff)
+                            timer.event("prompt_sent", chars=len(text_in))
+                            first = True
+                            async for update in agent.acp.prompt(agent.session_id, text_in):
                                 kind = update.get("type")
+                                if first:
+                                    timer.event("first_update", type=kind)
+                                    first = False
                                 if kind == "usage":
                                     context_tokens = update["context_tokens"]
+                                    responses.append(update.get("usage") or {})
+                                    timer.event("model_response", context_tokens=context_tokens,
+                                                output_tokens=(update.get("usage") or {}).get(
+                                                    "output_tokens"))
                                 elif kind == "compacted":
                                     native_compactions.append(update)
                                 elif kind == "tool_call":
+                                    if not after_tool:
+                                        tool_rounds += 1
                                     after_tool = True
                                 elif kind == "text":
                                     text = update["data"]
@@ -575,12 +768,21 @@ class GrokHarness:
                                         f"stderr: {' | '.join(tail[-5:])}")
                                 elif kind == "end":
                                     end = update
+                                    timer.event("end", stop=update.get("stopReason"))
                     except TimeoutError:
                         with contextlib.suppress(Exception):
                             await agent.acp.cancel(agent.session_id)
                         await self._drop(instance)
                         raise GrokHarnessError(
                             f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
+                    finally:
+                        # Also when the turn timed out or the agent died: the
+                        # slow tool is what a failed turn's waterfall is for.
+                        for t in log.timings:
+                            timer.add("tool_call", t["start"], t.get("end"), tool=t.get("tool"),
+                                      upstream=t.get("upstream"), ok=t.get("ok"),
+                                      connect_ms=t.get("connect_ms"), call_ms=t.get("call_ms"),
+                                      reauthorized=t.get("reauthorized"))
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
@@ -599,13 +801,16 @@ class GrokHarness:
                 await self._update_instance(instance, seq=seq)
             self.served.mark(instance, NAME, seq)
         if not ephemeral and self.settings.lifecycle and stop not in ("cancelled", "refusal"):
-            await self._after_turn(instance, context_tokens, native_compactions, calls,
-                                   handoff_delivered=handoff is not None)
+            with timer.span("after_turn"):
+                await self._after_turn(instance, context_tokens, native_compactions, calls,
+                                       handoff_delivered=handoff is not None)
         if stop == "cancelled":
             raise GrokHarnessError("turn was cancelled")
         if stop == "refusal":
             raise GrokHarnessError("the model refused the turn")
-        return HarnessResult(output="".join(chunks), usage=_usage(end.get("usage") or {}),
+        return HarnessResult(output="".join(chunks), usage=_usage(end.get("usage") or {}, responses=responses,
+                                                  tool_rounds=tool_rounds,
+                                                  context_tokens=context_tokens),
                              tool_calls=calls)
 
     async def run(self, turn: HarnessTurn) -> HarnessResult:
@@ -924,20 +1129,47 @@ def purge_instance(settings: GrokSettings, instance: str) -> list[str]:
     return removed
 
 
-def _usage(raw: dict[str, Any]) -> RunUsage:
+_usage_keys_logged = False
+
+
+def _usage(raw: dict[str, Any], *, responses: list[dict] | None = None, tool_rounds: int = 0,
+           context_tokens: int | None = None) -> RunUsage:
+    global _usage_keys_logged
+    if not _usage_keys_logged:
+        # Once per process: which keys grok's end usage really carries (cache buckets?).
+        logger.info("grok harness: end usage keys: %s", sorted(raw))
+        _usage_keys_logged = True
+
     def pick(*keys):
         for k in keys:
             if isinstance(raw.get(k), int):
                 return raw[k]
         return None
+    responses = responses or []
+    # Every response_completed is one model request; every tool round needs one
+    # more request after it, so a turn is at least rounds + 1 requests.
+    requests = max(len(responses), tool_rounds + 1)
+    # No per-call breakdown: grok's end totals and its per-call figures are not
+    # known to reconcile, and budget weighting trusts `calls` when present.
+    extra = {"context_tokens": context_tokens}
     if "inputTokens" not in raw and "input_tokens" in raw:
         # Anthropic-style snake_case: input_tokens is the UNCACHED part.
-        return RunUsage(requests=1, **anthropic_usage_fields(raw))
+        return RunUsage(requests=requests, **anthropic_usage_fields(raw), **extra)
     # ACP PromptUsage (`_meta.usage`): inputTokens is already the FULL prompt
     # (grok docs, "token field policy"), cache buckets are subsets.
-    return RunUsage(requests=1,
+    # grok's own count of model calls, when it reports one (1.0.62: modelCalls).
+    calls_reported = pick("modelCalls")
+    if calls_reported is not None:
+        requests = max(requests, calls_reported)
+    return RunUsage(requests=requests,
                     input_tokens=pick("inputTokens", "promptTokens"),
                     output_tokens=pick("outputTokens", "completionTokens"),
                     cached_input_tokens=pick("cachedReadTokens", "cacheReadInputTokens",
-                                             "cachedInputTokens"),
-                    cache_write_tokens=pick("cachedWriteTokens", "cacheCreationInputTokens"))
+                                             "cachedInputTokens", "cacheReadTokens",
+                                             "cachedTokens"),
+                    cache_write_tokens=pick("cacheCreationTokens", "cachedWriteTokens",
+                                            "cacheCreationInputTokens", "cacheWriteTokens"),
+                    reasoning_tokens=pick("reasoningTokens"),
+                    api_duration_ms=pick("apiDurationMs"),
+                    cost_usd_ticks=pick("costUsdTicks"),
+                    **extra)

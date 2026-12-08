@@ -8,6 +8,7 @@ from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 
+from miragen.agent_type import anthropic_request_extras
 from miragen.approval import build_approval_hooks
 from miragen.load import resolve_capabilities
 from miragen.models import AgentProfile
@@ -175,6 +176,19 @@ def build_agent(
             ms["temperature"] = profile.spec.model_settings.temperature
         model_settings = ms or None
 
+    # A public-facing profile on the anthropic provider runs with a pinned
+    # inference_geo (miragen/agent_type.py). pydantic-ai's AnthropicModel
+    # forwards no typed setting for it (pydantic-ai-slim 1.107.7; the SDK's
+    # messages.create does take `inference_geo`), so it rides `extra_body`,
+    # pydantic-ai's own pass-through, which the SDK merges into the top level
+    # of the request JSON: the same wire field as the typed parameter.
+    # Profiles cannot set extra_body themselves (spec.model_settings carries
+    # only max_tokens and temperature), so nothing here can be overridden
+    # from the YAML.
+    extras = anthropic_request_extras(profile)
+    if extras:
+        model_settings = {**(model_settings or {}), "extra_body": extras}
+
     # `extra_instructions` rides the system prompt, NOT message history —
     # this is what makes a per-run memory packet transient (§17.3): it is
     # regenerated each run and never persisted into a saved conversation.
@@ -186,6 +200,12 @@ def build_agent(
         from miragen.voice import with_voice_guidance
 
         instructions = with_voice_guidance(instructions, system_guidance)
+    if profile.spec.skills:
+        # Catalog skills pinned into the profile (miragen/skills.py): their
+        # descriptions always, each SKILL.md on demand through read_skill.
+        from miragen.skills import skills_instructions
+
+        instructions = f"{instructions}\n\n{skills_instructions(profile.spec.skills)}"
     if extra_instructions:
         instructions = f"{instructions}\n\n{extra_instructions}"
 
@@ -197,6 +217,11 @@ def build_agent(
     )
 
     _inject_tools(agent, profile)
+
+    if profile.spec.skills:
+        from miragen.skills import read_skill_tool
+
+        agent.tool_plain(read_skill_tool(profile.spec.skills))
 
     # Runtime-provided tools that are not part of the profile's whitelist —
     # e.g. the `speak` tool the app injects when the profile has a `voice:`
