@@ -17,8 +17,10 @@ from __future__ import annotations
 import hmac
 import logging
 import os
+from collections.abc import Mapping
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
@@ -136,6 +138,7 @@ def create_app(
     contract_transport=None,
     sessions: SessionPlane | None = None,
     bridge_oauth: dict | None = None,
+    bridge_run_tokens=None,
     harness_setup=None,
 ) -> FastAPI:
     """`core` is the Docker-bound lifecycle plane; `sessions` the external
@@ -146,6 +149,11 @@ def create_app(
     `bridge_oauth` (optional, with `sessions`): origo settings for the
     bridge MCP mount — {"base_url", "client_id", "client_secret",
     "auto_approve", "redirect_uris", "storage_path"}; None = bearer only.
+    When set, /mcp takes origo tokens only and the daemon bearer stays the
+    credential of the REST routes (see _BridgeMcpGuard).
+
+    `bridge_run_tokens` (optional, with `sessions`): a RunTokenSettings
+    (bridge_run_tokens_from_env) — /mcp also takes agents' run tokens.
 
     `harness_setup` (optional): a HarnessSetupService — the daemon keeps
     Grok Build / Codex on this machine joined (miragen/daemon/harness_setup.py);
@@ -212,6 +220,7 @@ def create_app(
         if sessions is not None:
             body["sessions"] = sessions.describe()
             body["sessions"]["mcp"]["oauth"] = bridge_oauth is not None
+            body["sessions"]["mcp"]["run_tokens"] = bridge_run_tokens is not None
         if harness_setup is not None:
             body["harness_setup"] = harness_setup.describe()
         return body
@@ -230,7 +239,8 @@ def create_app(
         app.router.on_shutdown.append(sessions.stop)
 
         if sessions.config.mcp.enabled:
-            mount_bridge_mcp(app, sessions, token=token, oauth=bridge_oauth)
+            mount_bridge_mcp(app, sessions, token=token, oauth=bridge_oauth,
+                             run_tokens=bridge_run_tokens)
 
     if core is None:
         return app
@@ -426,7 +436,7 @@ def create_app(
 
 
 # ---------------------------------------------------------------------------
-# Bridge MCP mount (/mcp): bearer OR origo OAuth
+# Bridge MCP mount (/mcp): origo OAuth when configured, else the bearer
 # ---------------------------------------------------------------------------
 
 BRIDGE_MCP_CAPABILITY = "bridge-mcp/v1"
@@ -434,30 +444,59 @@ BRIDGE_MCP_CAPABILITY = "bridge-mcp/v1"
 
 class _BridgeMcpGuard:
     """ASGI guard for the mounted FastMCP app. Route dependencies don't
-    reach a mounted sub-app, so the two credential classes are checked
-    here: the daemon bearer (automation, `claude mcp add --header`) and,
-    when configured, an origo access token (claude.ai custom connector).
-    An empty daemon token keeps the existing "network isolation" contract
-    — the mount is then open unless origo is configured, in which case
-    origo is the only gate."""
+    reach a mounted sub-app, so the credential is checked here.
+
+    - OAuth configured (`self.provider` set: MCP_BASE_URL with a client, or
+      MCP_IDP_*): /mcp accepts an origo access token and nothing else. The
+      daemon bearer is NOT an MCP credential then; it keeps opening the
+      session API (/sessions/v1/*) and the other REST routes, which check it
+      through their own dependency. A person reaches the tools by signing in.
+    - No OAuth configured (a local or bearer-only daemon): unchanged. The
+      daemon bearer opens /mcp, and an empty daemon token keeps the
+      "network isolation" contract (the mount is open).
+
+    Keyed on "any OAuth configured" rather than on MCP_IDP_* alone: once a
+    sign-in exists, a shared static secret on the MCP would be a second,
+    weaker way past it.
+
+    Run tokens (`self.run_tokens` set: MCP_RUN_TOKEN_*) are one more
+    credential for /mcp alone, in either mode: a short-lived ES256 JWT a
+    control plane minted for an agent run (miragen.daemon.sessions.run_tokens).
+    They change nothing above: the daemon bearer is still refused on /mcp once
+    OAuth is configured, and a run token never opens the session API. The
+    verified caller is put on the request scope (`state["bridge_caller"]`)
+    for bridge_status and audit."""
 
     def __init__(self, token: str) -> None:
         self.token = token
         self.provider = None
+        self.run_tokens = None
         self.inner = _bridge_not_ready
 
+    async def _run_caller(self, auth_header: bytes):
+        """The run token's caller, or None. The JWKS fetch may block, so the
+        check runs in a worker thread; only JWT-shaped bearers get there."""
+        if self.run_tokens is None:
+            return None
+        scheme, _, token = auth_header.decode("latin-1", "replace").partition(" ")
+        if scheme.lower() != "bearer" or not self.run_tokens.looks_like_jwt(token):
+            return None
+        import anyio.to_thread
+
+        return await anyio.to_thread.run_sync(self.run_tokens.caller, token)
+
     def _authorized(self, auth_header: bytes) -> bool:
-        if self.token and hmac.compare_digest(auth_header, f"Bearer {self.token}".encode()):
-            return True
         if self.provider is not None:
             value = auth_header.decode("latin-1", "replace")
             scheme, _, token = value.partition(" ")
-            if scheme.lower() == "bearer" and token and self.provider.verify_token(
-                token, resource=self.provider.resource_identifier
-            ) is not None:
-                return True
-            return False
-        return not self.token  # unguarded daemon, no origo: network isolation
+            return bool(
+                scheme.lower() == "bearer" and token and self.provider.verify_token(
+                    token, resource=self.provider.resource_identifier
+                ) is not None
+            )
+        if not self.token:
+            return True  # unguarded daemon, no OAuth: network isolation
+        return hmac.compare_digest(auth_header, f"Bearer {self.token}".encode())
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
@@ -466,7 +505,13 @@ class _BridgeMcpGuard:
                 if raw_name == b"authorization":
                     supplied = raw_value
                     break
-            if not self._authorized(supplied):
+            authorized = self._authorized(supplied)
+            if not authorized:
+                caller = await self._run_caller(supplied)
+                if caller is not None:
+                    authorized = True
+                    scope.setdefault("state", {})["bridge_caller"] = caller.describe()
+            if not authorized:
                 headers = [(b"content-type", b"application/json")]
                 if self.provider is not None:
                     # RFC 9728 challenge: an OAuth-capable client discovers
@@ -490,7 +535,10 @@ async def _bridge_not_ready(scope, receive, send):
                     "body": b'{"detail": "bridge MCP not started", "code": "unavailable"}'})
 
 
-def mount_bridge_mcp(app: FastAPI, sessions: SessionPlane, *, token: str, oauth: dict | None) -> None:
+def mount_bridge_mcp(
+    app: FastAPI, sessions: SessionPlane, *, token: str, oauth: dict | None,
+    run_tokens=None,
+) -> None:
     from contextlib import AsyncExitStack
 
     from miragen.daemon.sessions.bridge_mcp import build_bridge_mcp
@@ -499,17 +547,23 @@ def mount_bridge_mcp(app: FastAPI, sessions: SessionPlane, *, token: str, oauth:
     mcp = build_bridge_mcp(lambda: sessions)
     app.state.bridge_mcp = mcp
 
+    if run_tokens is not None:
+        from miragen.daemon.sessions.run_tokens import RunTokenSettings, RunTokenVerifier
+
+        guard.run_tokens = (
+            RunTokenVerifier(run_tokens) if isinstance(run_tokens, RunTokenSettings) else run_tokens
+        )
+        settings = guard.run_tokens.settings
+        logger.info(
+            "bridge MCP: run tokens accepted on /mcp (issuer %r, audience %r, tenant %r, "
+            "%d agent principal(s))",
+            settings.issuer, settings.audience, settings.tenant, len(settings.agents),
+        )
+
     if oauth is not None:
         from origo import OAuthProvider
 
-        provider = OAuthProvider(
-            base_url=oauth["base_url"],
-            clients={oauth["client_id"]: oauth["client_secret"]},
-            client_redirect_uris={oauth["client_id"]: list(oauth["redirect_uris"])},
-            auto_approve=bool(oauth.get("auto_approve", False)),
-            mcp_path="/mcp",
-            storage_path=oauth.get("storage_path"),
-        )
+        provider = OAuthProvider(**bridge_oauth_provider_kwargs(oauth))
         guard.provider = provider
         # Adopt origo's flow routes AND its state (its endpoints read
         # request.app.state; the set grows between releases — README:
@@ -519,7 +573,14 @@ def mount_bridge_mcp(app: FastAPI, sessions: SessionPlane, *, token: str, oauth:
             app.router.routes.insert(0, route)
         for key, value in vars(oauth_app.state)["_state"].items():
             setattr(app.state, key, value)
-        logger.info(f"bridge MCP: origo OAuth enabled for client {oauth['client_id']!r}")
+        logger.info(
+            "bridge MCP: origo OAuth enabled (static client %r, upstream sign-in %s, "
+            "CIMD clients %d, managed sign-in %s)",
+            oauth.get("client_id"),
+            "on" if oauth.get("idp") else "off",
+            len(oauth.get("cimd_allowed_clients") or ()),
+            "on" if oauth.get("managed_sign_in") else "off",
+        )
 
     @app.middleware("http")
     async def _mcp_mount_slash(request: Request, call_next):
@@ -545,28 +606,349 @@ def mount_bridge_mcp(app: FastAPI, sessions: SessionPlane, *, token: str, oauth:
     app.router.on_shutdown.append(_stop)
 
 
-def bridge_oauth_from_env(state_dir: Path) -> dict | None:  # pragma: no cover - deployment wiring
-    """MCP_BASE_URL + MCP_CLIENT_ID + MCP_CLIENT_SECRET, all three or none
-    (the miradeploy/mirarun/Loimi convention). Token storage persists in
-    the state dir so a restart does not log every connector out."""
-    base_url = os.getenv("MCP_BASE_URL")
-    client_id = os.getenv("MCP_CLIENT_ID")
-    client_secret = os.getenv("MCP_CLIENT_SECRET")
-    if not (base_url and client_id and client_secret):
-        if any((base_url, client_id, client_secret)):
-            logger.warning("bridge MCP: MCP_BASE_URL/MCP_CLIENT_ID/MCP_CLIENT_SECRET are all "
-                           "required together; OAuth disabled, bearer only")
+class BridgeOAuthConfigError(RuntimeError):
+    """A half-configured bridge sign-in: refuse to start rather than run open."""
+
+
+BRIDGE_IDP_ENV = (
+    "MCP_IDP_ISSUER",
+    "MCP_IDP_CLIENT_ID",
+    "MCP_IDP_CLIENT_SECRET",
+    "MCP_IDP_CLIENT_SECRET_FILE",
+    "MCP_IDP_ALLOWED_GROUPS",
+    "MCP_IDP_GROUPS_CLAIM",
+    "MCP_IDP_SCOPES",
+    "MCP_IDP_RECHECK_ON_REFRESH",
+    "MCP_IDP_TOKEN_KEY_FILES",
+    "MCP_IDP_MAX_GRANT_AGE",
+)
+
+
+def _env_str(env: Mapping[str, str], name: str) -> str:
+    # `or ""`: Compose interpolates a declared-but-unset variable to "".
+    return (env.get(name) or "").strip()
+
+
+def _env_csv(env: Mapping[str, str], name: str) -> list[str]:
+    return [part.strip() for part in _env_str(env, name).split(",") if part.strip()]
+
+
+def _env_flag(env: Mapping[str, str], name: str) -> bool:
+    text = _env_str(env, name).lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    raise BridgeOAuthConfigError(f"{name} must be true or false, not {text!r}")
+
+
+def _https_url(url: str, *, need_path: bool = False) -> bool:
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+        return False
+    return bool(parts.path.strip("/")) or not need_path
+
+
+def bridge_idp_from_env(env: Mapping[str, str]) -> dict | None:
+    """MCP_IDP_*: people sign in to the bridge's OAuth flow at an upstream
+    OIDC provider (such as Keycloak) behind a group gate. None when none of
+    them is set (the pre-existing behaviour); any one set means every
+    required one must be, or startup is refused."""
+    if not any(_env_str(env, name) for name in BRIDGE_IDP_ENV):
         return None
-    extras = [u.strip() for u in os.getenv("MCP_CLIENT_REDIRECT_URIS", "").split(",") if u.strip()]
+    issuer = _env_str(env, "MCP_IDP_ISSUER")
+    if not _https_url(issuer):
+        raise BridgeOAuthConfigError("MCP_IDP_ISSUER must be an https URL")
+    client_id = _env_str(env, "MCP_IDP_CLIENT_ID")
+    if not client_id:
+        raise BridgeOAuthConfigError("MCP_IDP_* needs MCP_IDP_CLIENT_ID")
+    # miragend resolves every FOO_FILE into FOO at startup
+    # (miragen.file_secrets.load_file_secrets) and drops FOO_FILE, so the
+    # secret normally arrives here as MCP_IDP_CLIENT_SECRET. A still-present
+    # MCP_IDP_CLIENT_SECRET_FILE (no loader ran) is read here instead.
+    client_secret = _env_str(env, "MCP_IDP_CLIENT_SECRET")
+    secret_file = _env_str(env, "MCP_IDP_CLIENT_SECRET_FILE")
+    if client_secret and secret_file:
+        raise BridgeOAuthConfigError(
+            "MCP_IDP_CLIENT_SECRET and MCP_IDP_CLIENT_SECRET_FILE are both set; set one")
+    if not client_secret:
+        if not secret_file:
+            raise BridgeOAuthConfigError(
+                "MCP_IDP_* needs MCP_IDP_CLIENT_SECRET_FILE (a mounted secret file, resolved "
+                "into MCP_IDP_CLIENT_SECRET at startup) or MCP_IDP_CLIENT_SECRET")
+        try:
+            client_secret = Path(secret_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise BridgeOAuthConfigError(
+                f"MCP_IDP_CLIENT_SECRET_FILE {secret_file!r} is unreadable: {exc.strerror}") from None
+        if not client_secret:
+            raise BridgeOAuthConfigError(f"MCP_IDP_CLIENT_SECRET_FILE {secret_file!r} is empty")
+    allowed_groups = _env_csv(env, "MCP_IDP_ALLOWED_GROUPS")
+    if not allowed_groups:
+        # Written out, never defaulted: without a gate every account the
+        # provider knows could sign in.
+        raise BridgeOAuthConfigError(
+            "MCP_IDP_* needs MCP_IDP_ALLOWED_GROUPS: the group names exactly as the provider "
+            "emits them (without a gate every account could sign in)")
+    scopes_text = _env_str(env, "MCP_IDP_SCOPES")
+    scopes = scopes_text.split() if scopes_text else None
+    if scopes is not None and "openid" not in scopes:
+        raise BridgeOAuthConfigError("MCP_IDP_SCOPES must include openid")
+    max_age_text = _env_str(env, "MCP_IDP_MAX_GRANT_AGE")
+    max_grant_age = None
+    if max_age_text:
+        try:
+            max_grant_age = int(max_age_text)
+        except ValueError:
+            raise BridgeOAuthConfigError(
+                f"MCP_IDP_MAX_GRANT_AGE must be whole seconds, not {max_age_text!r}") from None
+        if max_grant_age <= 0:
+            raise BridgeOAuthConfigError("MCP_IDP_MAX_GRANT_AGE must be a positive number of seconds")
+    recheck = _env_flag(env, "MCP_IDP_RECHECK_ON_REFRESH")
+    token_key_files = _env_csv(env, "MCP_IDP_TOKEN_KEY_FILES")
+    if recheck and not token_key_files:
+        raise BridgeOAuthConfigError(
+            "MCP_IDP_RECHECK_ON_REFRESH needs MCP_IDP_TOKEN_KEY_FILES (keys sealing the kept "
+            "upstream refresh tokens)")
+    return {
+        "issuer": issuer,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "allowed_groups": allowed_groups,
+        "groups_claim": _env_str(env, "MCP_IDP_GROUPS_CLAIM") or "groups",
+        "scopes": scopes,
+        "max_grant_age": max_grant_age,
+        "recheck_on_refresh": recheck,
+        "token_key_files": token_key_files,
+    }
+
+
+def bridge_managed_sign_in_from_env(env: Mapping[str, str]) -> dict | None:
+    """MCP_MANAGED_SIGNIN_*: managed sign-in for a connector platform's
+    organization members (ID-JAG assertions at /token as the jwt-bearer
+    grant), with no browser sign-in. The platform signs a short-lived
+    assertion naming the member's email; origo issues a token for the one
+    enabled upstream user with that verified email, through the same group
+    gate as an interactive sign-in. None when MCP_MANAGED_SIGNIN_ISSUER is
+    unset; the other two without it refuse to start."""
+    issuer = _env_str(env, "MCP_MANAGED_SIGNIN_ISSUER")
+    tenant = _env_str(env, "MCP_MANAGED_SIGNIN_TENANT")
+    directory_url = _env_str(env, "MCP_MANAGED_SIGNIN_DIRECTORY_URL")
+    if not issuer:
+        if tenant or directory_url:
+            raise BridgeOAuthConfigError(
+                "MCP_MANAGED_SIGNIN_TENANT/_DIRECTORY_URL are set without "
+                "MCP_MANAGED_SIGNIN_ISSUER")
+        return None
+    if not _https_url(issuer):
+        raise BridgeOAuthConfigError("MCP_MANAGED_SIGNIN_ISSUER must be an https URL")
+    # The directory URL's own rules (https, or http to an in-cluster service
+    # name; scheme, host and port only) are origo's, enforced when the
+    # provider is built at startup.
+    return {"issuer": issuer, "tenant": tenant or None, "directory_url": directory_url or None}
+
+
+BRIDGE_RUN_TOKEN_ENV = (
+    "MCP_RUN_TOKEN_JWKS_URL",
+    "MCP_RUN_TOKEN_JWKS_ALLOW_HTTP",
+    "MCP_RUN_TOKEN_ISSUER",
+    "MCP_RUN_TOKEN_AUDIENCE",
+    "MCP_RUN_TOKEN_TENANT",
+    "MCP_RUN_TOKEN_AGENTS",
+)
+
+
+def bridge_run_tokens_from_env(env: Mapping[str, str] | None = None):
+    """MCP_RUN_TOKEN_*: /mcp also accepts agents' run tokens (see
+    miragen.daemon.sessions.run_tokens). None when none of them is set; any
+    one set makes every required one required, or startup is refused.
+
+    - MCP_RUN_TOKEN_JWKS_URL: the issuer's public JWKS, https (plain http only
+      with MCP_RUN_TOKEN_JWKS_ALLOW_HTTP=true, e.g. an in-cluster service).
+    - MCP_RUN_TOKEN_ISSUER / _AUDIENCE: the exact `iss` / `aud`.
+    - MCP_RUN_TOKEN_TENANT: the exact `tenant` claim.
+    - MCP_RUN_TOKEN_AGENTS: comma-separated agent principals of that tenant
+      (`agent.<tenant>.<class>.<name>[.<slot>]`) admitted; written out, never
+      defaulted, so turning run tokens on names exactly who gets in.
+
+    No name ends in _FILE: none of these is a secret, and the startup loader
+    would read such a variable as a file path."""
+    from miragen.daemon.sessions.run_tokens import TENANT_RE, RunTokenSettings, principal_re
+
+    env = os.environ if env is None else env
+    if not any(_env_str(env, name) for name in BRIDGE_RUN_TOKEN_ENV):
+        return None
+    url = _env_str(env, "MCP_RUN_TOKEN_JWKS_URL")
+    allow_http = _env_flag(env, "MCP_RUN_TOKEN_JWKS_ALLOW_HTTP")
+    parts = urlsplit(url)
+    if not (parts.scheme == "https" or (allow_http and parts.scheme == "http")) \
+            or not parts.hostname or parts.username or parts.password:
+        raise BridgeOAuthConfigError(
+            "MCP_RUN_TOKEN_JWKS_URL must be an https URL (plain http only with "
+            "MCP_RUN_TOKEN_JWKS_ALLOW_HTTP=true)")
+    issuer = _env_str(env, "MCP_RUN_TOKEN_ISSUER")
+    audience = _env_str(env, "MCP_RUN_TOKEN_AUDIENCE")
+    tenant = _env_str(env, "MCP_RUN_TOKEN_TENANT")
+    missing = [name for name, value in (("MCP_RUN_TOKEN_ISSUER", issuer),
+                                        ("MCP_RUN_TOKEN_AUDIENCE", audience),
+                                        ("MCP_RUN_TOKEN_TENANT", tenant)) if not value]
+    if missing:
+        raise BridgeOAuthConfigError(f"MCP_RUN_TOKEN_* needs {', '.join(missing)}")
+    if not TENANT_RE.fullmatch(tenant):
+        raise BridgeOAuthConfigError(f"MCP_RUN_TOKEN_TENANT {tenant!r} is not a tenant id")
+    agents = _env_csv(env, "MCP_RUN_TOKEN_AGENTS")
+    if not agents:
+        raise BridgeOAuthConfigError(
+            "MCP_RUN_TOKEN_* needs MCP_RUN_TOKEN_AGENTS: the agent principals admitted, "
+            f"comma-separated (agent.{tenant}.<class>.<name>)")
+    pattern = principal_re(tenant)
+    for agent in agents:
+        if not pattern.fullmatch(agent):
+            raise BridgeOAuthConfigError(
+                f"MCP_RUN_TOKEN_AGENTS: {agent!r} is not an agent principal of {tenant!r} "
+                f"(agent.{tenant}.<class>.<name>)")
+    return RunTokenSettings(jwks_url=url, issuer=issuer, audience=audience, tenant=tenant,
+                            agents=frozenset(agents))
+
+
+def bridge_oauth_from_env(state_dir: Path, env: Mapping[str, str] | None = None) -> dict | None:
+    """The bridge's OAuth settings, or None for bearer only.
+
+    The static client: MCP_BASE_URL + MCP_CLIENT_ID + MCP_CLIENT_SECRET, all
+    three or none. Optional upstream sign-in: MCP_IDP_* (see
+    bridge_idp_from_env) and MCP_CIMD_ALLOWED_CLIENTS (exact https client_id
+    URLs). Without any MCP_IDP_* / MCP_CIMD_* set this is exactly the
+    static-client behaviour it always was. With them, anything half-set
+    raises BridgeOAuthConfigError: fail closed, never run open. Token storage
+    persists in the state dir so a restart does not log every connector out."""
+    env = os.environ if env is None else env
+    base_url = _env_str(env, "MCP_BASE_URL")
+    client_id = _env_str(env, "MCP_CLIENT_ID")
+    client_secret = _env_str(env, "MCP_CLIENT_SECRET")
+    idp = bridge_idp_from_env(env)
+    cimd = _env_csv(env, "MCP_CIMD_ALLOWED_CLIENTS")
+    for url in cimd:
+        if not _https_url(url, need_path=True):
+            raise BridgeOAuthConfigError(
+                f"MCP_CIMD_ALLOWED_CLIENTS: {url!r} is not an exact https client_id URL")
+    if cimd and idp is None:
+        raise BridgeOAuthConfigError(
+            "MCP_CIMD_ALLOWED_CLIENTS without MCP_IDP_*: every account on the listed platform "
+            "could get a token; set the identity provider too")
+    managed = bridge_managed_sign_in_from_env(env)
+    if managed is not None and (idp is None or not cimd):
+        raise BridgeOAuthConfigError(
+            "MCP_MANAGED_SIGNIN_ISSUER needs MCP_IDP_* (the person is looked up there) and "
+            "MCP_CIMD_ALLOWED_CLIENTS (only those clients may present an assertion)")
+    static = bool(client_id and client_secret)
+    if idp is None:
+        if not (base_url and static):
+            if any((base_url, client_id, client_secret)):
+                logger.warning("bridge MCP: MCP_BASE_URL/MCP_CLIENT_ID/MCP_CLIENT_SECRET are all "
+                               "required together; OAuth disabled, bearer only")
+            return None
+    else:
+        if not base_url:
+            raise BridgeOAuthConfigError(
+                "MCP_IDP_* needs MCP_BASE_URL: people sign in through /mcp's OAuth flow")
+        if (client_id or client_secret) and not static:
+            raise BridgeOAuthConfigError(
+                "MCP_CLIENT_ID and MCP_CLIENT_SECRET are required together")
+        if not (static or cimd):
+            raise BridgeOAuthConfigError(
+                "MCP_IDP_* needs a client to sign in with: MCP_CIMD_ALLOWED_CLIENTS or the "
+                "MCP_CLIENT_ID/MCP_CLIENT_SECRET pair")
+    extras = _env_csv(env, "MCP_CLIENT_REDIRECT_URIS")
     redirect_uris = list(BRIDGE_DEFAULT_REDIRECT_URIS) + [
         u for u in extras if u not in BRIDGE_DEFAULT_REDIRECT_URIS
     ]
     return {
-        "base_url": base_url, "client_id": client_id, "client_secret": client_secret,
-        "auto_approve": os.getenv("MCP_AUTO_APPROVE", "false").lower() == "true",
+        "base_url": base_url,
+        "client_id": client_id if static else None,
+        "client_secret": client_secret if static else None,
+        "auto_approve": _env_str(env, "MCP_AUTO_APPROVE").lower() == "true",
         "redirect_uris": redirect_uris,
         "storage_path": str(state_dir / "oauth-state.sqlite"),
+        "idp": idp,
+        "cimd_allowed_clients": cimd,
+        "managed_sign_in": managed,
     }
+
+
+def bridge_oauth_provider_kwargs(oauth: dict) -> dict:
+    """origo's OAuthProvider arguments for the bridge settings `oauth`.
+
+    Without an identity provider this is the static-client flow as before:
+    the predefined confidential client, approve page (or auto_approve), and
+    every newer origo option passed explicitly off.
+
+    With one, people sign in at the upstream provider behind its group gate
+    (origo then never shows the approve page); the static client keeps
+    working alongside, and listed CIMD clients may come in by their URL."""
+    client_id = oauth.get("client_id")
+    kwargs: dict = {
+        "base_url": oauth["base_url"],
+        "clients": {},
+        "client_redirect_uris": {},
+        "auto_approve": bool(oauth.get("auto_approve", False)),
+        "mcp_path": "/mcp",
+        "storage_path": oauth.get("storage_path"),
+        # origo >=0.4 refuses /authorize without an identity provider unless
+        # this is on; the origo this ran on before (0.3) had no such gate and
+        # behaved as if it were. On for the static-client path so an unset
+        # MCP_IDP_* changes nothing: that client is confidential, so a code
+        # from the approve page is useless without its secret at /token.
+        # Passed explicitly (never left to origo's env var); False below once
+        # people sign in upstream.
+        "allow_unauthenticated_consent": True,
+        # Explicitly off rather than left to origo's defaults: without
+        # MCP_IDP_* nothing may enable registration, CIMD, upstream or
+        # managed sign-in.
+        "public_registration": False,
+        "cimd_allowed_clients": None,
+        "identity_provider": None,
+        "managed_sign_in": None,
+    }
+    if client_id:
+        kwargs["clients"] = {client_id: oauth["client_secret"]}
+        kwargs["client_redirect_uris"] = {client_id: list(oauth["redirect_uris"])}
+    idp = oauth.get("idp")
+    if not idp:
+        return kwargs
+
+    from origo import IdentityProvider, ManagedSignIn
+
+    kwargs["allow_unauthenticated_consent"] = False
+    idp_kwargs: dict = {
+        "issuer": idp["issuer"],
+        "client_id": idp["client_id"],
+        "client_secret": idp["client_secret"],
+        "allowed_groups": list(idp["allowed_groups"]),
+        "groups_claim": idp.get("groups_claim") or "groups",
+        "recheck_on_refresh": bool(idp.get("recheck_on_refresh", False)),
+        "token_key_files": list(idp.get("token_key_files") or ()) or None,
+    }
+    # Left out when unset so origo's own defaults apply.
+    if idp.get("scopes"):
+        idp_kwargs["scopes"] = list(idp["scopes"])
+    if idp.get("max_grant_age"):
+        idp_kwargs["max_grant_age"] = int(idp["max_grant_age"])
+    kwargs["identity_provider"] = IdentityProvider(**idp_kwargs)
+    cimd = list(oauth.get("cimd_allowed_clients") or ())
+    if cimd:
+        # origo resolves a CIMD client_id only in its public mode; with the
+        # allowlist set it accepts just those URLs and turns /register off.
+        kwargs["public_registration"] = True
+        kwargs["cimd_allowed_clients"] = cimd
+    managed = oauth.get("managed_sign_in")
+    if managed:
+        # group_paths stays False (short names), so MCP_IDP_ALLOWED_GROUPS
+        # means the same on both sign-in paths. directory_url None lets
+        # origo fall back to its own env var, else the issuer's host.
+        kwargs["managed_sign_in"] = ManagedSignIn(
+            issuer=managed["issuer"], tenant=managed.get("tenant"),
+            directory_url=managed.get("directory_url"))
+    return kwargs
 
 
 BRIDGE_DEFAULT_REDIRECT_URIS = (
@@ -684,6 +1066,7 @@ def main() -> None:  # pragma: no cover - exercised only in a real deployment
         app = create_app(
             None, token=token, sessions=sessions,
             bridge_oauth=bridge_oauth_from_env(sessions.state_dir) if sessions.config.mcp.enabled else None,
+            bridge_run_tokens=bridge_run_tokens_from_env() if sessions.config.mcp.enabled else None,
             harness_setup=harness_setup,
         )
         uvicorn.run(
@@ -758,6 +1141,10 @@ def main() -> None:  # pragma: no cover - exercised only in a real deployment
         sessions=sessions,
         bridge_oauth=(
             bridge_oauth_from_env(sessions.state_dir)
+            if sessions is not None and sessions.config.mcp.enabled else None
+        ),
+        bridge_run_tokens=(
+            bridge_run_tokens_from_env()
             if sessions is not None and sessions.config.mcp.enabled else None
         ),
         harness_setup=harness_setup,

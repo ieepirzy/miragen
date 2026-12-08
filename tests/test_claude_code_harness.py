@@ -220,18 +220,18 @@ async def test_profile_turn_timeout_still_outlasts_gated_tools(env):
     assert h.settings.turn_timeout_s == 1080
 
 
-def test_turn_timeout_implies_contract_7_and_unset_dumps_without_it():
+def test_turn_timeout_implies_contract_8_and_unset_dumps_without_it():
     from miragen.profile_contract import SUPPORTED_PROFILE_CONTRACTS
 
     doc = profile().model_dump(by_alias=True)
     doc["spec"]["harness"] = {"turn_timeout_s": 1800}
     prof = AgentProfile.model_validate(doc)
-    assert prof.required_contract() == 7 and 7 in SUPPORTED_PROFILE_CONTRACTS
+    assert prof.required_contract() == 8 and 8 in SUPPORTED_PROFILE_CONTRACTS
     dumped = prof.model_dump(mode="json", by_alias=True)
     assert dumped["spec"]["harness"]["turn_timeout_s"] == 1800
-    assert AgentProfile.model_validate(dumped).required_contract() == 7
-    with pytest.raises(ValueError, match="v7"):
-        AgentProfile.model_validate({**doc, "apiVersion": "miragen/v6"})
+    assert AgentProfile.model_validate(dumped).required_contract() == 8
+    with pytest.raises(ValueError, match="requiring miragen/v8"):
+        AgentProfile.model_validate({**doc, "apiVersion": "miragen/v7"})
     doc["spec"]["harness"] = {}
     plain = AgentProfile.model_validate(doc).model_dump(mode="json", by_alias=True)
     assert "turn_timeout_s" not in plain["spec"]["harness"]

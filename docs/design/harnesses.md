@@ -199,7 +199,7 @@ a policy what to do (`miragen/harness/grok_lifecycle.py`):
 
 `POST /instances/{name}/turns {prompt, idempotency_key, provenance?}` → 202
 `{turn_id}` starts a turn with the instance's history. It is the base tier's
-name for an instance launch through `/executor-runs`, which stays for
+name for an instance launch through `/runs`, which stays for
 executor jobs, and it has the same durable, idempotent acceptance: a retried
 key returns the same turn (200, `duplicate: true`).
 
@@ -218,7 +218,7 @@ rate limited → Claude, and back) by changing `spec.model` and redeploying,
 without any change on the client side.
 
 **Runtime shape** (`miragen/harness/claude_code.py`, through claude-agent-sdk):
-- **Processes.** There is one long-lived `claude` process per instance, run as the SDK's CLI binary (bundled with claude-agent-sdk; `CLAUDE_BIN` overrides it). Eviction and timeouts work as for Grok (`MIRAGEN_CLAUDE_MAX_PROCESSES`, `MIRAGEN_CLAUDE_IDLE_S`, `MIRAGEN_CLAUDE_TURN_TIMEOUT_S`); `MIRAGEN_CLAUDE_EFFORT` sets the effort level.
+- **Processes.** There is one long-lived `claude` process per instance, run as the SDK's CLI binary (bundled with claude-agent-sdk; `CLAUDE_BIN` overrides it). Eviction and timeouts work as for Grok (`MIRAGEN_CLAUDE_MAX_PROCESSES`, `MIRAGEN_CLAUDE_IDLE_S`, `MIRAGEN_CLAUDE_TURN_TIMEOUT_S`, which `spec.harness.turn_timeout_s` overrides for one agent, profile contract v8); `MIRAGEN_CLAUDE_EFFORT` sets the effort level.
 - **Hermetic.**
   - `CLAUDE_CONFIG_DIR=<MIRAGEN_CLAUDE_HOME>` (default `/agent/claude-home`) with no settings sources, no skills, no plugins and no CLAUDE.md.
   - The built-in tools are removed (`tools=[]`); the profile's `WebSearch`/`WebFetch` capabilities map to Claude Code's own.
@@ -478,7 +478,7 @@ in every session it runs, which is the name MiraRun's lane supervisor maps
 instances by. The session key stays `claude-code:<session id>`.
 
 **MiraRun execution refs (execution-refs/v1).** A launch
-(`POST /executor-runs`) or a turn (`POST /instances/{name}/turns`) may carry a
+(`POST /runs`) or a turn (`POST /instances/{name}/turns`) may carry a
 `mirarun` object: `run_id`, `agent_session_id`, `lane_id`, `lane_role`,
 `lane_slot`. Only those keys are read, each a short id
 (`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`). A malformed value never costs the

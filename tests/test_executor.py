@@ -338,7 +338,7 @@ async def test_events_are_persisted_jsonl(tmp_path):
     assert all("ts" in e for e in events)
     # envelope: per-run monotonic 1-based sequence + schema version
     assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
-    assert all(e["schema"] == "miragen/executor-event/v1" for e in events)
+    assert all(e["schema"] == "miragen/run-event/v1" for e in events)
 
 
 # ── App wiring: dispatch + executor endpoints ─────────────────────────────────

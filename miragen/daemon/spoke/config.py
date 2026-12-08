@@ -12,6 +12,8 @@ and templates this file names. Nothing here ever comes from the hub.
       wait_seconds: 25                    # the hub's long-poll on each claim (<= 25)
       interval_seconds: 5
       max_backoff_seconds: 60
+      kube_outage_exit_seconds: 300       # exit, so the kubelet restarts us
+      hub_unauthorized_exit_seconds: 300  # likewise, re-reading token_file
       claim_limit: 8
     images:                               # every image a template may use
       - registry.example/miragen@sha256:<digest>
@@ -45,6 +47,7 @@ from uuid import UUID
 import yaml
 
 from miragen.daemon.spawn.kubernetes_workloads import WORKLOAD_CLASSES, WorkloadTemplate
+from miragen.model_token import gateway_url_allowed
 
 _DNS1123 = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _LABEL_KEY = re.compile(r"^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
@@ -74,6 +77,12 @@ class SpokeConfig:
     wait_seconds: int = 25
     # How often the spoke re-reads the hub's open runs and their cursors.
     resync_seconds: float = 300.0
+    # How long every Kubernetes API call may fail before the spoke exits
+    # non-zero so the kubelet restarts it, instead of backing off forever.
+    kube_outage_exit_seconds: float = 300.0
+    # How long the hub may answer every call with 401 before the spoke exits
+    # so a restart re-reads a rotated token file.
+    hub_unauthorized_exit_seconds: float = 300.0
     agent_timeout_seconds: float = 30.0
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -141,8 +150,10 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         if unknown:
             raise SpokeConfigInvalid(f"classes.{name}: unknown keys {sorted(unknown)}")
         gateway = body.get("model_gateway_url")
-        if gateway is not None and not str(gateway).startswith("https://"):
-            raise SpokeConfigInvalid(f"classes.{name}.model_gateway_url must be https://")
+        if gateway is not None and not gateway_url_allowed(str(gateway)):
+            raise SpokeConfigInvalid(
+                f"classes.{name}.model_gateway_url must be https://, or http:// to a"
+                " cluster-local Service (*.svc or *.svc.cluster.local)")
         classes[name] = WorkloadTemplate(**body)
 
     namespaces: dict[str, NamespacePolicy] = {}
@@ -180,6 +191,8 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         claim_limit=max(1, min(int(poll.get("claim_limit", 8)), 32)),
         wait_seconds=max(0, min(int(poll.get("wait_seconds", 25)), 25)),
         resync_seconds=float(poll.get("resync_seconds", 300)),
+        kube_outage_exit_seconds=float(poll.get("kube_outage_exit_seconds", 300)),
+        hub_unauthorized_exit_seconds=float(poll.get("hub_unauthorized_exit_seconds", 300)),
         agent_timeout_seconds=float(raw.get("agent_timeout_seconds", 30)),
     )
 

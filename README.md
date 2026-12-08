@@ -432,7 +432,7 @@ spec:
 
 miragend reads both lists from its own environment and forwards them into every agent it creates, so its `/validate` and the spawned container apply the same lists. **Narrowing a list does not reach agents that already exist** until they are re-checked: miragend checks against its current lists on create, config update and import, and a container keeps the lists it was created with until its service is regenerated (delete and re-create, import, or a config update that recreates the container). A plain restart re-checks the profile only against the container's own, older lists. After narrowing, re-create or re-import your external/hybrid agents.
 
-Declaring `agent_type` at all implies profile contract v3 ([miragen/profile_contract.py](miragen/profile_contract.py)): a control plane can tell a runtime enforces it when `/health` → `profile_contracts`, the image label `io.miragen.profile-contracts`, or `miragen contract` include `3`, and miragend refuses to spawn such a profile onto an older image. Serialized profiles (`model_dump`, an EDF's `resolved_profile`) omit `agent_type: internal`, so a profile that never declared a public type dumps back to its original contract. Declaring `spec.harness` (the Claude Code harness posture, [docs/design/harnesses.md](docs/design/harnesses.md#engineer-posture)) implies contract v4 the same way. `spec.harness.subagent_model: pin` implies v5; the default `inherit` is omitted from serialized profiles, so it never raises a profile above v4. Declaring `credentials` (per-profile credential grants, [docs/credential-grants.md](docs/credential-grants.md)) implies v6; an empty list is omitted from serialized profiles. Setting `spec.harness.turn_timeout_s` (a per-agent Claude Code turn timeout) implies v7; unset, it is omitted from serialized profiles.
+Declaring `agent_type` at all implies profile contract v3 ([miragen/profile_contract.py](miragen/profile_contract.py)): a control plane can tell a runtime enforces it when `/health` → `profile_contracts`, the image label `io.miragen.profile-contracts`, or `miragen contract` include `3`, and miragend refuses to spawn such a profile onto an older image. Serialized profiles (`model_dump`, an EDF's `resolved_profile`) omit `agent_type: internal`, so a profile that never declared a public type dumps back to its original contract. Declaring `spec.harness` (the Claude Code harness posture, [docs/design/harnesses.md](docs/design/harnesses.md#engineer-posture)) implies contract v4 the same way. `spec.harness.subagent_model: pin` implies v5; the default `inherit` is omitted from serialized profiles, so it never raises a profile above v4. Declaring `credentials` (per-profile credential grants, [docs/credential-grants.md](docs/credential-grants.md)) implies v6; an empty list is omitted from serialized profiles. Declaring `spec.skills` (catalog skills pinned into the profile) implies v7. Setting `spec.harness.turn_timeout_s` (a per-agent Claude Code turn timeout) implies v8; unset, it is omitted from serialized profiles.
 
 ### Environment interpolation
 
@@ -647,7 +647,7 @@ Every agent container exposes:
 | `/approvals/{request_id}` | POST | Resolve a pending approval request |
 | `/approvals/{request_id}/outcome` | GET | A resolved async approval's outcome (`approval_delivery: async`) |
 | `/profiles/resolve` | POST | Validate + resolve an EDF (canonical doc, SHA-256, executable profile) without starting a run |
-| `/executor-runs` | POST | Idempotent, provenance-carrying executor launch (durable before ack) |
+| `/runs` | POST | Idempotent, provenance-carrying executor launch (durable before ack) |
 | `/runs/{run_id}/snapshot` | GET | Immutable resolved-EDF snapshot persisted at launch |
 | `/runs/{run_id}/events` | GET | Executor event stream: tail read, or cursor replay with `?after=&limit=` |
 | `/runs/{run_id}/diff` | GET | Harvested diff (executor tier, 404 until success) |
@@ -990,7 +990,7 @@ substrate contracts (design record:
   Environment Definition File, expands defaults/presets deterministically, and
   returns the canonical document, its SHA-256, the executable profile, and
   repository/secret binding plans — without starting a run.
-- **`POST /executor-runs`** — launches one executor run with a caller
+- **`POST /runs`** — launches one executor run with a caller
   `idempotency_key` and product `provenance`, persisted durably *before* the
   launch is acknowledged. A repeated key returns the original run instead of
   launching twice; if the process dies mid-dispatch, the swept `interrupted`

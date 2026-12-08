@@ -80,7 +80,7 @@ class RunStore:
 
     def find_by_idempotency_key(self, key: str) -> RunRecord | None:
         """Newest run whose provenance carries `key`. This is the launch
-        dedupe lookup: POST /executor-runs persists the key inside provenance
+        dedupe lookup: POST /runs persists the key inside provenance
         before acknowledging, so a retried launch (including one retried after
         an ambiguous response or a process crash) recovers the original run
         instead of launching twice."""

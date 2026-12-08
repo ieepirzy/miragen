@@ -105,7 +105,7 @@ class ScheduleBinding(BaseModel):
         default=False,
         description=(
             "The control plane fires this binding itself (it launches through "
-            "/executor-runs), so MiraGen records and reconciles it but never "
+            "/runs), so MiraGen records and reconciles it but never "
             "registers a job for it. A stopped agent cannot hear its own alarm; "
             "a control plane that can start the agent can "
             "(capability managed-schedules-external-fire/v1)."
