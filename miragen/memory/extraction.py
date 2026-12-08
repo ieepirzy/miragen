@@ -342,10 +342,12 @@ async def run_worker_once(
                 failures, "not attempted: the model's usage limit was hit this sweep"))
             results.append({"job_id": job["id"], "status": "limited"})
             continue
+        processed = False  # only process_overlap's own failures can be stale
         try:
             if job["kind"] == "consolidate_overlap":
                 from miragen.memory.consolidation import process_overlap
                 summary = await process_overlap(client, job, overlap_proposer)
+                processed = True
             elif job["kind"] == "index":
                 summary = await _process_index_job(client, job, embed)
             else:
@@ -382,7 +384,9 @@ async def run_worker_once(
             final = counted is not None and counted >= max_attempts
             from miragen.memory.consolidation import ConsolidationConflict
             # A stale overlap proposal cannot succeed on retry (see above).
-            stale = job["kind"] == "consolidate_overlap" and (
+            # A refusal of complete_job after the consolidation went through
+            # is about the job's lease, not the proposal: an ordinary failure.
+            stale = job["kind"] == "consolidate_overlap" and not processed and (
                 isinstance(exc, ConsolidationConflict)
                 or isinstance(exc, MemoryAPIError) and exc.status_code in (400, 404, 409)
             )

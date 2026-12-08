@@ -521,7 +521,8 @@ class MemoryLifecycle:
         """Prompt-time recall for an already-opened context: ONLY the
         optional lane (§17.7), rendered without re-injecting guidance or
         working state. Returns (section text or None, lane status). The
-        manifest records what was rendered (delivery remains unconfirmed), as at the boundary."""
+        manifest records what was rendered (delivery remains unconfirmed), as at the boundary;
+        nothing emitted, no manifest."""
         effective_instance = instance or DEFAULT_INSTANCE
         if not self.spec.recall.enabled:
             return None, "disabled"
@@ -537,7 +538,7 @@ class MemoryLifecycle:
                               state_revision=context["state_revision"])
         status = await self._optional_lane(packet, effective_instance, context, prompt_hint)
         section = packet.text.strip() or None
-        if packet.items or packet.rendering:
+        if packet.items:
             try:
                 await self.client.create_manifest({
                     "scope_id": self.spec.scopes.default_write,

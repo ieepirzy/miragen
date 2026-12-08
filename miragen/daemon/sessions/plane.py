@@ -1167,6 +1167,11 @@ class SessionPlane:
             recall = f"searched{where}: nothing stored matches yet"
         elif status == "none_selected":
             recall = f"searched{where}: nothing relevant to this"
+        elif status == "omitted":
+            recall = (f"searched{where}: relevant memories found but none injected (over the "
+                      "recall budget or no longer current)" + (
+                          "; memory_recall / memory_read fetch them on demand"
+                          if self.config.mcp.enabled else ""))
         elif status == "no_query":
             recall = (f"automatic recall on; it runs on each prompt of {self.config.recall.min_prompt_chars}+ characters"
                       if self.config.recall.on_prompt else
