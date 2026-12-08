@@ -82,6 +82,16 @@ def test_skills_imply_contract_v7_and_the_runtime_supports_it():
     assert "skills" not in plain.model_dump(by_alias=True, exclude_none=False)["spec"]
 
 
+def test_a_turn_timeout_raises_a_skills_profile_to_v8():
+    # The highest feature wins: v7 skills plus a v8 turn timeout need a v8
+    # runtime, and declaring v7 understates that.
+    doc = profile_doc()
+    doc["spec"]["harness"] = {"turn_timeout_s": 1800}
+    assert AgentProfile.model_validate(doc).inferred_contract() == 8
+    with pytest.raises(ValueError, match="requiring miragen/v8"):
+        AgentProfile.model_validate({**doc, "apiVersion": "miragen/v7"})
+
+
 @pytest.mark.parametrize(
     ("skills", "message"),
     [

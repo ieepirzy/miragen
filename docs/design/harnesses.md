@@ -218,7 +218,7 @@ rate limited → Claude, and back) by changing `spec.model` and redeploying,
 without any change on the client side.
 
 **Runtime shape** (`miragen/harness/claude_code.py`, through claude-agent-sdk):
-- **Processes.** There is one long-lived `claude` process per instance, run as the SDK's CLI binary (bundled with claude-agent-sdk; `CLAUDE_BIN` overrides it). Eviction and timeouts work as for Grok (`MIRAGEN_CLAUDE_MAX_PROCESSES`, `MIRAGEN_CLAUDE_IDLE_S`, `MIRAGEN_CLAUDE_TURN_TIMEOUT_S`); `MIRAGEN_CLAUDE_EFFORT` sets the effort level.
+- **Processes.** There is one long-lived `claude` process per instance, run as the SDK's CLI binary (bundled with claude-agent-sdk; `CLAUDE_BIN` overrides it). Eviction and timeouts work as for Grok (`MIRAGEN_CLAUDE_MAX_PROCESSES`, `MIRAGEN_CLAUDE_IDLE_S`, `MIRAGEN_CLAUDE_TURN_TIMEOUT_S`, which `spec.harness.turn_timeout_s` overrides for one agent, profile contract v8); `MIRAGEN_CLAUDE_EFFORT` sets the effort level.
 - **Hermetic.**
   - `CLAUDE_CONFIG_DIR=<MIRAGEN_CLAUDE_HOME>` (default `/agent/claude-home`) with no settings sources, no skills, no plugins and no CLAUDE.md.
   - The built-in tools are removed (`tools=[]`); the profile's `WebSearch`/`WebFetch` capabilities map to Claude Code's own.
