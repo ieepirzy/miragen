@@ -217,7 +217,9 @@ def render_selector_input(request: str, cards: list[dict]) -> str:
         payload = card.get("payload") or {}
         text = canonical_text(payload)
         if len(text) > MAX_CARD_CHARS:
-            text = "[complete payload exceeds selector card budget; use explicit read]"
+            # Enough to judge relevance; the marker says a qualification may
+            # follow. A selected record is re-rendered whole for injection.
+            text = text[:MAX_CARD_CHARS] + " [truncated]"
         slot = card.get("slot") or {}
         descriptor = f" [{slot.get('subject')} {slot.get('predicate')}]" if slot else ""
         lines.append(
