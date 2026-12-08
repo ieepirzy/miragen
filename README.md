@@ -404,7 +404,7 @@ An `external` or `hybrid` profile is refused at load (`miragen run`, `miragen va
 **Hosts.** Every outbound URL must have its host in `MIRAGEN_EXTERNAL_ALLOWED_HOSTS`: each MCP capability's `url`, an `http` voice provider's `url`, `approval_webhook` (it receives every gated tool call with its arguments, i.e. the public user's details) and `on_complete.post_to` (every run's output). Hostnames are comma-separated and matched exactly (no wildcards, so `mcp.example.com` does not admit `sub.mcp.example.com`). Unset or empty refuses a profile that has any of these URLs; a profile with none needs no host list.
 
 **Tier, capabilities and code.**
-- Base tier (`spec:`) only; an `executor:` profile is refused.
+- Base tier (`spec:`) only. (A profile with an `executor:` block is refused for every agent now: that tier is retired.)
 - Capabilities are an allowlist: `Thinking`, `ImageGeneration`, `MCP` (host-checked), and `WebFetch` with `local: false` (the provider's native fetch). Refused: `WebSearch` (it falls back to a local DuckDuckGo search when the model has no native search, and the profile cannot turn that off), `WebFetch` with its local fetcher (it would request any URL from inside the deployment), `Peer` (it forwards the public user's text to an agent that is not held to these rules), and every custom `register_capability` entry.
 - No local `tools:` and no custom code. miragend refuses, for these agents, a `tools_source` at create, live tool injection (`register_tool`/`edit_tool`), `write_file`/`edit_file` on any code file (`.py`, `.pyc`, `.so`, `.pyd`) or on `agent.yaml` (profile changes go through the validated config update), an import whose archive carries code, and a config update that makes an agent with tools external/hybrid. A code-free `tools.py` (the placeholder a new agent gets) is fine. `miragen run` checks this before it imports `tools.py`.
 
@@ -468,7 +468,7 @@ limits:
 
 At least one of `tokens_per_run` / `tokens_per_day` must be set — an empty `limits: {}` block fails `miragen validate` as dead config.
 
-- **`tokens_per_run`** caps a run's [budget tokens](#what-a-budget-token-is), checked by the executors and the in-flight reserve; the model tier also wires it into PydanticAI's `UsageLimits(total_tokens_limit=...)`, whose total counts cache reads in full. Exceeding it ends the run with PydanticAI's own usage-limit error; the [run record](#run-records) is written with `status: failed` and that error as `error`.
+- **`tokens_per_run`** caps a run's [budget tokens](#what-a-budget-token-is), checked by the in-flight reserve; the model tier also wires it into PydanticAI's `UsageLimits(total_tokens_limit=...)`, whose total counts cache reads in full. Exceeding it ends the run with PydanticAI's own usage-limit error; the [run record](#run-records) is written with `status: failed` and that error as `error`.
 - **`tokens_per_day`** is a rolling UTC-day sum of budget tokens across this agent's run records (a run with no recorded usage — e.g. one that failed before the model responded — counts as 0, not unbounded). Checked before every run starts:
   - A cron/interval/startup run over budget is **skipped**, with a log line. If `on_exceeded: notify`, the `on_complete.notify` handler fires with a budget-exceeded message (not `log_to` or `post_to` — there's no run output to log).
   - `POST /run` and `POST /run/async` return `429` with the used/limit counts and the UTC reset time in the message.
@@ -487,7 +487,7 @@ At least one of `tokens_per_run` / `tokens_per_day` must be set — an empty `li
 | cache writes, 5-minute TTL | `cache_write / input` (1 when the source gives no write rate, logged once per model) |
 | cache writes, 1-hour TTL | `cache_write_1h / input` (when absent, the dearest known write weight: the 5-minute weight or 1, whichever is higher; the dearer of the two TTL weights when the run doesn't report the split) |
 
-When a run reports per-request usage (`usage.calls`), each request is weighted by the model it reports; usage the requests don't account for is weighted by the run's model: the model its run record names, else the profile's (`spec.model`, or `<executor>:<executor.model>` on the executor tier). Rates are always the source's current table, so today's spend follows today's rates. Each request rounds up, so the result is always a whole number.
+When a run reports per-request usage (`usage.calls`), each request is weighted by the model it reports; usage the requests don't account for is weighted by the run's model: the model its run record names, else the profile's (`spec.model`). Rates are always the source's current table, so today's spend follows today's rates. Each request rounds up, so the result is always a whole number.
 
 A reported model is matched to a rates entry by, in order: the exact string (or without a provider snapshot date such as `-20260901`); the run's model when the reported id is its id without the `provider:` prefix (`anthropic:claude-x` ↔ `claude-x`); the reported id under the run model's provider prefix; then any entry whose id without the prefix is the reported id (a harness reports the API model behind its selector). When several entries match, each weight is the highest among them.
 
@@ -592,12 +592,12 @@ memory:
     default_write: profile:my-agent
   hooks:
     mode: boundary_only                 # native_required refuses to boot on
-                                        # executor tier until the hook bridge lands
+                                        # (reserved)
 ```
 
 **External sessions** (Claude Code / Codex / Grok Build launched from a shell or by mirarun, not by MiraGen) join the same substrate through `miragend`'s session plane and the stdlib-only `miragen-hook` adapter; the local `miragend` writes the Codex and Grok Build hooks, Codex hook trust and the bridge MCP entry itself (`harness_setup`) — see [docs/external-sessions.md](docs/external-sessions.md).
 
-Model-tier agents get `memory_checkpoint` / `memory_remember` / `memory_read` tools; executor-tier agents reach the same surface through the `/mcp/memory` mount (point an `executor.mcp_servers` entry at it). **Native harness hooks**: the claude-code executor captures prompts, turn ends, tool failures, compactions and subagent completions through in-process SDK callbacks (when `claude-agent-sdk` is installed); the codex executor gets miragen-owned entries installed into `CODEX_HOME/hooks.json` (user entries preserved) pointing at the `miragen memory-hook codex` bridge, which reads one hook event on stdin, captures it idempotently, answers session starts with the guidance + working-state packet as `additionalContext`, and fails open — a broken memory service never blocks the agent. `hooks.mode: native_required` refuses to boot on executor kinds without a verified hook contract (kimi/grok: unverified, not unsupported). A write counts as saved only when the tool answers `accepted` — outages degrade **explicitly** (`persistence_unavailable`, a degraded line in the injected guide, counters on `/health`), never as "no relevant memories". Deliver both env vars into managed containers via `MIRAGEND_AGENT_ENV_PASSTHROUGH`.
+Agents get `memory_checkpoint` / `memory_remember` / `memory_read` tools; the same surface is also served as the `/mcp/memory` MCP mount. **Native harness hooks**: `miragen memory-hook <harness>` is a hook bridge for harnesses that run shell hooks (nothing in miragen installs it any more: the retired codex executor wrote it into `CODEX_HOME/hooks.json`, and the codex harness keeps that file out). It reads one hook event on stdin, captures it idempotently, answers session starts with the guidance + working-state packet as `additionalContext`, and fails open — a broken memory service never blocks the agent. (`hooks.mode: native_required` is still accepted, but nothing enforces it since the executor tier, its only consumer, was retired.) A write counts as saved only when the tool answers `accepted` — outages degrade **explicitly** (`persistence_unavailable`, a degraded line in the injected guide, counters on `/health`), never as "no relevant memories". Deliver both env vars into managed containers via `MIRAGEND_AGENT_ENV_PASSTHROUGH`.
 
 The wire contract is the miragen-owned **[memory backend protocol](docs/memory-backend-protocol.md)** — Loimi is the blessed implementation, `backend: ephemeral` is the built-in in-process one (full lifecycle, zero durability, zero external services — dev/demo), and anything that passes `miragen memory-conformance <url>` (12 behavioral checks; `--ephemeral` self-tests the built-in) is a conforming backend.
 
@@ -607,7 +607,7 @@ The wire contract is the miragen-owned **[memory backend protocol](docs/memory-b
 
 ## Runtime tool library
 
-Default tools every agent gets across harnesses (`runtime_tools:` block; capability `runtime-tools/v1`). First member: **scheduling** — `schedule_wakeup(prompt, in_minutes|at|cron|every_minutes)` books a future run of the agent itself as a managed schedule binding (one-shots fire once then delete themselves; fires land on the same instance with full provenance/budget/admission), plus `list_schedules` and `cancel_schedule` (an agent can only cancel schedules it created). Model tier gets them as tools; executor tier via the `/mcp/schedule` mount. Interactive-mode agents never get them — a self-scheduled fire is self-activation.
+Default tools every agent gets across harnesses (`runtime_tools:` block; capability `runtime-tools/v1`). First member: **scheduling** — `schedule_wakeup(prompt, in_minutes|at|cron|every_minutes)` books a future run of the agent itself as a managed schedule binding (one-shots fire once then delete themselves; fires land on the same instance with full provenance/budget/admission), plus `list_schedules` and `cancel_schedule` (an agent can only cancel schedules it created). The agent gets them as tools. Interactive-mode agents never get them — a self-scheduled fire is self-activation.
 
 ---
 
@@ -624,7 +624,7 @@ voice:
   voice: alloy                    # default voice id, provider-defined
 ```
 
-The block grants three surfaces: a `speak(text, voice?)` tool on model-tier agents, the `/mcp/voice` MCP mount for executor-tier agents (point an `executor.mcp_servers` entry at it, like `/mcp/ask-human`), and `on_complete.speak: true` to voice a scheduled run's output. Credentials ride the daemon's `*_API_KEY` forwarding: the voice's `api_key_env` (default `OPENAI_API_KEY` for `openai`) is an implied grant ([docs/credential-grants.md](docs/credential-grants.md)).
+The block grants three surfaces: a `speak(text, voice?)` tool on the agent, the same tool served as the `/mcp/voice` MCP mount, and `on_complete.speak: true` to voice a scheduled run's output. Credentials ride the daemon's `*_API_KEY` forwarding: the voice's `api_key_env` (default `OPENAI_API_KEY` for `openai`) is an implied grant ([docs/credential-grants.md](docs/credential-grants.md)).
 
 ---
 
@@ -647,12 +647,10 @@ Every agent container exposes:
 | `/approvals/{request_id}` | POST | Resolve a pending approval request |
 | `/approvals/{request_id}/outcome` | GET | A resolved async approval's outcome (`approval_delivery: async`) |
 | `/profiles/resolve` | POST | Validate + resolve an EDF (canonical doc, SHA-256, executable profile) without starting a run |
-| `/runs` | POST | Idempotent, provenance-carrying executor launch (durable before ack) |
+| `/runs` | POST | Idempotent, provenance-carrying run launch from a resolved EDF (durable before ack) |
 | `/runs/{run_id}/snapshot` | GET | Immutable resolved-EDF snapshot persisted at launch |
-| `/runs/{run_id}/events` | GET | Executor event stream: tail read, or cursor replay with `?after=&limit=` |
-| `/runs/{run_id}/diff` | GET | Harvested diff (executor tier, 404 until success) |
-| `/runs/{run_id}/resume` | POST | Give a suspended/failed executor run another turn |
-| `/runs/{run_id}/abandon` | POST | Human-terminal state; `?discard_workspace=true` to drop the workspace |
+| `/runs/{run_id}/events` | GET | Run event stream: tail read, or cursor replay with `?after=&limit=` |
+| `/runs/{run_id}/resume`, `/abandon`, `/publications` (POST), `/diff` (GET) | | Run control of the retired executor tier. Kept so MiraRun's calls get a reasoned `400` (a model-tier run has no workspace, diff or intervention) rather than a `404`, which MiraRun reads as "the backend lost the run" |
 | `/schedules` | GET | List managed schedule bindings with versions and next fire times |
 | `/schedules/{name}` | PUT | Create/update a managed binding (compare-and-swap via `expected_version`) |
 | `/schedules/{name}` | DELETE | Remove a binding and unregister its job (optional `?expected_version=`) |
@@ -896,7 +894,7 @@ Without `register_*`, a prompt-injected agent could register a new tool at runti
 ## Security notes
 
 - API keys are mounted as Docker secrets and read into the environment at startup via the `*_API_KEY_FILE` → `*_API_KEY` pattern. Any env var ending in `_API_KEY_FILE` whose value is a readable path is resolved automatically — `ANTHROPIC_API_KEY_FILE`, `OPENAI_API_KEY_FILE`, `GEMINI_API_KEY_FILE`, etc. The `_FILE` var is removed after loading so keys are never visible in the agent's context window or environment dump.
-- miragend gives each managed agent only the keys its profile implies (its models' providers, a kimi-code or grok-build executor's metered fallback, its voice) or grants in `credentials:`, and gives `CLAUDE_CODE_OAUTH_TOKEN` only to agents that run Claude Code; none by default. See [docs/credential-grants.md](docs/credential-grants.md), including the migration steps.
+- miragend gives each managed agent only the keys its profile implies (its models' providers, its voice) or grants in `credentials:`, and gives `CLAUDE_CODE_OAUTH_TOKEN` only to agents that run Claude Code; none by default. See [docs/credential-grants.md](docs/credential-grants.md), including the migration steps.
 - Network egress is enforced at the container/firewall level, not in config files.
 - Set `MIRAGEN_INTERNAL_TOKEN` to require a matching `X-Miragen-Token` header on every `/run*` and `/approvals*` request — otherwise access to those endpoints relies entirely on Docker network isolation. Unset by default so single-container deployments stay zero-config; `/health` is never guarded.
 - `approval_required` globs suspend matching tool calls for human approval before execution.
@@ -907,82 +905,9 @@ A multitude of tutorials exist for hardening docker containers, one I found that
 
 ---
 
-## Executor backend tier
+## Control-plane contracts (EDF, idempotent launch, event replay)
 
-A second backend tier for self-harnessed executors: the executor owns its own agent loop and the contract inverts to **workspace-in / diff-and-events-out**. A profile declares exactly one of `spec` (model tier) or `executor` (executor tier); executor runs land in the same run store with resumable `suspended`/`failed` states, a persistent per-run workspace, a wall-clock `turn_timeout_s` enforced by miragen itself, and a diff harvested exactly once on success.
-
-Backends implement the contract (`executor.executor`):
-
-- **`codex`** — via the openai-codex App Server SDK. Install with `pip install miragen[codex]`.
-- **`claude-code`** — via claude-agent-sdk. Install with `pip install miragen[claude-code]`.
-- **`kimi-code`** — via kimi-agent-sdk. Install with `pip install miragen[kimi-code]`.
-- **`grok-build`** — Grok Build via MIT `grok-build-client` (`headless` or `acp` transport; image installs CLI + client). See [docs/design/kimi-and-grok-executors.md](docs/design/kimi-and-grok-executors.md) and [packages/grok-build-client](packages/grok-build-client). A locked-down headless mode (`grok_tools`, `grok_permission_mode`, `grok_allow`/`grok_deny`, `grok_hermetic`, `grok_auth: subscription`) runs Grok with only the profile's MCP servers and no shell/file/web/subagent tools — see §6 Phase C of that doc.
-- **`spawn`** — no-SDK fallback: an argv template (`executor.command`) is spawned in the workspace, stdout becomes the event stream, exit 0 harvests. No resume, no usage reporting.
-
-Auth is per backend and always spawn-time state, never profile content. **Subscription OAuth is the primary path** for Codex, Kimi, and Grok: authenticate **once** into a shared home volume; agent containers mount it and never log in. Codex: `miragen codex-login --codex-home <volume>` or `CODEX_API_KEY`/`OPENAI_API_KEY` (metered, granted in the profile's `credentials:`) — [docs/design/codex-auth.md](docs/design/codex-auth.md). Kimi: `miragen kimi-login --kimi-home <volume>` or `KIMI_API_KEY`/`MOONSHOT_API_KEY`. Grok: `miragen grok-login --grok-home <volume>` (device-code) or `XAI_API_KEY` — [docs/design/subscription-homes.md](docs/design/subscription-homes.md). Claude Code: `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), mounted `~/.claude`, or `ANTHROPIC_API_KEY` granted in `credentials:` ([docs/credential-grants.md](docs/credential-grants.md)). Persistent volumes for homes + `workspace_root` keep credentials and suspended runs alive across container restarts; see `compose.example.yml`.
-
-Optionally, `executor.artifact_sink` names a **publication backend** for
-reviewed whole-run graduation (`POST /runs/{id}/publications`). Capability
-`reviewed-publication/v1` means the **endpoint is supported** in this build;
-a successful publish still requires the backend configured (otherwise 400).
-`GET /health` exposes `publication.backend_configured` for readiness. Not
-auto-called on executor success. Full reference:
-[docs/design/reviewed-publication.md](docs/design/reviewed-publication.md).
-
-### Example profiles
-
-A Claude Code worker with a publication backend (reviewed graduation only):
-
-```yaml
-name: claude-worker
-mode: interactive
-triggers:
-  - type: http
-limits:
-  tokens_per_run: 500000       # exceeded -> suspended (budget), resumable
-executor:
-  executor: claude-code
-  instructions: |
-    You operate on the repository mounted in your workspace.
-    Make the change, run the tests, leave the tree clean.
-  approval_policy: never       # -> bypassPermissions; unattended runs must not stall
-  turn_timeout_s: 1800         # wall-clock cap per turn -> suspended (timeout), resumable
-  workspace_root: /agent/workspaces
-  mcp_servers:                 # injected into the executor's own session
-    - name: loimi
-      url: https://loimi.mesh/mcp/
-      bearer_token_env: LOIMI_TOKEN
-  artifact_sink:               # backend for POST /runs/{id}/publications only
-    kind: loimi
-    url: https://loimi.mesh/mcp/
-    bearer_token_env: LOIMI_TOKEN
-```
-
-A Codex worker looks the same with `executor: codex` plus `codex_home: /agent/codex-home` (see the auth note above). A spawn fallback needs only an argv template — `{workspace}` and `{prompt}` are substituted per element; with no `{prompt}` placeholder the prompt arrives on stdin:
-
-```yaml
-executor:
-  executor: spawn
-  instructions: "One-shot batch job."
-  command: ["my-agent-cli", "--repo", "{workspace}", "--task", "{prompt}"]
-  turn_timeout_s: 600
-```
-
-Driving it is the same HTTP surface as the model tier, plus the executor endpoints:
-
-```bash
-curl -X POST localhost:8000/run -d '{"prompt": "fix the failing test in tests/test_api.py"}'
-# -> {"run_id": "abc123...", "output": "..."}
-
-curl localhost:8000/runs/abc123/diff        # the harvested diff (404 until success)
-curl localhost:8000/runs/abc123/events      # the executor's event stream
-curl -X POST localhost:8000/runs/abc123/resume -d '{"prompt": "keep going"}'   # suspended/failed only
-curl -X POST "localhost:8000/runs/abc123/abandon?discard_workspace=true"       # human-terminal
-```
-
-### Control-plane contracts (EDF, idempotent launch, event replay)
-
-For an external control plane (MiraRun), the executor tier also speaks three
+For an external control plane (MiraRun), miragen speaks three
 substrate contracts (design record:
 [docs/design/mirarun-substrate-contracts.md](docs/design/mirarun-substrate-contracts.md)):
 
@@ -990,7 +915,7 @@ substrate contracts (design record:
   Environment Definition File, expands defaults/presets deterministically, and
   returns the canonical document, its SHA-256, the executable profile, and
   repository/secret binding plans — without starting a run.
-- **`POST /runs`** — launches one executor run with a caller
+- **`POST /runs`** — launches one run with a caller
   `idempotency_key` and product `provenance`, persisted durably *before* the
   launch is acknowledged. A repeated key returns the original run instead of
   launching twice; if the process dies mid-dispatch, the swept `interrupted`

@@ -17,18 +17,12 @@ Run identity on EVERY span: `mira.run.id` (and trigger/tier attributes) are
 stamped by a span processor from a contextvar set for the duration of each
 run — not attached per-span by callers. Attaching them only to the root span
 is the mistake that breaks cross-span filtering and aggregation once the
-backend is in front of you (the executor-tier spans synthesized here get
-them explicitly, and every pydantic-ai-instrumented span inherits them via
-the processor).
+backend is in front of you (every pydantic-ai-instrumented span inherits
+them via the processor).
 
-Both tiers, one trace model:
-- model tier: pydantic-ai's own OTel instrumentation (GenAI semconv) is
-  wired with this provider via `InstrumentationSettings` in the factory;
-  `run_span()` wraps the run so those spans nest under one root.
-- executor tier: the self-harnessed loop can't be instrumented from here,
-  but its durable event stream is translated span-for-span after each turn
-  (`emit_executor_turn`) with the events' own timestamps — the harder tier
-  to observe live is the easier one to trace faithfully post-hoc.
+The trace model: pydantic-ai's own OTel instrumentation (GenAI semconv) is
+wired with this provider via `InstrumentationSettings` in the factory;
+`run_span()` wraps the run so those spans nest under one root.
 
 Deliberately absent (for now, by decision): any LLM-in-the-loop analytics —
 no judge scores, no model-authored classifications. Spans carry only
@@ -42,11 +36,8 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any, Iterator, Mapping, Sequence
 
-from opentelemetry import context as otel_context
-from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
@@ -55,9 +46,8 @@ from opentelemetry.sdk.trace.export import (
     SpanExporter,
     SpanExportResult,
 )
-from opentelemetry.trace import SpanKind, Status, StatusCode
 
-from miragen.models import AgentProfile, RunUsage
+from miragen.models import AgentProfile
 
 logger = logging.getLogger("miragen.telemetry")
 
@@ -251,220 +241,6 @@ class MiragenTelemetry:
         self.provider.force_flush(timeout_millis)
         self.provider.shutdown()
 
-    # ── Executor-turn translation ──────────────────────────────────────────
-
-    def emit_executor_turn(
-        self,
-        events: list[dict[str, Any]],
-        *,
-        run_id: str,
-        trigger: str | None,
-        executor: str,
-        status: str,
-        exit_reason: str | None = None,
-        usage: RunUsage | None = None,
-        started_at: datetime | None = None,
-        finished_at: datetime | None = None,
-        resume_count: int = 0,
-    ) -> None:
-        """Translate one executor turn's slice of the durable event stream
-        into spans, using the events' own timestamps. Called after the turn
-        (never inside it): translation cost and export queueing stay out of
-        the execution path entirely, and a translation bug can only lose
-        telemetry, never affect a run.
-
-        Emits one root span for the turn and children for the mechanically
-        interesting events: workspace setup, repo preparation, tool items,
-        harvest, interventions. Message payloads are NOT copied into spans —
-        content lives in the run record/event stream/artifact store.
-        """
-        try:
-            self._emit_executor_turn(
-                events,
-                run_id=run_id,
-                trigger=trigger,
-                executor=executor,
-                status=status,
-                exit_reason=exit_reason,
-                usage=usage,
-                started_at=started_at,
-                finished_at=finished_at,
-                resume_count=resume_count,
-            )
-        except Exception:
-            logger.warning("executor-turn telemetry translation failed", exc_info=True)
-
-    def _emit_executor_turn(
-        self,
-        events: list[dict[str, Any]],
-        *,
-        run_id: str,
-        trigger: str | None,
-        executor: str,
-        status: str,
-        exit_reason: str | None,
-        usage: RunUsage | None,
-        started_at: datetime | None,
-        finished_at: datetime | None,
-        resume_count: int,
-    ) -> None:
-        times = [t for t in (_event_time_ns(e) for e in events) if t is not None]
-        start_ns = _to_ns(started_at) or (min(times) if times else _now_ns())
-        end_ns = _to_ns(finished_at) or (max(times) if times else start_ns)
-
-        with self.run_attributes(
-            **{
-                "mira.run.id": run_id,
-                "mira.run.trigger": trigger,
-                "mira.agent.tier": "executor",
-                "miragen.executor": executor,
-            }
-        ):
-            root = self._tracer.start_span(
-                "executor turn", kind=SpanKind.INTERNAL, start_time=start_ns
-            )
-            root.set_attribute("miragen.run.status", status)
-            root.set_attribute("miragen.run.resume_count", resume_count)
-            if exit_reason is not None:
-                root.set_attribute("miragen.run.exit_reason", exit_reason)
-            if usage is not None:
-                # GenAI semconv usage names — the same vocabulary pydantic-ai's
-                # instrumentation emits for the model tier.
-                if usage.input_tokens is not None:
-                    root.set_attribute("gen_ai.usage.input_tokens", usage.input_tokens)
-                if usage.output_tokens is not None:
-                    root.set_attribute("gen_ai.usage.output_tokens", usage.output_tokens)
-                if usage.cached_input_tokens is not None:
-                    root.set_attribute(
-                        "gen_ai.usage.cached_input_tokens", usage.cached_input_tokens
-                    )
-                # pydantic-ai's name for cache writes on the model tier.
-                if usage.cache_write_tokens is not None:
-                    root.set_attribute(
-                        "gen_ai.usage.cache_creation.input_tokens", usage.cache_write_tokens
-                    )
-            if status == "failed":
-                root.set_status(Status(StatusCode.ERROR, exit_reason or "failed"))
-
-            parent_ctx = trace.set_span_in_context(root)
-            for event in events:
-                self._emit_event_span(event, parent_ctx)
-            root.end(end_time=end_ns)
-
-    def _emit_event_span(self, event: dict[str, Any], parent_ctx: otel_context.Context) -> None:
-        kind = event.get("type")
-        ts_ns = _event_time_ns(event) or _now_ns()
-
-        def _span(name: str, *, start_ns: int, attrs: dict[str, Any], error: str | None = None):
-            span = self._tracer.start_span(name, context=parent_ctx, start_time=start_ns)
-            for key, value in attrs.items():
-                if value is not None:
-                    span.set_attribute(key, _cap(value))
-            if error is not None:
-                span.set_status(Status(StatusCode.ERROR, _cap(error)))
-            span.end(end_time=ts_ns)
-
-        if kind == "lifecycle.setup.completed":
-            duration_ms = event.get("duration_ms") or 0
-            _span(
-                "workspace setup",
-                start_ns=ts_ns - int(duration_ms * 1e6),
-                attrs={"miragen.setup.phase": event.get("phase")},
-            )
-        elif kind == "lifecycle.repo.prepared":
-            duration_ms = event.get("duration_ms") or 0
-            _span(
-                "repository prepared",
-                start_ns=ts_ns - int(duration_ms * 1e6),
-                attrs={
-                    "miragen.repo.name": event.get("name"),
-                    "miragen.repo.ref": event.get("ref"),
-                    "miragen.repo.commit": event.get("commit"),
-                    "miragen.repo.writable": event.get("writable"),
-                },
-            )
-        elif kind == "lifecycle.harvest.completed":
-            duration_ms = event.get("duration_ms") or 0
-            _span(
-                "diff harvest",
-                start_ns=ts_ns - int(duration_ms * 1e6),
-                attrs={
-                    "miragen.harvest.diff_bytes": event.get("diff_bytes"),
-                    "miragen.harvest.change_categories": _join(event.get("change_categories")),
-                    "miragen.harvest.affected_repositories": _join(
-                        event.get("affected_repositories")
-                    ),
-                },
-            )
-        elif kind == "item.completed":
-            item = event.get("item") or {}
-            item_type = item.get("type")
-            if item_type in ("agent_message", "agent-message", "reasoning"):
-                return  # content, not tool work — stays out of spans
-            failed = (
-                isinstance(item.get("exit_code"), int) and item["exit_code"] != 0
-            ) or item.get("status") in ("failed", "error")
-            # §18.2: raw command text stays OUT of default export — a 500-char
-            # cap is truncation, not redaction; the allowlist is tool
-            # identity and result codes. And an unknown duration stays
-            # unknown: only a harness-reported duration widens the span,
-            # otherwise it is an instant event that says so.
-            duration_ms = item.get("duration_ms")
-            attrs = {
-                "miragen.tool.type": item_type,
-                "miragen.tool.name": item.get("name"),
-                "miragen.tool.exit_code": item.get("exit_code"),
-            }
-            if duration_ms:
-                start_ns = ts_ns - int(duration_ms * 1e6)
-            else:
-                start_ns = ts_ns
-                attrs["miragen.tool.duration_unknown"] = True
-            _span(
-                "executor tool",
-                start_ns=start_ns,
-                attrs=attrs,
-                error="tool failed" if failed else None,
-            )
-        elif kind == "intervention.requested":
-            _span(
-                "intervention requested",
-                start_ns=ts_ns,
-                attrs={
-                    # The question text is payload (it can quote findings,
-                    # paths, credentials); only mechanical facts export.
-                    "miragen.intervention.id": event.get("intervention_id"),
-                    "miragen.intervention.kind": event.get("kind"),
-                    "miragen.intervention.source": event.get("source"),
-                },
-            )
-        elif kind in ("intervention.answered", "intervention.superseded"):
-            answer = event.get("answer") or {}
-            _span(
-                kind.replace(".", " "),
-                start_ns=ts_ns,
-                attrs={
-                    "miragen.intervention.id": event.get("intervention_id"),
-                    "miragen.intervention.decision": answer.get("decision"),
-                    "miragen.intervention.approval_ref": answer.get("approval_ref"),
-                    "miragen.intervention.answered_by": answer.get("answered_by"),
-                },
-            )
-        elif kind == "turn.failed":
-            error = event.get("error")
-            _span(
-                "turn failed",
-                start_ns=ts_ns,
-                attrs={},
-                error=str(error) if error else "turn failed",
-            )
-        # thread.started / turn.started / turn.completed / lifecycle.setup.started
-        # shape the root span rather than earning their own.
-
-
-# ── Env wiring ───────────────────────────────────────────────────────────────
-
-
 def telemetry_from_env(profile: AgentProfile) -> MiragenTelemetry | None:
     """Build telemetry from environment, or None when unconfigured (the
     default: zero overhead, no background thread).
@@ -513,24 +289,3 @@ def _join(value: Any) -> str | None:
         return ",".join(str(v) for v in value) or None
     return None
 
-
-def _now_ns() -> int:
-    return int(datetime.now(timezone.utc).timestamp() * 1e9)
-
-
-def _to_ns(dt: datetime | None) -> int | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return int(dt.timestamp() * 1e9)
-
-
-def _event_time_ns(event: dict[str, Any]) -> int | None:
-    raw = event.get("ts")
-    if not isinstance(raw, str):
-        return None
-    try:
-        return _to_ns(datetime.fromisoformat(raw))
-    except ValueError:
-        return None

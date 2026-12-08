@@ -10,9 +10,9 @@ meant to be the only harness. A self-contained agent CLI such as Grok Build
 (on its subscription) is a harness the same way Claude Code is, even when it
 drives a single model family. Later candidates include Hermes.
 
-The executor tier is a different thing. It runs one-off worker jobs: a
-workspace, diff harvest, resumable threads, interventions. It is not the
-home for a persistent conversational agent.
+The executor tier, which ran one-off worker jobs (a workspace, diff
+harvest, resumable threads, interventions), was a different thing. It was
+retired in 2026-12; harnesses are now the only way to run a coding CLI.
 
 ## Decisions
 
@@ -291,9 +291,6 @@ precedence over the child environment is untested.
 Profiles that actually run live in the deployment repo, not in this public
 repository. The example here only illustrates the setting.
 
-The executor tier (`executor: {executor: claude-code, model: claude-opus-4-8}`) pins
-separately: `ExecutorSpec.model` goes to the SDK's `model` option the same way.
-
 ### Engineer posture
 
 Everything above is the default, `locked` posture. `spec.harness.posture:
@@ -553,9 +550,6 @@ never has to look its ids up.
 - **A live process keeps the environment it started with.** Refs that change
   on a later turn are stored for the instance's next process; the running one
   is not restarted. Rotate the instance to apply them at once.
-- **Executor tier:** the claude-code and grok-build executors set them per
-  query, and so does `spawn`. The codex and kimi executors do not yet: they
-  have no per-turn child environment.
 - **Only the harness sets them.** `MIRARUN_*` is a never-passthrough prefix,
   so a profile cannot forward a host value that would make one run look like
   another. They are pointers for analysis, not authentication: like
@@ -613,8 +607,8 @@ returns the first answer without posting. A new session (rotation, restart)
 may ask it again. Remaining retry risk: if the reply to a successful post is
 lost and the tool's process then restarts, the question is asked twice.
 
-The executor tier's `ask_human` (`/mcp/ask-human`, the intervention sentinel)
-is a different tool on a different mount.
+The retired executor tier had a different `ask_human` (`/mcp/ask-human`,
+the intervention sentinel). That mount is gone.
 
 **Isolation between instances: the container is the only boundary.** All
 instances of a lane run as one uid in one container, so an instance can

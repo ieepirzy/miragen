@@ -7,7 +7,6 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from httpx import AsyncClient, ASGITransport
 
-import miragen.app  # ensure module is registered in sys.modules
 app_module = sys.modules["miragen.app"]
 from miragen.app import app, _handle_on_complete, _load_file_secrets
 from miragen.models import AgentProfile, OnComplete

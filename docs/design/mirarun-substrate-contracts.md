@@ -1,6 +1,17 @@
 # MiraRun substrate contracts: EDF resolution, idempotent launch, sequenced events
 
 **Status:** implemented (issue #33 Phases A, B, C — the Stage-1 blockers — plus D and E)
+
+**Update, 2026-12: the executor tier is retired.** The three contracts below
+(`edf-resolve`, `run-launch/v1`, `events-cursor/v1`) are unchanged on the
+wire, but only an EDF whose `spec.executor.kind` is `model` resolves now; the
+executor kinds (`codex`, `claude-code`, `kimi-code`, `grok-build`, `spawn`)
+still validate and hash as before but are refused at resolution and launch.
+A launched run is a model-tier run. Where this document says "executor run",
+read "run"; the executor-only parts (workspaces, diff harvest,
+interventions, suspend/resume) no longer exist. `POST /runs/{id}/resume`,
+`/abandon`, `/publications` and `GET /runs/{id}/diff` answer 400 with a
+reason, so MiraRun does not read them as a lost run.
 **Design inputs:** [issue #33](https://github.com/ieepirzy/miragen/issues/33), mirarun `docs/architecture/implementation-plan.md`, mirarun `docs/contracts/edf/v1alpha1.schema.json`
 
 miragen is the execution substrate under the planned MiraRun control plane.

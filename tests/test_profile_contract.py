@@ -30,14 +30,6 @@ MODEL_TIER = {
     "spec": {"model": "test:whatever", "instructions": "be helpful"},
 }
 
-EXECUTOR_TIER = {
-    "name": "alpha",
-    "mode": "interactive",
-    "triggers": [{"type": "http"}],
-    "executor": {"executor": "claude-code", "instructions": "review"},
-}
-
-
 class TestApiVersionParsing:
     def test_round_trip(self):
         assert parse_api_version("miragen/v2") == 2
@@ -72,21 +64,11 @@ class TestProfileRequirement:
     def test_model_tier_requires_contract_1(self):
         assert AgentProfile.model_validate(MODEL_TIER).required_contract() == 1
 
-    def test_executor_tier_requires_contract_2(self):
-        assert AgentProfile.model_validate(EXECUTOR_TIER).required_contract() == 2
-
     def test_declaring_forward_raises_the_requirement(self):
         profile = AgentProfile.model_validate(
             {**MODEL_TIER, "apiVersion": "miragen/v2"}
         )
         assert profile.required_contract() == 2
-
-    def test_understating_is_rejected(self):
-        # An executor profile claiming v1 is lying about its requirement;
-        # trusting it would recreate the crash-loop this contract exists
-        # to prevent.
-        with pytest.raises(ValidationError, match="understate"):
-            AgentProfile.model_validate({**EXECUTOR_TIER, "apiVersion": "miragen/v1"})
 
     def test_declaring_agent_type_requires_contract_3(self):
         # Any declared value, internal included: a v1/v2 runtime rejects the
@@ -101,10 +83,12 @@ class TestProfileRequirement:
         assert profile.required_contract() == 1
 
     def test_agent_type_cannot_understate(self):
-        with pytest.raises(ValidationError, match="understate"):
+        with pytest.raises(ValidationError, match="understate") as caught:
             AgentProfile.model_validate(
                 {**MODEL_TIER, "agent_type": "external", "apiVersion": "miragen/v2"}
             )
+        # The message lists live surfaces only: the executor tier is retired.
+        assert "executor" not in str(caught.value)
 
     def test_malformed_api_version_rejected(self):
         with pytest.raises(ValidationError):
@@ -188,23 +172,18 @@ class TestAgentTypeSerialization:
         assert again.agent_type == value
         assert again.required_contract() == 3
 
-    def test_executor_profile_round_trip_stays_contract_2(self):
-        _, dumped, again = self._round_trip(EXECUTOR_TIER)
-        assert "agent_type" not in dumped
-        assert again.required_contract() == 2
 
     def test_serialization_schema_stays_intact(self):
         # A model-level serializer would collapse this schema to an opaque
         # object; the field-level exclusion keeps every property.
         schema = AgentProfile.model_json_schema(mode="serialization")
         props = schema["properties"]
-        assert {"name", "mode", "spec", "executor", "agent_type"} <= set(props)
+        assert {"name", "mode", "spec", "agent_type"} <= set(props)
         assert props["agent_type"]["enum"] == ["internal", "external", "hybrid"]
         assert set(props) == set(AgentProfile.model_json_schema()["properties"])
 
     @pytest.mark.parametrize("fixture, contract", [
         ("tests.test_edf_model_tier:model_tier_edf", 1),
-        ("tests.test_edf:minimal_edf", 2),
     ])
     def test_edf_resolved_profile_is_not_bumped_to_3(self, fixture, contract):
         import importlib

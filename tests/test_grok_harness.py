@@ -8,7 +8,6 @@ import contextlib
 
 import asyncio
 import json
-import os
 import socket
 import stat
 import time

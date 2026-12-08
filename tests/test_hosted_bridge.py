@@ -30,7 +30,6 @@ from tests.test_sessions_plane import (
     PRINCIPAL,
     PROJECT_SCOPE,
     SHARED,
-    STORE_TOKEN,
     Harness,
     envelope,
 )

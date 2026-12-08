@@ -5,7 +5,6 @@ optional (no neighbor-stuffing), absence stays distinguishable from
 outage, and the selector can only choose from actual candidates.
 """
 
-import json
 import sys
 import uuid
 
