@@ -125,10 +125,13 @@ MIRADESIGN_AGENT_ENV = "MIRADESIGN_AGENT"
 # run token (`mirarun-run-token://miradesign`, at most 900 s), handed over in
 # the turn's `secret_env` under this name. The MiraDesign plugin's hooks and
 # its MCP headersHelper read it from the file MIRADESIGN_TOKEN_FILE names
-# (miradesign plugin 0.13.1), re-read on every call: written at turn start,
-# emptied at turn end, never in the child's environment itself.
+# (miradesign plugin 0.13.1), re-read on every call; a missing or empty file
+# falls through to the plugin's static token. Engineer posture only (the
+# locked one loads no plugins): the file exists only during a turn that
+# carries a token, and the value is never in the child's environment.
 MIRADESIGN_RUN_TOKEN_VAR = "MIRADESIGN_TOKEN"
 MIRADESIGN_TOKEN_FILE_ENV = "MIRADESIGN_TOKEN_FILE"
+RUN_TOKEN_DIR = "run-tokens"
 # spec.harness.subagent_model: pin → every subagent runs the session's model.
 SUBAGENT_MODEL_ENV = "CLAUDE_CODE_SUBAGENT_MODEL"
 # Without it an Agent call's own `model` still wins over the variable above
@@ -349,6 +352,7 @@ class ClaudeCodeHarness(MiraRunEnv):
             "       if k in keep or k.startswith('CLAUDE_AGENT_SDK_')}\n"
             f"os.execve({real!r}, [{real!r}, *sys.argv[1:]], env)\n")
         wrapper.chmod(0o700)
+        self._clear_run_tokens()
         if self.engineer:
             write_git_files(home, self.profile)
             # Read-only against accidental rewrites by a session (not a
@@ -463,7 +467,6 @@ class ClaudeCodeHarness(MiraRunEnv):
         elif os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
             env["CLAUDE_CODE_OAUTH_TOKEN"] = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
         env.update(self._mirarun_env(instance))
-        env[MIRADESIGN_TOKEN_FILE_ENV] = str(self._run_token_file(instance))
         keep = [k for k in ENV_ALLOWLIST if k in os.environ]
         keep += [*env, "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SDK_READS_SESSION_STATE", "PWD"]
         self._check_scrubbed(keep)
@@ -475,27 +478,36 @@ class ClaudeCodeHarness(MiraRunEnv):
         0600 file per instance under a 0700 directory, named by a digest so no
         instance name ever becomes a path."""
         digest = hashlib.sha256(instance.encode()).hexdigest()[:32]
-        return self.settings.claude_home / "run-tokens" / f"{digest}.miradesign"
+        return self.settings.claude_home / RUN_TOKEN_DIR / f"{digest}.miradesign"
 
     @contextlib.contextmanager
     def _run_token(self, instance: str, secret_env: dict[str, str] | None):
-        """The turn's run token in its file for exactly the turn: a later turn
-        without one (or a crash mid-turn) never leaves a stale token behind
-        for the next process to send."""
-        self._put_run_token(instance, secret_env)
+        """The turn's run token in its file for exactly the turn, removed at
+        turn end whatever happened. A turn without one removes any file, so
+        a token never outlives its turn for a later process to send."""
+        if not self.engineer:
+            yield
+            return
+        self._put_run_token(instance, (secret_env or {}).get(MIRADESIGN_RUN_TOKEN_VAR))
         try:
             yield
         finally:
-            with contextlib.suppress(OSError):
+            try:
                 self._put_run_token(instance, None)
+            except OSError as exc:
+                logger.warning("claude-code harness: could not remove %s's run token file: %s",
+                               instance, type(exc).__name__)
 
-    def _put_run_token(self, instance: str, secret_env: dict[str, str] | None) -> None:
-        """Write the turn's MiraDesign run token (or empty the file when the
-        turn carries none), atomically, 0600."""
+    def _put_run_token(self, instance: str, token: str | None) -> None:
+        """Write ``token`` to the instance's file atomically (0600, a fresh
+        O_EXCL temp name, so no planted name is followed), or remove the file
+        when there is none."""
         path = self._run_token_file(instance)
+        if not token:
+            path.unlink(missing_ok=True)
+            return
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.parent.chmod(0o700)
-        token = (secret_env or {}).get(MIRADESIGN_RUN_TOKEN_VAR, "")
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tok-")
         try:
             os.fchmod(fd, 0o600)
@@ -506,6 +518,16 @@ class ClaudeCodeHarness(MiraRunEnv):
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
+
+    def _clear_run_tokens(self) -> None:
+        """Remove run tokens a killed process left mid-turn. The harness is
+        built once per process, before any turn, so none of them is live."""
+        root = self.settings.claude_home / RUN_TOKEN_DIR
+        if root.is_symlink() or not root.is_dir():
+            return
+        for entry in root.iterdir():
+            with contextlib.suppress(OSError):
+                entry.unlink()
 
     def _check_scrubbed(self, keep: list[str]) -> None:
         allowed = _GATEWAY_ALLOWED if self._gateway_mode() else frozenset()
@@ -542,6 +564,9 @@ class ClaudeCodeHarness(MiraRunEnv):
             # actor_key), the name MiraRun's lane supervisor maps instances by.
             # A one-off run keeps the plugin's default per-session actor.
             env[MIRADESIGN_AGENT_ENV] = instance
+        # Where the plugin finds the turn's run token (_run_token); a path,
+        # never the token itself.
+        env[MIRADESIGN_TOKEN_FILE_ENV] = str(self._run_token_file(instance))
         if spec.subagent_model == "pin" and self.model:
             # Every subagent runs the session's model, whatever an agent
             # definition or an Agent call's `model` asks for. "inherit" sets

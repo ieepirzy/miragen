@@ -371,7 +371,8 @@ bridge's URL and token). The exec wrapper's allowlist strips everything else.
   for any host), `GH_*`, `SSL_*`, `LD_*`, `*_KEY`, `*_TOKEN`, `*_SECRET`,
   `*_PASSWORD`, `*_CREDENTIALS`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`,
   `BASH_ENV`/`ENV`, `PYTHONPATH`/`PYTHONSTARTUP`, `PATH`, `HOME`,
-  `MIRADESIGN_AGENT` and the proxies (including `ALL_PROXY`).
+  `MIRADESIGN_AGENT`, `MIRADESIGN_TOKEN_FILE` and the proxies (including
+  `ALL_PROXY`).
 - **At spawn,** a passthrough never overrides a variable the harness set.
 
 The posture is subscription-only like the locked one (`CLAUDE_CODE_OAUTH_TOKEN`
@@ -476,6 +477,29 @@ change. So lane instance
 `miragen-engineer-1` is the durable actor `agent:claude-code/miragen-engineer-1`
 in every session it runs, which is the name MiraRun's lane supervisor maps
 instances by. The session key stays `claude-code:<session id>`.
+
+**MiraDesign run token (engineer posture).** An agent MiraRun runs
+authenticates to MiraDesign with an audience-bound run token
+(`mirarun-run-token://miradesign`, at most 900 s), delivered in each turn's
+`secret_env` as `MIRADESIGN_TOKEN`. The harness writes it to
+`<claude_home>/run-tokens/<sha256 of the instance>.miradesign` (0600, in a
+0700 directory, written atomically) when the turn starts and removes the file
+when the turn ends, whether it succeeded, failed or was cancelled. A turn
+without a token has no file. The instance's `claude` process gets
+`MIRADESIGN_TOKEN_FILE` (the path, never the value) at spawn, and the
+MiraDesign plugin (0.13.1 and later) re-reads the file on every hook and on
+every MCP `headersHelper` call. A missing or empty file falls through to the
+plugin's static token. Files that a killed process left behind are removed
+when the harness starts. Limits:
+- Nothing re-mints the token during a turn. A turn longer than the token's
+  lifetime loses MiraDesign access for the rest of that turn.
+- Work that runs after the turn ends, such as a background subagent, has no
+  token.
+- The file is not a boundary against the agent: the session runs as the same
+  uid and can read it. The token is the agent's own credential.
+
+The locked posture loads no plugins, so it neither writes the file nor sets
+the variable.
 
 **MiraRun execution refs (execution-refs/v1).** A launch
 (`POST /runs`) or a turn (`POST /instances/{name}/turns`) may carry a

@@ -86,6 +86,7 @@ class Env:
         self.tmp_path = tmp_path
         self.home = tmp_path / "claude-home"
         self.harnesses: list[ClaudeCodeHarness] = []
+        self.script = _echo  # what the fake CLI answers; a test may replace it
         FakeClient.instances = []
 
     def harness(self, prof) -> ClaudeCodeHarness:
@@ -94,7 +95,7 @@ class Env:
                                       cli_path="/usr/bin/env")
         h = ClaudeCodeHarness(prof, ToolGateway(
             prof, native_capabilities=ClaudeCodeHarness.native_capabilities), settings,
-            client_factory=lambda o: FakeClient(o, self.home, lambda c, p: _echo(c, p)))
+            client_factory=lambda o: FakeClient(o, self.home, lambda c, p: self.script(c, p)))
         self.harnesses.append(h)
         return h
 
@@ -184,7 +185,7 @@ def test_invalid_harness_blocks_are_refused(harness, model, extra, message):
     "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "HOME", "PATH", "GITHUB_TOKEN",
     "SOME_SECRET", "HTTPS_PROXY", "AWS_SECRET_ACCESS_KEY", "SIGNING_KEY", "DB_PASSWORD",
     "GOOGLE_APPLICATION_CREDENTIALS", "ALL_PROXY", "all_proxy", "NODE_EXTRA_CA_CERTS",
-    "BASH_ENV", "MIRADESIGN_AGENT",
+    "BASH_ENV", "MIRADESIGN_AGENT", "MIRADESIGN_TOKEN_FILE",
 ])
 def test_passthrough_refuses_secrets_and_harness_configuration(name):
     assert passthrough_refused(name)
@@ -892,29 +893,100 @@ async def test_the_engineer_posture_carries_refs_too(env):
     assert set(MIRARUN_ENV) <= set(child["MIRAGEN_ENV_KEEP"].split())
 
 
+def _token_file_state(path: Path) -> tuple[str, int] | None:
+    if not path.exists():
+        return None
+    return path.read_text(), path.stat().st_mode & 0o777
+
+
 async def test_the_miradesign_run_token_is_in_its_file_for_exactly_the_turn(env):
     """An agent MiraRun runs gets its MiraDesign run token (at most 900 s) in
     each turn's secret_env. The plugin reads it from MIRADESIGN_TOKEN_FILE on
-    every call, so the harness writes it there at turn start (0600, never in
-    the child's environment) and empties it at turn end."""
-    seen: list[tuple[str, int]] = []
+    every call, so the harness writes it there for the turn (0600 in a 0700
+    directory, never in the child's environment or argv) and removes it at
+    turn end. A turn without a token has no file: the plugin falls through to
+    its static token."""
+    seen: list[tuple[str, int] | None] = []
 
     def script(client, prompt):
-        path = Path(client.options.env["MIRADESIGN_TOKEN_FILE"])
-        seen.append((path.read_text(), path.stat().st_mode & 0o777))
+        seen.append(_token_file_state(Path(client.options.env["MIRADESIGN_TOKEN_FILE"])))
         yield from _echo(client, prompt)
 
     env.script = script
     h = env.harness(engineer_profile())
     await h.run(turn("one", instance="lane-a-engineer-1",
-                     secret_env={"MIRADESIGN_TOKEN": "run-token-1"}))
-    await h.run(turn("two", instance="lane-a-engineer-1", run_id="r2",
-                     secret_env={"MIRADESIGN_TOKEN": "run-token-2"}))
-    await h.run(turn("three", instance="lane-a-engineer-1", run_id="r3"))
-    assert seen == [("run-token-1", 0o600), ("run-token-2", 0o600), ("", 0o600)]
+                     secret_env={"MIRADESIGN_TOKEN": "rt-secret-1"}))
     client_env = FakeClient.instances[0].options.env
     path = Path(client_env["MIRADESIGN_TOKEN_FILE"])
-    assert path.read_text() == ""
+    assert not path.exists()  # gone between turns
+    await h.run(turn("two", instance="lane-a-engineer-1", run_id="r2",
+                     secret_env={"MIRADESIGN_TOKEN": "rt-secret-2", "OTHER": "x"}))
+    await h.run(turn("three", instance="lane-a-engineer-1", run_id="r3"))
+    assert seen == [("rt-secret-1", 0o600), ("rt-secret-2", 0o600), None]
+    assert len(FakeClient.instances) == 1  # one long-lived process, re-read per turn
+    assert not path.exists()
     assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert path.parent == env.home / "run-tokens"
+    assert "lane-a-engineer-1" not in path.name  # a digest, never the instance name
+    assert list(path.parent.iterdir()) == []  # no temp file left behind
     assert "MIRADESIGN_TOKEN_FILE" in client_env["MIRAGEN_ENV_KEEP"].split()
-    assert not any("run-token" in v for v in client_env.values())
+    assert "MIRADESIGN_TOKEN" not in client_env
+    assert "rt-secret" not in repr(FakeClient.instances[0].options)
+
+
+async def test_each_instance_and_one_off_run_has_its_own_token_file(env):
+    seen: dict[str, tuple[str, int] | None] = {}
+
+    def script(client, prompt):
+        seen[prompt] = _token_file_state(Path(client.options.env["MIRADESIGN_TOKEN_FILE"]))
+        yield from _echo(client, prompt)
+
+    env.script = script
+    h = env.harness(engineer_profile())
+    await h.run(turn("a", instance="lane-a-engineer-1", secret_env={"MIRADESIGN_TOKEN": "t-a"}))
+    await h.run(turn("b", instance="lane-a-engineer-2", secret_env={"MIRADESIGN_TOKEN": "t-b"}))
+    await h.run(turn("c", instance=None, use_history=False, run_id="once",
+                     secret_env={"MIRADESIGN_TOKEN": "t-c"}))
+    assert seen == {"a": ("t-a", 0o600), "b": ("t-b", 0o600), "c": ("t-c", 0o600)}
+    paths = {c.options.env["MIRADESIGN_TOKEN_FILE"] for c in FakeClient.instances}
+    assert len(paths) == 3
+    assert not any(Path(p).exists() for p in paths)
+
+
+async def test_a_failed_turn_still_removes_the_run_token(env):
+    def script(client, prompt):
+        raise RuntimeError("the CLI died")
+        yield  # pragma: no cover
+
+    env.script = script
+    h = env.harness(engineer_profile())
+    with pytest.raises(ClaudeCodeHarnessError):
+        await h.run(turn("one", instance="lane-a-engineer-1",
+                         secret_env={"MIRADESIGN_TOKEN": "rt-secret-1"}))
+    path = Path(FakeClient.instances[0].options.env["MIRADESIGN_TOKEN_FILE"])
+    assert not path.exists()
+
+
+async def test_a_token_left_by_a_killed_process_is_removed_at_startup(env):
+    stale = env.home / "run-tokens" / "0123.miradesign"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("rt-secret-old")
+    env.harness(engineer_profile())
+    assert not stale.exists()
+
+
+async def test_the_locked_posture_never_writes_a_run_token(env):
+    """The locked posture loads no plugins: nothing reads the file there, so
+    the token never touches disk and the child's environment is unchanged."""
+    seen: list[str] = []
+
+    def script(client, prompt):
+        seen.append(prompt)
+        yield from _echo(client, prompt)
+
+    env.script = script
+    h = env.harness(snap.profile({}))
+    await h.run(turn("one", secret_env={"MIRADESIGN_TOKEN": "rt-secret-1"}))
+    assert seen == ["one"]
+    assert "MIRADESIGN_TOKEN_FILE" not in FakeClient.instances[0].options.env
+    assert not (env.home / "run-tokens").exists()

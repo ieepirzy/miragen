@@ -1007,8 +1007,9 @@ _NEVER_PASSTHROUGH_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_CREDE
 _NEVER_PASSTHROUGH = frozenset({
     # Set by the harness itself, or able to run code in every child.
     "HOME", "PATH", "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP",
-    # The MiraDesign plugin's actor name: per instance, set by the harness.
-    "MIRADESIGN_AGENT",
+    # The MiraDesign plugin's actor name and run-token file: per instance,
+    # set by the harness.
+    "MIRADESIGN_AGENT", "MIRADESIGN_TOKEN_FILE",
     "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
     "ALL_PROXY", "all_proxy", "NODE_EXTRA_CA_CERTS", "BASH_ENV", "ENV",
 })
