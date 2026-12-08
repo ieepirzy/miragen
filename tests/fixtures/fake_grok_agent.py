@@ -12,6 +12,10 @@ Prompt directives (one per line) script the "model":
   CALL <tool> <json-args>   ask permission for gateway__<tool>, then call it
   BUILTIN                   ask permission for run_terminal_cmd
   SLEEP                     block until session/cancel
+  SLOWSAVE                  with SLEEP: the session file is mid-write (empty)
+                            until the turn has ended, which takes half a
+                            second after session/cancel; a kill before then
+                            leaves it empty
   HISTORY                   answer with the session's turn count and rules
 anything else is echoed back.
 """
@@ -23,6 +27,7 @@ import os
 import re
 import sys
 import threading
+import time
 import urllib.request
 import uuid
 from pathlib import Path
@@ -193,9 +198,18 @@ def handle_prompt(rid, params):
         elif line == "SLEEP":
             ev = _cancelled.setdefault(sid, threading.Event())
             ev.clear()
-            if ev.wait(30):
+            slow = "SLOWSAVE" in text.splitlines()
+            if slow:
+                session_path(sid).write_text("")
+            cancelled = ev.wait(30)
+            if slow:
+                time.sleep(0.5)
+                session_path(sid).write_text(json.dumps(data))
+            if cancelled:
                 stop = "cancelled"
                 break
+        elif line == "SLOWSAVE":
+            pass
         elif line == "ROUND":  # one more model request mid-turn (e.g. before a tool call)
             update(sid, {"sessionUpdate": "response_completed", "usage": {
                 "input_tokens": data["context"] - 100, "output_tokens": 5,

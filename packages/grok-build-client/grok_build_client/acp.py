@@ -80,6 +80,8 @@ class AcpSession:
     _updates: asyncio.Queue[dict[str, Any] | None] = field(default_factory=asyncio.Queue, init=False, repr=False)
     _reader_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
+    # The session/prompt request in flight per session, until the agent ends it.
+    _prompts: dict[str, asyncio.Task[Any]] = field(default_factory=dict, init=False, repr=False)
     _stderr_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _stderr_tail: collections.deque = field(default_factory=lambda: collections.deque(maxlen=50), init=False, repr=False)
     # Why the agent went away ("ACP agent closed (exit N); stderr: ..."), once it has.
@@ -252,14 +254,29 @@ class AcpSession:
         result = await self.request("session/load", params)
         return str((result or {}).get("sessionId") or session_id)
 
-    async def cancel(self, session_id: str) -> None:
+    async def cancel(self, session_id: str, *, settle_s: float = 0.0) -> bool:
         """Ask the agent to stop the in-flight turn (ACP session/cancel
-        notification); the pending session/prompt then ends 'cancelled'."""
+        notification); the pending session/prompt then ends 'cancelled'.
+
+        With `settle_s`, also wait up to that long for that ending, which the
+        agent sends once it has wound the turn down. A caller about to kill
+        the process waits for it: a kill while the agent is still writing the
+        session can leave the file half-written, and the next process then
+        cannot load it. True when no prompt is left in flight for the
+        session."""
         await self._send({"jsonrpc": "2.0", "method": "session/cancel",
                           "params": {"sessionId": session_id}})
+        task = self._prompts.get(session_id)
+        if task is not None and not task.done() and settle_s > 0:
+            await asyncio.wait({task}, timeout=settle_s)
+        return task is None or task.done()
 
     async def prompt(self, session_id: str, text: str) -> AsyncIterator[dict[str, Any]]:
-        """Send a prompt; yield normalized updates until the request completes."""
+        """Send a prompt; yield normalized updates until the request completes.
+
+        A caller may stop reading early (a turn timeout): the request then
+        stays in flight until the agent answers it ('cancelled' after
+        cancel()) or goes away, and cancel(settle_s=...) can wait for that."""
         # Drain any stale updates
         while not self._updates.empty():
             with contextlib.suppress(asyncio.QueueEmpty):
@@ -269,22 +286,36 @@ class AcpSession:
             "sessionId": session_id,
             "prompt": [{"type": "text", "text": text}],
         }))
+        self._prompts[session_id] = req_task
+
+        def _ended(task: asyncio.Task[Any]) -> None:
+            if self._prompts.get(session_id) is task:
+                del self._prompts[session_id]
+            # Retrieved here as well: after an early stop nobody awaits the
+            # request, which can still fail (the agent closed), and asyncio
+            # would log "Task exception was never retrieved".
+            if not task.cancelled():
+                task.exception()
+
+        req_task.add_done_callback(_ended)
 
         while True:
             get_update = asyncio.create_task(self._updates.get())
-            done, pending = await asyncio.wait(
-                {req_task, get_update},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            try:
+                done, _ = await asyncio.wait(
+                    {req_task, get_update},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                # Never leave a queue reader behind when the wait is cancelled
+                # (a turn timeout): it would swallow a later update.
+                if not get_update.done():
+                    get_update.cancel()
             if get_update in done:
                 item = get_update.result()
                 if item is None:
                     break
                 yield item
-            else:
-                get_update.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await get_update
             if req_task in done:
                 # Flush remaining updates briefly
                 while True:

@@ -78,6 +78,9 @@ ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"
 DISPATCHERS = ("use_tool", "search_tool")
 # grok's reasoning-effort levels (grok 1.0.62: low, medium, high, xhigh).
 EFFORTS = ("low", "medium", "high", "xhigh")
+# How long a timed-out turn may take to end 'cancelled' after session/cancel,
+# before its process is killed anyway.
+CANCEL_SETTLE_S = 5.0
 
 
 class GrokHarnessError(RuntimeError):
@@ -715,8 +718,15 @@ class GrokHarness(MiraRunEnv):
                                     end = update
                                     timer.event("end", stop=update.get("stopReason"))
                     except TimeoutError:
+                        # Let the cancelled turn end before the process is
+                        # killed: under ACP the agent answers session/cancel
+                        # by ending the prompt 'cancelled' once it has wound
+                        # the turn down. A kill before then can catch it
+                        # writing the session file, and the next turn's
+                        # session/load gets a session it cannot read.
                         with contextlib.suppress(Exception):
-                            await agent.acp.cancel(agent.session_id)
+                            await agent.acp.cancel(agent.session_id,
+                                                   settle_s=CANCEL_SETTLE_S)
                         await self._drop(instance)
                         raise GrokHarnessError(
                             f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
