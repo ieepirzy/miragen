@@ -289,6 +289,6 @@ def test_events_carry_target_provenance_through_the_envelope(tmp_path):
         })
     (line,) = path.read_text().splitlines()
     event = json.loads(line)
-    assert event["seq"] == 1 and event["schema"] == "miragen/executor-event/v1"
+    assert event["seq"] == 1 and event["schema"] == "miragen/run-event/v1"
     parsed = TargetOperationProvenance.model_validate(event["target"])
     assert parsed.target_id == "tgt_1" and parsed.operation_class == "read"

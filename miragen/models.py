@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import logging
+import math
 import re
 from datetime import datetime
 from typing import Annotated, Any, Literal, Optional, Union
 
 from apscheduler.triggers.cron import CronTrigger as _APCronTrigger
 
+from miragen import model_rates
 from miragen.profile_contract import format_api_version, parse_api_version
+
+# A credential a profile may be granted by name (AgentProfile.credentials):
+# only the *_API_KEY family miragend forwards, never an arbitrary daemon
+# variable such as MIRAGEN_INTERNAL_TOKEN or CLAUDE_CODE_OAUTH_TOKEN.
+GRANTABLE_CREDENTIAL_PATTERN = r"^[A-Z][A-Z0-9_]*_API_KEY$"
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
 
 
@@ -51,13 +59,206 @@ INSTANCE_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}$"
 DEFAULT_INSTANCE = "default"
 
 
+# Upper bound on RunUsage.calls: a run record stays a bounded size however
+# many model requests the run made. Past it the first CALLS_CAP entries are
+# kept and calls_truncated is set; the RunUsage totals stay the true totals.
+CALLS_CAP = 1000
+
+
+class CallUsage(BaseModel):
+    """Usage of ONE model request, as the provider reported it.
+
+    Same token convention as RunUsage (input_tokens includes cache reads and
+    cache writes). Every field is optional and None means "not reported":
+    adapters never invent a value (e.g. speed/inference_geo are set only when
+    the provider response itself carries them)."""
+
+    at: Optional[datetime] = None  # UTC time the response was received
+    model: Optional[str] = None
+    input_tokens: Optional[int] = None
+    cached_input_tokens: Optional[int] = None
+    cache_write_tokens: Optional[int] = None
+    cache_write_1h_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    speed: Optional[str] = None  # e.g. "fast" / "standard", when reported
+    inference_geo: Optional[str] = None  # when reported
+
+
 class RunUsage(BaseModel):
+    """Token usage of a run (or one turn of it), one convention for every
+    adapter (OpenAI style):
+
+    - input_tokens: ALL prompt tokens, INCLUDING cache reads and cache writes.
+      Uncached input = input_tokens - cached_input_tokens - cache_write_tokens.
+    - cached_input_tokens: prompt-cache reads (a subset of input_tokens).
+    - cache_write_tokens: prompt-cache writes (a subset of input_tokens).
+    - cache_write_1h_tokens: the part of cache_write_tokens written with the
+      1-hour TTL; the rest are 5-minute writes. None = split unknown.
+    - calls: one entry per model request, in order, when the adapter can see
+      individual requests; None when it cannot. Capped at CALLS_CAP entries
+      (calls_truncated=True then); the totals above are always the full run.
+
+    None on any metric = the adapter cannot report it; never coerced to 0.
+    """
+
     requests: int
     input_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
     # Prompt-cache reads, where the adapter reports them (issue #33 Phase E).
     # None = the executor cannot report this metric; never coerced to 0.
     cached_input_tokens: Optional[int] = None
+    cache_write_tokens: Optional[int] = None
+    cache_write_1h_tokens: Optional[int] = None
+    calls: Optional[list[CallUsage]] = None
+    calls_truncated: bool = False
+    # Prompt size of the LAST model request (the context the model saw), where
+    # the adapter can see it; input_tokens is the sum over all requests.
+    context_tokens: Optional[int] = None
+    # Where the adapter reports them (grok's end usage: reasoningTokens,
+    # apiDurationMs = time spent in model API calls, costUsdTicks).
+    reasoning_tokens: Optional[int] = None
+    api_duration_ms: Optional[int] = None
+    cost_usd_ticks: Optional[int] = None
+    # Written on every record since the inclusive convention. A stored record
+    # without it predates the change: RunRecord normalises it on load
+    # (legacy_usage) so old and new rows add up the same way.
+    input_convention: Literal["inclusive"] = "inclusive"
+
+    @model_validator(mode="after")
+    def _cap_calls(self) -> "RunUsage":
+        if self.calls is not None and len(self.calls) > CALLS_CAP:
+            self.calls = self.calls[:CALLS_CAP]
+            self.calls_truncated = True
+        return self
+
+
+def _add_optional(a: Optional[int], b: Optional[int]) -> Optional[int]:
+    """None only when neither side reported the metric; a reported 0 stays 0."""
+    if a is None and b is None:
+        return None
+    return (a or 0) + (b or 0)
+
+
+class _Unset:
+    pass
+
+
+_UNSET: Any = _Unset()
+
+
+def _call_slices(usage: RunUsage) -> list[tuple[Optional[str], int, int, Optional[int]]]:
+    """(model, cache reads, cache writes, 1h writes or None if the split is
+    unknown) per weighting slice: one per reported call, then the remainder
+    of the run's totals that the calls don't account for (all of it when
+    there is no breakdown, the rest when `calls` was truncated), under the
+    run's model (None)."""
+    calls = usage.calls or []
+    slices: list[tuple[Optional[str], int, int, Optional[int]]] = []
+    for call in calls:
+        reads = max(call.cached_input_tokens or 0, 0)
+        writes = max(call.cache_write_tokens or 0, 0)
+        one_hour = None if call.cache_write_1h_tokens is None else max(call.cache_write_1h_tokens, 0)
+        slices.append((call.model, reads, writes, one_hour))
+    reads_rest = max(max(usage.cached_input_tokens or 0, 0) - sum(s[1] for s in slices), 0)
+    writes_rest = max(max(usage.cache_write_tokens or 0, 0) - sum(s[2] for s in slices), 0)
+    split_known = usage.cache_write_1h_tokens is not None and all(
+        s[3] is not None or not s[2] for s in slices)
+    one_hour_rest = (
+        max(usage.cache_write_1h_tokens - sum(s[3] or 0 for s in slices), 0)  # type: ignore[operator]
+        if split_known else None
+    )
+    if reads_rest or writes_rest:
+        slices.append((None, reads_rest, writes_rest, one_hour_rest))
+    return slices
+
+
+def budget_tokens(
+    usage: Optional[RunUsage], model: Optional[str] = None, *, rates: Any = _UNSET
+) -> int:
+    """Tokens a run spends against `limits.tokens_per_run` and the daily
+    budget.
+
+    With NO rates source configured (miragen/model_rates.py), as before
+    rates existed: uncached input, cache writes and output count 1:1, and
+    cache reads are left out.
+
+    With a source: uncached input and output count 1:1, cache reads at the
+    model's `cached_input / input` rate ratio, cache writes at
+    `cache_write / input` (5-minute) and `cache_write_1h / input` (1-hour).
+    Each reported call (`usage.calls`) is weighted by its own model; usage
+    the calls don't account for is weighted by `model`, the run's model.
+    Each slice rounds up. A model the source can't weight (unlisted, or
+    rated at zero like a subscription harness) has its cache reads and
+    writes counted in full, never left out. A write whose rate is absent
+    counts 1:1.
+
+    `rates` overrides the configured source's table (None = no source).
+    """
+    if usage is None:
+        return 0
+    table = model_rates.current_table() if rates is _UNSET else rates
+    if table is None:
+        cached = max(usage.cached_input_tokens or 0, 0)
+        fresh_input = max((usage.input_tokens or 0) - cached, 0)
+        return fresh_input + max(usage.output_tokens or 0, 0)
+    slices = _call_slices(usage)
+    reads_total = sum(s[1] for s in slices)
+    writes_total = sum(s[2] for s in slices)
+    uncached = max((usage.input_tokens or 0) - reads_total - writes_total, 0)
+    total = uncached + max(usage.output_tokens or 0, 0)
+    for call_model, reads, writes, one_hour in slices:
+        if not reads and not writes:
+            continue
+        weights = model_rates.budget_weights(table, call_model, model, writes=bool(writes))
+        if one_hour is None:
+            # Split unknown: every write at the dearer of the two weights.
+            weighted_writes = writes * max(weights.cache_write, weights.cache_write_1h)
+        else:
+            one_hour = min(one_hour, writes)
+            weighted_writes = ((writes - one_hour) * weights.cache_write
+                               + one_hour * weights.cache_write_1h)
+        total += math.ceil(reads * weights.cache_read + weighted_writes)
+    return total
+
+
+def budget_model(profile: Any) -> Optional[str]:
+    """The model a profile's runs are weighted by when usage has no per-call
+    model: spec.model, or `<executor>:<executor.model>` on the executor tier
+    (None when the executor picks its own default)."""
+    spec = getattr(profile, "spec", None)
+    if spec is not None and getattr(spec, "model", None):
+        return spec.model
+    executor = getattr(profile, "executor", None)
+    if executor is not None and getattr(executor, "model", None):
+        return f"{executor.executor}:{executor.model}"
+    return None
+
+
+# Adapters whose stored input_tokens excluded cache reads before the
+# inclusive convention: the Claude Code / Grok Build / Kimi executors and the
+# Claude Code harness (`claude-code:<model>`).
+_LEGACY_UNCACHED_EXECUTORS = frozenset({"claude-code", "grok-build", "kimi-code"})
+
+
+def legacy_usage(usage: dict[str, Any], *, executor: Any, model: Any) -> dict[str, Any]:
+    """A stored usage dict written before the inclusive convention, made
+    inclusive. Those adapters stored only the uncached part in input_tokens,
+    so cache reads are added back. Any row whose cache reads exceed its input
+    is uncached by construction, whichever adapter wrote it. Without this a
+    legacy row's surplus of cache reads would cancel a resumed turn's fresh
+    input in sum_usage and the budget would fail open."""
+    usage = dict(usage)
+    usage["input_convention"] = "inclusive"
+    input_tokens = _int_or_none(usage.get("input_tokens"))
+    cached = _int_or_none(usage.get("cached_input_tokens"))
+    if input_tokens is None or not cached:
+        return usage
+    uncached_adapter = executor in _LEGACY_UNCACHED_EXECUTORS or (
+        isinstance(model, str) and model.startswith("claude-code:")
+    )
+    if uncached_adapter or cached > input_tokens:
+        usage["input_tokens"] = input_tokens + cached
+    return usage
 
 
 def sum_usage(a: Optional[RunUsage], b: Optional[RunUsage]) -> Optional[RunUsage]:
@@ -68,12 +269,70 @@ def sum_usage(a: Optional[RunUsage], b: Optional[RunUsage]) -> Optional[RunUsage
         return b
     if b is None:
         return a
+    # The 1h split is only known when every side that wrote cache knows it:
+    # summing a known split with an unknown one would pass for a full split.
+    split_known = all(
+        u.cache_write_1h_tokens is not None or not u.cache_write_tokens for u in (a, b)
+    )
+    # An incomplete per-request breakdown is no breakdown.
+    calls = a.calls + b.calls if a.calls is not None and b.calls is not None else None
     return RunUsage(
         requests=a.requests + b.requests,
-        input_tokens=(a.input_tokens or 0) + (b.input_tokens or 0) or None,
-        output_tokens=(a.output_tokens or 0) + (b.output_tokens or 0) or None,
-        cached_input_tokens=(a.cached_input_tokens or 0) + (b.cached_input_tokens or 0) or None,
+        input_tokens=_add_optional(a.input_tokens, b.input_tokens),
+        output_tokens=_add_optional(a.output_tokens, b.output_tokens),
+        cached_input_tokens=_add_optional(a.cached_input_tokens, b.cached_input_tokens),
+        cache_write_tokens=_add_optional(a.cache_write_tokens, b.cache_write_tokens),
+        cache_write_1h_tokens=(
+            _add_optional(a.cache_write_1h_tokens, b.cache_write_1h_tokens) if split_known else None
+        ),
+        calls=calls,
+        calls_truncated=calls is not None and (a.calls_truncated or b.calls_truncated),
+        # The later turn's context is the current one.
+        context_tokens=b.context_tokens if b.context_tokens is not None else a.context_tokens,
+        reasoning_tokens=_add_optional(a.reasoning_tokens, b.reasoning_tokens),
+        api_duration_ms=_add_optional(a.api_duration_ms, b.api_duration_ms),
+        cost_usd_ticks=_add_optional(a.cost_usd_ticks, b.cost_usd_ticks),
     )
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def inclusive_input(
+    uncached: Optional[int], cache_read: Optional[int], cache_write: Optional[int]
+) -> Optional[int]:
+    """Total prompt tokens from a provider that reports the uncached part
+    separately (Anthropic Messages style). None when the uncached part is
+    unknown — a cache-only figure is not a total."""
+    if uncached is None:
+        return None
+    return uncached + (cache_read or 0) + (cache_write or 0)
+
+
+def anthropic_usage_fields(raw: Any) -> dict[str, Optional[int]]:
+    """Token fields (RunUsage/CallUsage kwargs, inclusive convention) from an
+    Anthropic Messages `usage` object, where `input_tokens` EXCLUDES cache
+    reads (`cache_read_input_tokens`) and writes (`cache_creation_input_tokens`,
+    split by TTL under `cache_creation.ephemeral_{5m,1h}_input_tokens`)."""
+    if not isinstance(raw, dict):
+        return {}
+    read = _int_or_none(raw.get("cache_read_input_tokens"))
+    write = _int_or_none(raw.get("cache_creation_input_tokens"))
+    split = raw.get("cache_creation")
+    one_hour = None
+    if isinstance(split, dict):
+        one_hour = _int_or_none(split.get("ephemeral_1h_input_tokens"))
+        five_min = _int_or_none(split.get("ephemeral_5m_input_tokens"))
+        if write is None and one_hour is not None and five_min is not None:
+            write = one_hour + five_min
+    return {
+        "input_tokens": inclusive_input(_int_or_none(raw.get("input_tokens")), read, write),
+        "output_tokens": _int_or_none(raw.get("output_tokens")),
+        "cached_input_tokens": read,
+        "cache_write_tokens": write,
+        "cache_write_1h_tokens": one_hour if write is not None else None,
+    }
 
 
 RunStatus = Literal[
@@ -83,7 +342,7 @@ RunStatus = Literal[
     "suspended", "abandoned",
 ]
 
-# "launch" = POST /executor-runs: an idempotent, provenance-carrying launch
+# "launch" = POST /runs: an idempotent, provenance-carrying launch
 # from an external control plane (issue #33 Phase B). "managed" = a fire
 # from an API-owned schedule binding (Phase F), distinct from profile-driven
 # "cron" so projections can tell them apart.
@@ -106,6 +365,68 @@ class RunProvenance(BaseModel):
     invocation_id: Optional[str] = None
     requested_by: Optional[str] = None
     edf_api_version: Optional[str] = None
+
+
+# ── MiraRun execution references (execution-refs/v1) ────────────────────────
+#
+# The ids MiraRun knows a run or session by, handed to the agent as
+# environment so tools inside it (the MiraDesign plugin's hooks) can attribute
+# what the agent records — an impediment, a blocker — to its run without the
+# agent ever looking the id up. Pointers for analysis, not authentication.
+# Only the harness sets these names: MIRARUN_ is a never-passthrough prefix,
+# so a profile cannot forward a host value that would spoof another run.
+
+MIRARUN_REF_ENV = {
+    "run_id": "MIRARUN_RUN_ID",
+    "agent_session_id": "MIRARUN_AGENT_SESSION_ID",
+    "lane_id": "MIRARUN_LANE_ID",
+    "lane_role": "MIRARUN_LANE_ROLE",
+    "lane_slot": "MIRARUN_LANE_SLOT",
+}
+_REF_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+_REF_RE = re.compile(_REF_PATTERN)
+_log = logging.getLogger("miragen.mirarun_refs")
+
+
+class MiraRunRefs(BaseModel):
+    """`mirarun` on a launch or turn request. Declared keys are checked;
+    anything else is ignored (a newer MiraRun may send more).
+
+    A malformed pointer never costs a launch: a value that is not a short id
+    is dropped (logged without the value) and the request goes ahead with
+    the keys that are."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    run_id: Optional[str] = None
+    agent_session_id: Optional[str] = None
+    lane_id: Optional[str] = None
+    lane_role: Optional[str] = None
+    lane_slot: Optional[str] = None
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _drop_malformed(cls, value: Any, info: Any) -> Any:
+        if value is None or (isinstance(value, str) and _REF_RE.match(value)):
+            return value
+        _log.warning("mirarun ref %s is not a short id; dropped", info.field_name)
+        return None
+
+    def present(self) -> dict[str, str]:
+        return {k: v for k, v in self.model_dump().items() if v}
+
+
+def mirarun_env(refs: Any) -> dict[str, str]:
+    """The MIRARUN_* environment for ``refs`` (a MiraRunRefs or the dict it
+    was persisted as). Re-checked here because the dict may come back from a
+    state file or a run record: a value that does not match is dropped, not
+    passed on."""
+    if isinstance(refs, MiraRunRefs):
+        refs = refs.present()
+    if not isinstance(refs, dict):
+        return {}
+    return {env: str(refs[key]) for key, env in MIRARUN_REF_ENV.items()
+            if isinstance(refs.get(key), str) and _REF_RE.match(refs[key])}
 
 
 class RepositoryRevision(BaseModel):
@@ -186,6 +507,19 @@ class TargetOperationProvenance(BaseModel):
 
 
 class RunRecord(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _normalise_legacy_usage(cls, data: Any) -> Any:
+        # A stored record from before the inclusive token convention
+        # (miragen#189): see legacy_usage. Records built in code carry a
+        # RunUsage object and pass through untouched.
+        if isinstance(data, dict):
+            usage = data.get("usage")
+            if isinstance(usage, dict) and "input_convention" not in usage:
+                data = {**data, "usage": legacy_usage(
+                    usage, executor=data.get("executor"), model=data.get("model"))}
+        return data
+
     run_id: str  # uuid4 hex
     agent_name: str
     trigger: RunTrigger
@@ -198,6 +532,9 @@ class RunRecord(BaseModel):
     duration_s: Optional[float] = None
     usage: Optional[RunUsage] = None
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
+    # Where the last turn's time went, when the harness measures it
+    # (miragen/harness/timing.py: started_at, cold, total_ms, spans, summary).
+    timings: Optional[dict] = None
     use_history: bool = False
     # The named instance this run belongs to (instance model ADR). None =
     # an ephemeral run with no persistent state scope — the default for
@@ -216,7 +553,7 @@ class RunRecord(BaseModel):
     # Advisory only — the diff on disk is the source of truth either way.
     artifact_stored: Optional[bool] = None
     # Execution provenance (issue #33 Phases A/B) — None for runs launched
-    # outside POST /executor-runs. snapshot_sha256 is the canonical EDF hash;
+    # outside POST /runs. snapshot_sha256 is the canonical EDF hash;
     # the full snapshot document lives beside the record (RunStore snapshots).
     executor: Optional[str] = None
     model: Optional[str] = None
@@ -327,7 +664,11 @@ _TRIGGER_INSTANCE_FIELD = Field(
 class CronTrigger(_ProfileModel):
     type: Literal["cron"]
     schedule: str = Field(
-        description="Standard 5-field cron expression, e.g. '0 9 * * 1-5' (09:00 Mon–Fri).",
+        description=(
+            "Standard 5-field cron expression evaluated in UTC, e.g. "
+            "'0 9 * * mon-fri' (09:00 UTC Mon–Fri). Prefer weekday names: "
+            "numeric day_of_week counts from 0 = Monday, so '1-5' is Tue–Sat."
+        ),
         min_length=1,
     )
     default_prompt: Optional[str] = Field(
@@ -344,7 +685,7 @@ class CronTrigger(_ProfileModel):
         except ValueError as e:
             raise ValueError(
                 f"invalid cron expression '{v}': {e}. "
-                "Expected 5 fields (minute hour day month day_of_week), e.g. '0 9 * * 1-5'."
+                "Expected 5 fields (minute hour day month day_of_week), e.g. '0 9 * * mon-fri'."
             )
         return v
 
@@ -560,9 +901,9 @@ class MemoryRecallSpec(_ProfileModel):
             "search + a zero-or-more relevance selection (one model call on "
             "cache misses). Requires a resolvable model; without one the "
             "lane reports itself unconfigured rather than degrading. Bridge "
-            "backend: false means no recalled memories with each prompt (the "
-            "session-start context and the memory tools remain; turns are "
-            "still captured)."
+            "backend: false means no recalled memories are injected, at session "
+            "start or with each prompt (the working state, the memory guide and "
+            "the memory tools remain; turns are still captured)."
         ),
     )
     model: Optional[str] = Field(
@@ -647,6 +988,287 @@ class ModelSettings(_ProfileModel):
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
 
 
+# ── Claude Code harness posture (docs/design/harnesses.md, "Engineer posture") ──
+
+# Environment names a profile may never pass through to a harness child.
+# Prefixes: credentials that outrank the subscription token or switch
+# provider (ANTHROPIC_*, CLAUDE_*; a superset of miragen/memory/claude_code.py's
+# SCRUBBED_ENV, which models.py cannot import without a cycle; a test pins
+# the two), miragen's own secrets and switches (MIRAGEN_*), the run identity
+# the harness sets from a launch's refs (MIRARUN_*, execution-refs/v1), anything that
+# reconfigures git, gh or TLS trust (GIT_* can add a credential helper for
+# any host, GIT_ASKPASS; GH_*; SSL_*), and the dynamic loader (LD_*).
+# Suffixes: secrets by naming convention. Passthrough is for non-secret
+# plugin configuration; plugin credentials belong in the deployment-written
+# <CLAUDE_CONFIG_DIR>/settings.json or a file the plugin reads.
+_NEVER_PASSTHROUGH_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "MIRAGEN_", "MIRARUN_", "GIT_", "GH_",
+                               "SSL_", "LD_")
+_NEVER_PASSTHROUGH_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_CREDENTIALS")
+_NEVER_PASSTHROUGH = frozenset({
+    # Set by the harness itself, or able to run code in every child.
+    "HOME", "PATH", "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP",
+    # The MiraDesign plugin's actor name: per instance, set by the harness.
+    "MIRADESIGN_AGENT",
+    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+    "ALL_PROXY", "all_proxy", "NODE_EXTRA_CA_CERTS", "BASH_ENV", "ENV",
+})
+
+
+def passthrough_refused(name: str) -> bool:
+    upper = name.upper()
+    return (name in _NEVER_PASSTHROUGH or upper.startswith(_NEVER_PASSTHROUGH_PREFIXES)
+            or upper.endswith(_NEVER_PASSTHROUGH_SUFFIXES))
+
+
+# A worktree / shared-clone directory name: no path separators, no leading
+# dot (so never '.', '..' or a hidden name), never empty.
+_DIR_NAME_PATTERN = r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$"
+
+
+class EngineerRepository(_ProfileModel):
+    url: str = Field(
+        min_length=1,
+        description=(
+            "Clone URL, normally through the GitHub broker "
+            "(https://<broker>/<owner>/<repo>.git); https://github.com/… URLs are "
+            "rewritten to the broker when `git_broker` is set. Never carries "
+            "credentials (the broker credential comes from a credential helper)."
+        ),
+    )
+    name: Optional[str] = Field(
+        default=None,
+        pattern=_DIR_NAME_PATTERN,
+        description="Directory name of the worktree (default: the URL's last path segment).",
+    )
+
+    @field_validator("url")
+    @classmethod
+    def _no_credentials_in_url(cls, url: str) -> str:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(url)
+        if parts.scheme not in ("https", "file"):
+            raise ValueError("repository urls are https:// (through the broker) or file://")
+        if parts.username or parts.password:
+            raise ValueError("repository urls must not carry credentials")
+        if parts.query or parts.fragment:
+            raise ValueError("repository urls carry no query or fragment")
+        return url
+
+    @property
+    def dir_name(self) -> str:
+        if self.name:
+            return self.name
+        from urllib.parse import unquote, urlsplit
+
+        last = unquote(urlsplit(self.url).path).rstrip("/").rsplit("/", 1)[-1]
+        return last.removesuffix(".git")
+
+    @model_validator(mode="after")
+    def _dir_name_is_safe(self) -> "EngineerRepository":
+        # The derived name becomes a directory under the instance's workdir
+        # (and the shared clone's name): '..', '.' or '' would point the
+        # worktree, and its cleanup, at a parent directory.
+        if not re.fullmatch(_DIR_NAME_PATTERN, self.dir_name):
+            raise ValueError(
+                f"repository url {self.url!r} gives the directory name {self.dir_name!r}, "
+                "which is not a plain name; set `name`")
+        return self
+
+
+class GitBrokerSpec(_ProfileModel):
+    host: str = Field(
+        pattern=r"^[A-Za-z0-9.-]+(:\d{1,5})?$",
+        description="The GitHub broker's host[:port] (mirarun ADR-041 §7); GH_HOST for gh.",
+    )
+    credential_file: str = Field(
+        min_length=1,
+        description=(
+            "File holding the broker credential (v1: one per container, a mounted "
+            "secret). Read at call time by the git credential helper and at process "
+            "start for GH_ENTERPRISE_TOKEN; never written into a repository's config."
+        ),
+    )
+    ca_bundle: Optional[str] = Field(
+        default=None,
+        description=(
+            "CA bundle trusting the broker (GIT_SSL_CAINFO and SSL_CERT_FILE). Must be "
+            "a COMBINED bundle (system roots + broker CA): SSL_CERT_FILE replaces the "
+            "system roots for Python and Go tools. Leave unset when the broker's CA "
+            "is already in the image's trust store."
+        ),
+    )
+    commit_name: Optional[str] = Field(default=None, min_length=1,
+                                       description="git user.name (default: the agent name).")
+    commit_email: Optional[str] = Field(
+        default=None, min_length=3,
+        description="git user.email (default: <agent>@agents.miragen.invalid).")
+
+
+class AskHumanMiraDesignSpec(_ProfileModel):
+    url: HttpUrl = Field(description="MiraDesign base URL (its MCP endpoint is <url>/mcp/).")
+    project: str = Field(min_length=1, description=(
+        "MiraDesign project key: new question threads and bare work item numbers resolve here."))
+    token_env: Optional[str] = Field(
+        default=None, pattern=r"^[A-Z_][A-Z0-9_]*$",
+        description=("Container env var holding a MiraDesign MCP bearer (a MIRADESIGN_MCP_TOKENS "
+                     "entry). miragen reads it from its own environment and does not pass it "
+                     "to the claude child, but the child runs as the same uid and can read "
+                     "miragen's /proc/<pid>/environ: treat it as visible to the agent."))
+    token_file: Optional[str] = Field(
+        default=None, min_length=1,
+        description="File holding a MiraDesign MCP bearer (a MIRADESIGN_MCP_TOKENS entry).")
+    to: list[str] = Field(
+        default_factory=lambda: ["ilari"], min_length=1,
+        description="Handles (or actor keys) a question is directed at.")
+
+    @model_validator(mode="after")
+    def _one_token_source(self) -> "AskHumanMiraDesignSpec":
+        if (self.token_env is None) == (self.token_file is None):
+            raise ValueError("ask_human needs exactly one of token_env / token_file")
+        return self
+
+
+class HarnessSpec(_ProfileModel):
+    posture: Literal["locked", "engineer"] = Field(
+        default="locked",
+        description=(
+            "'locked' (default): the gateway-only Claude Code session — no built-in "
+            "tools, settings, plugins or skills (except the profile's pinned spec.skills, "
+            "read through the Skill tool). 'engineer': an unattended software "
+            "engineer (mirarun ADR-041 §4) — built-in tools with bypassPermissions "
+            "(the container is the boundary), user settings (not the repository's) and plugins, a "
+            "git worktree per instance, broker-wired git/gh, subagent depth limit, "
+            "and the ask_human gateway tool."
+        ),
+    )
+    subagent_depth: int = Field(
+        default=1, ge=0, le=5,
+        description=(
+            "engineer: how deep Agent/Task subagents may nest (0 = no subagents, "
+            "1 = the session's own subagents may not spawn more)."
+        ),
+    )
+    subagent_model: Literal["inherit", "pin"] = Field(
+        default="inherit",
+        # Serialized profiles leave out the default, as for agent_type: a v4
+        # runtime (extra=forbid) rejects the key, so dumping "inherit" would
+        # crash-loop every re-submitted harness profile on a v4 image. "pin"
+        # is kept and implies contract 5 (inferred_contract).
+        exclude_if=lambda v: v == "inherit",
+        description=(
+            "engineer: which model subagents run. 'inherit' (default) sets nothing and "
+            "leaves it to Claude Code (subagents follow the session's model unless an "
+            "agent definition or an Agent call names its own). 'pin' sets "
+            "CLAUDE_CODE_SUBAGENT_MODEL to spec.model's id plus "
+            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1, so every subagent runs the session's "
+            "model whatever an Agent call or agent definition asks for."
+        ),
+    )
+    plugin_dirs: list[str] = Field(
+        default_factory=list,
+        description=(
+            "engineer: local plugin directories loaded into every session (in "
+            "addition to plugins enabled in <CLAUDE_CONFIG_DIR>/settings.json)."
+        ),
+    )
+    env_passthrough: list[str] = Field(
+        default_factory=list,
+        description=(
+            "engineer: container env var NAMES passed to the claude process (and so "
+            "to plugin hooks and MCP servers), for non-secret configuration such as "
+            "MIRADESIGN_URL. Never overrides a variable the harness sets. Refused: "
+            "ANTHROPIC_*, CLAUDE_*, MIRAGEN_*, GIT_*, GH_*, SSL_*, LD_*, *_API_KEY, "
+            "*_KEY, *_TOKEN, *_SECRET, *_PASSWORD, *_CREDENTIALS, NODE_OPTIONS, "
+            "NODE_EXTRA_CA_CERTS, BASH_ENV, proxies."
+        ),
+    )
+    repositories: list[EngineerRepository] = Field(
+        default_factory=list,
+        description=(
+            "engineer: the lane's repositories. One shared bare clone each under "
+            "<claude_home>/repos/, and one detached worktree per instance at the "
+            "default branch."
+        ),
+    )
+    git_broker: Optional[GitBrokerSpec] = Field(
+        default=None, description="engineer: git/gh reach GitHub only through this broker.")
+    miradesign_agent_per_instance: bool = Field(
+        default=True,
+        description=(
+            "engineer: set MIRADESIGN_AGENT=<instance name> in each instance's claude "
+            "process, so the MiraDesign plugin registers the session as the durable "
+            "actor agent:claude-code/<instance> (MiraRun maps lane instances by it). "
+            "false = the plugin's default per-session actor. Not for one-off runs."
+        ),
+    )
+    ask_human: Optional[AskHumanMiraDesignSpec] = Field(
+        default=None,
+        description=(
+            "engineer: grants the `ask_human` gateway tool, which files a MiraDesign "
+            "question and returns at once (the answer arrives as a later turn)."
+        ),
+    )
+
+    @field_validator("env_passthrough")
+    @classmethod
+    def _passthrough_allowed(cls, names: list[str]) -> list[str]:
+        for name in names:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                raise ValueError(f"env_passthrough: '{name}' is not an environment variable name")
+            if passthrough_refused(name):
+                raise ValueError(
+                    f"env_passthrough: '{name}' may not be passed to the harness: secrets, "
+                    "provider/billing switches and git/gh/TLS/loader configuration are refused "
+                    "(plugin credentials go in <CLAUDE_CONFIG_DIR>/settings.json)")
+        return names
+
+    @model_validator(mode="after")
+    def _engineer_fields_need_engineer(self) -> "HarnessSpec":
+        if self.posture == "engineer":
+            names = [r.dir_name for r in self.repositories]
+            if len(set(names)) != len(names):
+                raise ValueError("repositories: two entries share a directory name; set `name`")
+            return self
+        # By value, not by presence: a serialized locked block carries every
+        # default and must validate again (EDF resolved_profile round trips).
+        dead = [name for name, value in (
+            ("plugin_dirs", self.plugin_dirs), ("env_passthrough", self.env_passthrough),
+            ("repositories", self.repositories), ("git_broker", self.git_broker),
+            ("ask_human", self.ask_human), ("subagent_depth", self.subagent_depth != 1),
+            ("subagent_model", self.subagent_model != "inherit"),
+            ("miradesign_agent_per_instance", not self.miradesign_agent_per_instance),
+        ) if value]
+        if dead:
+            raise ValueError(f"harness fields {dead} only apply to posture: engineer")
+        return self
+
+
+class PinnedSkill(_ProfileModel):
+    """One catalog skill MiraRun pinned into this profile (`spec.skills`,
+    contract v7, miragen/skills.py). The content is the skill's SKILL.md;
+    the digest is checked here, so a profile cannot carry text other than
+    what was pinned."""
+
+    source: str = Field(min_length=1, max_length=128, description="Catalog source key.")
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$", description="The skill's name.")
+    revision: Optional[str] = Field(default=None, description="The source's revision.")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$", description="sha256 of `content`.")
+    description: str = Field(min_length=1, description="When the skill applies.")
+    content: str = Field(min_length=1, max_length=256 * 1024, description="SKILL.md text.")
+
+    @model_validator(mode="after")
+    def content_matches(self) -> "PinnedSkill":
+        from miragen.skills import content_sha256, skill_text_problem
+
+        if content_sha256(self.content) != self.sha256:
+            raise ValueError(f"spec.skills: '{self.name}' does not match its sha256")
+        problem = skill_text_problem(self.name, self.description, self.content)
+        if problem is not None:
+            raise ValueError(f"spec.skills: {problem}")
+        return self
+
+
 class AgentSpec(_ProfileModel):
     model: str = Field(
         description="Any pydantic-ai model string, e.g. 'anthropic:claude-sonnet-4-6'.",
@@ -679,6 +1301,36 @@ class AgentSpec(_ProfileModel):
         ge=1,
         description="Maps to UsageLimits(request_limit=N) — caps model round-trips per run.",
     )
+    skills: Optional[list[PinnedSkill]] = Field(
+        default=None,
+        # Declaring the field implies profile contract v7 (older runtimes
+        # reject the key); an absent field never reaches a dump.
+        exclude_if=lambda v: v is None,
+        max_length=32,
+        description=(
+            "Catalog skills MiraRun pinned into this profile (miragen/skills.py): "
+            "claude-code loads them as Claude Code skills, pydantic-ai gets their "
+            "descriptions and a read_skill tool. Implies profile contract v7."
+        ),
+    )
+    harness: Optional[HarnessSpec] = Field(
+        default=None,
+        # Declaring the block implies profile contract v4 (older runtimes
+        # reject the key); serialization drops an absent block so a profile
+        # without one dumps back to its original contract.
+        exclude_if=lambda v: v is None,
+        description=(
+            "Harness configuration (claude-code: models only): the session posture. "
+            "Declaring the block implies profile contract v4."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def unique_skill_names(self) -> "AgentSpec":
+        names = [skill.name for skill in self.skills or []]
+        if len(names) != len(set(names)):
+            raise ValueError("spec.skills names a skill twice")
+        return self
 
     @model_validator(mode="after")
     def one_instructions_source(self) -> "AgentSpec":
@@ -695,12 +1347,23 @@ class Limits(_ProfileModel):
     tokens_per_run: Optional[int] = Field(
         default=None,
         ge=1,
-        description="Per-run token cap, enforced by PydanticAI (UsageLimits.total_tokens_limit).",
+        description=(
+            "Per-run token cap. Executors and the in-flight reserve count budget_tokens: "
+            "uncached input + output 1:1, cache reads and writes weighted by the model's "
+            "rates from the configured rates source (without one: cache reads left out, "
+            "writes 1:1); the model tier also hands it to PydanticAI as "
+            "UsageLimits.total_tokens_limit, whose total counts cache reads in full."
+        ),
     )
     tokens_per_day: Optional[int] = Field(
         default=None,
         ge=1,
-        description="Rolling UTC-day token cap across this agent's run records, enforced by miragen.",
+        description=(
+            "Rolling UTC-day token cap across this agent's run records, enforced by miragen. "
+            "Counts budget_tokens: uncached input + output 1:1, cache reads and writes "
+            "weighted by the model's rates from the configured rates source (without "
+            "one: cache reads left out, writes 1:1)."
+        ),
     )
     on_exceeded: Literal["skip", "notify"] = Field(
         default="skip",
@@ -1195,8 +1858,9 @@ class AgentProfile(_ProfileModel):
             "Profile contract this profile is written against, e.g. "
             "'miragen/v2'. Optional: the effective requirement is the "
             "greater of this declaration and what the profile's features "
-            "imply (an executor block implies v2), so a profile can pin "
-            "forward but never understate what it uses. miragend refuses "
+            "imply (an executor block implies v2, declaring agent_type "
+            "v3), so a profile can pin forward but never understate what "
+            "it uses. miragend refuses "
             "to spawn a profile onto a runtime image that does not "
             "declare support for the required contract (#75)."
         ),
@@ -1209,6 +1873,31 @@ class AgentProfile(_ProfileModel):
         pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$",
     )
     mode: Literal["autonomous", "interactive", "hybrid"]
+    agent_type: Literal["internal", "external", "hybrid"] = Field(
+        default="internal",
+        # Serialized profiles leave out the default. Declaring the field
+        # implies contract v3 (a v1/v2 runtime rejects the key), so dumping
+        # `internal` would make every re-submitted profile — an EDF
+        # resolved_profile, a control plane's round trip — demand a newer
+        # runtime than it needs. Needs pydantic >= 2.12 (older versions
+        # silently ignore exclude_if).
+        exclude_if=lambda v: v == "internal",
+        description=(
+            "Who the agent serves (independent of `mode`, which is about how it "
+            "is activated). 'internal' (default): the deployment's own people "
+            "and systems. 'external': the public, e.g. a customer-facing chat "
+            "without account backing. 'hybrid': both. external and hybrid "
+            "profiles are refused at load unless they are base tier (`spec`), "
+            "every model (and a cloud voice.provider) names a provider in the "
+            "deployment's MIRAGEN_EXTERNAL_ALLOWED_PROVIDERS list (unset = refused), no "
+            "model is a subscription harness (claude-code:, codex:, "
+            "grok-build:) or a ${VAR} interpolation, MCP and http voice URLs "
+            "have their host in MIRAGEN_EXTERNAL_ALLOWED_HOSTS, only safe "
+            "built-in capabilities are used (no Peer, WebSearch, local "
+            "WebFetch or custom ones), and there is no `tools:` or `memory:` "
+            "block. Declaring the field implies profile contract v3."
+        ),
+    )
     triggers: list[Trigger] = Field(min_length=1)
     watch: list[WatchSource] = Field(default_factory=list, description=(
         "Sources the host polls between turns (read-only gateway tools) to keep an inbox of "
@@ -1248,6 +1937,18 @@ class AgentProfile(_ProfileModel):
         default=300,
         ge=1,
         description="queue mode only — how long a request may wait before it's denied.",
+    )
+    approval_delivery: Literal["blocking", "async"] = Field(
+        default="blocking",
+        description=(
+            "queue mode, tool-gateway harnesses (grok-build, claude-code, codex) only. "
+            "'blocking' (default): a gated call waits inside the turn until it is "
+            "resolved. 'async': the call returns at once ('approval requested, not run "
+            "yet') and the turn goes on; when POST /approvals/{id} approves it, miragen "
+            "runs the call with the arguments frozen at request time and returns the "
+            "outcome in that response (also GET /approvals/{id}/outcome), for the "
+            "client to deliver as a later message. Denied or expired: it never runs."
+        ),
     )
     tools: Optional[list[str]] = Field(
         default=None,
@@ -1307,6 +2008,28 @@ class AgentProfile(_ProfileModel):
             "are kept after loading (oldest dropped first). None = unbounded (today's behaviour)."
         ),
     )
+    credentials: list[Annotated[str, Field(pattern=GRANTABLE_CREDENTIAL_PATTERN)]] = Field(
+        default_factory=list,
+        # Declaring the field implies profile contract v6 (older runtimes
+        # reject the key, extra=forbid); an empty list is left out of
+        # serialized profiles so a profile without grants dumps back to its
+        # original contract.
+        exclude_if=lambda v: not v,
+        description=(
+            "Extra credentials miragend may hand this agent, by env var name "
+            "(each must end in _API_KEY, e.g. TAVILY_API_KEY). The daemon "
+            "forwards the variable and its *_API_KEY_FILE secret only when it "
+            "holds them. Keys the profile already implies need no entry: each "
+            "pydantic-ai model's provider key (openai: -> OPENAI_API_KEY), a "
+            "kimi-code / grok-build executor's metered fallback, a voice "
+            "api_key_env, any *_env field naming a key and any ${..._API_KEY} "
+            "reference. Exception: a claude-code executor gets ANTHROPIC_API_KEY, "
+            "and a codex executor CODEX_API_KEY / OPENAI_API_KEY, only when "
+            "listed here — they run on the subscription, which those keys would "
+            "outrank. Everything else is withheld (docs/credential-grants.md). "
+            "Declaring the field implies profile contract v6."
+        ),
+    )
     spec: Optional[AgentSpec] = Field(
         default=None,
         description="Model-tier backend (miragen owns the loop). Exactly one of spec/executor.",
@@ -1324,8 +2047,31 @@ class AgentProfile(_ProfileModel):
 
     def inferred_contract(self) -> int:
         """The contract level this profile's FEATURES require, regardless
-        of what it declares. The executor tier is the v2 surface; everything
-        the model tier ever supported is v1."""
+        of what it declares. The executor tier is the v2 surface; declaring
+        `agent_type` is v3; everything the model tier ever supported is v1.
+
+        Keyed off the field being present in the source, not off its value:
+        miragend spawns the profile text as written, and a v1/v2 runtime
+        rejects even `agent_type: internal` as an unknown key. Serialization
+        drops the default (exclude_if on the field), so a profile that
+        never declared it, or declared `internal`, dumps back to contract 1."""
+        if self.spec is not None and "skills" in self.spec.model_fields_set:
+            # By presence: miragend spawns the text as written, and an older
+            # runtime rejects `spec.skills` as an unknown key.
+            return 7
+        if "credentials" in self.model_fields_set:
+            # By presence, like agent_type: miragend spawns the text as
+            # written, and an older runtime rejects even `credentials: []`.
+            return 6
+        harness = self.spec.harness if self.spec is not None else None
+        if harness is not None and harness.subagent_model == "pin":
+            # By value: "inherit" never reaches a dump (exclude_if), so only
+            # a pin needs a runtime that knows the key.
+            return 5
+        if self.spec is not None and "harness" in self.spec.model_fields_set:
+            return 4
+        if "agent_type" in self.model_fields_set:
+            return 3
         return 2 if self.executor is not None else 1
 
     def required_contract(self) -> int:
@@ -1354,9 +2100,33 @@ class AgentProfile(_ProfileModel):
             raise ValueError(
                 f"profile declares apiVersion {self.api_version} but uses "
                 f"features requiring {format_api_version(inferred)} "
-                "(the executor tier is a v2 surface) — a profile must not "
-                "understate its runtime requirement"
+                "(the executor tier is a v2 surface, agent_type a v3 one, "
+                "spec.harness a v4 one, spec.harness.subagent_model: pin a v5 one, "
+                "credentials a v6 one, spec.skills a v7 one) — "
+                "a profile must not understate its runtime requirement"
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_harness_block(self) -> AgentProfile:
+        harness = self.spec.harness if self.spec is not None else None
+        if harness is None:
+            return self
+        if not self.spec.model.startswith("claude-code:"):
+            raise ValueError(
+                "spec.harness configures the Claude Code harness; it needs a "
+                "claude-code:<model> spec.model (dead config otherwise)")
+        if harness.posture == "engineer" and self.agent_type != "internal":
+            raise ValueError(
+                "posture: engineer runs built-in tools with bypassPermissions; it is "
+                "refused on external/hybrid agents")
+        if harness.subagent_model == "pin":
+            if self.spec.model == "claude-code:":
+                raise ValueError(
+                    "subagent_model: pin needs a model to pin: claude-code: alone names none")
+            if harness.subagent_depth == 0:
+                raise ValueError(
+                    "subagent_model: pin with subagent_depth: 0 is dead config (no subagents)")
         return self
 
     @model_validator(mode="after")
@@ -1420,11 +2190,17 @@ class AgentProfile(_ProfileModel):
 
     @model_validator(mode="after")
     def validate_approval_mode_needs_approval_required(self) -> AgentProfile:
-        non_default = self.approval_mode != "open" or self.approval_timeout_s != 300
+        non_default = (self.approval_mode != "open" or self.approval_timeout_s != 300
+                       or self.approval_delivery != "blocking")
         if non_default and not self.approval_required:
             raise ValueError(
                 "approval_mode/approval_timeout_s are set but approval_required is empty — "
                 "these only take effect once at least one glob is in approval_required "
                 "(dead config, likely a typo)"
             )
+        if self.approval_delivery == "async" and (
+                self.approval_mode != "queue" or self.approval_webhook is not None):
+            raise ValueError(
+                "approval_delivery: async needs approval_mode: queue and no approval_webhook "
+                "(the approval is resolved over /approvals, which then runs the call)")
         return self

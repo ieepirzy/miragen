@@ -282,7 +282,7 @@ def test_file_secrets_resolve_before_use(tmp_path):
     """The daemon reads MIRAGEND_TOKEN and the Loimi credentials from
     *_FILE variables the way the systemd unit delivers them; an empty
     (defined) value must stay empty, never fall back to a default."""
-    from miragen.daemon.sessions.config import load_file_secrets
+    from miragen.file_secrets import load_file_secrets
 
     secret = tmp_path / "token"
     secret.write_text("s3cret\n")
@@ -631,7 +631,7 @@ class TestHttp:
         assert body["capabilities"] == ["sessions/v1", "bridge-mcp/v1"]
         assert not set(DAEMON_CAPABILITIES) & set(body["capabilities"])
         assert body["sessions"]["mcp"] == {"enabled": True, "default_project": "mcp:default",
-                                           "oauth": False}
+                                           "oauth": False, "run_tokens": False}
         assert body["sessions"]["store"]["configured"] is True
         assert body["sessions"]["principal"] == PRINCIPAL
         assert body["sessions"]["loimi"]["credential_configured"] is True
@@ -725,7 +725,7 @@ class TestStatusLine:
 
         h = Harness(tmp_path, selector=selector)
         result = await h.send("SessionStart", source="startup")
-        assert "automatic recall on; it runs on each prompt of 5+ characters" in result.context.splitlines()[-1]
+        assert "it also runs on each prompt of 5+ characters" in result.context.splitlines()[-1]
 
     async def test_recent_capture_failures_are_announced(self, tmp_path):
         h = Harness(tmp_path)
@@ -795,6 +795,224 @@ class TestStatusLine:
             {"kind": "working_state"}, {"revision_id": "r1"}, {"revision_id": "r2"}])
         line = h.plane._status_line(packet, project_scope="group:project.x")
         assert "2 memories in group:project.x injected above — cite the ids" in line
+
+
+class TestOpenRecallInBackground:
+    """Recall at the open runs in the background (miragen#211, after
+    ieepirzy/Mira#86): an open that waited on the selector model timed out,
+    was never counted, and every later prompt re-opened and waited 8 s
+    again. The open answers with working state; recall arrives with the
+    next prompt, or with an async-recall adapter's next claim."""
+
+    async def _seeded(self, tmp_path, selector):
+        h = Harness(tmp_path, selector=selector)
+        await h.send("SessionStart", source="startup")
+        await h.drain()   # the seeding session's own open recall (no goal yet: nothing)
+        h.plane._open_recalls.clear()
+        lifecycle = h.plane._lifecycles[PROJECT_SCOPE]
+        await lifecycle.checkpoint(instance=REPO.slug, patch={"goal": "fix the vault deploy"})
+        await lifecycle.remember(instance=REPO.slug, run_id="seed",
+                                 content="the hel1 deploy needs the vault mounted first")
+        return h
+
+    @staticmethod
+    def picking(gate=None, calls=None):
+        async def selector(request, cards):
+            if calls is not None:
+                calls.append(request)
+            if gate is not None:
+                await gate.wait()
+            return SelectionResult(selections=[
+                Selection(record_id=c["record_id"], reason="the vault") for c in cards])
+        return selector
+
+    async def test_the_open_never_waits_for_the_selector(self, tmp_path):
+        import asyncio as _asyncio
+
+        gate = _asyncio.Event()
+        h = await self._seeded(tmp_path, self.picking(gate))
+        opened = await _asyncio.wait_for(
+            h.send("SessionStart", source="startup", session="s-2"), timeout=2)
+        assert "fix the vault deploy" in opened.context          # working state at once
+        assert "vault mounted" not in opened.context              # recall not yet
+        assert "searched in the background" in opened.context.splitlines()[-1]
+        assert h.plane.registry.get("claude-code:s-2").counters.injections == 1
+        early = await h.send("UserPromptSubmit", session="s-2", prompt="ok", prompt_id="p-1")
+        assert early.context is None                              # still selecting: nothing yet
+        gate.set()
+        await h.drain()
+        late = await h.send("UserPromptSubmit", session="s-2", prompt="ok", prompt_id="p-2")
+        assert late.context.startswith(plane_preamble())
+        assert "vault mounted" in late.context
+        assert h.plane.stats.open_recalls_delivered == 1
+        assert h.plane.stats.late_opens == 0
+        await h.drain()
+        assert any(m["policy"]["trigger"] == "hook:sessionstart:open-async"
+                   for m in h.service.manifests)                  # manifested when delivered
+        again = await h.send("UserPromptSubmit", session="s-2", prompt="ok", prompt_id="p-3")
+        assert again.context is None                              # delivered once
+
+    async def test_an_async_adapter_gets_it_with_its_next_claim(self, tmp_path):
+        h = await self._seeded(tmp_path, self.picking())
+        caps = {"capabilities": ["async-recall"]}
+        await h.send("SessionStart", source="startup", session="s-2", client_extra=caps)
+        prompt = await h.send("UserPromptSubmit", session="s-2", prompt="what about lunch today",
+                              prompt_id="p-1", client_extra=caps)
+        await h.drain()
+        claim = await h.plane.claim_recall("claude-code", "s-2", prompt.recall_pending)
+        assert claim["state"] == "ready"
+        assert plane_preamble() in claim["context"] and "vault mounted" in claim["context"]
+        assert h.plane.stats.open_recalls_delivered == 1
+
+    async def test_a_one_prompt_session_claims_it_from_its_first_tool_result(self, tmp_path):
+        import asyncio as _asyncio
+
+        gate = _asyncio.Event()
+        h = await self._seeded(tmp_path, self.picking(gate))
+        caps = {"capabilities": ["async-recall"]}
+        opened = await h.send("SessionStart", source="startup", session="s-2", client_extra=caps)
+        assert opened.recall_pending == 0                       # the adapter's marker
+        prompt = await h.send("UserPromptSubmit", session="s-2", prompt="ok", prompt_id="p-1",
+                              client_extra=caps)
+        assert prompt.recall_pending == opened.recall_pending   # no prompt recall: keep pointing at it
+        seq = prompt.recall_pending
+        assert (await h.plane.claim_recall("claude-code", "s-2", seq))["state"] == "pending"
+        gate.set()
+        await h.drain()
+        stop = await h.plane.claim_recall("claude-code", "s-2", seq, wait=5)
+        assert stop["state"] == "deferred"                      # a Stop is never blocked for it
+        claim = await h.plane.claim_recall("claude-code", "s-2", seq)
+        assert claim["state"] == "ready" and "vault mounted" in claim["context"]
+        assert h.plane.stats.open_recalls_delivered == 1
+        again = await h.plane.claim_recall("claude-code", "s-2", seq)
+        assert again["state"] == "stale"                        # delivered once
+
+    async def test_a_prompt_claim_hands_the_marker_on_to_a_running_open_recall(self, tmp_path):
+        import asyncio as _asyncio
+
+        gate = _asyncio.Event()
+        calls = []
+
+        async def selector(request, cards):
+            calls.append(request)
+            if "lunch" in request:
+                return SelectionResult(selections=[])   # the prompt's: finishes first, empty
+            await gate.wait()                           # the open's: still running
+            return SelectionResult(selections=[
+                Selection(record_id=c["record_id"], reason="x") for c in cards])
+
+        h = await self._seeded(tmp_path, selector)
+        caps = {"capabilities": ["async-recall"]}
+        await h.send("SessionStart", source="startup", session="s-2", client_extra=caps)
+        prompt = await h.send("UserPromptSubmit", session="s-2", prompt="what about lunch today",
+                              prompt_id="p-1", client_extra=caps)
+        assert prompt.recall_pending == 1
+        for _ in range(50):
+            job = h.plane._recalls.get("claude-code:s-2")
+            if job is not None and job.done.is_set():
+                break
+            await _asyncio.sleep(0.01)
+        first = await h.plane.claim_recall("claude-code", "s-2", 1)
+        assert first["state"] == "empty" and first["recall_pending"] == 0
+        gate.set()
+        await h.drain()
+        claim = await h.plane.claim_recall("claude-code", "s-2", 0)
+        assert claim["state"] == "ready" and "vault mounted" in claim["context"]
+
+    async def test_a_client_without_async_recall_gets_no_marker(self, tmp_path):
+        h = await self._seeded(tmp_path, self.picking())
+        opened = await h.send("SessionStart", source="startup", session="s-2")
+        assert opened.recall_pending is None
+        await h.drain()
+
+    async def test_compaction_drops_a_running_open_recall(self, tmp_path):
+        import asyncio as _asyncio
+
+        gate = _asyncio.Event()
+        h = await self._seeded(tmp_path, self.picking(gate))
+        await h.send("SessionStart", source="startup", session="s-2")
+        job = h.plane._open_recalls["claude-code:s-2"]
+        await h.send("PreCompact", session="s-2", trigger="auto")
+        await _asyncio.sleep(0)
+        assert job.task.cancelled() or job.task.done()
+        assert "claude-code:s-2" not in h.plane._open_recalls
+        gate.set()
+        await h.drain()
+
+    async def test_a_client_that_declines_recall_gets_none_at_the_open(self, tmp_path):
+        calls = []
+        h = await self._seeded(tmp_path, self.picking(calls=calls))
+        before = len(calls)
+        opened = await h.send("SessionStart", source="startup", session="s-2",
+                              client_extra={"capabilities": ["no-prompt-recall"]})
+        await h.drain()
+        assert len(calls) == before  # the selector never ran for it
+        assert "fix the vault deploy" in opened.context
+        assert "its client opted out" in opened.context.splitlines()[-1]
+        assert h.service.manifests[-1]["policy"]["lane"] == "required"
+
+    async def test_a_failed_reopen_never_delivers_the_old_projects_recall(self, tmp_path, monkeypatch):
+        import asyncio as _asyncio
+
+        from miragen.daemon.sessions import plane as plane_mod
+
+        gate = _asyncio.Event()
+        h = await self._seeded(tmp_path, self.picking(gate))
+        await h.send("SessionStart", source="startup", session="s-2")
+        await h.send("UserPromptSubmit", session="s-2", prompt="ok", prompt_id="p-1")
+        gate.set()
+        await h.drain()                                    # repo's open recall: ready
+        monkeypatch.setattr(plane_mod, "RETRIEVAL_TIMEOUT_S", 0)   # the new project's open fails
+        moved = await h.send("UserPromptSubmit", session="s-2", cwd="/w/other", prompt="ok",
+                             prompt_id="p-2")
+        assert "vault mounted" not in (moved.context or "")
+
+    async def test_a_stop_claim_does_not_block_the_stop_for_open_memories(self, tmp_path):
+        async def selector(request, cards):
+            if "lunch" in request:                         # the prompt's recall: nothing
+                return SelectionResult(selections=[])
+            return SelectionResult(selections=[
+                Selection(record_id=c["record_id"], reason="x") for c in cards])
+
+        h = await self._seeded(tmp_path, selector)
+        caps = {"capabilities": ["async-recall"]}
+        await h.send("SessionStart", source="startup", session="s-2", client_extra=caps)
+        prompt = await h.send("UserPromptSubmit", session="s-2", prompt="what about lunch today",
+                              prompt_id="p-1", client_extra=caps)
+        await h.drain()
+        claim = await h.plane.claim_recall("claude-code", "s-2", prompt.recall_pending, wait=5)
+        assert claim["state"] != "ready"                   # waits for the next prompt instead
+        later = await h.send("UserPromptSubmit", session="s-2", prompt="ok", prompt_id="p-2")
+        assert "vault mounted" in later.context
+
+    async def test_the_sweep_drops_open_recalls_of_dead_sessions(self, tmp_path):
+        from datetime import datetime, timedelta, timezone
+
+        h = await self._seeded(tmp_path, self.picking())
+        await h.send("SessionStart", source="startup", session="s-2")
+        await h.drain()
+        h.alive.clear()
+        await h.plane.sweep()
+        await h.plane.sweep(now=datetime.now(timezone.utc) + timedelta(days=3))
+        await h.drain()
+        assert "claude-code:s-2" not in h.plane._open_recalls
+
+    async def test_repeated_opens_reuse_the_selection(self, tmp_path):
+        calls = []
+        h = await self._seeded(tmp_path, self.picking(calls=calls))
+        for i in range(2, 6):
+            await h.send("SessionStart", source="startup", session=f"s-{i}")
+            await h.drain()
+        assert len(calls) == 1                             # same goal + revision: one model call
+        rows = [json.loads(line) for f in (h.state_dir / "judgments").glob("*.jsonl")
+                for line in f.read_text().splitlines()]
+        assert len([r for r in rows if "candidates" in r]) == 1   # cache hits log no judgment
+
+
+def plane_preamble() -> str:
+    from miragen.daemon.sessions.plane import OPEN_RECALL_PREAMBLE
+
+    return OPEN_RECALL_PREAMBLE
 
 
 def test_only_rendered_recall_entries_are_tracked():
@@ -1032,6 +1250,7 @@ class TestAsyncRecall:
     async def test_nothing_stored_means_no_notice_and_nothing_pending(self, tmp_path):
         h = Harness(tmp_path, selector=_vault_selector())
         await h.send("SessionStart", source="startup", client_extra=ASYNC)
+        await h.drain()   # the open's own recall: no goal, nothing to claim
         result = await h.send("UserPromptSubmit", prompt="why does the hel1 deploy fail",
                               client_extra=ASYNC)
         assert result.recall_pending is None

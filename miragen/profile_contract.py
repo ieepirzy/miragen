@@ -25,6 +25,26 @@ Contract levels:
     1  the original model-tier profile (spec, triggers, approvals, tools)
     2  the executor tier (executor block: codex/claude-code/…, leash,
        injected MCP servers, artifact sink)
+    3  `agent_type` (internal | external | hybrid), with the external/hybrid
+       load-time rules (miragen/agent_type.py). Implied by declaring the
+       field at all: a v1/v2 runtime rejects it as an unknown key, so a
+       profile carrying it must not be spawned there. A runtime advertising
+       3 enforces the rules — this is how a control plane detects it.
+    4  `spec.harness` (the Claude Code harness posture: `locked` |
+       `engineer`, docs/design/harnesses.md). Implied by declaring the
+       block: older runtimes reject the key.
+    5  `spec.harness.subagent_model: pin` (CLAUDE_CODE_SUBAGENT_MODEL +
+       _FORCE for engineer subagents). Implied by the value `pin` only: the
+       default `inherit` is left out of serialized profiles, so a dumped
+       profile that never pins still runs on a v4 runtime.
+    6  `credentials` (per-profile credential grants miragend honours at
+       spawn, docs/credential-grants.md). Implied by declaring the field at
+       all, like `agent_type`: an older runtime rejects even an empty list.
+       Serialization drops an empty list.
+    7  `spec.skills` (catalog skills MiraRun pinned into the profile,
+       miragen/skills.py, #233). Implied by declaring the field: an older
+       runtime rejects the key, and must not run a profile without the
+       skills it names.
 
 A new level is added when a profile feature requires runtime support that
 older runtimes would reject or — worse — silently ignore.
@@ -36,14 +56,14 @@ import re
 
 # Every contract level this build of the runtime can execute. Extend when a
 # new level is introduced; drop old levels only with a major version.
-SUPPORTED_PROFILE_CONTRACTS: tuple[int, ...] = (1, 2)
+SUPPORTED_PROFILE_CONTRACTS: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7)
 
 # The newest contract this build serves — what freshly authored profiles
 # may declare.
 CURRENT_PROFILE_CONTRACT: int = max(SUPPORTED_PROFILE_CONTRACTS)
 
 # OCI image label carrying the supported levels, space-separated (e.g.
-# "1 2"). The Dockerfile bakes it in; a drift test pins the Dockerfile to
+# "1 2 3 4 5 6 7"). The Dockerfile bakes it in; a drift test pins the Dockerfile to
 # these constants. An image WITHOUT this label predates contract labeling
 # and is treated as supporting contract 1 only — the conservative reading,
 # and the correct one for every pre-executor-tier image in the wild.

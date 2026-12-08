@@ -30,6 +30,58 @@ def _import_tools(tools: str) -> None:
         click.echo(f"No tools file found at {path}, starting without local tools")
 
 
+def _echo_profile_error(e: Exception) -> None:
+    if isinstance(e, ValidationError):
+        click.echo(click.style(f"✗ Invalid profile — {e.error_count()} error(s):", fg="red"))
+        for err in e.errors():
+            loc = ".".join(str(part) for part in err["loc"]) or "<root>"
+            msg = err["msg"]
+            if err["type"] == "extra_forbidden":
+                msg = "unknown field — check spelling against the profile reference in the README"
+            click.echo(f"  {loc}: {msg}")
+    else:
+        click.echo(click.style(f"✗ Invalid profile: {e}", fg="red"))
+
+
+def _refuse_tools_for_public_profile(tools: str) -> None:
+    """tools.py is imported (run) before the profile is validated, because
+    an internal profile may name capabilities it registers. A public-facing
+    profile takes no custom code, so check that first, from the profile as
+    written (an interpolated agent_type is refused at load anyway)."""
+    import yaml
+
+    from miragen.agent_type import PUBLIC_AGENT_TYPES, is_code_free_python
+
+    try:
+        with open(os.environ.get("AGENT_PROFILE", "agent.yaml")) as f:
+            agent_type = (yaml.safe_load(f) or {}).get("agent_type")
+    except Exception:
+        return  # unreadable: the profile load reports it
+    tools_path = Path(f"{tools}.py")
+    if agent_type in PUBLIC_AGENT_TYPES and tools_path.exists() \
+            and not is_code_free_python(tools_path.read_text()):
+        click.echo(click.style(
+            f"✗ Invalid profile: agent_type: {agent_type} takes no custom code, but "
+            f"{tools_path} defines some; refusing to import it", fg="red"))
+        raise SystemExit(1)
+
+
+def _preload_profile() -> None:
+    """Validate the profile before uvicorn starts, so a refused profile
+    exits with its message instead of an application-startup traceback.
+    The lifespan loads it again (same env, same result); secret files are
+    resolved first because interpolation may depend on them, exactly as the
+    lifespan orders it."""
+    from miragen.app import _load_file_secrets
+
+    _load_file_secrets()
+    try:
+        load_profile(os.environ.get("AGENT_PROFILE", "agent.yaml"))
+    except Exception as e:
+        _echo_profile_error(e)
+        raise SystemExit(1)
+
+
 @click.group()
 def cli():
     """Agent runner."""
@@ -45,7 +97,9 @@ def cli():
               help="Enable auto-reload (development only)")
 def run(tools: str, host: str, port: int, reload: bool) -> None:
     """Start the agent container server."""
+    _refuse_tools_for_public_profile(tools)
     _import_tools(tools)
+    _preload_profile()
     uvicorn.run(
         "miragen.app:app",
         host=host,
@@ -221,41 +275,70 @@ def grok_login(grok_home: str | None) -> None:
 
 
 @cli.command()
-@click.argument("profile", envvar="AGENT_PROFILE", default="agent.yaml")
+@click.argument("profiles", nargs=-1)
 @click.option("--tools", default="tools", envvar="TOOLS",
               help="Tools module to import before validating")
-def validate(profile: str, tools: str) -> None:
+@click.option("--allowed-providers", default=None, envvar="MIRAGEN_EXTERNAL_ALLOWED_PROVIDERS",
+              help="Providers agent_type: external/hybrid profiles may use, comma-separated "
+                   "(default: $MIRAGEN_EXTERNAL_ALLOWED_PROVIDERS)")
+@click.option("--allowed-hosts", default=None, envvar="MIRAGEN_EXTERNAL_ALLOWED_HOSTS",
+              help="Hosts their MCP servers / http voice endpoint may live on, comma-separated "
+                   "(default: $MIRAGEN_EXTERNAL_ALLOWED_HOSTS)")
+def validate(profiles: tuple[str, ...], tools: str, allowed_providers: str | None,
+             allowed_hosts: str | None) -> None:
     """
-    Validate an agent profile YAML without starting the server.
+    Validate agent profile YAMLs without starting the server.
     Useful in CI or when authoring a new agent.
+
+    PROFILES defaults to $AGENT_PROFILE, else agent.yaml. Every profile is
+    checked; the exit code is 1 if any of them is invalid.
     """
     _import_tools(tools)
 
-    try:
-        p = load_profile(profile)
+    paths = profiles or (os.environ.get("AGENT_PROFILE", "agent.yaml"),)
+    failed = 0
+    for i, path in enumerate(paths):
+        if len(paths) > 1:
+            click.echo(("\n" if i else "") + f"{path}:")
+        try:
+            # "" (not None) when unset: the flags already fell back to the env.
+            p = load_profile(path, allowed_providers=allowed_providers or "",
+                             allowed_hosts=allowed_hosts or "")
+        except Exception as e:
+            _echo_profile_error(e)
+            failed += 1
+            continue
         click.echo(click.style(f"✓ '{p.name}' is valid", fg="green"))
         click.echo(f"  mode:         {p.mode}")
+        click.echo(f"  agent_type:   {p.agent_type}")
         if p.is_executor:
             click.echo(f"  executor:     {p.executor.executor} (sandbox: {p.executor.sandbox_mode}, "
                        f"approval: {p.executor.approval_policy})")
             click.echo(f"  mcp servers:  {[s.name for s in p.executor.mcp_servers or []]}")
         else:
             click.echo(f"  model:        {p.spec.model}")
-            click.echo(f"  capabilities: {p.spec.capabilities or []}")
+            click.echo(f"  capabilities: {_capability_labels(p.spec.capabilities)}")
         click.echo(f"  triggers:     {[t.type for t in p.triggers]}")
         click.echo(f"  tools:        {p.tools or []}")
-    except ValidationError as e:
-        click.echo(click.style(f"✗ Invalid profile — {e.error_count()} error(s):", fg="red"))
-        for err in e.errors():
-            loc = ".".join(str(part) for part in err["loc"]) or "<root>"
-            msg = err["msg"]
-            if err["type"] == "extra_forbidden":
-                msg = "unknown field — check spelling against the profile reference in the README"
-            click.echo(f"  {loc}: {msg}")
+    if len(paths) > 1:
+        click.echo(f"\n{len(paths) - failed}/{len(paths)} profile(s) valid")
+    if failed:
         raise SystemExit(1)
-    except Exception as e:
-        click.echo(click.style(f"✗ Invalid profile: {e}", fg="red"))
-        raise SystemExit(1)
+
+
+def _capability_labels(capabilities) -> list[str]:
+    """Capability names only (an MCP's by its tool prefix): a config holds
+    interpolated URLs and headers, which may carry secrets into a CI log."""
+    labels = []
+    for cap in capabilities or []:
+        if isinstance(cap, dict):
+            for kind, cfg in cap.items():
+                name = cfg.get("name") if isinstance(cfg, dict) else None
+                labels.append(f"{kind}({name})" if name else str(kind))
+        else:
+            labels.append(str(cap))
+    return labels
+
 
 @cli.command(name="memory-hook")
 @click.argument("harness", type=click.Choice(["claude-code", "codex"]))
@@ -321,6 +404,9 @@ def memory_hook(harness: str) -> None:
                    "plus its checks can take a minute).")
 @click.option("--max-backoff", default=900, show_default=True,
               help="Upper bound (seconds) of the pause after sweeps where every job failed.")
+@click.option("--max-attempts", default=5, show_default=True, type=click.IntRange(min=1),
+              help="Failures after which a job is failed for good instead of re-queued. "
+                   "Usage and rate limits don't count.")
 @click.option("--skip-before", envvar="MIRAGEN_WORKER_SKIP_BEFORE", default=None,
               help="ISO timestamp: jobs for events received earlier are completed without "
                    "a model call. Every captured event queues a job, so a first deployment "
@@ -332,7 +418,7 @@ def memory_hook(harness: str) -> None:
 @click.option("--token-file", envvar="MIRAGEN_WORKER_TOKEN_FILE", default=None,
               help="Where the worker's own principal token is kept (0600).")
 def memory_worker(once: bool, interval: int, limit: int, embed_url: str | None,
-                  lease_seconds: int, max_backoff: int, skip_before: str | None,
+                  lease_seconds: int, max_backoff: int, max_attempts: int, skip_before: str | None,
                   principal: str | None, token_file: str | None) -> None:
     """The bounded extraction worker (memory pass PR 3, §17.5): claims
     consolidate jobs through /memory/v1 as its own maintain-capable
@@ -344,6 +430,11 @@ def memory_worker(once: bool, interval: int, limit: int, embed_url: str | None,
     """
     import asyncio
     import time as _time
+
+    from miragen.observability import init_sentry
+
+    # Optional error reporting (miragen[sentry] + SENTRY_DSN); inert otherwise.
+    init_sentry("memory-worker")
 
     from miragen.memory import MemoryClient
     from miragen.memory.extraction import (
@@ -395,10 +486,12 @@ def memory_worker(once: bool, interval: int, limit: int, embed_url: str | None,
     click.echo(f"{utc_stamp()} worker started: model {model}, limit {limit}, interval {interval}s"
                + (f", skipping events received before {skip_before}" if cutoff else ""))
     backoff = 0
+    limited: dict[str, int] = {}  # job id → claims a usage limit cost (never counted)
     while True:
         results = asyncio.run(
             run_worker_once(client, extract=extract, check=check, embed=embed,
-                            limit=limit, lease_seconds=lease_seconds, skip_before=cutoff)
+                            limit=limit, lease_seconds=lease_seconds, skip_before=cutoff,
+                            max_attempts=max_attempts, limited=limited)
         )
         for line in sweep_lines(results):
             click.echo(f"{utc_stamp()} {line}")
@@ -490,12 +583,18 @@ async def ensure_worker_token(
     return how
 
 
+_FAILED_STATUSES = frozenset({"failed", "limited", "abandoned"})
+
+
 def next_backoff(current: int, results: list[dict], *, interval: int, ceiling: int) -> int:
     """Failed jobs go straight back to pending (Loimi has no retry delay), so
     a model outage — a subscription rate limit above all — would otherwise
-    re-run every job each sweep. A sweep where every job failed doubles the
-    pause (from `interval`, up to `ceiling`); any success resets it."""
-    if not results or any(r.get("status") != "failed" for r in results):
+    re-run every job each sweep. A sweep where every job failed (including
+    jobs released for a usage limit, or failed for good) doubles the pause
+    (from `interval`, up to `ceiling`); any success resets it."""
+    # Skipped backlog made no model call, so it says nothing either way.
+    worked = [r for r in results if r.get("status") != "skipped_backlog"]
+    if not worked or any(r.get("status") not in _FAILED_STATUSES for r in worked):
         return 0
     return min(ceiling, max(interval, current * 2))
 

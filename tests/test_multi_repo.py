@@ -283,7 +283,7 @@ async def test_launch_with_bindings_records_commits_everywhere(executor_client, 
     app_origin, app_sha = make_origin(tmp_path, "app")
     lib_origin, lib_sha = make_origin(tmp_path, "lib", tag="v1")
 
-    resp = await executor_client.post("/executor-runs", json={
+    resp = await executor_client.post("/runs", json={
         "prompt": "work",
         "idempotency_key": "bind-1",
         "edf": repo_edf(),
@@ -317,7 +317,7 @@ async def test_launch_with_bindings_records_commits_everywhere(executor_client, 
 
 
 async def test_launch_refuses_missing_bindings(executor_client):
-    resp = await executor_client.post("/executor-runs", json={
+    resp = await executor_client.post("/runs", json={
         "prompt": "work",
         "idempotency_key": "bind-missing",
         "edf": repo_edf(),

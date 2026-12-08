@@ -61,6 +61,7 @@ from miragen.daemon.spawn.base import (
     SpawnUnitNotFound,
     UnitLifecycle,
 )
+from miragen.daemon.spawn.serviceaccount import INCLUSTER_DIR, ServiceAccountTokenAuth
 
 _DNS1123_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _CONTAINER_NAME = "agent"
@@ -72,7 +73,7 @@ _CONTAINER_PORT = 8000
 # a unit conversion.
 _MEM_SUFFIX = {"b": "", "k": "Ki", "m": "Mi", "g": "Gi"}
 
-_INCLUSTER_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+_INCLUSTER_DIR = INCLUSTER_DIR
 
 
 class InClusterConfigUnavailable(Exception):
@@ -97,15 +98,19 @@ class KubernetesSpawnDriver:
         *,
         base_url: str,
         namespace: str,
-        token: str,
+        token: str | None = None,
+        auth: httpx.Auth | None = None,
         transport: httpx.BaseTransport | None = None,
         verify: str | bool = True,
         timeout: float = 30.0,
     ) -> None:
+        if (token is None) == (auth is None):
+            raise ValueError("pass exactly one of token and auth")
         self._namespace = namespace
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
-            headers={"Authorization": f"Bearer {token}"},
+            headers={} if token is None else {"Authorization": f"Bearer {token}"},
+            auth=auth,
             transport=transport,
             verify=verify if transport is None else True,
             timeout=timeout,
@@ -118,7 +123,7 @@ class KubernetesSpawnDriver:
         substrate using whatever identity the daemon itself is already
         running under, nothing separately provisioned."""
         try:
-            token = (_INCLUSTER_DIR / "token").read_text().strip()
+            auth = ServiceAccountTokenAuth(_INCLUSTER_DIR / "token")
             namespace = (_INCLUSTER_DIR / "namespace").read_text().strip()
             ca_path = _INCLUSTER_DIR / "ca.crt"
             if not ca_path.exists():
@@ -139,7 +144,7 @@ class KubernetesSpawnDriver:
         return cls(
             base_url=f"https://{host}:{port}",
             namespace=namespace,
-            token=token,
+            auth=auth,
             verify=str(ca_path),
             timeout=timeout,
         )
@@ -199,6 +204,11 @@ class KubernetesSpawnDriver:
         pass
 
     def define_service(self, name: str, spec: ServiceSpec) -> None:
+        if spec.secret_files:
+            raise SpawnOperationFailed(
+                "secret files (MIRAGEND_ISOLATED_AGENTS) are not supported on the "
+                "kubernetes substrate"
+            )
         if not _DNS1123_LABEL.fullmatch(name):
             raise SpawnOperationFailed(
                 f"'{name}' is not a valid Kubernetes object name (must be "
@@ -214,6 +224,10 @@ class KubernetesSpawnDriver:
             "labels": dict(spec.labels),
             "cpu_limit": spec.cpu_limit,
             "mem_limit": spec.mem_limit,
+            # Not used to build the pod (Kubernetes has no Docker secrets);
+            # kept so current_spec can return the definition whole.
+            "secret_names": list(spec.secret_names),
+            "workspace_dir": str(spec.workspace_dir),
         }
         configmap = {
             "apiVersion": "v1",
@@ -387,6 +401,25 @@ class KubernetesSpawnDriver:
             return None
         record = json.loads(configmap.get("data", {}).get("spec.json") or "{}")
         return record.get("image")
+
+    def current_spec(self, name: str) -> ServiceSpec | None:
+        configmap = self._get_configmap(name)
+        if configmap is None:
+            return None
+        record = json.loads(configmap.get("data", {}).get("spec.json") or "{}")
+        if not record.get("image") or "workspace_dir" not in record:
+            # A definition from before current_spec existed: unknown, so the
+            # caller recreates (once) rather than trust it.
+            return None
+        return ServiceSpec(
+            image=record["image"],
+            environment=dict(record.get("environment") or {}),
+            labels=dict(record.get("labels") or {}),
+            cpu_limit=record.get("cpu_limit", ""),
+            mem_limit=record.get("mem_limit", ""),
+            workspace_dir=Path(record["workspace_dir"]),
+            secret_names=tuple(record.get("secret_names") or ()),
+        )
 
     def endpoint(self, name: str) -> str:
         pod = self._get_pod(name)

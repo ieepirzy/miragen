@@ -19,10 +19,20 @@ with no turn in progress is refused.
 Identity: one bearer credential per *instance* (a harness session binds its
 MCP servers once, so a per-run token could not rotate). The instance's active
 run is the one turn admission allows at a time.
+
+Per-run upstream credentials: a base-tier turn may carry its run's scoped
+credentials (MiraRun ADR-021, a run-scoped MCP bearer), keyed by the
+environment variable a capability names in `bearer_token_env`. They live on
+the turn's `TurnLog`, in memory only. While that turn is in progress the
+gateway authenticates to the matching upstream with the run's value instead
+of the deployment-level one, which is the same precedence `resolve_capabilities`
+uses in-process. They are cleared when the turn ends, and never logged,
+recorded or forwarded anywhere else.
 """
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import contextvars
 import inspect
@@ -50,6 +60,7 @@ from miragen.models import AgentProfile, ToolCallRecord
 logger = logging.getLogger("miragen.gateway")
 
 _ARGS_MAX = 2_000
+_OUTCOME_MAX = 4_000  # characters of an approved async call's result kept/returned
 _UPSTREAM_TOOLS_TTL_S = 300.0
 # A server that failed to list its tools isn't asked again for this long, so
 # an unreachable (e.g. not yet deployed) server doesn't slow every turn.
@@ -67,6 +78,12 @@ _CURRENT: contextvars.ContextVar[tuple[str | None, str | None]] = contextvars.Co
     "miragen_gateway_current", default=(None, None))
 
 
+def current_call() -> tuple[str | None, str | None]:
+    """(run_id, instance) of the gateway tool call in progress, for runtime
+    tools that need to know who is calling (e.g. ask_human)."""
+    return _CURRENT.get()
+
+
 class GatewayConfigError(ValueError):
     pass
 
@@ -78,6 +95,9 @@ class _Upstream:
     token: str | None
     allowed: set[str] | None
     auth: "OAuthUpstream | None" = None
+    # The capability's `bearer_token_env`: a turn's run-scoped value for this
+    # name, when it carries one, is used instead of `token`.
+    token_env: str | None = None
     # Send X-Harness-Session for the calling instance (miragen's memory
     # bridge binds its memory_*/store_* tools to a session this way).
     bridge_session: bool = False
@@ -97,6 +117,13 @@ class _LocalTool:
 class TurnLog:
     run_id: str | None
     calls: list[ToolCallRecord] = field(default_factory=list)
+    # One per tool call, for the turn's timings (Mira#86): monotonic start/end,
+    # and for an upstream call the session open (auth + initialize) apart from
+    # the call itself.
+    timings: list[dict] = field(default_factory=list)
+    # This turn's run-scoped upstream credentials, by environment variable
+    # name. In memory only, never in repr, cleared when the turn ends.
+    secret_env: dict[str, str] | None = field(default=None, repr=False)
 
 
 def _capability_entries(profile: AgentProfile) -> list[tuple[str, dict]]:
@@ -220,6 +247,7 @@ class ToolGateway:
             self._upstreams[name] = _Upstream(name=name, url=cfg["url"], token=token,
                                               allowed=set(allowed) if allowed else None,
                                               auth=auth,
+                                              token_env=cfg.get("bearer_token_env"),
                                               bridge_session=bool(cfg.get("bridge_session")))
         for fn in runtime_tools or ():
             self._add_local(fn.__name__, fn, runtime=True)
@@ -230,6 +258,12 @@ class ToolGateway:
             self._add_local(tool_name, _plain_signature_tool(
                 registered_tools[tool_name], tool_name, self._shim_for(tool_name)), runtime=False)
 
+        self._by_prefix_length = sorted(self._upstreams.values(),
+                                        key=lambda u: len(u.name), reverse=True)
+        self._shadow_warned: set[tuple[str, str]] = set()
+        # Recent tool listings, per upstream (Mira#86): a harness attaches the
+        # ones that happened during a turn (an agent's tools/list on spawn).
+        self.listings: collections.deque[dict] = collections.deque(maxlen=200)
         self.server = Server("miragen-gateway")
         self.server.list_tools()(self._list_tools)
         self.server.call_tool(validate_input=True)(self._call_tool_handler)
@@ -253,15 +287,20 @@ class ToolGateway:
         return self._credentials.get(token or "")
 
     @contextlib.contextmanager
-    def turn(self, instance: str, run_id: str | None) -> Iterator[TurnLog]:
+    def turn(
+        self, instance: str, run_id: str | None, *, secret_env: dict[str, str] | None = None
+    ) -> Iterator[TurnLog]:
         if instance in self._active:
             raise RuntimeError(f"instance '{instance}' already has a turn in progress")
-        log = TurnLog(run_id=run_id)
+        log = TurnLog(run_id=run_id, secret_env=dict(secret_env) if secret_env else None)
         self._active[instance] = log
         try:
             yield log
         finally:
             self._active.pop(instance, None)
+            if log.secret_env:
+                log.secret_env.clear()
+            log.secret_env = None
 
     # ── tool table ───────────────────────────────────────────────────────
     def _shim_for(self, tool_name: str) -> Callable[[], GatewayRunContext]:
@@ -300,12 +339,17 @@ class ToolGateway:
         token = up.token
         if up.auth is not None:
             token = await up.auth.token()
+        run_id, instance = _CURRENT.get()
+        # The calling turn's run-scoped credential for this upstream, if it
+        # carries one, wins over the deployment-level value.
+        active = self._active.get(instance) if instance else None
+        if active is not None and active.secret_env and up.token_env:
+            token = active.secret_env.get(up.token_env) or token
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         # Which agent/run/instance is calling, for upstream attribution (a
         # harness session binds its MCP credentials once, so identity can't
         # ride a per-run token). Informational: upstream authorization is
-        # still miragen's own credential above.
-        run_id, instance = _CURRENT.get()
+        # miragen's own credential above, or the turn's run-scoped one.
         headers["X-Miragen-Agent"] = self.profile.name
         if run_id:
             headers["X-Miragen-Run-Id"] = run_id
@@ -326,29 +370,70 @@ class ToolGateway:
             t = local.fn_tool
             out.append(types.Tool(name=t.name, description=t.description or "",
                                   inputSchema=t.parameters))
+        # Fetch every upstream first: whether a name is shadowed depends on
+        # what the other upstreams actually serve (see _resolve).
+        listed: list[tuple[_Upstream, list[types.Tool]]] = []
+        caller = self._caller_instance()
         for up in self._upstreams.values():
+            start = time.monotonic()
+            cached = bool(up.tools) and start - up.fetched_at < _UPSTREAM_TOOLS_TTL_S
+            backing_off = not cached and start < up.failed_until
+            entry = {"upstream": up.name, "instance": caller, "start": start, "cached": cached,
+                     "backing_off": backing_off}
             try:
-                tools = await self._upstream_tools(up)
+                listed.append((up, await self._upstream_tools(up)))
+                entry["ok"] = True
             except Exception as exc:  # one dead upstream must not hide the rest
+                entry.update(ok=False, error=type(exc).__name__)
                 logger.warning("gateway: listing %s failed: %s", up.name, type(exc).__name__)
-                continue
+            entry["end"] = time.monotonic()
+            self.listings.append(entry)
+        for up, tools in listed:
             for t in tools:
-                out.append(t.model_copy(update={"name": f"{up.name}_{t.name}"}))
+                name = f"{up.name}_{t.name}"
+                if self._resolve(name)[1] is not up:
+                    # Shadowed: a local tool or a longer upstream prefix that
+                    # serves this name owns it; a call would never get here.
+                    if (up.name, t.name) not in self._shadow_warned:
+                        self._shadow_warned.add((up.name, t.name))
+                        logger.warning("gateway: %s's tool '%s' is shadowed as '%s'; not listed",
+                                       up.name, t.name, name)
+                    continue
+                out.append(t.model_copy(update={"name": name}))
         return out
 
     def _resolve(self, name: str) -> tuple[str, Any, str]:
         """(kind, target, raw_name) for a gateway tool name."""
         if name in self._local:
             return "local", self._local[name], name
-        for up in self._upstreams.values():
+        # Longest prefix first: with upstreams 'github' and 'github_issues',
+        # 'github_issues_add_comment' belongs to 'github_issues', whatever
+        # order the capabilities were declared in. An upstream whose listing
+        # is known and lacks the tool is passed over, so 'github_issues_list'
+        # still reaches 'github' when only 'github' serves 'issues_list'.
+        for up in self._by_prefix_length:
             prefix = f"{up.name}_"
             if name.startswith(prefix):
                 raw = name[len(prefix):]
-                if up.allowed is None or raw in up.allowed:
-                    return "upstream", up, raw
+                if up.allowed is not None and raw not in up.allowed:
+                    continue
+                if up.fetched_at and raw not in {t.name for t in up.tools}:
+                    continue
+                return "upstream", up, raw
         raise KeyError(name)
 
     # ── calls ────────────────────────────────────────────────────────────
+    def _caller_instance(self) -> str | None:
+        """The instance whose harness session made this MCP request (by its
+        gateway bearer); None outside an MCP request (direct calls, tests)."""
+        try:
+            request = getattr(self.server.request_context, "request", None)
+        except LookupError:
+            return None
+        header = request.headers.get("authorization", "") if request is not None else ""
+        token = header[7:] if header.lower().startswith("bearer ") else None
+        return self.instance_for(token)
+
     async def _call_tool_handler(self, name: str, arguments: dict) -> types.CallToolResult:
         ctx = self.server.request_context
         request = getattr(ctx, "request", None)
@@ -370,6 +455,8 @@ class ToolGateway:
                                 result=_error(f"unknown tool '{name}'"))
         response = None
         if approval_gated(self.profile, name, raw, args=arguments):
+            if self.profile.approval_delivery == "async" and not _approval_handler_registered():
+                return self._defer(log, name, arguments, kind, target, raw, instance)
             try:
                 response = await decide_approval(self.profile, name, arguments)
             except ApprovalDenied as exc:
@@ -380,33 +467,93 @@ class ToolGateway:
                 logger.warning("gateway: %s approved after its turn ended; not executed", name)
                 return self._record(log, name, arguments, ok=False, result=_error(
                     f"'{name}' was approved only after this turn had ended; it was not run"))
-        token = _CURRENT.set((log.run_id, instance))
+        timing: dict = {"tool": name, "upstream": target.name if kind == "upstream" else None,
+                        "start": time.monotonic()}
         try:
-            with self._bind(log.run_id, instance):
-                if kind == "local":
-                    value = await target.fn_tool.run(arguments)
-                    result = _text_result(value)
-                else:
-                    try:
-                        async with self._session(target) as session:
-                            result = await session.call_tool(raw, arguments)
-                    except Exception:
-                        if target.auth is None:
-                            raise
-                        # An expired or revoked token: one fresh authorization.
-                        target.auth.invalidate()
-                        async with self._session(target) as session:
-                            result = await session.call_tool(raw, arguments)
+            result = await self._execute(kind, target, raw, arguments, log.run_id, instance,
+                                         timing=timing)
         except Exception as exc:
             logger.warning("gateway tool %s failed: %s", name, exc)
+            timing.update(end=time.monotonic(), ok=False)
+            log.timings.append(timing)
             return self._record(log, name, arguments, ok=False, result=_error(f"{type(exc).__name__}: {exc}"))
-        finally:
-            _CURRENT.reset(token)
+        timing.update(end=time.monotonic(), ok=not result.isError)
+        log.timings.append(timing)
         if response is not None and response.prompt:
             result = result.model_copy(update={"content": [
                 types.TextContent(type="text", text=with_approver_note(response, "").rstrip())
             ] + list(result.content)})
         return self._record(log, name, arguments, ok=not result.isError, result=result)
+
+    async def _execute(self, kind: str, target: Any, raw: str, arguments: dict,
+                       run_id: str | None, instance: str | None, *,
+                       timing: dict | None = None) -> types.CallToolResult:
+        token = _CURRENT.set((run_id, instance))
+        timing = {} if timing is None else timing
+
+        async def call() -> types.CallToolResult:
+            opened = time.monotonic()
+            async with self._session(target) as session:
+                ready = time.monotonic()
+                timing["connect_ms"] = round(timing.get("connect_ms", 0) + (ready - opened) * 1000, 1)
+                try:
+                    return await session.call_tool(raw, arguments)
+                finally:
+                    timing["call_ms"] = round((time.monotonic() - ready) * 1000, 1)
+        try:
+            with self._bind(run_id, instance):
+                if kind == "local":
+                    return _text_result(await target.fn_tool.run(arguments))
+                try:
+                    return await call()
+                except Exception:
+                    if target.auth is None:
+                        raise
+                    # An expired or revoked token: one fresh authorization.
+                    target.auth.invalidate()
+                    timing["reauthorized"] = True
+                    return await call()
+        finally:
+            _CURRENT.reset(token)
+
+    def _defer(self, log: TurnLog, name: str, arguments: dict, kind: str, target: Any,
+               raw: str, instance: str) -> types.CallToolResult:
+        """approval_delivery: async. Queue the call and answer at once; the
+        approval (POST /approvals/{id}) runs it later with these arguments,
+        frozen now, under the asking turn's run id and instance."""
+        import copy
+        import uuid
+
+        from miragen.broker import get_broker
+        from miragen.models import ApprovalRequest
+
+        frozen = copy.deepcopy(arguments)
+        request = ApprovalRequest(agent_name=self.profile.name, tool_name=name,
+                                  tool_args=copy.deepcopy(arguments), request_id=str(uuid.uuid4()))
+        code = approval_code(request.request_id)
+        run_id = log.run_id
+
+        async def execute(response) -> dict:
+            try:
+                result = await self._execute(kind, target, raw, frozen, run_id, instance)
+            except Exception as exc:
+                logger.warning("gateway: approved %s failed: %s", name, exc)
+                return {"executed": True, "ok": False, "run_id": run_id, "instance": instance,
+                        "result_text": f"{type(exc).__name__}: {exc}"}
+            text = "".join(c.text for c in result.content if isinstance(c, types.TextContent))
+            if not text and result.structuredContent is not None:
+                text = json.dumps(result.structuredContent, default=str)
+            return {"executed": True, "ok": not result.isError, "run_id": run_id,
+                    "instance": instance, "approver_note": response.prompt,
+                    "result_text": text[:_OUTCOME_MAX], "truncated": len(text) > _OUTCOME_MAX}
+
+        get_broker().submit_async(request, self.profile.approval_timeout_s, execute)
+        logger.info("gateway: %s waits for approval %s (async)", name, code)
+        return self._record(log, name, arguments, ok=True, result=_text_result({
+            "status": "approval_pending", "code": code,
+            "message": (f"Approval requested (code {code}). '{name}' has NOT run yet. Ilari "
+                        "decides; if approved it runs then, and its result arrives in a later "
+                        "message. Don't wait for it or ask again now.")}))
 
     async def read_tool(self, name: str, arguments: dict) -> types.CallToolResult:
         """Call a read-only upstream tool outside any turn (the host's inbox
@@ -471,6 +618,19 @@ class ToolGateway:
                 await send({"type": "http.response.body", "body": body})
                 return
         await self._manager.handle_request(scope, receive, send)
+
+
+def approval_code(request_id: str) -> str:
+    """The short code a person approves with (Mira's relay uses the same)."""
+    return request_id.replace("-", "")[:6]
+
+
+def _approval_handler_registered() -> bool:
+    """A registered approval handler decides in-process, and blocks: async
+    delivery applies to the /approvals queue only."""
+    from miragen.factory import get_approval_handler
+
+    return get_approval_handler() is not None
 
 
 def with_local_time(result: types.CallToolResult, now: datetime) -> types.CallToolResult:

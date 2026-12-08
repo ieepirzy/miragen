@@ -4,7 +4,7 @@ FROM python:3.12-slim
 # label off the image it will spawn and refuses profiles the runtime cannot
 # run. Kept in lockstep with miragen/profile_contract.py by
 # tests/test_profile_contract.py::test_dockerfile_label_matches_source.
-LABEL io.miragen.profile-contracts="1 2"
+LABEL io.miragen.profile-contracts="1 2 3 4 5 6 7"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
@@ -31,6 +31,18 @@ COPY . /build/
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# git + gh for the Claude Code harness's engineer posture (per-instance
+# worktrees, broker-wired git/gh; docs/design/harnesses.md). Own layer, so a
+# GitHub CLI repository failure is attributable to it.
+RUN set -o pipefail \
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+       -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+       > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update && apt-get install -y --no-install-recommends git gh \
+    && rm -rf /var/lib/apt/lists/* \
+    && git --version && gh --version
+
 # The installer links /usr/local/bin/grok (and `agent`) into /root/.grok/,
 # which agentuser can't traverse ("grok CLI not found on PATH" at runtime):
 # the real binary goes into /usr/local/bin, world-executable.
@@ -49,6 +61,10 @@ RUN pip install --no-cache-dir \
 
 RUN pip install --no-cache-dir \
     "/build[codex,claude-code]"
+# `codex` (e.g. `codex login --device-auth` for the codex harness) is the
+# binary bundled with openai-codex, the same one the harness runs.
+RUN ln -sf "$(python -c 'import codex_cli_bin; print(codex_cli_bin.bundled_codex_path())')" \
+    /usr/local/bin/codex
 
 # State directories are created here, owned by agentuser: a named volume
 # mounted on a path that doesn't exist in the image comes up root-owned and
@@ -56,13 +72,17 @@ RUN pip install --no-cache-dir \
 # Docker copies the image directory's ownership into a fresh named volume.
 RUN adduser --disabled-password --gecos "" agentuser \
     && mkdir -p /agent/runs /agent/workspaces /agent/histories /agent/schedules \
-       /agent/memory /agent/grok-home /agent/codex-home /agent/kimi-home \
+       /agent/memory /agent/grok-home /agent/claude-home /agent/codex-home /agent/kimi-home \
     && chown -R agentuser /agent
 
 USER agentuser
 
 # The user that runs miragen must be able to run grok (checked at build time).
 RUN grok --version
+# ...and the Claude Code CLI bundled with claude-agent-sdk (the claude-code harness).
+RUN python -c "import subprocess; from miragen.harness.claude_code import bundled_cli; subprocess.run([bundled_cli(), '--version'], check=True)"
+# ...and the codex binary bundled with openai-codex (the codex harness).
+RUN codex --version
 
 # Workspace (agent.yaml + tools.py) is mounted at runtime — nothing baked in.
 # Set AGENT_PROFILE to a path relative to /agent, e.g. agent.yaml (default).
