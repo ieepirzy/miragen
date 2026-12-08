@@ -6,11 +6,11 @@ import asyncio
 import io
 import tokenize
 import uuid
-from pathlib import Path
 
 from miragen.memory.lifecycle import MemoryPacket
 from miragen.memory.resources import (
     inspect_resources,
+    repository_root,
     resource_key,
     _read,
     _symbols,
@@ -177,7 +177,8 @@ async def remember(
     observation = (await asyncio.to_thread(inspect_resources, checkout, [locator]))[0]
     if observation["outcome"] != "present":
         return {"status": "unverified", "observation": observation}
-    data = await asyncio.to_thread(_read, Path(checkout).resolve(), locator["path"])
+    root = await asyncio.to_thread(repository_root, checkout)
+    data = await asyncio.to_thread(_read, root, locator["path"])
     if locator.get("symbol"):
         matches = _symbols(data).get(locator["symbol"])
         if not matches:
