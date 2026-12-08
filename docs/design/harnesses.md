@@ -494,7 +494,9 @@ Files that a killed process left behind are removed when the harness starts.
 A symlinked `run-tokens` directory is refused there and at every turn (the
 turn fails with a harness error, and nothing is written through the link).
 
-When the MiraDesign plugin (0.13.1 and later) reads the file:
+When the MiraDesign plugin reads the file (the plugin release that carries
+ieepirzy/miradesign#156 under this variable name; until it ships, the file is
+written and removed unused and the static token applies):
 - **Hooks** read it on every hook call.
 - **The MCP `headersHelper`** runs only when Claude Code connects the
   plugin's server: at process start, on a reconnect, and after a tool call

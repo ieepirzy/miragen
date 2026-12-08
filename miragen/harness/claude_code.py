@@ -125,7 +125,8 @@ MIRADESIGN_AGENT_ENV = "MIRADESIGN_AGENT"
 # run token (`mirarun-run-token://miradesign`, at most 900 s), handed over in
 # the turn's `secret_env` under this name. The MiraDesign plugin's hooks and
 # its MCP headersHelper read it from the file MIRADESIGN_RUN_FILE names
-# (miradesign plugin 0.13.1); a missing or empty file falls through to the
+# (from the plugin release with ieepirzy/miradesign#156, renamed to this
+# variable); a missing or empty file falls through to the
 # plugin's static token. Engineer posture only (the locked one loads no
 # plugins): the file exists only during a turn that carries a token, and the
 # value is never in the child's environment.
@@ -522,7 +523,7 @@ class ClaudeCodeHarness(MiraRunEnv):
         # O_NOFOLLOW: a symlink swapped in after the check is refused too.
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            os.fchmod(fd, 0o700)
+            os.fchmod(fd, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
         finally:
             os.close(fd)
         return root
@@ -594,6 +595,9 @@ class ClaudeCodeHarness(MiraRunEnv):
         digest = _run_token_digest(token)
         if agent.mcp_run_token == digest:
             return
+        # Unknown until the reconnect completes: a turn cancelled mid-reconnect
+        # (CancelledError is not an Exception) must not leave the old digest.
+        agent.mcp_run_token = _MCP_UNKNOWN
         try:
             async with asyncio.timeout(MCP_RECONNECT_TIMEOUT_S):
                 status = await agent.client.get_mcp_status()

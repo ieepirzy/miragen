@@ -1076,6 +1076,36 @@ async def test_a_failed_reconnect_does_not_fail_the_turn_and_is_retried(env, mon
     assert "rt-secret" not in caplog.text
 
 
+async def test_a_turn_cancelled_mid_reconnect_leaves_the_connection_unknown(env, monkeypatch):
+    """A turn cancelled while reconnecting may have left the new token on the
+    connection: the next turn reconnects even if its token matches the one
+    recorded before the cancelled turn."""
+    monkeypatch.setattr(FakeClient, "mcp_servers", [
+        {"name": "plugin:miradesign:miradesign", "status": "connected"}])
+    calls: list[str] = []
+    started = asyncio.Event()
+
+    async def hanging_reconnect(self, name):
+        calls.append(name)
+        if len(calls) == 1:
+            started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(FakeClient, "reconnect_mcp_server", hanging_reconnect)
+    h = env.harness(engineer_profile())
+    # Spawned without a token: the connection carries none.
+    assert (await h.run(turn("p0", instance="lane-a-engineer-1", run_id="r0"))).output == "ok"
+    cancelled = asyncio.create_task(h.run(turn("p1", instance="lane-a-engineer-1", run_id="r1",
+                                               secret_env={"MIRADESIGN_TOKEN": "t-1"})))
+    await started.wait()
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    # No token again, as before the cancelled turn: still reconnects.
+    assert (await h.run(turn("p2", instance="lane-a-engineer-1", run_id="r2"))).output == "ok"
+    assert calls == ["plugin:miradesign:miradesign"] * 2
+
+
 async def test_concurrent_turns_never_touch_each_others_token_file(env):
     """A second turn of the same instance waits for the first to finish
     before it writes its token: the first turn's file is never overwritten or
