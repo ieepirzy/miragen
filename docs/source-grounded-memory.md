@@ -12,7 +12,14 @@ graph evolution or model confidence admission is introduced.
 `memory_for_resources(resources, project, query="", inspect=False)` is available
 on the **miragend bridge MCP**. `project` must be an observed **local session key**
 (e.g. `claude-code:...` from the session header); omitted, the connection's
-`X-Harness-Session` session is used, as for the other memory tools. `resources` is a bounded list of
+`X-Harness-Session` session is used, as for the other memory tools. The session
+may have started in a subdirectory: its repository toplevel is inspected, and
+locator paths are relative to that. A session without a resolved project is
+refused with a structured status before any scope is resolved. The tool reads
+files on the daemon's host, so it is refused to **run-token** callers (an agent
+run with no person behind it, `MCP_RUN_TOKEN_*`): only the daemon bearer or a
+signed-in person may inspect a local checkout. Failures report the exception
+type only, never subprocess text or daemon paths. `resources` is a bounded list of
 explicit `{ "path": "pricing.py", "symbol": "Price.total" }` locators; omitting
 `symbol` selects the entire Python file. Symbol names must come from source
 inspection. The tool never invents them from natural language.
@@ -53,10 +60,15 @@ remaining characters, and truncation. The text budget includes the header and
 newlines. It is the optional **context text** budget; machine accounting and the
 required guidance/working-state lane are separate. Entire qualified records are
 omitted when they do not fit. There is no 500-character record slicing. The
-selector sees an explicit unavailable-card marker for oversized payloads,
-rather than a prefix with a potentially missing negation.
+selector sees the first 300 characters of a longer canonical text followed by
+an explicit `[truncated]` marker, so a long memory stays selectable while the
+selector knows a qualification may follow; a selected record is always
+re-rendered as its complete canonical unit (JSON when the payload has more than
+a `text` field or carries qualifications, which costs more of the budget than
+the bare text did before).
 
-Boundary and prompt-time manifests are made exclusively from emitted entries.
+Boundary and prompt-time manifests are made exclusively from emitted entries;
+a prompt-time recall that emits nothing writes no manifest.
 Their policy has `stage: rendered`, `delivery_status: unconfirmed`, and full
 rendering accounting. Preparation is not proof of delivery. A manifest can exist
 when a subsequent timeout, transport failure or closed harness drops the
@@ -82,8 +94,26 @@ assertion-support receipt. Checkout identity includes host/root/Git directory.
 Inspection brackets file reads with checkout snapshots and rereads the source;
 symlink traversal, nonregular files, unavailable Git, parse failures and races
 produce unverified results. Inspection is bounded to 20 resources, 512 kB per
-file and 8 MB of Git output/dirty content per snapshot. It never executes project
-code, Git external diff helpers or text converters.
+inspected file, 8 MB of Git output, 64 MB of tracked working-tree bytes hashed
+and 8 MB of untracked content per snapshot. An untracked file that is a symlink,
+over 512 kB or past the 8 MB budget is skipped rather than failing the snapshot:
+it is named in each observation's `limitations` and only its name and size
+enter `dirty_digest`.
+
+Git is never given working-tree content. It reads only config, refs, the index's
+file list (`ls-files --others`) and HEAD's tree (`ls-tree`); Miragen reads each
+tracked file itself through the same no-follow descriptor walk and computes its
+blob id. The dirty digest covers every tracked path whose mode or blob differs
+from HEAD, plus untracked non-ignored files. So `.gitattributes` and
+`$GIT_DIR/info/attributes` filters (`clean`, `smudge`, `process`), textconv and
+external diff drivers never run. Git runs with a minimal environment (`PATH`, an
+empty temporary `HOME`, `LANG=C`, `GIT_CONFIG_NOSYSTEM=1`,
+`GIT_CONFIG_GLOBAL=/dev/null`, no inherited `GIT_*`) and `-c` overrides that
+disable hooks, fsmonitor, the pager, credential helpers, ssh commands, automatic
+gc and every transport by name, so the lazy fetch a partial clone would make for
+a missing tree fails instead of running its remote's transport. Inspection never
+executes project code or a command named by the checkout's configuration;
+`tests/test_memory_sources.py` holds the filter and partial-clone regressions.
 
 Four facts stay distinct:
 

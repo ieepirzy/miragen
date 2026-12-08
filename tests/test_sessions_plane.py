@@ -1032,6 +1032,7 @@ def test_only_rendered_recall_entries_are_tracked():
 @pytest.mark.parametrize("status,degraded,expected", [
     ("empty", None, "searched in group:project.x: nothing stored matches yet"),
     ("none_selected", None, "searched in group:project.x: nothing relevant to this"),
+    ("omitted", None, "searched in group:project.x: relevant memories found but none injected"),
     ("degraded: selector: boom", None, "recall DEGRADED"),
     (None, "prepare: unreachable", "recall DEGRADED"),
 ])

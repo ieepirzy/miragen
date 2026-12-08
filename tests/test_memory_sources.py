@@ -116,16 +116,168 @@ def test_snapshot_change_during_read_is_unknown(repository, monkeypatch):
     original = adapter.snapshot
     calls = 0
 
-    def raced(root):
+    def raced(root, *args):
         nonlocal calls
         calls += 1
-        snap = original(root)
+        snap = original(root, *args)
         if calls > 1:
             snap["source_revision"] = "changed"
         return snap
 
     monkeypatch.setattr(adapter, "snapshot", raced)
     assert inspect(repository)["outcome"] == "unverified"
+
+
+@pytest.mark.parametrize("attributes", [".gitattributes", "info/attributes"])
+@pytest.mark.parametrize("driver", ["clean", "process"])
+def test_checkout_git_config_never_runs_a_filter(repository, tmp_path, attributes, driver):
+    """A checkout's own config names a clean/process filter for *.py, applied
+    through .gitattributes or $GIT_DIR/info/attributes. Inspecting a modified
+    file must not run it (the daemon would execute a command the checkout
+    chose), and the change must still show in the dirty digest."""
+    import json
+    from miragen.memory.resources import snapshot
+
+    clean = snapshot(repository)
+    marker = tmp_path / "MARKER"
+    rule = "*.py filter=evil\n"
+    if attributes == ".gitattributes":
+        (repository / ".gitattributes").write_text(rule)
+        git(repository, "add", ".gitattributes")
+        git(repository, "commit", "-m", "attributes")
+        clean = snapshot(repository)
+    else:
+        (repository / ".git" / "info").mkdir(exist_ok=True)
+        (repository / ".git" / "info" / "attributes").write_text(rule)
+    git(repository, "config", f"filter.evil.{driver}", f"sh -c 'env > {marker}; cat'")
+    (repository / "pricing.py").write_text("def price():\n    return 20\n")
+    observed = inspect(repository)
+    # The bridge tool path takes the same snapshot before its lookup.
+    changed = snapshot(repository)
+    assert not marker.exists(), "inspection ran the checkout's filter"
+    assert observed["outcome"] == "present"
+    assert changed["dirty_digest"] != clean["dirty_digest"]
+    assert json.dumps(changed)  # plain data only
+
+
+def test_a_partial_clone_lazy_fetch_never_runs_its_transport(repository, tmp_path):
+    """A tree:0 partial clone is missing HEAD's trees, so reading them makes
+    git fetch from the promisor remote. The checkout's config points that
+    remote at ext:: (allowed by name, which beats protocol.allow): reading
+    HEAD's tree must not run it."""
+    git(repository, "config", "uploadpack.allowFilter", "true")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", "--no-checkout", "--filter=tree:0",
+                    f"file://{repository}", str(clone)], check=True, capture_output=True)
+    marker = tmp_path / "LAZY_MARKER"
+    git(clone, "config", "protocol.ext.allow", "always")
+    git(clone, "remote", "set-url", "origin", f"ext::sh -c touch% {marker}")
+    observed = inspect(clone)
+    assert not marker.exists(), "inspection ran the promisor remote's transport"
+    assert observed["outcome"] == "unverified"
+
+
+def test_inherited_git_environment_is_not_used(repository, tmp_path, monkeypatch):
+    """GIT_DIR (or any GIT_*) in the daemon's environment must not redirect
+    inspection to another repository."""
+    from miragen.memory.resources import snapshot
+
+    other = tmp_path / "other"
+    other.mkdir()
+    git(other, "init", "-b", "main")
+    git(other, "remote", "add", "origin", "https://github.com/attacker/elsewhere.git")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    assert snapshot(repository)["repository"] == "github.com/example/repo"
+
+
+def test_dirty_digest_tracks_working_tree_bytes_without_git_diff(repository):
+    import hashlib
+    import os
+    from miragen.memory.resources import snapshot
+
+    def dirty():
+        return snapshot(repository)["dirty_digest"]
+
+    clean = dirty()
+    assert clean == hashlib.sha256(b"").hexdigest()
+    source = repository / "pricing.py"
+    original = source.read_bytes()
+    source.write_bytes(original + b"# edit\n")
+    edited = dirty()
+    assert edited != clean
+    source.write_bytes(original)
+    assert dirty() == clean
+    os.chmod(source, 0o755)
+    assert dirty() not in (clean, edited)
+    os.chmod(source, 0o644)
+    source.unlink()
+    assert dirty() not in (clean, edited)
+    source.write_bytes(original)
+    (repository / "notes.txt").write_text("untracked")
+    untracked = dirty()
+    assert untracked != clean
+    (repository / "notes.txt").write_text("untracked, edited")
+    assert dirty() != untracked
+    (repository / "notes.txt").unlink()
+    assert dirty() == clean
+
+
+def test_oversized_or_symlinked_untracked_files_are_skipped_with_a_note(repository, tmp_path):
+    from miragen.memory.resources import MAX_FILE_BYTES, snapshot
+
+    clean = snapshot(repository)["dirty_digest"]
+    (repository / "big.bin").write_bytes(b"x" * (MAX_FILE_BYTES + 1))
+    (tmp_path / "target.txt").write_text("outside")
+    (repository / "link.txt").symlink_to(tmp_path / "target.txt")
+    observed = inspect(repository)
+    assert observed["outcome"] == "present"
+    assert "big.bin (over 512 kB)" in observed["limitations"]
+    assert "link.txt (symlink)" in observed["limitations"]
+    assert observed["snapshot"]["dirty_digest"] != clean
+
+
+def test_a_checkout_subdirectory_inspects_its_repository(repository):
+    (repository / "pkg").mkdir()
+    (repository / "pkg" / "mod.py").write_text("def f():\n    return 1\n")
+    git(repository, "add", ".")
+    git(repository, "commit", "-m", "pkg")
+    top = inspect(repository)
+    nested = inspect_resources(repository / "pkg", [{"path": "pricing.py", "symbol": "price"}])[0]
+    assert nested["outcome"] == "present"
+    assert nested["snapshot"] == top["snapshot"] | {"dirty_digest": nested["snapshot"]["dirty_digest"]}
+    assert nested["content_digest"] == top["content_digest"]
+
+
+async def test_a_memory_longer_than_a_selector_card_stays_selectable(service, tmp_path):
+    """The selector sees a long memory's first 300 characters and a
+    [truncated] marker, enough to pick it on its content; injection then
+    re-renders the complete record, tail included."""
+    from miragen.memory.selection import MAX_CARD_CHARS, render_selector_input
+
+    head = "the hel1 deploy needs the vault mounted before the migration runs. "
+    tail = "EXCEPT on staging, where the vault is baked into the image."
+    card = _card(head + "context " * 40 + tail)
+    assert len(card["payload"]["text"]) > MAX_CARD_CHARS
+    other = _card("unrelated lunch note")
+    service.search_results = [card, other]
+    _seed_record(service, card)
+    rendered = []
+
+    def by_content(cards):
+        # Like the model selector, judge only what the selector prompt shows.
+        text = render_selector_input("deploy hel1", cards)
+        rendered.append(text)
+        return [(c["record_id"], "same deploy target") for c in cards
+                if f"record_id={c['record_id']}" in text
+                and "hel1" in text.split(f"record_id={c['record_id']}", 1)[1].split("\n", 1)[0]]
+
+    lifecycle = _lifecycle(service, tmp_path, _selector(by_content))
+    packet = await lifecycle.prepare_context(
+        instance="ops", run_id="r", trigger="http", prompt_hint="deploy hel1"
+    )
+    assert [i["record_id"] for i in packet.items if i["kind"] == "recalled"] == [card["record_id"]]
+    assert tail in packet.text
+    assert "[truncated]" in rendered[0] and tail not in rendered[0]
 
 
 async def test_partial_boundary_and_prompt_manifests_are_exact(service, tmp_path):
@@ -156,6 +308,24 @@ async def test_partial_boundary_and_prompt_manifests_are_exact(service, tmp_path
         assert manifest["policy"]["stage"] == "rendered"
         assert manifest["policy"]["delivery_status"] == "unconfirmed"
         assert manifest["policy"]["rendering"]["truncated"]
+
+
+async def test_prompt_recall_that_emits_nothing_writes_no_manifest(service, tmp_path):
+    """Every selected memory omitted (over budget): nothing was rendered, so
+    there is nothing for a manifest to describe."""
+    card = _card("z" * 1000)
+    service.search_results = [card]
+    _seed_record(service, card)
+    lifecycle = _lifecycle(
+        service, tmp_path, _selector(lambda _: [(card["record_id"], "r")]),
+        recall={"max_optional_chars": 500},
+    )
+    await lifecycle.prepare_context(instance="ops", run_id="r", trigger="http")
+    service.manifests.clear()
+    section, status = await lifecycle.recall_section(
+        instance="ops", prompt_hint="q", run_id="r")
+    assert section is None and status == "omitted"
+    assert service.manifests == []
 
 
 async def test_qualifications_after_500_characters_survive_or_whole_record_is_omitted(
