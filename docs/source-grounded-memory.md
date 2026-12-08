@@ -11,7 +11,8 @@ graph evolution or model confidence admission is introduced.
 
 `memory_for_resources(resources, project, query="", inspect=False)` is available
 on the **miragend bridge MCP**. `project` must be an observed **local session key**
-(e.g. `claude-code:...` from the session header). `resources` is a bounded list of
+(e.g. `claude-code:...` from the session header); omitted, the connection's
+`X-Harness-Session` session is used, as for the other memory tools. `resources` is a bounded list of
 explicit `{ "path": "pricing.py", "symbol": "Price.total" }` locators; omitting
 `symbol` selects the entire Python file. Symbol names must come from source
 inspection. The tool never invents them from natural language.

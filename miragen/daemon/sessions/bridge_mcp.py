@@ -203,13 +203,14 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
     @mcp.tool()
     async def memory_for_resources(
         resources: list[dict], project: str | None = None, query: str = "",
-        inspect: bool = False,
+        inspect: bool = False, ctx: Context | None = None,
     ) -> str:
         """Recall by exact observed Python path/qualified symbol in a local checkout.
 
         resources: explicit {path, symbol?} locators obtained from source inspection.
         inspect: include labelled historical/stale evidence for revalidation only.
-        project must be a local session key. Remote harness filesystems are unavailable.
+        project must be a local session key; omitted, the connection's session
+        is used. Remote harness filesystems are unavailable.
         """
         from miragen.memory.client import MemoryAPIError, MemoryUnavailable
         from miragen.memory.grounded import recall
@@ -217,6 +218,7 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         from pathlib import Path
         import asyncio
         plane = get_plane()
+        project = project or _connection_session(ctx)
         # Require an observed local session, never a guessed or remote path.
         session = plane.registry.get(project) if project else None
         if session is None or session.remote:

@@ -438,7 +438,8 @@ A session's memory is scoped by the daemon, never by the session:
 
 The bridge exposes `memory_for_resources` for explicitly named Python files and
 qualified symbols in an observed local session. Pass that session's key as
-`project`. Remote/default/guessed checkouts return unverified. Existing hooks do
+`project`, or omit it to use the connection's session (`X-Harness-Session`), as
+the other memory tools do. Remote/default/guessed checkouts return unverified. Existing hooks do
 not supply a trustworthy symbol stream, so source identities are not inferred
 from prompts or synthesized into hook events. See
 [source-grounded memory](source-grounded-memory.md) for examples and limitations.
