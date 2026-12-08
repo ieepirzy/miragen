@@ -31,7 +31,6 @@ def reset_state():
     app_module._profile = None
     app_module._agent = None
     app_module._run_store = None
-    app_module._executor = None
     app_module._telemetry = None
 
 

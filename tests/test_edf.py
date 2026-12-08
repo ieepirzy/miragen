@@ -6,18 +6,23 @@ The valid/invalid fixtures mirror mirarun's docs/contracts/edf fixtures so
 both sides of the contract validate the same corpus.
 """
 
+import copy
 import json
 
 import pytest
 
 from miragen.edf import (
     EDFValidationError,
+    build_run_snapshot,
     canonical_document,
     canonical_json,
     canonical_sha256,
     parse_duration,
+    resolve_edf,
     validate_edf,
 )
+
+from tests.test_edf_model_tier import model_tier_edf
 
 
 def default_dev_edf() -> dict:
@@ -249,8 +254,38 @@ DEFAULT_DEV_SHA256 = "016aafa26ddc4841f32a1aa330be3d76b170fe432038bb2ff5802acc8d
 MINIMAL_SHA256 = "c92a3f62ec624107920c2c9b20a5efd1d2493a60ce82f80fdbfd6ff5cae706ee"
 
 
+def _hash(document) -> str:
+    """The identity a control plane stores: the SHA-256 of the canonical
+    document. Validation and canonicalization do not depend on the executor
+    kind, so documents whose kind no longer resolves still hash as before."""
+    return canonical_sha256(canonical_document(validate_edf(document)))
 
 
+def test_golden_hash_vectors():
+    assert _hash(default_dev_edf()) == DEFAULT_DEV_SHA256
+    assert _hash(minimal_edf()) == MINIMAL_SHA256
+
+
+def test_canonical_hash_is_deterministic_and_key_order_independent():
+    doc = default_dev_edf()
+    shuffled = json.loads(canonical_json(doc))  # round-trip with sorted keys
+
+    def reversed_keys(obj):
+        if isinstance(obj, dict):
+            return {k: reversed_keys(obj[k]) for k in reversed(list(obj))}
+        if isinstance(obj, list):
+            return [reversed_keys(v) for v in obj]
+        return obj
+
+    h1 = _hash(doc)
+    h2 = _hash(shuffled)
+    h3 = _hash(reversed_keys(copy.deepcopy(doc)))
+    assert h1 == h2 == h3
+
+
+def test_the_resolver_hashes_the_canonical_document():
+    resolved = resolve_edf(model_tier_edf())
+    assert resolved.sha256 == _hash(model_tier_edf()) == canonical_sha256(resolved.canonical)
 
 
 def test_canonical_json_form():
@@ -271,18 +306,53 @@ def test_preset_expansion_is_part_of_the_hash_and_explicit_flags_win():
 # ── Resolution ───────────────────────────────────────────────────────────────
 
 
+def test_resolution_is_deterministic():
+    a = resolve_edf(model_tier_edf())
+    b = resolve_edf(model_tier_edf())
+    assert a.model_dump() == b.model_dump()
 
 
+@pytest.mark.parametrize("kind", ["codex", "claude-code", "kimi-code", "grok-build", "spawn"])
+def test_executor_tier_kinds_no_longer_resolve(kind):
+    """The kinds still validate (the EDF schema is MiraRun's too), but only
+    the model tier resolves: the executor tier is retired."""
+    validate_edf(minimal_edf(kind=kind))
+    with pytest.raises(EDFValidationError) as e:
+        resolve_edf(minimal_edf(kind=kind))
+    assert "executor tier is retired" in errors_of(e), errors_of(e)
 
 
+def _model_tier_with_mcp_server(**server) -> dict:
+    doc = model_tier_edf()
+    doc["spec"]["tools"]["mcpServers"] = [
+        {"name": "ctx", "transport": "streamable-http", "url": "https://example.internal/mcp",
+         **server},
+    ]
+    return doc
 
 
-
-
-
-
+@pytest.mark.parametrize("server,match", [
+    ({"transport": "stdio"}, "only 'streamable-http'"),
+    ({"name": "Bad Name"}, "must match"),
+])
+def test_resolution_rejects_unmappable_mcp_servers(server, match):
+    import re
+    with pytest.raises(EDFValidationError) as e:
+        resolve_edf(_model_tier_with_mcp_server(**server))
+    assert re.search(match, errors_of(e)), errors_of(e)
 
 
 # ── Run snapshot ─────────────────────────────────────────────────────────────
 
+
+def test_run_snapshot_document_shape():
+    resolved = resolve_edf(model_tier_edf())
+    snapshot = build_run_snapshot(resolved, run_id="abc123", created_at="2026-07-19T00:00:00+00:00")
+    assert snapshot["snapshot_schema"] == "miragen/run-snapshot/v1"
+    assert snapshot["run_id"] == "abc123"
+    assert snapshot["sha256"] == resolved.sha256
+    assert snapshot["canonical"] == resolved.canonical
+    assert snapshot["resolved_profile"] == resolved.resolved_profile
+    # the snapshot must round-trip: re-hashing its canonical doc reproduces sha256
+    assert canonical_sha256(snapshot["canonical"]) == snapshot["sha256"]
 
