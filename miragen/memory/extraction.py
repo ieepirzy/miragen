@@ -42,7 +42,7 @@ EXTRACTOR_VERSION = "miragen-extractor/1"
 # agent_note events are created by memory_remember (which records them
 # itself), and harness turn captures are operational trail, not statements
 # to re-interpret as facts about the world.
-SKIP_SOURCE_KINDS = ("agent_note",)
+SKIP_SOURCE_KINDS = ("agent_note", "code_observation")
 SKIP_SOURCE_PREFIXES = ("harness:",)
 
 
@@ -301,6 +301,7 @@ async def run_worker_once(
     skip_before: datetime | None = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     limited: dict[str, int] | None = None,
+    overlap_proposer=None,
 ) -> list[dict]:
     """One worker sweep: claim consolidate jobs in this principal's
     jurisdiction, process, complete — or fail-for-retry on error. Model
@@ -316,8 +317,12 @@ async def run_worker_once(
     count rides in the job's last_error (see _prior_failures), so it
     survives a restart; `limited` (job id → claims lost to a limit; pass
     the same dict on every sweep) is only the fallback for a store that
-    does not return last_error with a claimed job."""
-    kinds = ["consolidate"] + (["index"] if embed is not None else [])
+    does not return last_error with a claimed job.
+
+    A ``consolidate_overlap`` job whose candidate revisions moved, or that
+    Loimi refuses (400/404/409), is failed without retry: retrying the same
+    bounded candidate set cannot succeed; a fresh proposal is needed."""
+    kinds = ["consolidate", "consolidate_overlap"] + (["index"] if embed is not None else [])
     try:
         jobs = await client.claim_jobs(
             kinds=kinds, limit=limit, lease_seconds=lease_seconds
@@ -337,8 +342,13 @@ async def run_worker_once(
                 failures, "not attempted: the model's usage limit was hit this sweep"))
             results.append({"job_id": job["id"], "status": "limited"})
             continue
+        processed = False  # only process_overlap's own failures can be stale
         try:
-            if job["kind"] == "index":
+            if job["kind"] == "consolidate_overlap":
+                from miragen.memory.consolidation import process_overlap
+                summary = await process_overlap(client, job, overlap_proposer)
+                processed = True
+            elif job["kind"] == "index":
                 summary = await _process_index_job(client, job, embed)
             else:
                 event = await client.get_event(job["payload"]["event_id"])
@@ -372,17 +382,27 @@ async def run_worker_once(
                 continue
             counted = None if failures is None else failures + 1
             final = counted is not None and counted >= max_attempts
+            from miragen.memory.consolidation import ConsolidationConflict
+            # A stale overlap proposal cannot succeed on retry (see above).
+            # A refusal of complete_job after the consolidation went through
+            # is about the job's lease, not the proposal: an ordinary failure.
+            stale = job["kind"] == "consolidate_overlap" and not processed and (
+                isinstance(exc, ConsolidationConflict)
+                or isinstance(exc, MemoryAPIError) and exc.status_code in (400, 404, 409)
+            )
             logger.warning(f"consolidation job {job['id']} failed"
-                           + (f" for good after {counted} attempts" if final else "")
+                           + (f" for good after {counted} attempts" if final
+                              else " for good: stale overlap proposal" if stale else "")
                            + f": {exc}")
             try:
                 await client.fail_job(job["id"], error=_with_failures(counted, str(exc)),
-                                      retry=not final)
+                                      retry=not (final or stale))
             except (MemoryUnavailable, MemoryAPIError):
                 pass  # lease expiry re-queues it regardless
-            if final:
+            if final or stale:
                 limited.pop(job["id"], None)
-            results.append({"job_id": job["id"], "status": "abandoned" if final else "failed",
+            results.append({"job_id": job["id"],
+                            "status": "abandoned" if final or stale else "failed",
                             "error": str(exc)}
                            | ({"attempts": counted} if counted is not None else {}))
     return results

@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
 from typing import Any, Callable
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -198,6 +199,63 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
                           "project": identity.id, "scopes": body["scope_ids"]})
         return _dump({"status": "ok", "project": identity.id, "scopes": body["scope_ids"],
                       "scope_detail": detail, **found})
+
+    @mcp.tool()
+    async def memory_for_resources(
+        resources: list[dict], project: str | None = None, query: str = "",
+        inspect: bool = False, ctx: Context | None = None,
+    ) -> str:
+        """Recall by exact observed Python path/qualified symbol in a local checkout.
+
+        resources: explicit {path, symbol?} locators obtained from source inspection.
+        inspect: include labelled historical/stale evidence for revalidation only.
+        project must be a local session key; omitted, the connection's session
+        is used. Remote harness filesystems are unavailable. Not available to
+        agent run tokens: it reads files on the daemon's host.
+        """
+        from miragen.memory.client import MemoryAPIError, MemoryUnavailable
+        from miragen.memory.grounded import recall
+        from miragen.memory.resources import repository_root, snapshot
+        import asyncio
+        # Reading a checkout on this host is for the person (daemon bearer or
+        # sign-in) whose sessions these are, not for an agent run: a run
+        # token could otherwise name any local session from bridge_sessions.
+        if _caller(ctx) is not None:
+            return _dump({"status": "rejected", "detail": (
+                "local checkout inspection is not available to run-token callers")})
+        plane = get_plane()
+        project = project or _connection_session(ctx)
+        # Require an observed local session, never a guessed or remote path.
+        session = plane.registry.get(project) if project else None
+        if session is None or session.remote:
+            return _dump({"status": "unverified", "detail": "provide an observed local session key; remote checkout inspection unavailable"})
+        if session.project is None or not session.project.root:
+            # Resolving it would fall through to a name-derived identity and
+            # provision a scope for the session key itself.
+            return _dump({"status": "unverified",
+                          "detail": "the session has no resolved project checkout"})
+        plane, identity, lifecycle, _, _ = await _lifecycle(project)
+        try:
+            root = await asyncio.to_thread(repository_root, identity.root)
+            observed = await asyncio.to_thread(snapshot, root)
+            if observed["repository"] != identity.id:
+                return _dump({"status": "unverified", "detail": "project/checkout identity mismatch"})
+            return _dump(await recall(lifecycle, identity.root, resources, query=query, inspect=inspect))
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            # Subprocess and OS errors carry the command line and paths on
+            # this host: the caller gets the type only.
+            logger.warning("memory_for_resources: checkout inspection failed: %s", exc)
+            return _dump({"status": "unverified",
+                          "detail": f"{type(exc).__name__}: checkout inspection unavailable"})
+        # The inspection lookup calls Loimi directly (the current-recall path
+        # degrades inside the lane): report an outage or a refusal as the
+        # other memory tools do, never as a protocol-level tool failure.
+        except MemoryUnavailable as exc:
+            return _dump({"status": "persistence_unavailable", "detail": str(exc),
+                          "project": identity.id})
+        except MemoryAPIError as exc:
+            return _dump({"status": "rejected", "detail": str(exc),
+                          "http_status": exc.status_code, "project": identity.id})
 
     @mcp.tool()
     async def memory_read(

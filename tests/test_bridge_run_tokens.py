@@ -282,6 +282,46 @@ def test_without_oauth_the_bearer_and_run_tokens_both_open_mcp(tmp_path):
         assert client.post("/mcp", json=PING, headers=ACCEPT).status_code == 401
 
 
+async def test_a_run_token_cannot_inspect_a_local_checkout(tmp_path, monkeypatch):
+    """memory_for_resources reads files on the daemon's host. An agent run
+    could list local session keys with bridge_sessions and name one: the
+    tool refuses run-token callers before touching the checkout, while the
+    daemon bearer still reaches it."""
+    import miragen.memory.resources as resources
+    from tests.test_hosted_bridge import _git_checkout
+
+    repo = _git_checkout(tmp_path / "repo")
+    h = Harness(tmp_path)
+    await h.send("SessionStart", source="startup", session="local", cwd=str(repo),
+                 project_remote="https://github.com/org/repo.git")
+    inspected = []
+    original = resources.snapshot
+    monkeypatch.setattr(resources, "snapshot",
+                        lambda root, *a: inspected.append(root) or original(root, *a))
+    app = create_app(None, token="secret", sessions=h.plane, bridge_oauth=None,
+                     bridge_run_tokens=_verifier())
+    call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "memory_for_resources", "arguments": {
+            "resources": [{"path": "pricing.py", "symbol": "price"}],
+            "project": "claude-code:local", "inspect": True}}}
+
+    def tool(headers):
+        res = client.post("/mcp", headers=headers, json=call)
+        assert res.status_code == 200, res.text
+        return json.loads(res.json()["result"]["content"][0]["text"])
+
+    with TestClient(app) as client:
+        refused = tool(_bearer(_token()))
+        assert refused == {"status": "rejected", "detail": (
+            "local checkout inspection is not available to run-token callers")}
+        assert inspected == []
+        allowed = tool(_bearer("secret"))
+    # The bearer got past the checkout to the Loimi lookup (which the
+    # ephemeral backend does not implement).
+    assert inspected and allowed != refused
+    assert allowed["http_status"] == 404 and "resources/lookup" in allowed["detail"]
+
+
 def test_run_tokens_off_by_default(tmp_path):
     h = Harness(tmp_path)
     app = create_app(None, token="secret", sessions=h.plane, bridge_oauth=OAUTH)

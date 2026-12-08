@@ -48,6 +48,24 @@ def _config(**overrides) -> SessionsConfig:
     return SessionsConfig(**base)
 
 
+def _git_checkout(repo):
+    """A committed checkout of github.com/org/repo with pricing.py and pkg/."""
+    import subprocess
+
+    (repo / "pkg").mkdir(parents=True)
+    for args in (["init", "-b", "main"], ["config", "user.name", "t"],
+                 ["config", "user.email", "t@example.invalid"],
+                 ["config", "commit.gpgsign", "false"],
+                 ["remote", "add", "origin", "https://github.com/org/repo.git"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+    (repo / "pricing.py").write_text("def price():\n    return 10\n")
+    (repo / "pkg" / "__init__.py").write_text("")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "x"], check=True,
+                   capture_output=True)
+    return repo
+
+
 def _text(result) -> dict:
     """FastMCP.call_tool → the tool's JSON string, parsed."""
     if isinstance(result, tuple):
@@ -393,10 +411,82 @@ class TestBridgeMcp:
         names = {t.name for t in await mcp.list_tools()}
         assert names == {
             "bridge_status", "bridge_sessions",
-            "memory_recall", "memory_read", "memory_remember", "memory_correct", "memory_checkpoint",
+            "memory_recall", "memory_for_resources", "memory_read", "memory_remember", "memory_correct", "memory_checkpoint",
             "store_open_run", "store_close_run", "store_put_artifact", "store_get_artifact",
             "store_lineage", "store_search", "store_list_namespaces", "store_run_tree",
         }
+
+    async def test_resource_tool_requires_observed_local_session(self, tmp_path):
+        h, mcp = self._mcp(tmp_path)
+        missing = _text(await mcp.call_tool("memory_for_resources", {
+            "resources": [{"path": "pricing.py", "symbol": "price"}]}))
+        assert missing["status"] == "unverified"
+        await h.send("SessionStart", source="startup", session="remote", cwd="/workspace/repo",
+                     remote=True, host="cloud", project_remote="https://github.com/org/repo.git")
+        remote = _text(await mcp.call_tool("memory_for_resources", {
+            "resources": [{"path": "pricing.py", "symbol": "price"}], "project": "claude-code:remote"}))
+        assert remote["status"] == "unverified"
+
+    @pytest.mark.parametrize("transport_error", [True, False])
+    async def test_resource_inspection_outage_is_a_structured_status(
+            self, tmp_path, transport_error):
+        """inspect=True calls Loimi directly: an outage (or a refusal) comes
+        back as the JSON status the other memory tools use, not as a
+        protocol-level tool failure. The caller is the daemon's own (an
+        in-process call: no run token), which may name a local session; a
+        run token may not (tests/test_bridge_run_tokens.py)."""
+        repo = _git_checkout(tmp_path / "repo")
+        h, mcp = self._mcp(tmp_path, transport_error=transport_error)
+        # Started in a subdirectory: the repository toplevel is inspected.
+        await h.send("SessionStart", source="startup", session="local", cwd=str(repo / "pkg"),
+                     project_remote="https://github.com/org/repo.git")
+        if not transport_error:
+            # Reachable, but the lookup is refused.
+            from miragen.memory.client import MemoryAPIError
+
+            lifecycle, _, _ = await h.plane.lifecycle_for_project(
+                h.plane.resolve_identity("claude-code:local"))
+
+            async def refuse(body):
+                raise MemoryAPIError(403, {"error": {"message": "scope not readable"}})
+
+            lifecycle.client.lookup_resources = refuse
+        out = _text(await mcp.call_tool("memory_for_resources", {
+            "resources": [{"path": "pricing.py", "symbol": "price"}],
+            "project": "claude-code:local", "inspect": True}))
+        if transport_error:
+            assert out["status"] == "persistence_unavailable"
+        else:
+            assert out["status"] == "rejected" and out["http_status"] == 403
+
+    async def test_resource_tool_refuses_a_session_without_a_project(self, tmp_path):
+        """A session whose project never resolved is refused before any scope
+        is resolved: falling through would provision a name-derived scope
+        for the session key itself."""
+        h, mcp = self._mcp(tmp_path)
+        await h.send("SessionStart", source="startup", session="noproj", cwd="")
+        session = h.plane.registry.get("claude-code:noproj")
+        assert session is not None and session.project is None
+        before = set(h.service.scopes)
+        out = _text(await mcp.call_tool("memory_for_resources", {
+            "resources": [{"path": "pricing.py"}], "project": "claude-code:noproj"}))
+        assert out == {"status": "unverified",
+                       "detail": "the session has no resolved project checkout"}
+        assert set(h.service.scopes) == before
+        assert not any("noproj" in scope for scope in h.service.scopes)
+
+    async def test_resource_tool_never_echoes_subprocess_text(self, tmp_path):
+        """A checkout git cannot read fails as a type and a fixed message:
+        the command line and the daemon's paths stay in the daemon's log."""
+        plain = tmp_path / "not-a-repository"
+        plain.mkdir()
+        h, mcp = self._mcp(tmp_path)
+        await h.send("SessionStart", source="startup", session="plain", cwd=str(plain),
+                     project_remote="https://github.com/org/repo.git")
+        out = _text(await mcp.call_tool("memory_for_resources", {
+            "resources": [{"path": "pricing.py"}], "project": "claude-code:plain"}))
+        assert out == {"status": "unverified",
+                       "detail": "CalledProcessError: checkout inspection unavailable"}
 
     async def test_memory_tools_are_scoped_by_project(self, tmp_path):
         h, mcp = self._mcp(tmp_path)
