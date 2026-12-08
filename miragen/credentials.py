@@ -12,9 +12,13 @@ could read (and spend, or leak) all of them. An agent now receives only:
     ``gpt-4o`` pydantic-ai still resolves) -> ``OPENAI_API_KEY``,
     ``gateway/...`` -> the gateway key. Subscription harness models
     (``claude-code:``, ``codex:``, ``grok-build:``) imply no key — they run
-    on the subscription, and a stray metered key would silently outrank it:
-    Claude Code's metered key (SUBSCRIPTION_OVERRIDING_KEYS) reaches it only
-    through an explicit grant, never through any implied route;
+    on the subscription. A ``claude-code:`` agent still gets
+    ``ANTHROPIC_API_KEY`` when something else in the profile implies it (an
+    ``anthropic:`` memory model, a reference, a ``*_env`` field): Claude Code
+    itself never sees it, because the harness starts the CLI with an
+    allowlisted environment (harness/claude_code.py ``ENV_ALLOWLIST``) and the
+    headless ``claude -p`` memory models scrub it (memory/claude_code.py
+    ``SCRUBBED_ENV``), so a stray metered key cannot outrank the subscription;
   - any ``*_env`` field naming a key (``voice.api_key_env``, which
     defaults to ``OPENAI_API_KEY`` for ``provider: openai``;
     ``bearer_token_env`` …) and any ``${..._API_KEY}`` reference in the
@@ -78,18 +82,6 @@ PROVIDER_CREDENTIAL_ENV: dict[str, tuple[str, ...]] = {
     "sambanova": ("SAMBANOVA_API_KEY",),
     "voyageai": ("VOYAGE_API_KEY",),
     "gateway": ("PYDANTIC_AI_GATEWAY_API_KEY", "PAIG_API_KEY"),
-}
-
-# Keys a subscription harness would let outrank its subscription, by
-# harness: they reach such an agent only when `credentials:` lists them,
-# never through an implied route (a memory model's provider, a ${VAR}
-# reference, a *_env field). Claude Code prefers ANTHROPIC_API_KEY over its
-# token. Inside the container the harnesses start their CLI with an
-# allowlisted environment (harness/claude_code.py ENV_ALLOWLIST), so a key
-# that arrives another way (MIRAGEND_AGENT_ENV_PASSTHROUGH, a hand-run
-# container) does not reach the CLI either.
-SUBSCRIPTION_OVERRIDING_KEYS: dict[str, tuple[str, ...]] = {
-    "claude-code": ("ANTHROPIC_API_KEY",),
 }
 
 # The subscription token and who may receive it. Not a *_API_KEY: never
@@ -222,13 +214,6 @@ def credential_plan(profile: AgentProfile, raw_document: Any = None) -> Credenti
     names.update(_env_field_names(profile.model_dump(mode="json")))
     if raw_document is not None:
         names.update(_env_references(raw_document))
-    if profile.spec is not None and profile.spec.model.startswith(CLAUDE_CODE_MODEL_PREFIX):
-        # Only when the PRIMARY harness is claude-code (it bills over the
-        # subscription token). A claude-code *memory selector* on an otherwise
-        # non-claude-code agent does not scrub the primary model's key. Only an
-        # explicit grant may hand it the key that would outrank the subscription.
-        explicit = set(profile.credentials)
-        names -= set(SUBSCRIPTION_OVERRIDING_KEYS.get("claude-code", ())) - explicit
     tokens = {CLAUDE_CODE_TOKEN_ENV} if runs_claude_code(profile) else set()
     return CredentialPlan(
         api_keys=frozenset(n for n in names if GRANTABLE_RE.fullmatch(n)),

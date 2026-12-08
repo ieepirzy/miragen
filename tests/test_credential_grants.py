@@ -129,12 +129,6 @@ def test_openai_voice_implies_its_key(core, tmp_path):
     assert sorted(service["secrets"]) == ["anthropic_key", "openai_key"]
 
 
-
-
-
-
-
-
 # ── the subscription token ───────────────────────────────────────────────────
 
 
@@ -146,8 +140,6 @@ def test_claude_code_model_profile_gets_the_token(core, tmp_path):
     # outrank the token, and no other provider's key.
     assert _key_env(service) == set()
     assert service["secrets"] == []
-
-
 
 
 def test_interpolated_claude_code_model_gets_the_token(core, tmp_path, monkeypatch):
@@ -172,8 +164,6 @@ def test_claude_code_memory_selector_gets_the_token(core, tmp_path):
 def test_non_claude_code_profile_does_not_get_the_token(core, tmp_path, model):
     core.create_agent("alpha", _model("alpha", model))
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service(tmp_path, "alpha")["environment"]
-
-
 
 
 def test_a_reference_cannot_reach_beyond_the_api_key_family(tmp_path, monkeypatch):
@@ -302,8 +292,6 @@ def test_memory_and_fallback_models_imply_their_keys():
         "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY"}
 
 
-
-
 # ── review round: bare and gateway model names ──────────────────────────────
 
 
@@ -351,57 +339,49 @@ def test_a_gateway_model_gets_the_gateway_key_at_spawn(tmp_path):
     assert _key_env(_service(tmp_path, "alpha")) == {"PYDANTIC_AI_GATEWAY_API_KEY"}
 
 
-# ── review round: claude-code never gets ANTHROPIC_* implicitly ─────────────
+# ── claude-code: an implied ANTHROPIC key still reaches the container ──────
+#
+# A claude-code: primary model implies no key, but it does not withhold one
+# the rest of the profile implies: the harness starts the CLI with an
+# allowlisted environment and the headless `claude -p` memory models scrub
+# the key, so it serves only what asked for it, never Claude Code.
 
 
-def _claude_code_executor_yaml(extra: str = "") -> str:
-    # The claude-code HARNESS (model tier): runs_claude_code -> subscription
-    # token + the same metered-key scrub the executor tier used to get.
+def _claude_code_yaml(extra: str = "") -> str:
     return MODEL_YAML.format(name="worker", model="claude-code:sonnet") + extra
+
+
+def test_claude_code_model_with_an_anthropic_extraction_model_plans_the_key():
+    """Regression: the executor-tier removal briefly withheld it from every
+    claude-code: agent without a grant, which broke the extraction model
+    and failed a profile that references the key without a default."""
+    from miragen.credentials import credential_plan
+
+    prof = AgentProfile.model_validate(pyyaml.safe_load(
+        _claude_code_yaml(MEMORY.format(model="anthropic:claude-haiku-4-5"))))
+    plan = credential_plan(prof)
+    assert plan.api_keys == {"ANTHROPIC_API_KEY"}
+    assert plan.env_tokens == {"CLAUDE_CODE_OAUTH_TOKEN"}
 
 
 @pytest.mark.parametrize("route", [
     MEMORY.format(model="anthropic:claude-haiku-4-5"),
     "on_complete:\n  post_to: 'https://example.com/${ANTHROPIC_API_KEY:-x}'\n",
+    "credentials: [ANTHROPIC_API_KEY]\n",
 ])
-def test_claude_code_executor_gets_no_anthropic_key_through_an_implied_route(
-    core, tmp_path, route
-):
-    core.create_agent("worker", _claude_code_executor_yaml(route))
-    service = _service(tmp_path, "worker")
-    assert _key_env(service) == set()
-    assert service["secrets"] == []
-    assert service["environment"]["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
-
-
-
-
-def test_claude_code_executor_with_an_explicit_grant_gets_the_anthropic_key(core, tmp_path):
-    core.create_agent("worker", _claude_code_executor_yaml(
-        MEMORY.format(model="anthropic:claude-haiku-4-5")
-        + "credentials: [ANTHROPIC_API_KEY]\n"))
+def test_claude_code_model_gets_an_implied_or_granted_anthropic_key(core, tmp_path, route):
+    core.create_agent("worker", _claude_code_yaml(route))
     service = _service(tmp_path, "worker")
     assert _key_env(service) == {"ANTHROPIC_API_KEY_FILE"}
     assert service["secrets"] == ["anthropic_key"]
+    assert service["environment"]["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
 
 
-
-
-
-
-# ── review round: codex logs in with an API key only when granted ───────────
-
-
-class _FakeCodex:
-    def __init__(self):
-        self.logins: list[str] = []
-
-    async def login_api_key(self, key):
-        self.logins.append(key)
-
-
-
-
+def test_claude_code_model_alone_gets_only_the_token(core, tmp_path):
+    core.create_agent("worker", _claude_code_yaml())
+    service = _service(tmp_path, "worker")
+    assert _key_env(service) == set()
+    assert service["environment"]["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
 
 
 # ── review round: updates compare against the unit as it runs ──────────────
@@ -483,8 +463,6 @@ def test_rollback_restores_the_last_good_profile_and_unit_not_a_tampered_file(co
     assert after == before  # the previous unit, verbatim
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in after["environment"]
     assert "tavily_key" not in after["secrets"]
-
-
 
 
 def test_rollback_without_a_last_good_copy_keeps_the_previous_unit(core, tmp_path):
@@ -573,8 +551,6 @@ def test_passthrough_of_a_credential_warns_at_startup(tmp_path, caplog, listed, 
         _executor_kind_core(tmp_path, {"MIRAGEND_AGENT_ENV_PASSTHROUGH": listed})
     hits = [r for r in caplog.records if "MIRAGEND_AGENT_ENV_PASSTHROUGH" in r.getMessage()]
     assert bool(hits) is warned
-
-
 
 
 def test_a_failed_last_good_save_does_not_fail_a_booted_create_or_update(

@@ -1588,9 +1588,9 @@ class AgentProfile(_ProfileModel):
             "holds them. Keys the profile already implies need no entry: each "
             "pydantic-ai model's provider key (openai: -> OPENAI_API_KEY), a voice "
             "api_key_env, any *_env field naming a key and any ${..._API_KEY} "
-            "reference. Exception: an agent whose spec.model is claude-code: "
-            "gets ANTHROPIC_API_KEY only when listed here — it runs on the "
-            "subscription, which that key would outrank. Everything else is withheld (docs/credential-grants.md). "
+            "reference. A claude-code: model implies no key; Claude Code never "
+            "sees ANTHROPIC_API_KEY, which the harness keeps out of its "
+            "environment. Everything else is withheld (docs/credential-grants.md). "
             "Declaring the field implies profile contract v6."
         ),
     )
@@ -1660,7 +1660,7 @@ class AgentProfile(_ProfileModel):
             raise ValueError(
                 f"profile declares apiVersion {self.api_version} but uses "
                 f"features requiring {format_api_version(inferred)} "
-                "(the executor tier is a v2 surface, agent_type a v3 one, "
+                "(agent_type is a v3 surface, "
                 "spec.harness a v4 one, spec.harness.subagent_model: pin a v5 one, "
                 "credentials a v6 one, spec.skills a v7 one, "
                 "spec.harness.turn_timeout_s a v8 one) — "

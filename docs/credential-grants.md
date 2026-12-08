@@ -45,29 +45,30 @@ Nothing outside the `*_API_KEY` family can be granted this way.
 The subscription harnesses get **no** API key: `claude-code:`, `codex:` and
 `grok-build:` models imply none. They run on the subscription.
 
-### The Claude Code harness: the metered key is explicit only
+### The Claude Code harness: the key never reaches the CLI
 
-A `claude-code:` `spec.model` runs on the subscription, the long-lived
+A `claude-code:` model runs on the subscription, the long-lived
 `CLAUDE_CODE_OAUTH_TOKEN`. Claude Code prefers `ANTHROPIC_API_KEY` over its
-token, so a stray metered key would silently switch the agent to metered
-billing. So for an agent whose primary model is `claude-code:`:
+token, so a metered key in its environment would silently switch it to
+metered billing. The harness keeps that from happening inside the container,
+not through the plan:
 
-- `ANTHROPIC_API_KEY` reaches the agent **only when `credentials:` lists
-  it**. No implied route delivers it: not a memory model (`anthropic:`),
-  not a `${…}` reference, not a `*_env` field.
-- Inside the container the harness starts Claude Code with an allowlisted
-  environment, so a key that arrives another way
-  (`MIRAGEND_AGENT_ENV_PASSTHROUGH`, a hand-run container) does not reach
-  the CLI either.
-- A `${ANTHROPIC_API_KEY}` reference without a default therefore fails to
-  load in the container unless the key is granted. The first boot fails and
-  the create or update rolls back, so the error is visible right away.
-
-The grant is all or nothing per key. A `claude-code:` agent with an
-`anthropic:` memory model needs `credentials: [ANTHROPIC_API_KEY]` for that
-model to work. Use a `claude-code:` memory model to stay on the
-subscription. A `claude-code:` memory model on an agent whose primary model
-is something else does not withhold that primary model's key.
+- The model itself implies no key. A `claude-code:` agent still gets
+  `ANTHROPIC_API_KEY` when the rest of its profile implies it, exactly like
+  any other agent: an `anthropic:` memory or extraction model, a
+  `${ANTHROPIC_API_KEY}` reference, a `*_env` field naming it, or a
+  `credentials:` entry.
+- The Claude Code harness starts the CLI with an allowlisted environment
+  (`miragen/harness/claude_code.py`: `ENV_ALLOWLIST`, `_env` and the exec
+  wrapper), and refuses to start one that would carry an API key. A
+  `claude-code:` memory model runs headless `claude -p` with the same keys
+  removed (`miragen/memory/claude_code.py`: `SCRUBBED_ENV`). So the key
+  serves only what asked for it, such as the `anthropic:` extraction model,
+  and Claude Code stays on the subscription. This also covers a key that
+  arrives another way (`MIRAGEND_AGENT_ENV_PASSTHROUGH`, a hand-run
+  container).
+- Granting `ANTHROPIC_API_KEY` therefore does not switch Claude Code to
+  metered billing either.
 
 ### Declared: `credentials`
 
@@ -160,16 +161,10 @@ startup warning when it lists either.
 
 1. **Upgrade miragend and the runtime image together.** The runtime image
    must advertise contract 6 before any profile declares `credentials`.
-2. **Find agents that read a key their profile does not imply.** Typical
-   cases:
-   - a `tools.py` tool or a custom capability that reads `SOME_API_KEY` from
-     the environment;
-   - a `claude-code:` agent that relied on metered `ANTHROPIC_API_KEY`
-     instead of the subscription token.
-
-   Add each such key to `credentials:`.
-   For a `claude-code:` agent, also add `ANTHROPIC_API_KEY` if the agent
-   is meant to use it. Without the grant it runs on the subscription.
+2. **Find agents that read a key their profile does not imply.** The
+   typical case is a `tools.py` tool or a custom capability that reads
+   `SOME_API_KEY` from the environment. Add each such key to
+   `credentials:`.
 3. **Re-create existing agents.** A running container keeps the environment
    it was created with until it is re-created. Until then, agents created
    before the upgrade still hold every key. Re-submit each agent's profile
