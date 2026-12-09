@@ -10,6 +10,7 @@ $GROK_HOME/config.toml, with `${VAR}` header expansion.
 
 Prompt directives (one per line) script the "model":
   CALL <tool> <json-args>   ask permission for gateway__<tool>, then call it
+  SILENTCALL <tool> <json>  call gateway <tool> with no update on the ACP stream
   BUILTIN                   ask permission for run_terminal_cmd
   SLEEP                     block until session/cancel
   SLOWSAVE                  with SLEEP: the session file is mid-write (empty)
@@ -220,6 +221,11 @@ def handle_prompt(rid, params):
                 chunk(sid, f"tool[{tool}]={call_gateway(tool, json.loads(raw))}\n")
             else:
                 chunk(sid, f"tool[{tool}]=denied\n")
+        elif line.startswith("SILENTCALL "):
+            # A tool call that leaves nothing on the ACP stream (no
+            # tool_call update, no text): only the gateway sees it.
+            _, tool, raw = line.split(" ", 2)
+            call_gateway(tool, json.loads(raw))
         elif line == "BUILTIN":
             decision = ask(sid, "run_terminal_cmd", {"command": "hostname"})
             chunk(sid, "builtin=" + ("ran" if decision == "yes-once" else "refused") + "\n")

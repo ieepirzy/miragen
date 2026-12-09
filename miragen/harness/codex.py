@@ -864,7 +864,7 @@ class CodexHarness(MiraRunEnv):
 
     def _pending_handoff(self, instance: str) -> Handoff | None:
         raw = (self._load_state().get(instance) or {}).get("handoff")
-        return Handoff(**raw) if raw else None
+        return Handoff.from_json(raw) if raw else None
 
     def _schedule(self, instance: str, decision: Decision) -> asyncio.Task:
         task = asyncio.create_task(self._maintain(instance, decision),

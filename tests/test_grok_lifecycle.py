@@ -347,11 +347,12 @@ async def test_an_overflow_mid_turn_does_not_repeat_what_the_turn_did(env):
 
 
 async def test_overflow_in_the_new_session_is_raised_after_one_retry(env):
-    # Nothing fits, ever: one replacement and one more try, then the error.
+    # The prompt fits a window of 100, but not with the new session's
+    # handoff in front of it: one replacement and one more try, then the error.
     from miragen.harness.grok import GrokContextOverflowError
     h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
-    await h.run(turn("x", run_id="r1"))
-    (env.home / "fake-window.txt").write_text("1")
+    await h.run(turn("x\nGROW 5000", run_id="r1"))
+    (env.home / "fake-window.txt").write_text("100")
     with pytest.raises(GrokContextOverflowError) as err:
         await h.run(turn("hello", run_id="r2"))
     assert "input_too_large" in str(err.value)
@@ -586,6 +587,13 @@ async def test_an_internal_error_of_unknown_shape_is_ledgered(env, caplog):
     entry = [e for e in ledger(h) if e["event"] == "internal_error"]
     assert entry and "context_length_exceeded" in entry[0]["stderr"][0]
     assert "says no known reason" in caplog.text
+    # any -32603 is worth a ledger line, whatever its message (and it is no
+    # overflow, so there is nothing to wait for)
+    other = {"type": "error", "message": "Internal error: sampler restarted", "code": -32603}
+    exc, took = await _classify(h, _agent(["WARN sampler restarted"]), other)
+    assert not isinstance(exc, GrokContextOverflowError) and took < 0.1
+    entry = [e for e in ledger(h) if e["event"] == "internal_error"]
+    assert len(entry) == 2 and entry[1]["message"] == "Internal error: sampler restarted"
 
 
 async def test_an_internal_error_turn_end_to_end_is_not_an_overflow(env):
@@ -602,3 +610,127 @@ async def test_an_internal_error_turn_end_to_end_is_not_an_overflow(env):
     assert state(env)["session_id"] == sid
     assert [e["event"] for e in ledger(h)].count("internal_error") == 1
     assert not [e for e in ledger(h) if e["event"] == "rotation"]
+
+
+# ── what a rotation leaves behind ───────────────────────────────────────────
+
+# Handoff as miragen shipped it before overflow recovery (and as a rollback
+# to such a version builds it): exactly these fields, Handoff(**stored).
+MAIN_HANDOFF_FIELDS = ("text", "truncated", "prev_seq", "reason", "started_at", "rotated_at",
+                       "turns", "compactions", "context_tokens", "memory_writes",
+                       "last_memory_write_at", "handoff_error")
+
+
+def _main_handoff(raw: dict):
+    import dataclasses
+    old = dataclasses.make_dataclass(
+        "MainHandoff", [(name, object) for name in MAIN_HANDOFF_FIELDS[:-1]]
+        + [("handoff_error", object, dataclasses.field(default=None))], frozen=True)
+    return old(**raw)          # TypeError on any key it doesn't know
+
+
+async def test_a_stored_handoff_is_readable_by_a_miragen_from_before_overflow_recovery(env):
+    # A rollback while a handoff is pending must not leave the instance
+    # failing every turn: the stored handoff keeps the old shape, whatever
+    # the rotation's reason; the newer facts sit beside it.
+    h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
+    await h.run(turn("x", run_id="r1"))
+    await h.rotate("chat")                                  # a policy-style rotation
+    _main_handoff(state(env)["handoff"])
+    assert not state(env).get("handoff_extra")
+    await h.run(turn("x\nGROW 5000", run_id="r2"))
+    (env.home / "fake-window.txt").write_text("4000")
+    with pytest.raises(Exception):
+        await h.run(turn('CALL speak {"text": "a"}\nGROW 5000\nOVERFLOWIF', run_id="r3"))
+    st = state(env)
+    assert st["handoff"]["reason"] == "context_overflow"
+    _main_handoff(st["handoff"])
+    assert st["handoff_extra"]["window_tokens"] == 4000
+    # this version still joins them: the sizes reach the next session
+    opener = Handoff.from_json(st["handoff"], st["handoff_extra"]).render()
+    assert "tokens against a 4000-token window" in opener
+    res = await h.run(turn("hello", run_id="r4"))
+    assert res.output.rstrip().endswith("echo: hello")
+    turns = json.loads(fake_session(env, state(env)["session_id"]).read_text())["turns"]
+    assert "tokens against a 4000-token window" in turns[0]
+    assert state(env)["handoff"] is None and state(env)["handoff_extra"] is None
+
+
+def test_handoff_from_json_drops_keys_it_does_not_know():
+    raw = dict(text="n", truncated=False, prev_seq=1, reason="context_cap", started_at=1.0,
+               rotated_at=2.0, turns=3, compactions=0, context_tokens=10, memory_writes=0,
+               last_memory_write_at=None, handoff_error=None, from_a_later_version=True)
+    assert Handoff.from_json(raw).text == "n"
+    assert Handoff.from_json(raw, {"window_tokens": 9}).window_tokens == 9
+    stored, extra = Handoff.from_json(raw, {"window_tokens": 9}).split_json()
+    assert "window_tokens" not in stored and extra == {"window_tokens": 9}
+
+
+async def test_a_handoff_written_by_a_later_version_still_opens_the_session(env):
+    h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
+    await h.run(turn("x", run_id="r1"))
+    await h.rotate("chat")
+    await h._update_instance("chat", handoff={**state(env)["handoff"], "from_a_later_version": 1})
+    res = await h.run(turn("hello", run_id="r2"))
+    assert res.output.rstrip().endswith("echo: hello")
+    turns = json.loads(fake_session(env, state(env)["session_id"]).read_text())["turns"]
+    assert turns[0].startswith("<handoff") and h._agents["chat"].reserved == 0
+
+
+async def test_a_prompt_too_large_for_any_session_keeps_the_session(env):
+    # grok refuses the turn's first request because the prompt alone is past
+    # the window: a new session would refuse it too, so the session (and its
+    # memory) is kept, and the error says why.
+    from miragen.harness.grok import GrokContextOverflowError, GrokPromptTooLargeError
+    h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
+    await h.run(turn("x\nGROW 1000", run_id="r1"))
+    sid = state(env)["session_id"]
+    (env.home / "fake-window.txt").write_text("4000")
+    with pytest.raises(GrokPromptTooLargeError) as err:
+        await h.run(turn("y" * 20_000, run_id="r2"))
+    assert "past the model's 4000-token context window" in str(err.value)
+    assert isinstance(err.value.__cause__, GrokContextOverflowError)
+    assert getattr(err.value, "session_rotated", None) is None
+    assert state(env)["session_id"] == sid and not state(env).get("handoff")
+    assert not [e for e in ledger(h) if e["event"] == "rotation"]
+    big = [e for e in ledger(h) if e["event"] == "prompt_too_large"]
+    assert len(big) == 1 and big[0]["window"] == 4000 and big[0]["context_before"] > 1000
+    res = await h.run(turn("hello", run_id="r3"))         # the session still works
+    assert res.output.rstrip().endswith("echo: hello") and state(env)["session_id"] == sid
+
+
+async def test_a_gateway_call_with_nothing_on_the_stream_still_blocks_the_retry(env):
+    # grok ran a tool without a tool_call update or any text: the gateway's
+    # log is the only sign the turn acted, and it is enough not to retry.
+    from miragen.harness.grok import GrokContextOverflowError
+    from tests.test_grok_harness import SPOKEN
+    h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
+    await h.run(turn("x", run_id="r1"))
+    (env.home / "fake-window.txt").write_text("4000")
+    SPOKEN.clear()
+    with pytest.raises(GrokContextOverflowError) as err:
+        await h.run(turn('SILENTCALL speak {"text": "quiet"}\nGROW 5000\nOVERFLOWIF',
+                         run_id="r2"))
+    assert SPOKEN == ["quiet"] and err.value.progressed
+    assert [sp["name"] for sp in err.value.timings["spans"]].count("prompt_sent") == 1
+    assert [e["reason"] for e in ledger(h) if e["event"] == "rotation"] == ["context_overflow"]
+
+
+async def test_an_overflow_in_the_turn_that_carried_a_note_keeps_the_note(env):
+    # The first turn of a rotated session carries the earlier session's
+    # note and then outgrows the window: the next session gets that note
+    # again rather than none.
+    from miragen.harness.grok import GrokContextOverflowError
+    h = env.harness(policy=ThresholdPolicy(10**6, 10**7, 3))
+    script(env, "", handoff="Sauna booked for 19:00; ask about it.")
+    await h.run(turn("x", run_id="r1"))
+    await h.rotate("chat")
+    (env.home / "fake-window.txt").write_text("4000")
+    with pytest.raises(GrokContextOverflowError):
+        await h.run(turn('CALL speak {"text": "a"}\nGROW 5000\nOVERFLOWIF', run_id="r2"))
+    st = state(env)
+    assert st["seq"] == 3 and st["handoff"]["reason"] == "context_overflow"
+    assert st["handoff"]["text"] == "Sauna booked for 19:00; ask about it."
+    await h.run(turn("hello", run_id="r3"))
+    opener = json.loads(fake_session(env, state(env)["session_id"]).read_text())["turns"][0]
+    assert "Sauna booked for 19:00" in opener and "handoff note: carried over (" in opener

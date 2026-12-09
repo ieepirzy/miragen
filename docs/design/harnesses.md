@@ -178,13 +178,23 @@ a policy what to do (`miragen/harness/grok_lifecycle.py`):
   and only for stderr lines read since that turn began. It then rotates the
   instance as maintenance (reason `context_overflow`), with no memory-save turn
   and no note, since the old session can take no turn; the handoff says so and
-  gives grok's sizes. The turn is tried once more in the new session only if
-  the refused try had done nothing yet (no model response, text, or tool
-  call); otherwise it fails rather than act twice, and the next turn finds the
-  new session. Either way the result, or the failed run, carries
-  `session_rotated: "context_overflow"` (`RunRecord.session_rotated`). An
-  `Internal error` whose stderr is not that block is logged and ledgered
+  gives grok's sizes (a note the overflowing turn was carrying from the
+  session before is carried over). The turn is tried once more in the new
+  session only if the refused try had done nothing yet (no model response,
+  text, tool call, or gateway call); otherwise it fails rather than act twice,
+  and the next turn finds the new session. Either way the result, or the
+  failed run, carries `session_rotated: "context_overflow"`
+  (`RunRecord.session_rotated`). When the prompt alone is past the window
+  (grok's count minus the session's size before the turn), a new session
+  would refuse it too: the session is kept, the turn fails with
+  `GrokPromptTooLargeError`, and the ledger records `prompt_too_large`. Any
+  -32603 whose stderr is not that block is logged and ledgered
   (`internal_error`), so a reworded report shows up.
+- **Stored handoffs stay readable after a rollback.** A miragen from before a
+  `Handoff` field builds `Handoff(**stored)` and fails on a key it doesn't
+  know, so fields added later (`LATER_FIELDS`: grok's overflow sizes) are
+  stored beside the handoff (`handoff_extra` in the instance's state), and
+  `Handoff.from_json` drops keys it doesn't know.
 - **Grok's own auto-compaction** stays on as a safety net at 90% of the window
   (`MIRAGEN_GROK_NATIVE_COMPACT_PERCENT`). It emits the same
   `auto_compact_completed` notification, so it is counted and logged, but no

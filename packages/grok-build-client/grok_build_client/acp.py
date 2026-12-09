@@ -206,7 +206,7 @@ class AcpSession:
                 "fs": {"readTextFile": False, "writeTextFile": False},
                 "terminal": False,
             },
-            "clientInfo": {"name": "grok-build-client", "version": "0.1.0"},
+            "clientInfo": {"name": "grok-build-client", "version": "0.2.0"},
         })
         methods = {
             (m.get("id") if isinstance(m, dict) else None)

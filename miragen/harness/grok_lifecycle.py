@@ -25,7 +25,7 @@ from __future__ import annotations
 import importlib
 import json
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -138,6 +138,13 @@ def rotation_prompt(reason: str, max_chars: int) -> str:
         "first.\n</session-maintenance>")
 
 
+# Handoff fields added after it first shipped. A miragen from before them
+# builds Handoff(**stored) and fails on any key it doesn't know, and the
+# turn's agent then stays reserved for good: so they are never in the stored
+# handoff itself (Handoff.split_json) but beside it in the instance's state.
+LATER_FIELDS = ("overflow_tokens", "window_tokens")
+
+
 @dataclass(frozen=True)
 class Handoff:
     text: str
@@ -175,7 +182,9 @@ class Handoff:
             f"rotated because: {self.reason}",
             f"memories written in it: {self.memory_writes} (last: {ts(self.last_memory_write_at)})",
         ]
-        if self.handoff_error and overflowed:
+        if self.handoff_error and overflowed and self.text:
+            facts.append(f"handoff note: carried over ({self.handoff_error})")
+        elif self.handoff_error and overflowed:
             facts.append(f"handoff note: none ({self.handoff_error}); nothing from that "
                          "session carries over but these facts and your memory")
         elif self.handoff_error:
@@ -189,7 +198,25 @@ class Handoff:
                 f"{body}{note}\n</handoff>")
 
     def to_json(self) -> dict:
-        return asdict(self)
+        """Every field, except the LATER_FIELDS that are unset."""
+        data = asdict(self)
+        for name in LATER_FIELDS:
+            if data.get(name) is None:
+                data.pop(name, None)
+        return data
+
+    def split_json(self) -> tuple[dict, dict]:
+        """(the handoff as every miragen version reads it, the set
+        LATER_FIELDS to store beside it). Store both: from_json joins them."""
+        data = self.to_json()
+        return data, {name: data.pop(name) for name in LATER_FIELDS if name in data}
+
+    @classmethod
+    def from_json(cls, raw: dict, extra: dict | None = None) -> "Handoff":
+        """A stored handoff (plus what split_json put beside it). Keys this
+        version doesn't know, written by a later one, are dropped."""
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in {**raw, **(extra or {})}.items() if k in known})
 
 
 def accepted_memory_writes(calls: list) -> int:
