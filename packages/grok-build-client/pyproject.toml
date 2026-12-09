@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "grok-build-client"
-version = "0.1.0"
+version = "0.2.0"
 description = "Thin MIT client for xAI Grok Build: headless streaming-json and ACP stdio transports"
 readme = "README.md"
 license = { text = "MIT" }

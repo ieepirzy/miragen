@@ -29,6 +29,16 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _DEATH_GRACE_S = 1.0
 
 
+class AcpRequestError(RuntimeError):
+    """The agent answered a request with a JSON-RPC error (as opposed to going
+    away, which is a ConnectionError). `code` is the JSON-RPC error code."""
+
+    def __init__(self, message: str, *, code: int | None = None, data: Any = None):
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+
 class AcpAuthError(RuntimeError):
     """The agent is not logged in (strict_auth)."""
 
@@ -84,6 +94,9 @@ class AcpSession:
     _prompts: dict[str, asyncio.Task[Any]] = field(default_factory=dict, init=False, repr=False)
     _stderr_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _stderr_tail: collections.deque = field(default_factory=lambda: collections.deque(maxlen=50), init=False, repr=False)
+    # Every stderr line ever read (the tail keeps only the last 50): a mark
+    # taken from it says which tail lines came later, repeats included.
+    _stderr_count: int = field(default=0, init=False, repr=False)
     # Why the agent went away ("ACP agent closed (exit N); stderr: ..."), once it has.
     close_reason: str | None = field(default=None, init=False)
     # How long start() took: process spawn, then the ACP initialize handshake (ms).
@@ -159,10 +172,24 @@ class AcpSession:
                 if not line:
                     return
                 self._stderr_tail.append(line.decode(errors="replace").rstrip())
+                self._stderr_count += 1
 
     def stderr_tail(self) -> list[str]:
         """The agent's last stderr lines, for diagnostics."""
         return list(self._stderr_tail)
+
+    def stderr_mark(self) -> int:
+        """A position in the agent's stderr, for stderr_since()."""
+        return self._stderr_count
+
+    def stderr_since(self, mark: int) -> list[str]:
+        """The stderr lines read after `mark` was taken, as far as the bounded
+        tail still holds them (the oldest go first when more than 50 came)."""
+        new = self._stderr_count - mark
+        if new <= 0:
+            return []
+        tail = list(self._stderr_tail)
+        return tail[-new:] if new < len(tail) else tail
 
     @property
     def alive(self) -> bool:
@@ -179,7 +206,7 @@ class AcpSession:
                 "fs": {"readTextFile": False, "writeTextFile": False},
                 "terminal": False,
             },
-            "clientInfo": {"name": "grok-build-client", "version": "0.1.0"},
+            "clientInfo": {"name": "grok-build-client", "version": "0.2.0"},
         })
         methods = {
             (m.get("id") if isinstance(m, dict) else None)
@@ -328,7 +355,9 @@ class AcpSession:
                 try:
                     result = req_task.result()
                 except Exception as e:
-                    yield {"type": "error", "message": str(e)}
+                    # `code`: the JSON-RPC error code when the agent answered
+                    # the prompt with an error; None when it went away.
+                    yield {"type": "error", "message": str(e), "code": getattr(e, "code", None)}
                     return
                 # Terminal end event with optional usage from result/_meta
                 usage = {}
@@ -427,7 +456,10 @@ class AcpSession:
             if "error" in msg:
                 err = msg["error"]
                 detail = err.get("message") if isinstance(err, dict) else str(err)
-                fut.set_exception(RuntimeError(detail or "ACP error"))
+                code = err.get("code") if isinstance(err, dict) else None
+                fut.set_exception(AcpRequestError(
+                    detail or "ACP error", code=code if isinstance(code, int) else None,
+                    data=err.get("data") if isinstance(err, dict) else None))
             else:
                 fut.set_result(msg.get("result") or {})
             return

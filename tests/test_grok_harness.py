@@ -34,8 +34,14 @@ def profile(instructions="You are Mira.") -> AgentProfile:
     })
 
 
+# What speak was called with, in order (a test clears it first): side effects
+# a retried turn must not repeat.
+SPOKEN: list[str] = []
+
+
 def speak(text: str) -> str:
     """Say something."""
+    SPOKEN.append(text)
     return f"spoke:{text}"
 
 
@@ -793,3 +799,17 @@ async def test_prewarm_skips_instances_with_mirarun_refs(env):
     await h._update_instance("conv_a", mirarun={"MIRARUN_RUN_ID": "x"})
     await h.aclose()
     assert await env.harness(prewarm=("conv_*",)).prewarm() == []
+
+
+async def test_a_grok_that_dies_at_startup_says_why(env):
+    # The process exits before answering initialize: its exit status and
+    # stderr are the only account of why, and the error carries both.
+    (env.home / "fake-crash.txt").write_text(
+        "thread 'main' panicked: failed to spawn thread: Resource temporarily unavailable\n")
+    h = env.harness()
+    with pytest.raises(ConnectionError) as err:
+        await h.run(turn("hi"))
+    msg = str(err.value)
+    assert "exit 3" in msg
+    assert "Resource temporarily unavailable" in msg
+    assert h.status()["processes"] == []

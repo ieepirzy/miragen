@@ -25,7 +25,7 @@ from __future__ import annotations
 import importlib
 import json
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -42,6 +42,11 @@ class SessionStats:
     turns: int               # user turns in this session
     age_s: float             # since the session started
     seq: int                 # 1 = the instance's first session
+
+
+# Rotation reason for a session that outgrew the model's context window: it
+# could take no turn, so there is no memory save and no note.
+OVERFLOW_REASON = "context_overflow"
 
 
 @dataclass(frozen=True)
@@ -133,6 +138,13 @@ def rotation_prompt(reason: str, max_chars: int) -> str:
         "first.\n</session-maintenance>")
 
 
+# Handoff fields added after it first shipped. A miragen from before them
+# builds Handoff(**stored) and fails on any key it doesn't know, and the
+# turn's agent then stays reserved for good: so they are never in the stored
+# handoff itself (Handoff.split_json) but beside it in the instance's state.
+LATER_FIELDS = ("overflow_tokens", "window_tokens")
+
+
 @dataclass(frozen=True)
 class Handoff:
     text: str
@@ -147,18 +159,35 @@ class Handoff:
     memory_writes: int
     last_memory_write_at: float | None
     handoff_error: str | None = None
+    # Reason OVERFLOW_REASON: the refused prompt's size and the model's
+    # window, as grok reported them (None where it didn't).
+    overflow_tokens: int | None = None
+    window_tokens: int | None = None
 
     def render(self) -> str:
         def ts(t: float | None) -> str:
             return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t)) if t else "never"
+        overflowed = self.reason == OVERFLOW_REASON
+        if overflowed:
+            # context_tokens is only where the last turn that fit left it.
+            size = (f"{self.overflow_tokens} tokens against a {self.window_tokens}-token window"
+                    if self.overflow_tokens and self.window_tokens else "a size past it")
+            end = (f"it outgrew the model's context window ({size}; its last complete turn "
+                   f"left {self.context_tokens} context tokens)")
+        else:
+            end = f"{self.context_tokens} context tokens at the end"
         facts = [
             f"previous session: #{self.prev_seq}, {ts(self.started_at)} → {ts(self.rotated_at)}, "
-            f"{self.turns} turns, {self.compactions} compactions, "
-            f"{self.context_tokens} context tokens at the end",
+            f"{self.turns} turns, {self.compactions} compactions, {end}",
             f"rotated because: {self.reason}",
             f"memories written in it: {self.memory_writes} (last: {ts(self.last_memory_write_at)})",
         ]
-        if self.handoff_error:
+        if self.handoff_error and overflowed and self.text:
+            facts.append(f"handoff note: carried over ({self.handoff_error})")
+        elif self.handoff_error and overflowed:
+            facts.append(f"handoff note: none ({self.handoff_error}); nothing from that "
+                         "session carries over but these facts and your memory")
+        elif self.handoff_error:
             facts.append(f"handoff note: missing ({self.handoff_error})")
         elif self.truncated:
             facts.append("handoff note: cut at the size limit")
@@ -169,7 +198,25 @@ class Handoff:
                 f"{body}{note}\n</handoff>")
 
     def to_json(self) -> dict:
-        return asdict(self)
+        """Every field, except the LATER_FIELDS that are unset."""
+        data = asdict(self)
+        for name in LATER_FIELDS:
+            if data.get(name) is None:
+                data.pop(name, None)
+        return data
+
+    def split_json(self) -> tuple[dict, dict]:
+        """(the handoff as every miragen version reads it, the set
+        LATER_FIELDS to store beside it). Store both: from_json joins them."""
+        data = self.to_json()
+        return data, {name: data.pop(name) for name in LATER_FIELDS if name in data}
+
+    @classmethod
+    def from_json(cls, raw: dict, extra: dict | None = None) -> "Handoff":
+        """A stored handoff (plus what split_json put beside it). Keys this
+        version doesn't know, written by a later one, are dropped."""
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in {**raw, **(extra or {})}.items() if k in known})
 
 
 def accepted_memory_writes(calls: list) -> int:

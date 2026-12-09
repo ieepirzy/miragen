@@ -105,6 +105,7 @@ class RunStore:
         tool_call_count: int | None = None,
         tool_call_failures: int | None = None,
         timings: dict | None = None,
+        session_rotated: str | None = None,
     ) -> RunRecord:
         """Tool-call counts are the run's ACCUMULATED values; None keeps
         whatever the record already carries. Fields only the retired
@@ -136,6 +137,7 @@ class RunStore:
             "tool_call_failures": tool_call_failures if tool_call_failures is not None else record.tool_call_failures,
             # The finishing turn's own (None clears an earlier turn's).
             "timings": timings,
+            "session_rotated": session_rotated,
         })
         self._write(updated)
         self._prune()

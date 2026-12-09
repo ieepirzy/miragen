@@ -75,6 +75,10 @@ class HarnessResult:
     # Where the turn's time went (miragen/harness/timing.py), when the harness
     # measures it; lands on RunRecord.timings.
     timings: dict | None = None
+    # Why the instance moved to a new session during this turn (Grok:
+    # "context_overflow"), or None; lands on RunRecord.session_rotated. A
+    # failed turn's exception carries it as an attribute of the same name.
+    session_rotated: str | None = None
 
 
 class HarnessStream(Protocol):

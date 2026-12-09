@@ -10,6 +10,7 @@ $GROK_HOME/config.toml, with `${VAR}` header expansion.
 
 Prompt directives (one per line) script the "model":
   CALL <tool> <json-args>   ask permission for gateway__<tool>, then call it
+  SILENTCALL <tool> <json>  call gateway <tool> with no update on the ACP stream
   BUILTIN                   ask permission for run_terminal_cmd
   SLEEP                     block until session/cancel
   SLOWSAVE                  with SLEEP: the session file is mid-write (empty)
@@ -17,7 +18,16 @@ Prompt directives (one per line) script the "model":
                             second after session/cancel; a kill before then
                             leaves it empty
   HISTORY                   answer with the session's turn count and rules
+  OVERFLOWIF                refuse the turn's next model request if the context is
+                            now past fake-window.txt (an overflow mid-turn)
+  STDERR <text>             write <text> to stderr (a literal \\n breaks the line)
+  FAIL                      answer the prompt with a bare "Internal error"
 anything else is echoed back.
+
+$GROK_HOME/fake-window.txt (a token count): a prompt that would take the
+session past it is refused the way grok 1.0.41 does (an "Internal error"
+answer, the input_too_large detail on stderr only). $GROK_HOME/fake-crash.txt:
+print it to stderr and exit before answering anything.
 """
 
 from __future__ import annotations
@@ -111,6 +121,19 @@ def ask(sid: str, tool: str, raw: dict) -> str | None:
     return outcome.get("optionId") if outcome.get("outcome") == "selected" else None
 
 
+def refuse(rid, needed: int, window: int) -> None:
+    """grok's answer to a model request past the window (grok 1.0.41, seen
+    live): "Internal error" over ACP, the input_too_large detail on stderr."""
+    sys.stderr.write(
+        "ERROR error=Internal error: {\n"
+        '  "message": "API error (status 400 Bad Request): invalid-argument: Failed to start '
+        "sampling: [input_too_large] The prompt is too long for this model's context window "
+        f'({needed} tokens > {window} tokens)",\n'
+        '  "http_status": 400\n}\n')
+    sys.stderr.flush()
+    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error"}})
+
+
 def call_gateway(tool: str, args: dict) -> str:
     url, header = gateway()
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -166,9 +189,15 @@ def handle_prompt(rid, params):
         update(sid, {"sessionUpdate": "turn_completed", "stop_reason": "end_turn"})
         send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
         return
+    window = HOME / "fake-window.txt"
+    needed = data.get("context", 0) + len(text) // 4 + 10
+    if window.exists() and needed > int(window.read_text()):
+        # Refused before sampling: nothing is recorded (observed live, 2026-10-05).
+        refuse(rid, needed, int(window.read_text()))
+        return
     data["turns"].append(text)
     # Context grows with what is sent; GROW <n> adds n tokens (a big tool result).
-    data["context"] = data.get("context", 0) + len(text) // 4 + 10
+    data["context"] = needed
     if "<session-maintenance" in text:
         # Maintenance turns follow a script the test writes (same directives).
         script = HOME / "fake-maintenance.txt"
@@ -192,6 +221,11 @@ def handle_prompt(rid, params):
                 chunk(sid, f"tool[{tool}]={call_gateway(tool, json.loads(raw))}\n")
             else:
                 chunk(sid, f"tool[{tool}]=denied\n")
+        elif line.startswith("SILENTCALL "):
+            # A tool call that leaves nothing on the ACP stream (no
+            # tool_call update, no text): only the gateway sees it.
+            _, tool, raw = line.split(" ", 2)
+            call_gateway(tool, json.loads(raw))
         elif line == "BUILTIN":
             decision = ask(sid, "run_terminal_cmd", {"command": "hostname"})
             chunk(sid, "builtin=" + ("ran" if decision == "yes-once" else "refused") + "\n")
@@ -218,6 +252,18 @@ def handle_prompt(rid, params):
             chunk(sid, f"turns={len(data['turns'])} rules={data.get('rules')!r}\n")
         elif line.startswith("GROW "):
             data["context"] += int(line.split()[1])
+        elif line == "OVERFLOWIF":
+            # The turn's next model request (after a big tool result, say)
+            # no longer fits: refused like a first one, mid-turn.
+            if window.exists() and data["context"] > int(window.read_text()):
+                refuse(rid, data["context"], int(window.read_text()))
+                return
+        elif line.startswith("STDERR "):
+            sys.stderr.write(line[len("STDERR "):].replace("\\n", "\n") + "\n")
+            sys.stderr.flush()
+        elif line == "FAIL":  # any other "Internal error" answer
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error"}})
+            return
         elif line == "NATIVECOMPACT":
             compact(sid, data)  # grok compacting on its own, mid-turn
         elif line == "LASTTURN":
@@ -239,6 +285,11 @@ def handle_prompt(rid, params):
 
 def main():
     global _authed
+    crash = HOME / "fake-crash.txt"
+    if crash.exists():
+        sys.stderr.write(crash.read_text())
+        sys.stderr.flush()
+        sys.exit(3)
     log({"argv": sys.argv[1:], "env": sorted(os.environ), "home": os.environ.get("HOME"),
          "cwd": os.getcwd(), "has_gateway_token": bool(os.environ.get("MIRAGEN_GATEWAY_TOKEN"))})
     for raw in sys.stdin:

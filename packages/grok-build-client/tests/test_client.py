@@ -201,3 +201,50 @@ async def test_acp_our_own_close_is_not_reported_as_a_death(tmp_path):
     if isinstance(err.value, ConnectionError):
         assert str(err.value) == "ACP agent closed"
     assert acp.close_reason is None
+
+
+async def test_acp_stderr_since_counts_lines_not_content():
+    """A mark says which tail lines came after it, even when the bounded tail
+    is full of the same block repeated (a diff of two tails sees nothing new)."""
+    import asyncio
+
+    from grok_build_client import AcpSession
+
+    acp = AcpSession()
+    first = asyncio.StreamReader()
+    first.feed_data(b"a\nb\n" * 25)
+    first.feed_eof()
+    await acp._drain_stderr(first)
+    mark = acp.stderr_mark()
+    assert acp.stderr_since(mark) == []
+    again = asyncio.StreamReader()
+    again.feed_data(b"a\nb\n")
+    again.feed_eof()
+    await acp._drain_stderr(again)
+    assert acp.stderr_tail() == ["a", "b"] * 25          # the tail looks unchanged
+    assert acp.stderr_since(mark) == ["a", "b"]
+    more = asyncio.StreamReader()
+    more.feed_data(b"".join(b"%d\n" % i for i in range(60)))
+    more.feed_eof()
+    await acp._drain_stderr(more)
+    assert acp.stderr_since(mark) == [str(i) for i in range(10, 60)]   # bounded by the tail
+
+
+async def test_acp_request_error_keeps_its_jsonrpc_code():
+    """An error answer is an AcpRequestError carrying the JSON-RPC code, so a
+    caller can tell it from the agent going away (a ConnectionError)."""
+    import asyncio
+
+    import pytest
+
+    from grok_build_client import AcpRequestError, AcpSession
+
+    acp = AcpSession()
+    fut = asyncio.get_running_loop().create_future()
+    acp._pending[7] = fut
+    await acp._dispatch({"jsonrpc": "2.0", "id": 7,
+                         "error": {"code": -32603, "message": "Internal error"}})
+    with pytest.raises(AcpRequestError) as err:
+        await fut
+    assert str(err.value) == "Internal error" and err.value.code == -32603
+    assert isinstance(err.value, RuntimeError)

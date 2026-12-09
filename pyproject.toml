@@ -105,7 +105,7 @@ claude-code = [
 # Grok Build client (MIT, in-repo). Install from monorepo path; also baked into
 # the published Docker image. Optional if you only use other backends.
 grok-build = [
-    "grok-build-client>=0.1.0",
+    "grok-build-client>=0.2.0",
 ]
 # miragend — the swarm lifecycle daemon (miragen/daemon/). The only process
 # that holds the Docker socket; miragen-mcp and mirarun are HTTP clients of
