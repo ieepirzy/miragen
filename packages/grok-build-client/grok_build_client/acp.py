@@ -516,6 +516,7 @@ class AcpSession:
             if update.get("sessionUpdate") == "config_option_update" and params.get("sessionId"):
                 # Another client (or the agent itself) changed an option.
                 self._remember_options(str(params["sessionId"]), update)
+                return
             for norm in normalize_acp_update(params):
                 await self._updates.put(norm)
             return

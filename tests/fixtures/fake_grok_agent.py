@@ -381,8 +381,12 @@ def main():
                 if not (HOME / "fake-effort-ignored.txt").exists():
                     data["effort"] = value
                     save(sid, data)
-                send({"jsonrpc": "2.0", "id": rid, "result": {
-                    "configOptions": config_options(data.get("effort") or spawn_effort())}})
+                options = config_options(data.get("effort") or spawn_effort())
+                # grok mirrors every change as a notification too.
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": sid, "update": {"sessionUpdate": "config_option_update",
+                                                 "configOptions": options}}})
+                send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": options}})
         elif method == "session/prompt":
             threading.Thread(target=handle_prompt, args=(rid, params), daemon=True).start()
         elif method == "session/cancel":

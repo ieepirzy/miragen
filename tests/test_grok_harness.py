@@ -954,4 +954,15 @@ async def test_http_turn_carries_its_effort_and_refuses_unknown_levels(app_with_
         assert rec["status"] == "succeeded", rec
         assert any(s["name"] == "effort" and s["detail"]["level"] == "low"
                    for s in rec["timings"]["spans"])
-    assert _effort_sets(env) == ["low"] and _prompt_efforts(env) == ["low"]
+        # The same field on a launch into the instance.
+        r = await c.post("/runs", json={"prompt": "two", "idempotency_key": "k2",
+                                        "instance": "chat", "use_history": True,
+                                        "effort": "xhigh"})
+        assert r.status_code == 202, r.text
+        for _ in range(500):
+            rec = (await c.get(f"/runs/{r.json()['run_id']}")).json()
+            if rec["status"] != "running":
+                break
+            await asyncio.sleep(0.02)
+        assert rec["status"] == "succeeded", rec
+    assert _effort_sets(env) == ["low", "xhigh"] and _prompt_efforts(env) == ["low", "xhigh"]

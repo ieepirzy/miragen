@@ -32,7 +32,6 @@ async def client(tmp_path, monkeypatch):
     async def fake_run_agent(prompt, *, record=None, repositories=None, mcp_secret_env=None,
                              use_history=False, instance=None, effort=None):
         seen["value"] = dict(mcp_secret_env or {})
-        seen["effort"] = effort
         seen["dict"] = mcp_secret_env
         logging.getLogger("miragen.test").info("running %s", prompt)
         app_module._run_store.finish(record, status="succeeded", output="ok")
