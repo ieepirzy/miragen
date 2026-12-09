@@ -551,7 +551,7 @@ class ToolGateway:
         logger.info("gateway: %s waits for approval %s (async)", name, code)
         return self._record(log, name, arguments, ok=True, result=_text_result({
             "status": "approval_pending", "code": code,
-            "message": (f"Approval requested (code {code}). '{name}' has NOT run yet. Ilari "
+            "message": (f"Approval requested (code {code}). '{name}' has NOT run yet. A person "
                         "decides; if approved it runs then, and its result arrives in a later "
                         "message. Don't wait for it or ask again now.")}))
 

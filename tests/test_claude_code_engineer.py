@@ -21,6 +21,7 @@ import pytest
 sdk = pytest.importorskip("claude_agent_sdk")
 
 import httpx  # noqa: E402
+from pydantic import ValidationError
 
 from miragen.harness import build_model_harness  # noqa: E402
 from miragen.harness.claude_code import (  # noqa: E402
@@ -163,8 +164,15 @@ def test_the_harness_block_implies_contract_4_and_is_not_dumped_when_absent():
     ({"posture": "engineer", "env_passthrough": ["ANTHROPIC_API_KEY"]}, None, {}, "may not"),
     ({"posture": "engineer", "env_passthrough": ["GH_ENTERPRISE_TOKEN"]}, None, {}, "may not"),
     ({"posture": "engineer", "subagent_depth": -1}, None, {}, "greater than"),
-    ({"posture": "engineer", "ask_human": {"url": "https://md", "project": "p"}}, None, {},
-     "exactly one"),
+    ({"posture": "engineer", "ask_human": {"url": "https://md", "project": "p",
+                                           "to": ["owner"]}}, None, {}, "exactly one"),
+    # No default recipient: a question must name who it is for.
+    ({"posture": "engineer", "ask_human": {"url": "https://md", "project": "p",
+                                           "token_file": "/run/secrets/t"}}, None, {},
+     r"ask_human\.to\n\s+Field required"),
+    ({"posture": "engineer", "ask_human": {"url": "https://md", "project": "p",
+                                           "token_file": "/run/secrets/t", "to": []}}, None, {},
+     r"ask_human\.to\n\s+List should have at least 1 item"),
     ({"posture": "engineer"}, None, {"agent_type": "external"}, None),
 ])
 def test_invalid_harness_blocks_are_refused(harness, model, extra, message):
@@ -223,7 +231,8 @@ def test_an_explicit_name_rescues_an_unusable_url_tail():
     {"posture": "engineer", "subagent_depth": 2, "plugin_dirs": ["/p"],
      "env_passthrough": ["MIRADESIGN_URL"], "repositories": [{"url": "https://b/o/r.git"}],
      "git_broker": {"host": "b", "credential_file": "/run/secrets/c"},
-     "ask_human": {"url": "https://md", "project": "p", "token_file": "/run/secrets/t"}},
+     "ask_human": {"url": "https://md", "project": "p", "token_file": "/run/secrets/t",
+                   "to": ["owner"]}},
 ])
 @pytest.mark.parametrize("mode", ["python", "json"])
 def test_profiles_survive_a_serialization_round_trip(harness, mode):
@@ -623,7 +632,7 @@ class FakeMiraDesignMCP:
     MiraDesign mounts it) with MiraDesign's `post` signature, served in
     process through httpx's ASGI transport."""
 
-    def __init__(self, *, reply="ok: question 0a1b2c3d in thread 9f8e7d6c, directed at @ilari. "
+    def __init__(self, *, reply="ok: question 0a1b2c3d in thread 9f8e7d6c, directed at @owner. "
                                  "It is also in their attention queue (MiraRun), where they "
                                  "decide it. Do not wait or poll: carry on."):
         from mcp.server.fastmcp import FastMCP
@@ -670,6 +679,7 @@ class FakeMiraDesignMCP:
 
 
 def _ask(fake, *, token_env="MD_TOKEN", environ=None, current=None, sessions=None, **spec):
+    spec.setdefault("to", ["owner"])
     md = AskHumanMiraDesignSpec(url="https://design.example", project="lane",
                                 token_env=token_env, **spec)
     sessions = {"inst-a": "sess-a"} if sessions is None else sessions
@@ -679,13 +689,23 @@ def _ask(fake, *, token_env="MD_TOKEN", environ=None, current=None, sessions=Non
                                 httpx_client_factory=fake.factory)
 
 
+@pytest.mark.parametrize("to, error", [(None, "missing"), ([], "too_short")])
+def test_ask_human_has_no_default_recipient(to, error):
+    fields = {"url": "https://design.example", "project": "lane", "token_env": "T"}
+    if to is not None:
+        fields["to"] = to
+    with pytest.raises(ValidationError) as exc:
+        AskHumanMiraDesignSpec(**fields)
+    assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [(("to",), error)]
+
+
 async def test_ask_human_posts_as_the_calling_session_through_miradesign_mcp():
     async with FakeMiraDesignMCP().running() as fake:
         out = await _ask(fake)("Merge the schema change now or wait for review?",
                                work_item="#12")
     assert fake.calls == [{"session": "claude-code:sess-a", "kind": "question",
                            "body": "Merge the schema change now or wait for review?",
-                           "to": ["ilari"], "project": "lane", "work_item": "lane#12"}]
+                           "to": ["owner"], "project": "lane", "work_item": "lane#12"}]
     posts = [h for h in fake.headers if h.get("authorization")]
     assert posts and {h["authorization"] for h in posts} == {"Bearer md-secret"}
     assert {h["x-harness-session"] for h in posts} == {"claude-code:sess-a"}
@@ -694,10 +714,10 @@ async def test_ask_human_posts_as_the_calling_session_through_miradesign_mcp():
 
 async def test_ask_human_without_a_work_item_opens_a_thread_with_a_subject():
     async with FakeMiraDesignMCP().running() as fake:
-        await _ask(fake, to=["ilari", "eemeli"])("Which region?\nDetails…")
+        await _ask(fake, to=["owner", "reviewer"])("Which region?\nDetails…")
     (call,) = fake.calls
     assert call["subject"] == "Which region?" and "work_item" not in call
-    assert call["to"] == ["ilari", "eemeli"]
+    assert call["to"] == ["owner", "reviewer"]
 
 
 @pytest.mark.parametrize("ref, expected", [
@@ -753,7 +773,8 @@ async def test_a_refused_bearer_is_reported_as_http_401_not_unreachable():
             lambda r: httpx.Response(401, json={"error": "unknown token"})),
             headers=headers, timeout=timeout, auth=auth)
 
-    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="T")
+    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="T",
+                                to=["owner"])
     tool = build_ask_human_tool(md, "eng", lambda: (None, "inst-a"), {"inst-a": "s"}.get,
                                 environ={"T": "x"}, httpx_client_factory=refusing, timeout_s=5)
     with pytest.raises(AskHumanFailed, match=r"HTTP 401 \(check ask_human's MiraDesign MCP bearer\)"):
@@ -795,7 +816,7 @@ async def test_a_miradesign_refusal_is_a_tool_error():
 
 
 async def test_an_ok_without_guidance_gets_the_dont_wait_note():
-    async with FakeMiraDesignMCP(reply="ok: question 1 in thread 2, directed at @ilari.").running() as fake:
+    async with FakeMiraDesignMCP(reply="ok: question 1 in thread 2, directed at @owner.").running() as fake:
         out = await _ask(fake)("Q?")
     assert out.startswith("ok: question 1") and "Do not wait" in out
 
@@ -817,7 +838,8 @@ async def test_ask_human_failures_are_tool_errors():
         return httpx.AsyncClient(transport=httpx.MockTransport(refuse_connection),
                                  headers=headers, timeout=timeout, auth=auth)
 
-    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="T")
+    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="T",
+                                to=["owner"])
     tool = build_ask_human_tool(md, "eng", lambda: (None, "inst-a"), {"inst-a": "s"}.get,
                                 environ={"T": "x"}, httpx_client_factory=unreachable,
                                 timeout_s=5)
@@ -828,7 +850,8 @@ async def test_ask_human_failures_are_tool_errors():
 async def test_ask_human_through_the_gateway_uses_the_calling_instances_session():
     from miragen.harness.gateway import current_call
 
-    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="MD")
+    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="MD",
+                                to=["owner"])
     async with FakeMiraDesignMCP().running() as fake:
         tool = build_ask_human_tool(md, "eng", current_call,
                                     {"inst-a": "sess-a", "inst-b": "sess-b"}.get,
@@ -854,7 +877,8 @@ async def test_ask_human_reaches_the_gateway_only_for_engineers(tmp_path, monkey
     from miragen.harness.gateway import _CURRENT
 
     monkeypatch.setenv("MIRAGEN_CLAUDE_HOME", str(tmp_path / "claude-home"))
-    ask = {"url": "https://design.example", "project": "lane", "token_env": "MD_TOKEN"}
+    ask = {"url": "https://design.example", "project": "lane", "token_env": "MD_TOKEN",
+           "to": ["owner"]}
     harness, gw = build_model_harness(engineer_profile(ask_human=ask), runs_root=tmp_path)
     assert "ask_human" in gw._local
     # The tool's session resolver is bound to the harness built after it.
