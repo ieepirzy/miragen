@@ -22,11 +22,13 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from miragen.models import RunUsage, ToolCallRecord, mirarun_env
 
 PYDANTIC_AI = "pydantic-ai"
+# Reasoning-effort levels a turn may ask for (TurnRequest.effort).
+Effort = Literal["low", "medium", "high", "xhigh"]
 # Harness model prefixes. The part after the colon is the harness's own model
 # id (may be empty: "use the harness default").
 HARNESS_PREFIXES: dict[str, str] = {
@@ -65,6 +67,11 @@ class HarnessTurn:
     # named instance it keeps them in the instance's state so a restarted
     # process gets them too.
     mirarun: dict[str, str] | None = None
+    # How hard the model should think on this turn: a cheaper turn or a
+    # deeper one, without restarting the agent. None = the harness's
+    # configured level. Only harnesses that can change it per turn honour it
+    # (Grok); the others run at their configured level.
+    effort: Effort | None = None
 
 
 @dataclass

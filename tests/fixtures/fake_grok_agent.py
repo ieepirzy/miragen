@@ -24,6 +24,15 @@ Prompt directives (one per line) script the "model":
   FAIL                      answer the prompt with a bare "Internal error"
 anything else is echoed back.
 
+Reasoning effort: session/new and session/load list a `reasoning_effort`
+option (configOptions) at the level the session is at (a new session at
+`--reasoning-effort`, else "high"; a loaded one at the level it was saved
+with), and session/set_config_option changes it (value `{"value": <id>}`).
+Each prompt logs the level it ran at. $GROK_HOME/fake-no-effort.txt: list no
+such option. $GROK_HOME/fake-effort-fails.txt: refuse every change.
+$GROK_HOME/fake-effort-ignored.txt: accept a change and keep the level (what
+grok does for a model without reasoning effort).
+
 $GROK_HOME/fake-window.txt (a token count): a prompt that would take the
 session past it is refused the way grok 1.0.41 does (an "Internal error"
 answer, the input_too_large detail on stderr only). $GROK_HOME/fake-crash.txt:
@@ -68,6 +77,21 @@ _pending: dict[str, dict] = {}
 _pending_ev: dict[str, threading.Event] = {}
 _cancelled: dict[str, threading.Event] = {}
 _authed = False
+EFFORT_LEVELS = ["low", "medium", "high", "xhigh"]
+
+
+def spawn_effort() -> str:
+    argv = sys.argv[1:]
+    return argv[argv.index("--reasoning-effort") + 1] if "--reasoning-effort" in argv else "high"
+
+
+def config_options(level: str) -> list[dict]:
+    if (HOME / "fake-no-effort.txt").exists():
+        return [{"id": "model", "name": "Model", "category": "model", "type": "select",
+                 "currentValue": "grok-4.6", "options": [{"value": "grok-4.6", "name": "grok-4.6"}]}]
+    return [{"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level",
+             "type": "select", "currentValue": level,
+             "options": [{"value": v, "name": v} for v in EFFORT_LEVELS]}]
 
 
 def send(msg: dict) -> None:
@@ -183,6 +207,7 @@ def handle_prompt(rid, params):
     data = load(sid)
     if text.startswith("/compact"):
         # A command, not a model turn: no usage, no turn recorded.
+        log({"prompt_effort": data.get("effort"), "session": sid, "text": text[:80]})
         data.setdefault("compact_hints", []).append(text[len("/compact"):].strip())
         compact(sid, data)
         save(sid, data)
@@ -196,6 +221,7 @@ def handle_prompt(rid, params):
         refuse(rid, needed, int(window.read_text()))
         return
     data["turns"].append(text)
+    log({"prompt_effort": data.get("effort"), "session": sid, "text": text[:80]})
     # Context grows with what is sent; GROW <n> adds n tokens (a big tool result).
     data["context"] = needed
     if "<session-maintenance" in text:
@@ -313,14 +339,16 @@ def main():
         elif method == "session/new":
             sid = str(uuid.uuid4())
             save(sid, {"rules": (params.get("_meta") or {}).get("rules"), "cwd": params.get("cwd"),
-                       "turns": []})
+                       "turns": [], "effort": spawn_effort()})
             log({"session_new": sid, "meta": params.get("_meta"), "mcpServers": params.get("mcpServers")})
-            send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "sessionId": sid, "configOptions": config_options(spawn_effort())}})
         elif method == "session/load":
             sid = params["sessionId"]
             log({"session_load": sid, "cwd": params.get("cwd"), "mcpServers": params.get("mcpServers")})
             if session_path(sid).exists():
-                send({"jsonrpc": "2.0", "id": rid, "result": {}})
+                level = load(sid).get("effort") or spawn_effort()
+                send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": config_options(level)}})
             else:
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "session not found"}})
         elif method == "_x.ai/session/fork":
@@ -339,6 +367,22 @@ def main():
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "newSessionId": sid, "parentSessionId": params["sourceSessionId"],
                 "chatMessagesCopied": len(old["turns"]), "newCwd": params["newCwd"]}})
+        elif method == "session/set_config_option":
+            log({"set_config_option": params})
+            value = (params.get("value") or {}).get("value") if isinstance(params.get("value"), dict) else None
+            sid = params.get("sessionId")
+            if (HOME / "fake-effort-fails.txt").exists():
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error"}})
+            elif params.get("configId") != "reasoning_effort" or value not in EFFORT_LEVELS \
+                    or not session_path(sid).exists():
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params"}})
+            else:
+                data = load(sid)
+                if not (HOME / "fake-effort-ignored.txt").exists():
+                    data["effort"] = value
+                    save(sid, data)
+                send({"jsonrpc": "2.0", "id": rid, "result": {
+                    "configOptions": config_options(data.get("effort") or spawn_effort())}})
         elif method == "session/prompt":
             threading.Thread(target=handle_prompt, args=(rid, params), daemon=True).start()
         elif method == "session/cancel":

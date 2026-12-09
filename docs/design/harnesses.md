@@ -105,6 +105,7 @@ voice:
   - A changed hash forks the session (`x.ai/session/fork` with the new `rules`).
 - **Ephemeral runs.** A run without `use_history`/instance gets a fresh session in a process that exits after the turn.
 - **Reasoning effort.** `MIRAGEN_GROK_EFFORT` (`low`, `medium`, `high`, `xhigh`) sets each process's `--reasoning-effort`; `MIRAGEN_GROK_INSTANCE_EFFORT=mira-heartbeat=low,…` overrides it per instance. Unset means grok's default for the model (grok-4.6: high). grok accepts an unknown level without complaint, so miragen refuses one at startup. A spawn's effort shows on the `spawn` span of the run's timings. Ephemeral runs (`/run` without history) are keyed `run-<id>`, so a per-instance level never matches them: they take `MIRAGEN_GROK_EFFORT`.
+- **Per-turn effort.** A turn (`POST /instances/{name}/turns`) or a launch (`POST /runs`) may carry `effort` (`low`, `medium`, `high`, `xhigh`) for a cheaper or a deeper turn without restarting the process. The harness changes the live session with ACP `session/set_config_option` (`reasoning_effort`) right before the prompt, only when the session is at another level, and only if the session lists that option (and level) in its `configOptions`. Effort is session state, so a turn without one, and every maintenance prompt (memory save, compaction, handoff note), first goes back to the configured level (or, with none configured, to the level the session was at when the process first saw it). The level a session is at is read from what grok lists for it, never assumed from the spawn flag: a loaded session can carry an earlier process's level. A change that is not offered, fails or is not taken never fails the turn: the turn runs at the level the session is at, the reason is logged once per instance, and the `effort` span of the turn's timings says what happened (`action`: `set`, `unchanged`, `skipped`, `failed`, `ignored`; `level`: the level the prompt ran at). The Claude Code and Codex harnesses ignore `effort`.
 - **Prewarm.** `MIRAGEN_GROK_PREWARM=conv_*,…` (glob patterns) starts the most recently used matching instances' processes in the background when miragen starts, at most `MIRAGEN_GROK_PREWARM_MAX` (default 1) and never past the process cap. The first turn after a restart then finds its process running (grok start + `session/load` is ~15 s on the homelab). No model call is made.
 - **Eviction.** `MIRAGEN_GROK_MAX_PROCESSES` (default 3) caps idle processes (least recently used goes first), and `MIRAGEN_GROK_IDLE_S` (default 900) stops idle ones; `MIRAGEN_GROK_INSTANCE_IDLE_S=mira-heartbeat=120,…` sets it per instance, so background lanes can stop right after their turn while a chat stays warm for days. Either way the conversation resumes on the next turn.
 - **Timeouts.** `MIRAGEN_GROK_TURN_TIMEOUT_S` (default 600) sends `session/cancel` and drops the process.
@@ -223,7 +224,7 @@ a policy what to do (`miragen/harness/grok_lifecycle.py`):
 
 ### Turns in a conversation instance
 
-`POST /instances/{name}/turns {prompt, idempotency_key, provenance?}` → 202
+`POST /instances/{name}/turns {prompt, idempotency_key, provenance?, effort?}` → 202
 `{turn_id}` starts a turn with the instance's history. It is the base tier's
 name for an instance launch through `/runs`, which stays for
 executor jobs, and it has the same durable, idempotent acceptance: a retried

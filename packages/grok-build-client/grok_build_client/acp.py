@@ -101,6 +101,11 @@ class AcpSession:
     close_reason: str | None = field(default=None, init=False)
     # How long start() took: process spawn, then the ACP initialize handshake (ms).
     start_timings: dict = field(default_factory=dict, init=False)
+    # Each session's live options as the agent last listed them (ACP
+    # `configOptions`: from session/new, session/load, a set_config_option
+    # answer or a `config_option_update` notification), by session id. A
+    # session the agent listed none for is absent.
+    config_options: dict[str, list[dict[str, Any]]] = field(default_factory=dict, init=False)
 
     async def __aenter__(self) -> "AcpSession":
         await self.start()
@@ -263,6 +268,7 @@ class AcpSession:
         session_id = result.get("sessionId") or result.get("session_id")
         if not session_id:
             raise RuntimeError(f"session/new missing sessionId: {result!r}")
+        self._remember_options(str(session_id), result)
         return str(session_id)
 
     async def session_load(
@@ -279,7 +285,31 @@ class AcpSession:
         if cwd:
             params["cwd"] = cwd
         result = await self.request("session/load", params)
-        return str((result or {}).get("sessionId") or session_id)
+        loaded = str((result or {}).get("sessionId") or session_id)
+        self._remember_options(loaded, result)
+        return loaded
+
+    async def set_config_option(self, session_id: str, config_id: str, value: str, *,
+                                timeout: float = 30) -> list[dict[str, Any]] | None:
+        """Change one of a session's live options (ACP
+        `session/set_config_option`, e.g. `reasoning_effort`). Returns the
+        option list the agent answers with (the complete, updated one), or
+        None when it answers without one. The value goes as grok's user guide
+        shows it (`{"value": "<id>"}`)."""
+        result = await self.request("session/set_config_option", {
+            "sessionId": session_id, "configId": config_id, "value": {"value": value}},
+            timeout=timeout)
+        return self._remember_options(session_id, result)
+
+    def _remember_options(self, session_id: str, result: Any) -> list[dict[str, Any]] | None:
+        """Keep the option list an answer carries: `configOptions` in an
+        object, or the list itself."""
+        options = result.get("configOptions") if isinstance(result, dict) else result
+        if not isinstance(options, list):
+            return None
+        options = [o for o in options if isinstance(o, dict)]
+        self.config_options[session_id] = options
+        return options
 
     async def cancel(self, session_id: str, *, settle_s: float = 0.0) -> bool:
         """Ask the agent to stop the in-flight turn (ACP session/cancel
@@ -482,6 +512,10 @@ class AcpSession:
         # (auto_compact_completed) as its own _x.ai/session_notification,
         # same params shape as session/update (observed live).
         if method in ("session/update", "_x.ai/session_notification"):
+            update = params.get("update") if isinstance(params.get("update"), dict) else params
+            if update.get("sessionUpdate") == "config_option_update" and params.get("sessionId"):
+                # Another client (or the agent itself) changed an option.
+                self._remember_options(str(params["sessionId"]), update)
             for norm in normalize_acp_update(params):
                 await self._updates.put(norm)
             return

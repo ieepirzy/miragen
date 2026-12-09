@@ -44,6 +44,7 @@ from miragen.factory import build_agent, registered_handlers, registered_tools
 from miragen.file_secrets import load_file_secrets
 from miragen.model_token import ModelToken, ModelTokenInvalid
 from miragen.model_token import holder as model_token_holder
+from miragen.harness.base import Effort
 from miragen.harness import (
     PYDANTIC_AI, Harness, HarnessTurn, InstanceBusyError, PydanticAIHarness, build_model_harness,
     forget_inactive_harnesses, profile_harness,
@@ -561,6 +562,7 @@ async def run_agent(
     repositories: list | None = None,
     mcp_secret_env: dict[str, str] | None = None,
     instance: str | None = None,
+    effort: Effort | None = None,
 ) -> str:
     """
     Core agent execution. Called by cron/interval/startup and HTTP triggers.
@@ -621,6 +623,7 @@ async def run_agent(
         secret_env=mcp_secret_env or None,
         extra_instructions=memory_packet.text if memory_packet is not None else None,
         mirarun=_mirarun_refs(record),
+        effort=effort,
     )
     harness = _model_harness()
 
@@ -1842,6 +1845,9 @@ class RunLaunchRequest(BaseModel):
     # MiraRun's ids for this run or session (execution-refs/v1): persisted in
     # the run's provenance and set as MIRARUN_* in the agent's environment.
     mirarun: Optional[MiraRunRefs] = None
+    # This run's reasoning effort (see TurnRequest.effort). Not persisted:
+    # it shapes the one dispatch, like the prompt's rendering does.
+    effort: Effort | None = None
 
 
 def _edf_compatibility(resolved: ResolvedEDF) -> dict | None:
@@ -1974,6 +1980,11 @@ class TurnRequest(BaseModel):
     mirarun: MiraRunRefs | None = None
     # This turn's run-scoped credentials (base tier only).
     credentials: TurnCredentials | None = None
+    # This turn's reasoning effort, for a cheaper or a deeper turn without
+    # restarting the agent. Omitted = the instance's configured level. Only a
+    # harness that can change it per turn honours it (Grok); the others run
+    # at their configured level.
+    effort: Effort | None = None
 
 
 @app.post("/instances/{name}/turns", status_code=202, dependencies=[_internal_auth])
@@ -2005,7 +2016,7 @@ async def start_turn(name: str, raw: Request, response: Response):
     result = await _launch_run(
         RunLaunchRequest(prompt=request.prompt, idempotency_key=request.idempotency_key,
                               provenance=request.provenance, instance=name, use_history=True,
-                              mirarun=request.mirarun),
+                              mirarun=request.mirarun, effort=request.effort),
         response,
         turn_secret_env=turn_secret_env)
     return {"turn_id": result["run_id"], "instance": name,
@@ -2190,6 +2201,7 @@ async def _launch_run(
                 mcp_secret_env=mcp_secret_env or None,
                 use_history=request.use_history,
                 instance=request.instance,
+                effort=request.effort,
             )
         except Exception as e:
             # run_agent already wrote the failure to the record; this is just

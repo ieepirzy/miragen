@@ -78,6 +78,12 @@ ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"
 DISPATCHERS = ("use_tool", "search_tool")
 # grok's reasoning-effort levels (grok 1.0.62: low, medium, high, xhigh).
 EFFORTS = ("low", "medium", "high", "xhigh")
+# The live session option that carries it (ACP configOptions; grok's user
+# guide, "Agent mode: session config options").
+EFFORT_OPTION = "reasoning_effort"
+# How long a turn waits for grok to change it before running at the level
+# the session is at.
+EFFORT_SET_TIMEOUT_S = 10.0
 # How long a timed-out turn may take to end 'cancelled' after session/cancel,
 # before its process is killed anyway.
 CANCEL_SETTLE_S = 5.0
@@ -285,10 +291,41 @@ class _Agent:
     # How starting it went (spawn / initialize / session_open, ms; the
     # session mode), until the turn it was started for records it.
     startup: dict | None = None
+    # Reasoning effort, by session id: the level this process last saw a
+    # session take (set_config_option), and the level each session was at
+    # when this process first looked (the level a turn without one returns
+    # to when no effort is configured). Kept by session id, so a rotated or
+    # forked session is looked at afresh instead of assumed.
+    effort_now: dict[str, str | None] = field(default_factory=dict)
+    effort_baseline: dict[str, str | None] = field(default_factory=dict)
 
     @property
     def busy(self) -> bool:
         return self.reserved > 0 or self.lock.locked()
+
+
+def effort_option(options: Any) -> tuple[str | None, list[str] | None] | None:
+    """A session's reasoning-effort option as (the level it is at, the levels
+    it offers), or None when the session lists no such option. ACP lists an
+    option as `{id, currentValue, options: [{value, name}, ...]}`, the
+    values possibly in groups (`{group, options: [...]}`). Read tolerantly:
+    a part the agent leaves out is None ("not said"), never an error."""
+    for opt in options if isinstance(options, list) else []:
+        if not isinstance(opt, dict) or (opt.get("id") or opt.get("configId")) != EFFORT_OPTION:
+            continue
+        current = opt.get("currentValue", opt.get("value"))
+        if isinstance(current, dict):
+            current = current.get("value")
+        values: list[str] = []
+        for entry in opt.get("options") or []:
+            if not isinstance(entry, dict):
+                continue
+            nested = entry.get("options")
+            for item in nested if isinstance(nested, list) else [entry]:
+                if isinstance(item, dict) and isinstance(item.get("value"), str):
+                    values.append(item["value"])
+        return (current if isinstance(current, str) else None), (values or None)
+    return None
 
 
 def _capability_names(profile: AgentProfile) -> list[tuple[str, dict]]:
@@ -415,6 +452,9 @@ class GrokHarness(MiraRunEnv):
         self._spawn_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
         self._reaper: asyncio.Task | None = None
+        # (instance, reason) pairs already logged for a turn effort that could
+        # not be applied: said once per process, then only in the timings.
+        self._effort_noted: set[tuple[str, str]] = set()
         self.prepare()
 
     # ── home, profile, state ─────────────────────────────────────────────
@@ -854,6 +894,7 @@ class GrokHarness(MiraRunEnv):
                             with timer.span("compose"):
                                 text_in = self._compose(turn, instructions_update=deliver_update,
                                                         handoff=handoff)
+                            await self._apply_effort(agent, turn.effort, timer)
                             timer.event("prompt_sent", chars=len(text_in))
                             first = True
                             async for update in agent.acp.prompt(agent.session_id, text_in):
@@ -1047,6 +1088,10 @@ class GrokHarness(MiraRunEnv):
         return self.session_info(instance)
 
     async def _prompt_text(self, agent: _Agent, text: str) -> tuple[str, int | None, list[dict]]:
+        """A maintenance prompt (memory save, compaction, handoff note): at
+        the instance's own reasoning effort, whatever the last chat turn
+        asked for."""
+        await self._apply_effort(agent, None)
         chunks: list[str] = []
         context: int | None = None
         compacted: list[dict] = []
@@ -1062,6 +1107,82 @@ class GrokHarness(MiraRunEnv):
                 elif kind == "error":
                     raise GrokHarnessError(f"grok: {update.get('message')}")
         return "".join(chunks), context, compacted
+
+    async def _apply_effort(self, agent: _Agent, requested: str | None,
+                            timer: TurnTimer | None = None) -> None:
+        """Put the agent's session at the reasoning effort the next prompt
+        should run at, under the agent's lock, right before that prompt.
+
+        Effort is session state: a level a turn asks for stays until changed.
+        So a turn that asks for none goes back to the instance's configured
+        level (GrokSettings.effort_for), or, with none configured, to the
+        level the session was at when this process first looked at it. The
+        level a session is at is what grok lists for it (configOptions, from
+        session/new, session/load and every change), never assumed from the
+        spawn flag: a loaded session can carry an earlier process's level.
+
+        Never fails the turn. A session that does not offer the option (or
+        the level) is left as it is, and a change grok refuses or does not
+        take leaves the level it is at; either is logged once per instance
+        and recorded in the turn's timings (span `effort`). A turn with no
+        effort of its own whose session is already where it should be makes
+        no call and records nothing."""
+        sid = agent.session_id
+        options = (getattr(agent.acp, "config_options", None) or {}).get(sid)
+        option = effort_option(options)
+        if option is None:
+            if requested is not None:
+                self._note_effort(agent.instance, "not_offered",
+                                  "grok lists no reasoning_effort option for this session; "
+                                  "turns run at the level it is at")
+                if timer is not None:
+                    timer.event("effort", requested=requested, action="skipped",
+                                reason="not_offered")
+            return
+        listed, offered = option
+        current = agent.effort_now.get(sid, listed)
+        baseline = agent.effort_baseline.setdefault(sid, current)
+        target = requested or self.settings.effort_for(agent.instance) or baseline
+        if target is None or target == current:
+            if requested is not None and timer is not None:
+                timer.event("effort", requested=requested, level=current, action="unchanged")
+            return
+        if offered is not None and target not in offered:
+            self._note_effort(agent.instance, f"not_offered:{target}",
+                              f"grok does not offer reasoning effort {target!r} for this session "
+                              f"(it offers {', '.join(offered)})")
+            if timer is not None:
+                timer.event("effort", requested=requested, target=target, level=current,
+                            action="skipped", reason="not_offered")
+            return
+        started = time.monotonic()
+        try:
+            answered = await agent.acp.set_config_option(sid, EFFORT_OPTION, target,
+                                                         timeout=EFFORT_SET_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001 — the turn runs at the level it is at
+            logger.warning("grok harness: %s: could not set reasoning effort %s (%s); the "
+                           "prompt runs at %s", agent.instance, target, exc, current or "its level")
+            if timer is not None:
+                timer.add("effort", started, time.monotonic(), requested=requested, target=target,
+                          level=current, action="failed", error=f"{type(exc).__name__}: {exc}"[:200])
+            return
+        after = effort_option(answered)
+        now = after[0] if after is not None and after[0] is not None else target
+        agent.effort_now[sid] = now
+        if now != target:
+            # Accepted, not taken: grok drops the level with a warning when
+            # the model does not support reasoning effort.
+            self._note_effort(agent.instance, f"ignored:{target}",
+                              f"grok accepted reasoning effort {target!r} but the session "
+                              f"stays at {now!r}")
+        if timer is not None:
+            timer.add("effort", started, time.monotonic(), requested=requested, target=target,
+                      level=now, action="set" if now == target else "ignored")
+
+    def _note_effort(self, instance: str, reason: str, message: str) -> None:
+        if (instance, reason) not in self._effort_noted:
+            self._effort_noted.add((instance, reason))
+            logger.warning("grok harness: %s: %s", instance, message)
 
     async def _maintain(self, instance: str, decision: Decision, *,
                         overflow: GrokContextOverflowError | None = None) -> None:

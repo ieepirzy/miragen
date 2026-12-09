@@ -181,7 +181,7 @@ async def client(tmp_path, monkeypatch, holder):
     app_module._run_store = RunStore(root=tmp_path / "runs")
 
     async def fake_run_agent(prompt, *, record=None, repositories=None, mcp_secret_env=None,
-                             use_history=False, instance=None):
+                             use_history=False, instance=None, effort=None):
         logging.getLogger("miragen.test").info("running %s", prompt)
         app_module._run_store.finish(record, status="succeeded", output="ok")
         return "ok"
