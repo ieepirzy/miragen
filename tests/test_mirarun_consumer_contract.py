@@ -14,18 +14,19 @@ the endpoint or fixture and what MiraRun needs instead. MiraRun's own
 `miragen-provider-contract` CI job stays as the end-to-end backstop.
 
 A deliberate break is a reviewed change to the vendored file, made in step
-with MiraRun. To refresh it from MiraRun at commit <sha> (from a mirarun
-checkout at ../mirarun):
+with MiraRun. Re-vendor from a commit on MiraRun main (a pull request's own
+commits are gone after a squash merge); from this checkout, with a mirarun
+checkout at ../mirarun:
 
-    git -C ../mirarun show <sha>:docs/contracts/miragen-api/consumer-contract.json \\
-      | python -c 'import json, sys; c = json.load(sys.stdin); \\
-          c["vendored_from"] = {"repository": "ieepirzy/mirarun", \\
-          "path": "docs/contracts/miragen-api/consumer-contract.json", \\
-          "commit": sys.argv[1]}; print(json.dumps(c, indent=2, sort_keys=True))' <sha> \\
+    git -C ../mirarun fetch origin main
+    sha=$(git -C ../mirarun rev-parse origin/main)
+    git -C ../mirarun show "$sha:docs/contracts/miragen-api/consumer-contract.json" \\
+      | python -c 'import json, sys; c = json.load(sys.stdin); c["vendored_from"] = {"repository": "ieepirzy/mirarun", "path": "docs/contracts/miragen-api/consumer-contract.json", "commit": sys.argv[1]}; print(json.dumps(c, indent=2, sort_keys=True))' "$sha" \\
       > tests/contracts/mirarun-consumer-contract.json
 
 `vendored_from` records where the copy came from; nothing else in the file
-is edited by hand.
+is edited by hand. MiraRun's nightly provider contract run fails while this
+copy differs from its export (mirarun docs/contracts/miragen-api/README.md).
 """
 
 from __future__ import annotations
@@ -58,7 +59,11 @@ AUTH = {CONTRACT["auth"]["header"]: TOKEN}
 LAUNCH_EDF: dict[str, Any] = ENDPOINTS["launch"]["request"]["body"]["edf"]
 AGENT_NAME: str = LAUNCH_EDF["metadata"]["name"]
 AGENT_MODEL: str = LAUNCH_EDF["spec"]["executor"]["model"]
-TERMINAL = {"succeeded", "failed", "abandoned", "cancelled", "interrupted"}
+# The statuses after which MiraRun's projector stops polling a run.
+TERMINAL: list[str] = CONTRACT["run_statuses"]["terminal"]
+# Terminal statuses MiraRun accepts that no MiraGen has ever reported: they
+# need not be in MiraGen's own vocabulary.
+NEVER_REPORTED_BY_MIRAGEN = {"cancelled"}
 
 
 class ContractBroken(AssertionError):
@@ -228,12 +233,67 @@ def _launch(client: TestClient) -> tuple[str, dict[str, Any]]:
 
 
 def _settle(client: TestClient, run_id: str) -> dict[str, Any]:
+    """The run once it reaches a status MiraRun treats as terminal."""
     deadline = time.monotonic() + 20
     while True:
         record = _expect("get_run", _send(client, "get_run", run_id=run_id), "ok", run_id=run_id)
-        if record["status"] in TERMINAL or time.monotonic() > deadline:
+        if record["status"] in TERMINAL:
             return record
+        if time.monotonic() > deadline:
+            raise ContractBroken(
+                f"GET /runs/{run_id}: the run never reached a status MiraRun treats as "
+                f"terminal {TERMINAL}; it is {record['status']!r}, so MiraRun would poll it "
+                "forever"
+            )
         time.sleep(0.05)
+
+
+def _cursor_problems(after: int, page: dict[str, Any]) -> list[str]:
+    """MiraRun's projector rules for one event page read after `after`
+    (mirarun projector/runs.py `_validate_page`), named in the contract."""
+    events = CONTRACT["events"]
+    sequences = [event["seq"] for event in page["events"]]
+    broken = {
+        "next_after_never_moves_backwards": page["next_after"] < after,
+        "next_after_advances_while_has_more": page["has_more"] and page["next_after"] <= after,
+        "sequences_strictly_increase": sequences != sorted(set(sequences)),
+        "sequences_are_after_the_cursor": any(sequence <= after for sequence in sequences),
+        "next_after_is_the_last_sequence": bool(sequences) and page["next_after"] != sequences[-1],
+        "event_schema_is_supported": any(
+            event["schema"] not in events["supported_schemas"] for event in page["events"]
+        ),
+    }
+    unknown = set(events["cursor_rules"]) - set(broken)
+    if unknown:
+        raise AssertionError(
+            f"the vendored contract names cursor rules {sorted(unknown)}, which this replay "
+            "does not implement: update tests/test_mirarun_consumer_contract.py"
+        )
+    return [rule for rule in events["cursor_rules"] if broken[rule]]
+
+
+def _read_events(client: TestClient, run_id: str) -> list[dict[str, Any]]:
+    """The run's events, paged one at a time from the start, as MiraRun's
+    projector reads them: every page must keep its cursor rules."""
+    events: list[dict[str, Any]] = []
+    after = 0
+    for _ in range(1000):
+        query = {**ENDPOINTS["get_events"]["request"]["query"], "after": str(after), "limit": "1"}
+        page = _expect(
+            "get_events", _send(client, "get_events", query=query, run_id=run_id), "ok",
+            run_id=run_id,
+        )
+        problems = _cursor_problems(after, page)
+        if problems:
+            raise ContractBroken(
+                f"GET /runs/{run_id}/events?after={after}&limit=1: MiraRun's projector refuses "
+                f"this page ({', '.join(problems)}): {json.dumps(page)[:400]}"
+            )
+        events += page["events"]
+        if not page["has_more"]:
+            return events
+        after = page["next_after"]
+    raise ContractBroken(f"GET /runs/{run_id}/events: has_more never ended")
 
 
 # ── The services under test ──────────────────────────────────────────────────
@@ -386,13 +446,10 @@ def test_the_control_routes_refuse_a_request_without_the_token(service, request)
 def test_resolve_answers_each_fixture_as_mirarun_expects(service, fixture) -> None:
     expect = fixture["expect"]
     response = _send(service, "resolve", body=_resolve_body(fixture["edf"]))
-    if response.status_code != expect["status"]:
-        raise ContractBroken(
-            f"POST /profiles/resolve of {fixture['source']}: MiraRun expects HTTP "
-            f"{expect['status']} ({expect['meaning']}), got {response.status_code}. "
-            f"Body: {response.text[:400]}"
-        )
-    resolution = _expect("resolve", response, expect["meaning"])
+    try:
+        resolution = _expect("resolve", response, expect["meaning"])
+    except ContractBroken as broken:
+        raise ContractBroken(f"{fixture['source']}: {broken}") from None
     check = expect.get("check")
     if check == "change_review_resolution":
         problems = _change_review_problems(resolution, fixture["edf"])
@@ -417,10 +474,9 @@ def test_a_run_launches_and_is_read_as_mirarun_does(service, request) -> None:
             "POST /runs: relaunching with the same idempotency_key must answer the same "
             "run with duplicate: true (MiraRun's recovery contract)"
         )
-    record = _settle(service, run_id)
-    assert record["status"] == "succeeded", record
-
-    _expect("get_events", _send(service, "get_events", run_id=run_id), "ok", run_id=run_id)
+    _settle(service, run_id)
+    events = _read_events(service, run_id)
+    assert len(events) >= 2, "too few events to exercise the cursor"
     if request.node.callspec.params["service"] == "agent":
         # An agent's own run list; miragend serves no GET /runs.
         listed = _expect("list_runs", _send(service, "list_runs"), "ok")
@@ -430,10 +486,48 @@ def test_a_run_launches_and_is_read_as_mirarun_does(service, request) -> None:
         _expect(control, _send(service, control, run_id=run_id), meaning, run_id=run_id)
 
 
-def test_unknown_runs_are_not_found(agent) -> None:
+def test_a_run_whose_model_fails_ends_in_a_terminal_status(agent) -> None:
+    """MiraRun stops polling a run only at one of its terminal statuses, so
+    a failed run must reach one too."""
+    from pydantic_ai.models.function import FunctionModel
+
+    import miragen.app as app_module
+
+    def fail(_messages, _info):
+        raise RuntimeError("the model failed")
+
+    app_module._agent.model = FunctionModel(fail, model_name=AGENT_MODEL)
+    resolved = _expect("resolve", _send(agent, "resolve", body=_resolve_body(LAUNCH_EDF)), "ok")
+    body = copy.deepcopy(ENDPOINTS["launch"]["request"]["body"])
+    body["idempotency_key"] += "-fails"
+    body["expected_sha256"] = resolved["sha256"]
+    values = {"resolved_sha256": resolved["sha256"]}
+    launched = _expect("launch", _send(agent, "launch", body=body, **values), "ok", **values)
+    record = _settle(agent, launched["run_id"])
+    assert record["status"] != "succeeded", record
+    _read_events(agent, launched["run_id"])
+
+
+def test_every_terminal_status_miragen_reports_keeps_its_name(agent) -> None:
+    """A run record from before a rename (an executor-tier run's
+    `abandoned`, say) must still read as terminal to MiraRun."""
+    import miragen.app as app_module
+
+    schema = app_module.app.openapi()["components"]["schemas"]["RunRecord"]["properties"]["status"]
+    vocabulary = set(schema.get("enum") or [])
+    assert vocabulary, schema
+    missing = set(TERMINAL) - NEVER_REPORTED_BY_MIRAGEN - vocabulary
+    if missing:
+        raise ContractBroken(
+            f"RunRecord.status no longer has {sorted(missing)}, which MiraRun treats as "
+            f"terminal (it has {sorted(vocabulary)})"
+        )
+
+
+def test_unknown_runs_are_not_found(service) -> None:
     missing = {"run_id": "0" * 32}
     for endpoint in ("get_run", "get_events"):
-        _expect(endpoint, _send(agent, endpoint, **missing), "not_found", **missing)
+        _expect(endpoint, _send(service, endpoint, **missing), "not_found", **missing)
 
 
 def test_managed_schedules_reconcile_as_mirarun_does(agent) -> None:
@@ -613,8 +707,21 @@ def _canonical_problems(
     spec = canonical.get("spec")
     if not isinstance(spec, dict):
         return ["no spec"]
+    # MiraRun runs validate_edf on the canonical document without its empty
+    # members, the workspace kept; the contract's EDF schema is its rule set.
+    document = _without_empty(canonical)
+    document.setdefault("spec", {})["workspace"] = spec.get("workspace")
+    if rule.get("validate_with") is not None:
+        validator = jsonschema.Draft202012Validator(CONTRACT[rule["validate_with"]])
+        problems = [
+            f"not a valid EDF ({'/'.join(map(str, error.absolute_path)) or '(document)'}: "
+            f"{error.message})"
+            for error in sorted(validator.iter_errors(document), key=lambda e: list(e.absolute_path))
+        ]
+    else:
+        problems = []
     cleaned = _without_empty(spec)
-    problems = [f"spec.{key} is not allowed" for key in sorted(set(cleaned) - set(rule["spec_keys"]))]
+    problems += [f"spec.{key} is not allowed" for key in sorted(set(cleaned) - set(rule["spec_keys"]))]
     executor = cleaned.get("executor") or {}
     inert = rule["executor_inert_defaults"]
     problems += [
@@ -637,11 +744,15 @@ def _canonical_problems(
     if "preset" in tools:
         problems.append("spec.tools.preset is not allowed")
     secrets = cleaned.get("secrets") or []
-    source_secrets = _without_empty(edf["spec"].get("secrets") or [])
-    if secrets != source_secrets:
-        problems.append(f"spec.secrets must be the document's: {secrets}")
+    credential = rule["credential_secret"]
+    if len(secrets) != credential["count"] or not all(
+        str(secret.get("providerRef") or "").startswith(credential["provider_ref_prefix"])
+        and secret.get("exposeAs") == credential["expose_as"]
+        for secret in secrets
+    ):
+        problems.append(f"spec.secrets must be exactly the run's credential: {secrets}")
     servers = tools.get("mcpServers") or []
-    secret_name = source_secrets[0]["name"] if source_secrets else None
+    secret_name = secrets[0].get("name") if len(secrets) == 1 else None
     expected = {
         **rule["review_server"],
         "url": rules["review_url"],
@@ -649,8 +760,11 @@ def _canonical_problems(
     }
     if len(servers) != 1 or {k: v for k, v in servers[0].items() if k != "name"} != expected:
         problems.append(f"spec.tools.mcpServers must be exactly the broker's: {servers}")
-    if cleaned.get("network") != _without_empty(edf["spec"].get("network")):
-        problems.append(f"spec.network must be the document's: {cleaned.get('network')}")
+    if cleaned.get("network") not in rule["network"]["accepted"]:
+        problems.append(
+            f"spec.network {cleaned.get('network')} is not one MiraRun accepts for the "
+            f"broker: {rule['network']['accepted']}"
+        )
     if cleaned.get("lifecycle"):
         problems.append("spec.lifecycle must run nothing")
     return problems

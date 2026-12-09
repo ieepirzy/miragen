@@ -37,6 +37,13 @@
     ],
     "broker_url": "https://broker.consumer-contract.test",
     "canonical": {
+      "credential_secret": {
+        "count": 1,
+        "expose_as": {
+          "environmentVariable": "MIRARUN_BROKER_CREDENTIAL"
+        },
+        "provider_ref_prefix": "mirarun-change-review-credential://"
+      },
       "executor_free_keys": [
         "budget",
         "kind",
@@ -53,6 +60,25 @@
         "timeout": "30m"
       },
       "executor_kind": "model",
+      "network": {
+        "accepted": [
+          {
+            "allowedHosts": [
+              "broker.consumer-contract.test"
+            ],
+            "outbound": "allowlist"
+          },
+          {
+            "allowedHosts": [
+              "broker.consumer-contract.test:443"
+            ],
+            "outbound": "allowlist"
+          },
+          {
+            "outbound": "deny"
+          }
+        ]
+      },
       "off_tools": [
         "shell",
         "git",
@@ -70,7 +96,8 @@
         "secrets",
         "tools",
         "workspace"
-      ]
+      ],
+      "validate_with": "edf_schema"
     },
     "canonical_json": {
       "ensure_ascii": false,
@@ -190,8 +217,7 @@
         }
       },
       "expect": {
-        "meaning": "rejected",
-        "status": 422
+        "meaning": "rejected"
       },
       "name": "executor-tier",
       "source": "docs/contracts/miragen-api/fixtures/executor-tier.json"
@@ -218,8 +244,7 @@
         }
       },
       "expect": {
-        "meaning": "ok",
-        "status": 200
+        "meaning": "ok"
       },
       "name": "model-tier",
       "source": "docs/contracts/miragen-api/fixtures/model-tier.json"
@@ -331,8 +356,7 @@
         }
       },
       "expect": {
-        "meaning": "rejected",
-        "status": 422
+        "meaning": "rejected"
       },
       "name": "valid-default-dev",
       "source": "docs/contracts/edf/examples/valid-default-dev.json"
@@ -370,8 +394,7 @@
         }
       },
       "expect": {
-        "meaning": "rejected",
-        "status": 422
+        "meaning": "rejected"
       },
       "name": "dotdot-mount-path",
       "source": "docs/contracts/edf/examples/invalid/dotdot-mount-path.json"
@@ -419,8 +442,7 @@
         }
       },
       "expect": {
-        "meaning": "rejected",
-        "status": 422
+        "meaning": "rejected"
       },
       "name": "duplicate-mount-path",
       "source": "docs/contracts/edf/examples/invalid/duplicate-mount-path.json"
@@ -532,8 +554,7 @@
         }
       },
       "expect": {
-        "meaning": "rejected",
-        "status": 422
+        "meaning": "rejected"
       },
       "name": "non-positive-token-budget",
       "source": "docs/contracts/edf/examples/invalid/non-positive-token-budget.json"
@@ -564,8 +585,7 @@
         }
       },
       "expect": {
-        "meaning": "rejected",
-        "status": 422
+        "meaning": "rejected"
       },
       "name": "non-string-env-var",
       "source": "docs/contracts/edf/examples/invalid/non-string-env-var.json"
@@ -600,8 +620,7 @@
         }
       },
       "expect": {
-        "meaning": "rejected",
-        "status": 422
+        "meaning": "rejected"
       },
       "name": "undeclared-secret-ref",
       "source": "docs/contracts/edf/examples/invalid/undeclared-secret-ref.json"
@@ -642,8 +661,7 @@
         }
       },
       "expect": {
-        "meaning": "rejected",
-        "status": 422
+        "meaning": "rejected"
       },
       "name": "unknown-field",
       "source": "docs/contracts/edf/examples/invalid/unknown-field.json"
@@ -699,13 +717,436 @@
       },
       "expect": {
         "check": "change_review_resolution",
-        "meaning": "ok",
-        "status": 200
+        "meaning": "ok"
       },
       "name": "change-review",
       "source": "mirarun.application.change_review_environment.environment_template"
     }
   ],
+  "edf_schema": {
+    "$defs": {
+      "duration": {
+        "description": "Documented duration grammar; resolves to integer seconds. One or more <integer><unit> segments, units from smallest to largest not repeated, e.g. '30m', '10m', '1h30m', '45s'.",
+        "minLength": 2,
+        "pattern": "^([0-9]+h)?([0-9]+m)?([0-9]+s)?$",
+        "type": "string"
+      },
+      "executor": {
+        "additionalProperties": false,
+        "properties": {
+          "approvals": {
+            "additionalProperties": false,
+            "properties": {
+              "unattended": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "budget": {
+            "additionalProperties": false,
+            "properties": {
+              "tokensPerRun": {
+                "exclusiveMinimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "kind": {
+            "description": "Executor adapter selection, e.g. codex, claude-code, spawn.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoningEffort": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "sandbox": {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "enum": [
+                  "read-only",
+                  "workspace-write",
+                  "full-access"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "timeout": {
+            "$ref": "#/$defs/duration"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "lifecycle": {
+        "additionalProperties": false,
+        "description": "Lifecycle phases stay distinct because cacheability, credentials, timeout, and failure policy differ; the schema must not collapse all phases into one script.",
+        "properties": {
+          "afterRun": {
+            "$ref": "#/$defs/lifecyclePhase"
+          },
+          "beforeRun": {
+            "$ref": "#/$defs/lifecyclePhase"
+          },
+          "workspaceSetup": {
+            "$ref": "#/$defs/lifecyclePhase"
+          }
+        },
+        "type": "object"
+      },
+      "lifecyclePhase": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "run": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "timeout": {
+              "$ref": "#/$defs/duration"
+            },
+            "workingDirectory": {
+              "$ref": "#/$defs/mountPath"
+            }
+          },
+          "required": [
+            "id",
+            "run"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "mcpServer": {
+        "additionalProperties": false,
+        "properties": {
+          "auth": {
+            "additionalProperties": false,
+            "properties": {
+              "bearerTokenSecretRef": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "transport": {
+            "enum": [
+              "streamable-http",
+              "sse",
+              "stdio"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "transport",
+          "url"
+        ],
+        "type": "object"
+      },
+      "mountPath": {
+        "description": "Relative, normalized workspace-mount path. Must not be absolute, must not contain '..' path segments, and must not be empty or '.'.",
+        "minLength": 1,
+        "not": {
+          "anyOf": [
+            {
+              "pattern": "^/"
+            },
+            {
+              "pattern": "(^|/)\\.\\.(/|$)"
+            },
+            {
+              "pattern": "(^|/)\\.(/|$)"
+            },
+            {
+              "pattern": "//"
+            },
+            {
+              "pattern": "^$"
+            }
+          ]
+        },
+        "type": "string"
+      },
+      "network": {
+        "additionalProperties": false,
+        "properties": {
+          "allowedHosts": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "outbound": {
+            "description": "Defaults to deny except for explicitly selected presets.",
+            "enum": [
+              "deny",
+              "allowlist"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "outbound"
+        ],
+        "type": "object"
+      },
+      "repository": {
+        "additionalProperties": false,
+        "properties": {
+          "mountPath": {
+            "$ref": "#/$defs/mountPath"
+          },
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "ref": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "source": {
+            "additionalProperties": false,
+            "properties": {
+              "connectionRef": {
+                "description": "Opaque repository connection reference. Never a clone URL containing credentials.",
+                "minLength": 1,
+                "type": "string"
+              },
+              "provider": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "connectionRef"
+            ],
+            "type": "object"
+          },
+          "writable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "source",
+          "ref",
+          "mountPath"
+        ],
+        "type": "object"
+      },
+      "secretRef": {
+        "additionalProperties": false,
+        "description": "Typed reference to a secret. Resolution values are injected ephemerally at run time and are never stored in the EDF or persisted run/event data.",
+        "properties": {
+          "exposeAs": {
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "environmentVariable": {
+                "pattern": "^[A-Z_][A-Z0-9_]*$",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "providerRef": {
+            "description": "Opaque secret-provider reference URI, e.g. secret-provider://github/app-installation.",
+            "minLength": 1,
+            "pattern": "^[a-zA-Z][a-zA-Z0-9+.-]*://.+",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "providerRef",
+          "exposeAs"
+        ],
+        "type": "object"
+      },
+      "target": {
+        "additionalProperties": true,
+        "description": "External target reference. Deferred beyond an empty list until Stage 3; kept open (adapter-owned) here so v1alpha1 documents with targets: [] validate without changes.",
+        "properties": {
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "tools": {
+        "additionalProperties": false,
+        "properties": {
+          "git": {
+            "type": "boolean"
+          },
+          "github": {
+            "type": "boolean"
+          },
+          "mcpServers": {
+            "items": {
+              "$ref": "#/$defs/mcpServer"
+            },
+            "type": "array"
+          },
+          "preset": {
+            "description": "Versioned preset name; expands through a versioned preset before hashing.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "runtimeDiscovery": {
+            "type": "boolean"
+          },
+          "shell": {
+            "type": "boolean"
+          },
+          "webSearch": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "variables": {
+        "additionalProperties": {
+          "type": "string"
+        },
+        "description": "Free-form non-secret environment variables exposed to the run.",
+        "type": "object"
+      },
+      "workspace": {
+        "additionalProperties": false,
+        "properties": {
+          "repositories": {
+            "description": "Repository names and mount paths must be unique and mount paths must not overlap; enforced by the accompanying validator beyond what JSON Schema alone can express.",
+            "items": {
+              "$ref": "#/$defs/repository"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repositories"
+        ],
+        "type": "object"
+      }
+    },
+    "$id": "https://mirarun.io/schemas/edf/v1alpha1.schema.json",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Envelope and validation rules for mirarun.io/v1alpha1 Environment documents, per docs/architecture/implementation-plan.md section 6 (EDF schema proposal). This is declarative desired state, not a serialized MiraGen AgentProfile; canonicalization/resolution into a strict runtime profile happens downstream in MiraGen.",
+    "properties": {
+      "apiVersion": {
+        "const": "mirarun.io/v1alpha1",
+        "description": "Required. Breaking semantic changes require a new apiVersion and explicit conversion."
+      },
+      "kind": {
+        "const": "Environment"
+      },
+      "metadata": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "minLength": 1,
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "spec": {
+        "additionalProperties": false,
+        "properties": {
+          "executor": {
+            "$ref": "#/$defs/executor"
+          },
+          "lifecycle": {
+            "$ref": "#/$defs/lifecycle"
+          },
+          "network": {
+            "$ref": "#/$defs/network"
+          },
+          "secrets": {
+            "items": {
+              "$ref": "#/$defs/secretRef"
+            },
+            "type": "array"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/$defs/target"
+            },
+            "type": "array"
+          },
+          "tools": {
+            "$ref": "#/$defs/tools"
+          },
+          "variables": {
+            "$ref": "#/$defs/variables"
+          },
+          "workspace": {
+            "$ref": "#/$defs/workspace"
+          }
+        },
+        "required": [
+          "executor",
+          "workspace"
+        ],
+        "type": "object"
+      }
+    },
+    "required": [
+      "apiVersion",
+      "kind",
+      "metadata",
+      "spec"
+    ],
+    "title": "MiraRun Environment Definition File (EDF) v1alpha1",
+    "type": "object"
+  },
   "endpoints": {
     "abandon": {
       "capability": null,
@@ -2900,6 +3341,20 @@
       }
     }
   },
+  "events": {
+    "cursor_rules": [
+      "next_after_never_moves_backwards",
+      "next_after_advances_while_has_more",
+      "sequences_strictly_increase",
+      "sequences_are_after_the_cursor",
+      "next_after_is_the_last_sequence",
+      "event_schema_is_supported"
+    ],
+    "supported_schemas": [
+      "miragen/run-event/v1",
+      "miragen/executor-event/v1"
+    ]
+  },
   "model_tier_run_controls": {
     "abandon": "rejected",
     "get_diff": "rejected",
@@ -2911,13 +3366,21 @@
     "resolved_sha256": "{resolved_sha256}",
     "run_id": "{run_id}"
   },
+  "run_statuses": {
+    "terminal": [
+      "abandoned",
+      "cancelled",
+      "failed",
+      "succeeded"
+    ]
+  },
   "source": {
     "generator": "scripts/export_miragen_consumer_contract.py",
     "path": "docs/contracts/miragen-api/consumer-contract.json",
     "repository": "ieepirzy/mirarun"
   },
   "vendored_from": {
-    "commit": "00b05a7857fcc7e5e606b0d69dace45db3cf3bea",
+    "commit": "165486c6ae1fbf14cb45480a04f1b93cd1353bd7",
     "path": "docs/contracts/miragen-api/consumer-contract.json",
     "repository": "ieepirzy/mirarun"
   }
