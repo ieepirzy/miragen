@@ -3380,7 +3380,7 @@
     "repository": "ieepirzy/mirarun"
   },
   "vendored_from": {
-    "commit": "165486c6ae1fbf14cb45480a04f1b93cd1353bd7",
+    "commit": "b0095c8bd05cabc4a149d7afe42af62a352c4623",
     "path": "docs/contracts/miragen-api/consumer-contract.json",
     "repository": "ieepirzy/mirarun"
   }
