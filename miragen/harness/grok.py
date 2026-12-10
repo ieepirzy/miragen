@@ -48,7 +48,7 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
-from grok_build_client import AcpSession
+from grok_build_client import AcpRequestError, AcpSession
 
 from miragen.harness.grok_hermetic import hermetic_home_dir, write_hermetic_home
 from miragen.harness.base import (
@@ -292,11 +292,14 @@ class _Agent:
     # session mode), until the turn it was started for records it.
     startup: dict | None = None
     # Reasoning effort, by session id: the level this process last saw a
-    # session take (set_config_option), and the level each session was at
-    # when this process first looked (the level a turn without one returns
-    # to when no effort is configured). Kept by session id, so a rotated or
-    # forked session is looked at afresh instead of assumed.
+    # session take (set_config_option), or None once a change's outcome is
+    # unknown (it timed out, and grok may still apply it), so the next prompt
+    # sets its level again. Kept by session id, so a rotated or forked
+    # session is read afresh instead of assumed.
     effort_now: dict[str, str | None] = field(default_factory=dict)
+    # An ephemeral run's baseline: the level its session started at. A named
+    # instance keeps its baseline in the harness state instead (see
+    # GrokHarness._effort_baseline), so it survives a restart.
     effort_baseline: dict[str, str | None] = field(default_factory=dict)
 
     @property
@@ -586,6 +589,7 @@ class GrokHarness(MiraRunEnv):
         session_id = await acp.session_new(cwd, mcp_servers=[], yolo=False, meta=rules)
         if not ephemeral:
             await self._save_instance(instance, session_id)
+            await self._keep_effort_baseline(instance, acp, session_id)
             if not (known or {}).get("session_started_at"):
                 await self._update_instance(instance, seq=int((known or {}).get("seq") or 1),
                                             session_started_at=time.time(), turns=0,
@@ -1115,18 +1119,24 @@ class GrokHarness(MiraRunEnv):
 
         Effort is session state: a level a turn asks for stays until changed.
         So a turn that asks for none goes back to the instance's configured
-        level (GrokSettings.effort_for), or, with none configured, to the
-        level the session was at when this process first looked at it. The
-        level a session is at is what grok lists for it (configOptions, from
+        level (GrokSettings.effort_for), or, with none configured, to its
+        baseline: the level its first session started at, kept in the
+        instance's state so that a restarted process, which loads the session
+        at whatever level the last turn left, still knows where to go back to
+        (_effort_baseline). With neither, a turn's own level would stay for
+        every later turn, so it is refused (`no_baseline`). The level a
+        session is at is what grok lists for it (configOptions, from
         session/new, session/load and every change), never assumed from the
-        spawn flag: a loaded session can carry an earlier process's level.
+        spawn flag.
 
         Never fails the turn. A session that does not offer the option (or
-        the level) is left as it is, and a change grok refuses or does not
-        take leaves the level it is at; either is logged once per instance
-        and recorded in the turn's timings (span `effort`). A turn with no
-        effort of its own whose session is already where it should be makes
-        no call and records nothing."""
+        the level) is left as it is, and a change grok refuses, does not take
+        or does not answer in time leaves the level it is at; each reason is
+        logged once per instance and recorded in the turn's timings (span
+        `effort`). A change that timed out may still be applied late, so the
+        level is then unknown and the next prompt sets it again. A turn with
+        no effort of its own whose session is already where it should be
+        makes no call and records nothing."""
         sid = agent.session_id
         options = (getattr(agent.acp, "config_options", None) or {}).get(sid)
         option = effort_option(options)
@@ -1140,12 +1150,25 @@ class GrokHarness(MiraRunEnv):
                                 reason="not_offered")
             return
         listed, offered = option
-        current = agent.effort_now.get(sid, listed)
-        baseline = agent.effort_baseline.setdefault(sid, current)
-        target = requested or self.settings.effort_for(agent.instance) or baseline
+        current = agent.effort_now.get(sid, listed)  # None: not known
+        baseline = await self._effort_baseline(agent, listed)
+        configured = self.settings.effort_for(agent.instance)
+        target = requested or configured or baseline
         if target is None or target == current:
             if requested is not None and timer is not None:
                 timer.event("effort", requested=requested, level=current, action="unchanged")
+            return
+        if configured is None and baseline is None:
+            # Only a turn's own level gets here, and nothing would bring the
+            # session back from it.
+            self._note_effort(agent.instance, "no_baseline",
+                              "no reasoning effort is configured and the level this instance's "
+                              "session started at is not known, so a turn's effort could not be "
+                              "undone; turns run at the level the session is at (set "
+                              "MIRAGEN_GROK_EFFORT to allow per-turn effort)")
+            if timer is not None:
+                timer.event("effort", requested=requested, level=current, action="skipped",
+                            reason="no_baseline")
             return
         if offered is not None and target not in offered:
             self._note_effort(agent.instance, f"not_offered:{target}",
@@ -1160,11 +1183,21 @@ class GrokHarness(MiraRunEnv):
             answered = await agent.acp.set_config_option(sid, EFFORT_OPTION, target,
                                                          timeout=EFFORT_SET_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001 — the turn runs at the level it is at
-            logger.warning("grok harness: %s: could not set reasoning effort %s (%s); the "
-                           "prompt runs at %s", agent.instance, target, exc, current or "its level")
+            if isinstance(exc, TimeoutError):
+                error = f"timed out after {EFFORT_SET_TIMEOUT_S:g}s"
+            else:
+                error = f"{type(exc).__name__}: {exc}"[:200]
+            if not isinstance(exc, AcpRequestError):
+                # No answer (a timeout, or the agent went away): grok may
+                # still apply the change, so the level is no longer known and
+                # the next prompt sets it again.
+                agent.effort_now[sid] = current = None
+            self._note_effort(agent.instance, f"failed:{type(exc).__name__}",
+                              f"could not set reasoning effort {target!r} ({error}); the prompt "
+                              f"runs at {current or 'the level the session is at'}")
             if timer is not None:
                 timer.add("effort", started, time.monotonic(), requested=requested, target=target,
-                          level=current, action="failed", error=f"{type(exc).__name__}: {exc}"[:200])
+                          level=current, action="failed", error=error)
             return
         after = effort_option(answered)
         now = after[0] if after is not None and after[0] is not None else target
@@ -1178,6 +1211,38 @@ class GrokHarness(MiraRunEnv):
         if timer is not None:
             timer.add("effort", started, time.monotonic(), requested=requested, target=target,
                       level=now, action="set" if now == target else "ignored")
+
+    async def _effort_baseline(self, agent: _Agent, listed: str | None) -> str | None:
+        """The level a turn without effort goes back to when none is
+        configured: the level the instance's session started at.
+
+        A named instance keeps it in its state entry (`effort_baseline`),
+        written when a session/new is first seen (_keep_effort_baseline) and
+        kept across rotation and fork, so a restarted process that loads a
+        session a turn left at another level still knows it. An entry from
+        before this was kept has none; its sessions were never changed per
+        turn (this method runs before every change and writes the key first),
+        so the level its session is at now is the one it started at. A key
+        kept as None means the level was not known then; it is not guessed
+        later. An ephemeral run has no state: its one session's first
+        reading is kept in memory."""
+        sid = agent.session_id
+        if agent.ephemeral:
+            return agent.effort_baseline.setdefault(sid, listed)
+        entry = self._load_state().get(agent.instance) or {}
+        if "effort_baseline" in entry:
+            return entry["effort_baseline"]
+        await self._update_instance(agent.instance, effort_baseline=listed)
+        return listed
+
+    async def _keep_effort_baseline(self, instance: str, acp: Any, session_id: str) -> None:
+        """At a session/new: keep the level the fresh session starts at as the
+        instance's effort baseline, unless it already has one (rotation and
+        fork keep the first)."""
+        option = effort_option((getattr(acp, "config_options", None) or {}).get(session_id))
+        level = option[0] if option is not None else None
+        if level is not None and (self._load_state().get(instance) or {}).get("effort_baseline") is None:
+            await self._update_instance(instance, effort_baseline=level)
 
     def _note_effort(self, instance: str, reason: str, message: str) -> None:
         if (instance, reason) not in self._effort_noted:
@@ -1320,6 +1385,7 @@ class GrokHarness(MiraRunEnv):
             with contextlib.suppress(Exception):
                 await self.on_lifecycle(instance, "closed", {"reason": decision.reason})
         agent.session_id = new
+        await self._keep_effort_baseline(instance, agent.acp, new)
         stored, extra = handoff.split_json()
         retired = list(entry.get("retired") or []) + [{"session_id": old, "retired_at": rotated_at}]
         retired = self._prune_retired(instance, retired)

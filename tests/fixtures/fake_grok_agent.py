@@ -27,11 +27,17 @@ anything else is echoed back.
 Reasoning effort: session/new and session/load list a `reasoning_effort`
 option (configOptions) at the level the session is at (a new session at
 `--reasoning-effort`, else "high"; a loaded one at the level it was saved
-with), and session/set_config_option changes it (value `{"value": <id>}`).
-Each prompt logs the level it ran at. $GROK_HOME/fake-no-effort.txt: list no
-such option. $GROK_HOME/fake-effort-fails.txt: refuse every change.
+with), and session/set_config_option changes it (value: the bare id, as
+ACP's schema has it, or `{"value": <id>}`, as grok's user guide example has
+it; $GROK_HOME/fake-effort-shape.txt, "bare" or "wrapped", accepts only that
+one and answers the other with invalid params, -32602). Each prompt logs the
+level it ran at. $GROK_HOME/fake-no-effort.txt: list no such option.
+$GROK_HOME/fake-effort-no-current.txt: list it without its currentValue.
+$GROK_HOME/fake-effort-fails.txt: refuse every change.
 $GROK_HOME/fake-effort-ignored.txt: accept a change and keep the level (what
 grok does for a model without reasoning effort).
+$GROK_HOME/fake-effort-late.txt (seconds): the next change is applied, and
+answered, that much later (the file is then removed).
 
 $GROK_HOME/fake-window.txt (a token count): a prompt that would take the
 session past it is refused the way grok 1.0.41 does (an "Internal error"
@@ -89,9 +95,41 @@ def config_options(level: str) -> list[dict]:
     if (HOME / "fake-no-effort.txt").exists():
         return [{"id": "model", "name": "Model", "category": "model", "type": "select",
                  "currentValue": "grok-4.6", "options": [{"value": "grok-4.6", "name": "grok-4.6"}]}]
-    return [{"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level",
-             "type": "select", "currentValue": level,
-             "options": [{"value": v, "name": v} for v in EFFORT_LEVELS]}]
+    option = {"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level",
+              "type": "select", "currentValue": level,
+              "options": [{"value": v, "name": v} for v in EFFORT_LEVELS]}
+    if (HOME / "fake-effort-no-current.txt").exists():
+        del option["currentValue"]
+    return [option]
+
+
+def effort_value(params: dict) -> str | None:
+    """The level a set_config_option asks for, if its value has a shape this
+    fake accepts (fake-effort-shape.txt; both by default)."""
+    raw = params.get("value")
+    shape_file = HOME / "fake-effort-shape.txt"
+    shape = shape_file.read_text().strip() if shape_file.exists() else None
+    if isinstance(raw, str) and shape in (None, "bare"):
+        return raw
+    if isinstance(raw, dict) and shape in (None, "wrapped"):
+        return raw.get("value")
+    return None
+
+
+def set_effort(rid, sid: str, value: str, delay: float = 0.0) -> None:
+    time.sleep(delay)
+    data = load(sid)
+    if not (HOME / "fake-effort-ignored.txt").exists():
+        data["effort"] = value
+        save(sid, data)
+    if delay:
+        log({"late_effort": value, "session": sid})
+    options = config_options(data.get("effort") or spawn_effort())
+    # grok mirrors every change as a notification too.
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": sid, "update": {"sessionUpdate": "config_option_update",
+                                     "configOptions": options}}})
+    send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": options}})
 
 
 def send(msg: dict) -> None:
@@ -369,24 +407,21 @@ def main():
                 "chatMessagesCopied": len(old["turns"]), "newCwd": params["newCwd"]}})
         elif method == "session/set_config_option":
             log({"set_config_option": params})
-            value = (params.get("value") or {}).get("value") if isinstance(params.get("value"), dict) else None
+            value = effort_value(params)
             sid = params.get("sessionId")
+            late = HOME / "fake-effort-late.txt"
             if (HOME / "fake-effort-fails.txt").exists():
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error"}})
             elif params.get("configId") != "reasoning_effort" or value not in EFFORT_LEVELS \
                     or not session_path(sid).exists():
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params"}})
+            elif late.exists():
+                delay = float(late.read_text())
+                late.unlink()
+                threading.Thread(target=set_effort, args=(rid, sid, value, delay),
+                                 daemon=True).start()
             else:
-                data = load(sid)
-                if not (HOME / "fake-effort-ignored.txt").exists():
-                    data["effort"] = value
-                    save(sid, data)
-                options = config_options(data.get("effort") or spawn_effort())
-                # grok mirrors every change as a notification too.
-                send({"jsonrpc": "2.0", "method": "session/update", "params": {
-                    "sessionId": sid, "update": {"sessionUpdate": "config_option_update",
-                                                 "configOptions": options}}})
-                send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": options}})
+                set_effort(rid, sid, value)
         elif method == "session/prompt":
             threading.Thread(target=handle_prompt, args=(rid, params), daemon=True).start()
         elif method == "session/cancel":

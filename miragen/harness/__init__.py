@@ -7,14 +7,14 @@ import os
 from pathlib import Path
 
 from miragen.harness.base import (
-    PYDANTIC_AI, Harness, HarnessResult, HarnessStream, HarnessTurn, InstanceBusyError,
+    PYDANTIC_AI, Effort, Harness, HarnessResult, HarnessStream, HarnessTurn, InstanceBusyError,
     parse_harness_model,
 )
 from miragen.harness.pydantic_ai import PydanticAIHarness
 from miragen.models import AgentProfile
 
 __all__ = [
-    "PYDANTIC_AI", "Harness", "HarnessResult", "HarnessStream", "HarnessTurn",
+    "PYDANTIC_AI", "Effort", "Harness", "HarnessResult", "HarnessStream", "HarnessTurn",
     "InstanceBusyError", "PydanticAIHarness", "build_model_harness", "forget_inactive_harnesses",
     "parse_harness_model", "profile_harness", "pydantic_ai_model",
 ]

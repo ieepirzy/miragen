@@ -44,10 +44,9 @@ from miragen.factory import build_agent, registered_handlers, registered_tools
 from miragen.file_secrets import load_file_secrets
 from miragen.model_token import ModelToken, ModelTokenInvalid
 from miragen.model_token import holder as model_token_holder
-from miragen.harness.base import Effort
 from miragen.harness import (
-    PYDANTIC_AI, Harness, HarnessTurn, InstanceBusyError, PydanticAIHarness, build_model_harness,
-    forget_inactive_harnesses, profile_harness,
+    PYDANTIC_AI, Effort, Harness, HarnessTurn, InstanceBusyError, PydanticAIHarness,
+    build_model_harness, forget_inactive_harnesses, profile_harness,
     pydantic_ai_model,
 )
 from miragen.load import load_profile
@@ -1467,6 +1466,11 @@ CONTRACT_CAPABILITIES = [
     "voice/v1",                          # speak tool + /mcp/voice mount + on_complete.speak
     "memory/v1",                         # memory lifecycle: boundary injection + tools + /mcp/memory
     "runtime-tools/v1",                  # default tool library: scheduling (+ /mcp/schedule)
+    # `effort` (low|medium|high|xhigh, else 422) on POST /instances/{name}/turns
+    # and POST /runs. A build without it ignores the field, since the request
+    # models allow unknown keys, so a client checks for this first. Honoured
+    # by the Grok harness; the others accept it and run at their own level.
+    "turn-effort/v1",
 ]
 
 

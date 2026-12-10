@@ -27,6 +27,9 @@ PermissionDecision = Literal["allow", "deny"]
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # How long a dead agent's stderr / exit status may take to land after stdout EOF.
 _DEATH_GRACE_S = 1.0
+# JSON-RPC "invalid params": the answer to a request whose params have the
+# wrong shape.
+_INVALID_PARAMS = -32602
 
 
 class AcpRequestError(RuntimeError):
@@ -106,6 +109,10 @@ class AcpSession:
     # answer or a `config_option_update` notification), by session id. A
     # session the agent listed none for is absent.
     config_options: dict[str, list[dict[str, Any]]] = field(default_factory=dict, init=False)
+    # The `value` shape this agent took in session/set_config_option: False
+    # = the bare id (ACP's schema), True = wrapped as {"value": id} (grok's
+    # user guide example). None until a change has been answered.
+    _config_value_wrapped: bool | None = field(default=None, init=False, repr=False)
 
     async def __aenter__(self) -> "AcpSession":
         await self.start()
@@ -294,12 +301,34 @@ class AcpSession:
         """Change one of a session's live options (ACP
         `session/set_config_option`, e.g. `reasoning_effort`). Returns the
         option list the agent answers with (the complete, updated one), or
-        None when it answers without one. The value goes as grok's user guide
-        shows it (`{"value": "<id>"}`)."""
-        result = await self.request("session/set_config_option", {
-            "sessionId": session_id, "configId": config_id, "value": {"value": value}},
-            timeout=timeout)
-        return self._remember_options(session_id, result)
+        None when it answers without one.
+
+        The value's shape is not settled: ACP's schema has the bare id
+        (`"value": "high"`) and so does the table in grok's user guide
+        ("Value must be a string id"), while the guide's example wraps it
+        (`"value": {"value": "high"}`). So the bare id goes first, and an
+        invalid-params answer (-32602) is retried once with the other shape,
+        within the same `timeout`. The shape the agent took is kept, so later
+        changes send it first. Any other error, or invalid params for both
+        shapes, raises AcpRequestError."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        first = bool(self._config_value_wrapped)
+
+        async def send(wrapped: bool) -> list[dict[str, Any]] | None:
+            result = await self.request("session/set_config_option", {
+                "sessionId": session_id, "configId": config_id,
+                "value": {"value": value} if wrapped else value},
+                timeout=max(deadline - loop.time(), 0.001))
+            self._config_value_wrapped = wrapped
+            return self._remember_options(session_id, result)
+
+        try:
+            return await send(first)
+        except AcpRequestError as exc:
+            if exc.code != _INVALID_PARAMS:
+                raise
+        return await send(not first)
 
     def _remember_options(self, session_id: str, result: Any) -> list[dict[str, Any]] | None:
         """Keep the option list an answer carries: `configOptions` in an

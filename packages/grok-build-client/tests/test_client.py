@@ -248,3 +248,80 @@ async def test_acp_request_error_keeps_its_jsonrpc_code():
         await fut
     assert str(err.value) == "Internal error" and err.value.code == -32603
     assert isinstance(err.value, RuntimeError)
+
+
+def _config_agent(accepts: str, calls: list):
+    """A stand-in for AcpSession.request that takes set_config_option values
+    in one shape ("bare" or "wrapped") and answers the other with invalid
+    params, the way an agent with a strict schema does."""
+    from grok_build_client import AcpRequestError
+
+    async def request(method, params=None, *, timeout=3600):
+        calls.append((method, params, timeout))
+        value = params["value"]
+        if isinstance(value, dict) != (accepts == "wrapped"):
+            raise AcpRequestError("Invalid params", code=-32602)
+        level = value["value"] if isinstance(value, dict) else value
+        return {"configOptions": [{"id": "reasoning_effort", "currentValue": level}]}
+    return request
+
+
+async def test_set_config_option_sends_the_bare_value_first():
+    """ACP's schema: `value` is the bare id. An agent that takes it gets one
+    request, and the answer's option list is kept for the session."""
+    from grok_build_client import AcpSession
+
+    acp, calls = AcpSession(), []
+    acp.request = _config_agent("bare", calls)
+    options = await acp.set_config_option("s1", "reasoning_effort", "low", timeout=5)
+    assert [c[1] for c in calls] == [
+        {"sessionId": "s1", "configId": "reasoning_effort", "value": "low"}]
+    assert options == [{"id": "reasoning_effort", "currentValue": "low"}]
+    assert acp.config_options["s1"] == options
+
+
+async def test_set_config_option_retries_once_with_the_wrapped_value():
+    """grok's user guide example wraps it ({"value": id}). Invalid params for
+    the bare id is retried once wrapped, within the same timeout, and the
+    shape that worked goes first from then on."""
+    from grok_build_client import AcpSession
+
+    acp, calls = AcpSession(), []
+    acp.request = _config_agent("wrapped", calls)
+    options = await acp.set_config_option("s1", "reasoning_effort", "low", timeout=5)
+    assert [c[1]["value"] for c in calls] == ["low", {"value": "low"}]
+    assert all(0 < c[2] <= 5 for c in calls)
+    assert options == [{"id": "reasoning_effort", "currentValue": "low"}]
+    calls.clear()
+    await acp.set_config_option("s1", "reasoning_effort", "high", timeout=5)
+    assert [c[1]["value"] for c in calls] == [{"value": "high"}]
+
+
+async def test_set_config_option_raises_other_errors_without_retrying():
+    """An error that is not invalid params is not a shape problem: no retry.
+    Invalid params for both shapes raises the second answer."""
+    import pytest
+
+    from grok_build_client import AcpRequestError, AcpSession
+
+    acp, calls = AcpSession(), []
+
+    async def failing(method, params=None, *, timeout=3600):
+        calls.append(params)
+        raise AcpRequestError("Internal error", code=-32603)
+    acp.request = failing
+    with pytest.raises(AcpRequestError) as err:
+        await acp.set_config_option("s1", "reasoning_effort", "low")
+    assert err.value.code == -32603 and len(calls) == 1
+
+    calls.clear()
+
+    async def refusing(method, params=None, *, timeout=3600):
+        calls.append(params)
+        raise AcpRequestError("Invalid params", code=-32602)
+    acp.request = refusing
+    with pytest.raises(AcpRequestError) as err:
+        await acp.set_config_option("s1", "reasoning_effort", "max")
+    assert err.value.code == -32602
+    assert [c["value"] for c in calls] == ["max", {"value": "max"}]
+    assert "s1" not in acp.config_options
