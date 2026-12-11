@@ -1120,11 +1120,12 @@ class GrokHarness(MiraRunEnv):
         Effort is session state: a level a turn asks for stays until changed.
         So a turn that asks for none goes back to the instance's configured
         level (GrokSettings.effort_for), or, with none configured, to its
-        baseline: the level its first session started at, kept in the
-        instance's state so that a restarted process, which loads the session
-        at whatever level the last turn left, still knows where to go back to
-        (_effort_baseline). With neither, a turn's own level would stay for
-        every later turn, so it is refused (`no_baseline`). The level a
+        baseline: grok's default, the level a session started with no
+        configured level was at, kept in the instance's state so that a
+        restarted process, which loads the session at whatever level the
+        last turn left, still knows where to go back to (_effort_baseline).
+        With neither, a turn's own level would stay for every later turn, so
+        it is refused (`no_baseline`), and a turn without one makes no call. The level a
         session is at is what grok lists for it (configOptions, from
         session/new, session/load and every change), never assumed from the
         spawn flag.
@@ -1151,8 +1152,8 @@ class GrokHarness(MiraRunEnv):
             return
         listed, offered = option
         current = agent.effort_now.get(sid, listed)  # None: not known
-        baseline = await self._effort_baseline(agent, listed)
         configured = self.settings.effort_for(agent.instance)
+        baseline = await self._effort_baseline(agent, listed, configured)
         target = requested or configured or baseline
         if target is None or target == current:
             if requested is not None and timer is not None:
@@ -1178,6 +1179,10 @@ class GrokHarness(MiraRunEnv):
                 timer.event("effort", requested=requested, target=target, level=current,
                             action="skipped", reason="not_offered")
             return
+        if configured is not None and not agent.ephemeral:
+            # Before the first change: a pre-existing entry must not later
+            # take this level for grok's default.
+            await self._mark_effort_unknown(agent.instance)
         started = time.monotonic()
         try:
             answered = await agent.acp.set_config_option(sid, EFFORT_OPTION, target,
@@ -1212,20 +1217,27 @@ class GrokHarness(MiraRunEnv):
             timer.add("effort", started, time.monotonic(), requested=requested, target=target,
                       level=now, action="set" if now == target else "ignored")
 
-    async def _effort_baseline(self, agent: _Agent, listed: str | None) -> str | None:
+    async def _effort_baseline(self, agent: _Agent, listed: str | None,
+                               configured: str | None) -> str | None:
         """The level a turn without effort goes back to when none is
-        configured: the level the instance's session started at.
+        configured: grok's default for the instance, i.e. the level a session
+        started with no `--reasoning-effort` was at. None: not known, or not
+        needed because a level is configured (no state is read then).
 
         A named instance keeps it in its state entry (`effort_baseline`),
-        written when a session/new is first seen (_keep_effort_baseline) and
-        kept across rotation and fork, so a restarted process that loads a
-        session a turn left at another level still knows it. An entry from
-        before this was kept has none; its sessions were never changed per
-        turn (this method runs before every change and writes the key first),
-        so the level its session is at now is the one it started at. A key
-        kept as None means the level was not known then; it is not guessed
-        later. An ephemeral run has no state: its one session's first
-        reading is kept in memory."""
+        written at each session/new started with no configured level
+        (_keep_effort_baseline), so a restarted process that loads a session
+        a turn left at another level still knows it. A session started under
+        a configured level records nothing: its level is that setting, not
+        grok's default. A key kept as None means not known (an instance that
+        has run under a configured level, see _mark_effort_unknown); it is not
+        guessed later. An entry from before the key existed, read with no
+        level configured, takes the level its session is at now, once: this
+        code changes no session of an instance before its key exists. An
+        ephemeral run has no state: its one session's first reading is kept
+        in memory."""
+        if configured is not None:
+            return None
         sid = agent.session_id
         if agent.ephemeral:
             return agent.effort_baseline.setdefault(sid, listed)
@@ -1236,13 +1248,26 @@ class GrokHarness(MiraRunEnv):
         return listed
 
     async def _keep_effort_baseline(self, instance: str, acp: Any, session_id: str) -> None:
-        """At a session/new: keep the level the fresh session starts at as the
-        instance's effort baseline, unless it already has one (rotation and
-        fork keep the first)."""
+        """At a session/new. Started with no configured level, the fresh
+        session is at grok's default: that becomes the instance's baseline,
+        replacing any earlier one. Started under a configured level, it
+        records no baseline (and keeps one already there)."""
+        if self.settings.effort_for(instance) is not None:
+            await self._mark_effort_unknown(instance)
+            return
         option = effort_option((getattr(acp, "config_options", None) or {}).get(session_id))
         level = option[0] if option is not None else None
-        if level is not None and (self._load_state().get(instance) or {}).get("effort_baseline") is None:
+        if level is not None:
             await self._update_instance(instance, effort_baseline=level)
+
+    async def _mark_effort_unknown(self, instance: str) -> None:
+        """Under a configured level: an instance with no `effort_baseline` key
+        gets one set to None ("not known"), so that if the setting is
+        removed later its session's level, which is the setting's or a
+        turn's, is never taken for grok's default. A key already there is
+        kept."""
+        if "effort_baseline" not in (self._load_state().get(instance) or {}):
+            await self._update_instance(instance, effort_baseline=None)
 
     def _note_effort(self, instance: str, reason: str, message: str) -> None:
         if (instance, reason) not in self._effort_noted:

@@ -1006,7 +1006,7 @@ async def test_with_no_configured_level_a_restart_still_goes_back_to_the_first_l
     assert _effort_sets(env) == ["xhigh", "high"]
 
 
-async def test_the_baseline_is_kept_across_rotation(env):
+async def test_the_baseline_survives_rotation(env):
     from miragen.harness.grok_lifecycle import Decision
     h = env.harness()
     await h.run(turn("one", effort="xhigh"))
@@ -1069,7 +1069,9 @@ async def test_an_effort_change_that_times_out_is_set_again_next_time(env, monke
     h = env.harness(effort="medium")
     await h.run(turn("one", effort="xhigh"))
     await h.run(turn("two", run_id="r2"))
-    (env.home / "fake-effort-late.txt").write_text("1.5")
+    # grok answers, and applies, the change only once turn three's prompt
+    # (sent after the harness stopped waiting) has been answered.
+    (env.home / "fake-effort-late.txt").write_text("1")
     late = await h.run(turn("three", run_id="r3", effort="low"))
     for _ in range(200):  # grok takes the change late
         if any("late_effort" in e for e in env.log()):
@@ -1101,3 +1103,71 @@ async def test_either_value_shape_reaches_grok(env, shape):
         assert sent == ["low", "medium"]
     else:
         assert sent == ["low", {"value": "low"}, {"value": "medium"}]
+
+
+async def test_a_configured_level_is_never_taken_for_the_default(env):
+    # The reviewer's probe: an instance created while a level is configured,
+    # then run with none. Its session is at the configured level, which is
+    # not grok's default, so it records no baseline.
+    from miragen.harness.grok_lifecycle import Decision
+    h = env.harness(effort="low")
+    await h.run(turn("one"))
+    assert _effort_baseline(env) is None  # not known, never the setting's level
+    await h.aclose()
+    h2 = env.harness()
+    skipped = await h2.run(turn("two", run_id="r2", effort="xhigh"))
+    assert _effort_span(skipped) == {"requested": "xhigh", "level": "low", "action": "skipped",
+                                     "reason": "no_baseline"}
+    await h2.run(turn("three", run_id="r3"))
+    assert _effort_sets(env) == []  # nothing to go back to: no call
+    # A fresh session started with nothing configured is at grok's default.
+    await h2._maintain("chat", Decision("rotate", "test"))
+    assert _effort_baseline(env) == "high"
+    await h2.run(turn("four", run_id="r4"))
+    await h2.run(turn("five", run_id="r5", effort="xhigh"))
+    await h2.run(turn("six", run_id="r6"))
+    # one, two, three, the handoff note, then the new session.
+    assert _prompt_efforts(env) == ["low", "low", "low", "low", "high", "xhigh", "high"]
+    assert _effort_sets(env) == ["xhigh", "high"]
+
+
+async def test_a_session_started_under_a_configured_level_records_no_baseline(env):
+    from miragen.harness.grok_lifecycle import Decision
+    h = env.harness()
+    await h.run(turn("one"))
+    assert _effort_baseline(env) == "high"
+    await h.aclose()
+    # Rotating under a configured level neither replaces the default...
+    h2 = env.harness(effort="low")
+    await h2.run(turn("two", run_id="r2"))
+    await h2._maintain("chat", Decision("rotate", "test"))
+    assert _effort_baseline(env) == "high"
+    # ...nor writes one for an instance that has none.
+    await h2.run(turn("x", instance="other", run_id="r3"))
+    await h2._maintain("other", Decision("rotate", "test"))
+    assert _effort_baseline(env, "other") is None
+
+
+async def test_a_change_under_a_configured_level_keeps_an_old_entry_from_adopting(env):
+    import json as _json
+    h = env.harness()
+    await h.run(turn("one"))
+    await h.aclose()
+    path = env.home / "miragen-instances.json"
+    state = _json.loads(path.read_text())
+    del state["chat"]["effort_baseline"]  # an entry from before the key
+    path.write_text(_json.dumps(state))
+    # Loaded under a configured level, no state is read for a turn that
+    # changes nothing...
+    h2 = env.harness(effort="high")
+    await h2.run(turn("two", run_id="r2"))
+    assert _effort_baseline(env) == "absent"
+    # ...but a change marks the entry first: its level is not grok's default.
+    await h2.run(turn("three", run_id="r3", effort="xhigh"))
+    assert _effort_baseline(env) is None
+    await h2.aclose()
+    h3 = env.harness()
+    await h3.run(turn("four", run_id="r4"))
+    skipped = await h3.run(turn("five", run_id="r5", effort="low"))
+    assert _effort_span(skipped)["reason"] == "no_baseline"
+    assert _prompt_efforts(env) == ["high", "high", "xhigh", "xhigh", "xhigh"]

@@ -36,8 +36,9 @@ $GROK_HOME/fake-effort-no-current.txt: list it without its currentValue.
 $GROK_HOME/fake-effort-fails.txt: refuse every change.
 $GROK_HOME/fake-effort-ignored.txt: accept a change and keep the level (what
 grok does for a model without reasoning effort).
-$GROK_HOME/fake-effort-late.txt (seconds): the next change is applied, and
-answered, that much later (the file is then removed).
+$GROK_HOME/fake-effort-late.txt: the next change is applied, and answered,
+only once the session's next prompt has been answered (the file is then
+removed), so it lands after a client that stopped waiting sent that prompt.
 
 $GROK_HOME/fake-window.txt (a token count): a prompt that would take the
 session past it is refused the way grok 1.0.41 does (an "Internal error"
@@ -116,13 +117,32 @@ def effort_value(params: dict) -> str | None:
     return None
 
 
-def set_effort(rid, sid: str, value: str, delay: float = 0.0) -> None:
-    time.sleep(delay)
+# Prompts answered so far, by session (fake-effort-late.txt waits on it).
+_prompts_done: dict[str, int] = {}
+_prompts_cond = threading.Condition()
+
+
+def run_prompt(rid, params) -> None:
+    try:
+        handle_prompt(rid, params)
+    finally:
+        with _prompts_cond:
+            sid = params.get("sessionId")
+            _prompts_done[sid] = _prompts_done.get(sid, 0) + 1
+            _prompts_cond.notify_all()
+
+
+def set_effort(rid, sid: str, value: str, after_prompt: int | None = None) -> None:
+    if after_prompt is not None:
+        # Late: once the session's next prompt has been answered (its file
+        # saved), so the two never write the session file at once.
+        with _prompts_cond:
+            _prompts_cond.wait_for(lambda: _prompts_done.get(sid, 0) > after_prompt)
     data = load(sid)
     if not (HOME / "fake-effort-ignored.txt").exists():
         data["effort"] = value
         save(sid, data)
-    if delay:
+    if after_prompt is not None:
         log({"late_effort": value, "session": sid})
     options = config_options(data.get("effort") or spawn_effort())
     # grok mirrors every change as a notification too.
@@ -416,14 +436,15 @@ def main():
                     or not session_path(sid).exists():
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params"}})
             elif late.exists():
-                delay = float(late.read_text())
                 late.unlink()
-                threading.Thread(target=set_effort, args=(rid, sid, value, delay),
+                with _prompts_cond:
+                    done = _prompts_done.get(sid, 0)
+                threading.Thread(target=set_effort, args=(rid, sid, value, done),
                                  daemon=True).start()
             else:
                 set_effort(rid, sid, value)
         elif method == "session/prompt":
-            threading.Thread(target=handle_prompt, args=(rid, params), daemon=True).start()
+            threading.Thread(target=run_prompt, args=(rid, params), daemon=True).start()
         elif method == "session/cancel":
             _cancelled.setdefault(params["sessionId"], threading.Event()).set()
         elif rid is not None:
