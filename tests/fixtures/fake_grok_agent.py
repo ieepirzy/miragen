@@ -24,6 +24,22 @@ Prompt directives (one per line) script the "model":
   FAIL                      answer the prompt with a bare "Internal error"
 anything else is echoed back.
 
+Reasoning effort: session/new and session/load list a `reasoning_effort`
+option (configOptions) at the level the session is at (a new session at
+`--reasoning-effort`, else "high"; a loaded one at the level it was saved
+with), and session/set_config_option changes it (value: the bare id, as
+ACP's schema has it, or `{"value": <id>}`, as grok's user guide example has
+it; $GROK_HOME/fake-effort-shape.txt, "bare" or "wrapped", accepts only that
+one and answers the other with invalid params, -32602). Each prompt logs the
+level it ran at. $GROK_HOME/fake-no-effort.txt: list no such option.
+$GROK_HOME/fake-effort-no-current.txt: list it without its currentValue.
+$GROK_HOME/fake-effort-fails.txt: refuse every change.
+$GROK_HOME/fake-effort-ignored.txt: accept a change and keep the level (what
+grok does for a model without reasoning effort).
+$GROK_HOME/fake-effort-late.txt: the next change is applied, and answered,
+only once the session's next prompt has been answered (the file is then
+removed), so it lands after a client that stopped waiting sent that prompt.
+
 $GROK_HOME/fake-window.txt (a token count): a prompt that would take the
 session past it is refused the way grok 1.0.41 does (an "Internal error"
 answer, the input_too_large detail on stderr only). $GROK_HOME/fake-crash.txt:
@@ -68,6 +84,72 @@ _pending: dict[str, dict] = {}
 _pending_ev: dict[str, threading.Event] = {}
 _cancelled: dict[str, threading.Event] = {}
 _authed = False
+EFFORT_LEVELS = ["low", "medium", "high", "xhigh"]
+
+
+def spawn_effort() -> str:
+    argv = sys.argv[1:]
+    return argv[argv.index("--reasoning-effort") + 1] if "--reasoning-effort" in argv else "high"
+
+
+def config_options(level: str) -> list[dict]:
+    if (HOME / "fake-no-effort.txt").exists():
+        return [{"id": "model", "name": "Model", "category": "model", "type": "select",
+                 "currentValue": "grok-4.6", "options": [{"value": "grok-4.6", "name": "grok-4.6"}]}]
+    option = {"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level",
+              "type": "select", "currentValue": level,
+              "options": [{"value": v, "name": v} for v in EFFORT_LEVELS]}
+    if (HOME / "fake-effort-no-current.txt").exists():
+        del option["currentValue"]
+    return [option]
+
+
+def effort_value(params: dict) -> str | None:
+    """The level a set_config_option asks for, if its value has a shape this
+    fake accepts (fake-effort-shape.txt; both by default)."""
+    raw = params.get("value")
+    shape_file = HOME / "fake-effort-shape.txt"
+    shape = shape_file.read_text().strip() if shape_file.exists() else None
+    if isinstance(raw, str) and shape in (None, "bare"):
+        return raw
+    if isinstance(raw, dict) and shape in (None, "wrapped"):
+        return raw.get("value")
+    return None
+
+
+# Prompts answered so far, by session (fake-effort-late.txt waits on it).
+_prompts_done: dict[str, int] = {}
+_prompts_cond = threading.Condition()
+
+
+def run_prompt(rid, params) -> None:
+    try:
+        handle_prompt(rid, params)
+    finally:
+        with _prompts_cond:
+            sid = params.get("sessionId")
+            _prompts_done[sid] = _prompts_done.get(sid, 0) + 1
+            _prompts_cond.notify_all()
+
+
+def set_effort(rid, sid: str, value: str, after_prompt: int | None = None) -> None:
+    if after_prompt is not None:
+        # Late: once the session's next prompt has been answered (its file
+        # saved), so the two never write the session file at once.
+        with _prompts_cond:
+            _prompts_cond.wait_for(lambda: _prompts_done.get(sid, 0) > after_prompt)
+    data = load(sid)
+    if not (HOME / "fake-effort-ignored.txt").exists():
+        data["effort"] = value
+        save(sid, data)
+    if after_prompt is not None:
+        log({"late_effort": value, "session": sid})
+    options = config_options(data.get("effort") or spawn_effort())
+    # grok mirrors every change as a notification too.
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": sid, "update": {"sessionUpdate": "config_option_update",
+                                     "configOptions": options}}})
+    send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": options}})
 
 
 def send(msg: dict) -> None:
@@ -183,6 +265,7 @@ def handle_prompt(rid, params):
     data = load(sid)
     if text.startswith("/compact"):
         # A command, not a model turn: no usage, no turn recorded.
+        log({"prompt_effort": data.get("effort"), "session": sid, "text": text[:80]})
         data.setdefault("compact_hints", []).append(text[len("/compact"):].strip())
         compact(sid, data)
         save(sid, data)
@@ -196,6 +279,7 @@ def handle_prompt(rid, params):
         refuse(rid, needed, int(window.read_text()))
         return
     data["turns"].append(text)
+    log({"prompt_effort": data.get("effort"), "session": sid, "text": text[:80]})
     # Context grows with what is sent; GROW <n> adds n tokens (a big tool result).
     data["context"] = needed
     if "<session-maintenance" in text:
@@ -313,14 +397,16 @@ def main():
         elif method == "session/new":
             sid = str(uuid.uuid4())
             save(sid, {"rules": (params.get("_meta") or {}).get("rules"), "cwd": params.get("cwd"),
-                       "turns": []})
+                       "turns": [], "effort": spawn_effort()})
             log({"session_new": sid, "meta": params.get("_meta"), "mcpServers": params.get("mcpServers")})
-            send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "sessionId": sid, "configOptions": config_options(spawn_effort())}})
         elif method == "session/load":
             sid = params["sessionId"]
             log({"session_load": sid, "cwd": params.get("cwd"), "mcpServers": params.get("mcpServers")})
             if session_path(sid).exists():
-                send({"jsonrpc": "2.0", "id": rid, "result": {}})
+                level = load(sid).get("effort") or spawn_effort()
+                send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": config_options(level)}})
             else:
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "session not found"}})
         elif method == "_x.ai/session/fork":
@@ -339,8 +425,26 @@ def main():
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "newSessionId": sid, "parentSessionId": params["sourceSessionId"],
                 "chatMessagesCopied": len(old["turns"]), "newCwd": params["newCwd"]}})
+        elif method == "session/set_config_option":
+            log({"set_config_option": params})
+            value = effort_value(params)
+            sid = params.get("sessionId")
+            late = HOME / "fake-effort-late.txt"
+            if (HOME / "fake-effort-fails.txt").exists():
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error"}})
+            elif params.get("configId") != "reasoning_effort" or value not in EFFORT_LEVELS \
+                    or not session_path(sid).exists():
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params"}})
+            elif late.exists():
+                late.unlink()
+                with _prompts_cond:
+                    done = _prompts_done.get(sid, 0)
+                threading.Thread(target=set_effort, args=(rid, sid, value, done),
+                                 daemon=True).start()
+            else:
+                set_effort(rid, sid, value)
         elif method == "session/prompt":
-            threading.Thread(target=handle_prompt, args=(rid, params), daemon=True).start()
+            threading.Thread(target=run_prompt, args=(rid, params), daemon=True).start()
         elif method == "session/cancel":
             _cancelled.setdefault(params["sessionId"], threading.Event()).set()
         elif rid is not None:

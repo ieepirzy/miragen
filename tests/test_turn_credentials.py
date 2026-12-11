@@ -30,7 +30,7 @@ async def client(tmp_path, monkeypatch):
     seen: dict = {}
 
     async def fake_run_agent(prompt, *, record=None, repositories=None, mcp_secret_env=None,
-                             use_history=False, instance=None):
+                             use_history=False, instance=None, effort=None):
         seen["value"] = dict(mcp_secret_env or {})
         seen["dict"] = mcp_secret_env
         logging.getLogger("miragen.test").info("running %s", prompt)

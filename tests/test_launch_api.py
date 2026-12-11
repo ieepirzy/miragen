@@ -271,6 +271,8 @@ async def test_health_advertises_version_and_contract_capabilities(model_client)
     # MiraRun requires reviewed-publication/v1 among its MiraGen control
     # capabilities; the endpoint stays, with no backend behind it.
     assert "reviewed-publication/v1" in body["capabilities"]
+    # `effort` on turns and launches: a build without it ignores the field.
+    assert "turn-effort/v1" in body["capabilities"]
     assert body["publication"] == {
         "endpoint_supported": True, "backend_configured": False, "backend_kind": None,
     }

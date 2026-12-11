@@ -27,6 +27,9 @@ PermissionDecision = Literal["allow", "deny"]
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # How long a dead agent's stderr / exit status may take to land after stdout EOF.
 _DEATH_GRACE_S = 1.0
+# JSON-RPC "invalid params": the answer to a request whose params have the
+# wrong shape.
+_INVALID_PARAMS = -32602
 
 
 class AcpRequestError(RuntimeError):
@@ -101,6 +104,15 @@ class AcpSession:
     close_reason: str | None = field(default=None, init=False)
     # How long start() took: process spawn, then the ACP initialize handshake (ms).
     start_timings: dict = field(default_factory=dict, init=False)
+    # Each session's live options as the agent last listed them (ACP
+    # `configOptions`: from session/new, session/load, a set_config_option
+    # answer or a `config_option_update` notification), by session id. A
+    # session the agent listed none for is absent.
+    config_options: dict[str, list[dict[str, Any]]] = field(default_factory=dict, init=False)
+    # The `value` shape this agent took in session/set_config_option: False
+    # = the bare id (ACP's schema), True = wrapped as {"value": id} (grok's
+    # user guide example). None until a change has been answered.
+    _config_value_wrapped: bool | None = field(default=None, init=False, repr=False)
 
     async def __aenter__(self) -> "AcpSession":
         await self.start()
@@ -263,6 +275,7 @@ class AcpSession:
         session_id = result.get("sessionId") or result.get("session_id")
         if not session_id:
             raise RuntimeError(f"session/new missing sessionId: {result!r}")
+        self._remember_options(str(session_id), result)
         return str(session_id)
 
     async def session_load(
@@ -279,7 +292,53 @@ class AcpSession:
         if cwd:
             params["cwd"] = cwd
         result = await self.request("session/load", params)
-        return str((result or {}).get("sessionId") or session_id)
+        loaded = str((result or {}).get("sessionId") or session_id)
+        self._remember_options(loaded, result)
+        return loaded
+
+    async def set_config_option(self, session_id: str, config_id: str, value: str, *,
+                                timeout: float = 30) -> list[dict[str, Any]] | None:
+        """Change one of a session's live options (ACP
+        `session/set_config_option`, e.g. `reasoning_effort`). Returns the
+        option list the agent answers with (the complete, updated one), or
+        None when it answers without one.
+
+        The value's shape is not settled: ACP's schema has the bare id
+        (`"value": "high"`) and so does the table in grok's user guide
+        ("Value must be a string id"), while the guide's example wraps it
+        (`"value": {"value": "high"}`). So the bare id goes first, and an
+        invalid-params answer (-32602) is retried once with the other shape,
+        within the same `timeout`. The shape the agent took is kept, so later
+        changes send it first. Any other error, or invalid params for both
+        shapes, raises AcpRequestError."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        first = bool(self._config_value_wrapped)
+
+        async def send(wrapped: bool) -> list[dict[str, Any]] | None:
+            result = await self.request("session/set_config_option", {
+                "sessionId": session_id, "configId": config_id,
+                "value": {"value": value} if wrapped else value},
+                timeout=max(deadline - loop.time(), 0.001))
+            self._config_value_wrapped = wrapped
+            return self._remember_options(session_id, result)
+
+        try:
+            return await send(first)
+        except AcpRequestError as exc:
+            if exc.code != _INVALID_PARAMS:
+                raise
+        return await send(not first)
+
+    def _remember_options(self, session_id: str, result: Any) -> list[dict[str, Any]] | None:
+        """Keep the option list an answer carries: `configOptions` in an
+        object, or the list itself."""
+        options = result.get("configOptions") if isinstance(result, dict) else result
+        if not isinstance(options, list):
+            return None
+        options = [o for o in options if isinstance(o, dict)]
+        self.config_options[session_id] = options
+        return options
 
     async def cancel(self, session_id: str, *, settle_s: float = 0.0) -> bool:
         """Ask the agent to stop the in-flight turn (ACP session/cancel
@@ -482,6 +541,11 @@ class AcpSession:
         # (auto_compact_completed) as its own _x.ai/session_notification,
         # same params shape as session/update (observed live).
         if method in ("session/update", "_x.ai/session_notification"):
+            update = params.get("update") if isinstance(params.get("update"), dict) else params
+            if update.get("sessionUpdate") == "config_option_update" and params.get("sessionId"):
+                # Another client (or the agent itself) changed an option.
+                self._remember_options(str(params["sessionId"]), update)
+                return
             for norm in normalize_acp_update(params):
                 await self._updates.put(norm)
             return

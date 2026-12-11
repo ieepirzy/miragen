@@ -813,3 +813,361 @@ async def test_a_grok_that_dies_at_startup_says_why(env):
     assert "exit 3" in msg
     assert "Resource temporarily unavailable" in msg
     assert h.status()["processes"] == []
+
+
+# ── per-turn reasoning effort ────────────────────────────────────────────────
+
+def _effort_sets(env) -> list[str]:
+    """The levels asked for, one per set_config_option request (either value
+    shape)."""
+    values = [e["set_config_option"]["value"] for e in env.log() if "set_config_option" in e]
+    return [v["value"] if isinstance(v, dict) else v for v in values]
+
+
+def _effort_baseline(env, instance="chat"):
+    import json as _json
+    return _json.loads((env.home / "miragen-instances.json").read_text())[instance].get(
+        "effort_baseline", "absent")
+
+
+def _prompt_efforts(env) -> list[str]:
+    return [e["prompt_effort"] for e in env.log() if "prompt_effort" in e]
+
+
+def _effort_span(result):
+    spans = [s for s in result.timings["spans"] if s["name"] == "effort"]
+    assert len(spans) <= 1, spans
+    return spans[0]["detail"] if spans else None
+
+
+async def test_a_turn_without_effort_changes_nothing(env):
+    h = env.harness(effort="medium")
+    first = await h.run(turn("one"))
+    second = await h.run(turn("two", run_id="r2"))
+    assert _effort_sets(env) == []
+    assert _prompt_efforts(env) == ["medium", "medium"]
+    assert _effort_span(first) is None and _effort_span(second) is None
+
+
+async def test_a_turn_effort_is_set_once_right_before_its_prompt(env):
+    h = env.harness(effort="medium")
+    low = await h.run(turn("one", effort="low"))
+    assert _effort_sets(env) == ["low"]
+    assert _prompt_efforts(env) == ["low"]
+    # Set after the session opened and before the prompt went out.
+    kinds = [next(iter(k for k in ("session_new", "set_config_option", "prompt_effort") if k in e))
+             for e in env.log() if {"session_new", "set_config_option", "prompt_effort"} & set(e)]
+    assert kinds == ["session_new", "set_config_option", "prompt_effort"]
+    assert _effort_span(low) == {"requested": "low", "target": "low", "level": "low",
+                                 "action": "set"}
+    assert low.timings["summary"]["effort_ms"] >= 0
+
+    again = await h.run(turn("two", run_id="r2", effort="low"))
+    assert _effort_sets(env) == ["low"]  # already there: no second call
+    assert _prompt_efforts(env) == ["low", "low"]
+    assert _effort_span(again) == {"requested": "low", "level": "low", "action": "unchanged"}
+
+
+async def test_a_turn_without_effort_goes_back_to_the_configured_level(env):
+    h = env.harness(effort="medium")
+    await h.run(turn("one", effort="xhigh"))
+    back = await h.run(turn("two", run_id="r2"))
+    assert _effort_sets(env) == ["xhigh", "medium"]
+    assert _prompt_efforts(env) == ["xhigh", "medium"]
+    assert _effort_span(back)["action"] == "set" and _effort_span(back)["level"] == "medium"
+    await h.run(turn("three", run_id="r3"))
+    assert _effort_sets(env) == ["xhigh", "medium"]
+
+
+async def test_with_no_configured_level_a_turn_goes_back_to_the_sessions_own(env):
+    # No --reasoning-effort: the session starts at grok's default ("high" in
+    # the fake), and that is the level a turn without one returns to.
+    h = env.harness()
+    await h.run(turn("one", effort="low"))
+    await h.run(turn("two", run_id="r2"))
+    assert _effort_sets(env) == ["low", "high"]
+    assert _prompt_efforts(env) == ["low", "high"]
+
+
+async def test_maintenance_prompts_run_at_the_configured_level(env):
+    from miragen.harness.grok_lifecycle import Decision
+    h = env.harness(effort="medium")
+    await h.run(turn("one", effort="xhigh"))
+    await h._maintain("chat", Decision("compact", "test"))
+    # The memory save and the /compact after it, both back at medium.
+    assert _prompt_efforts(env) == ["xhigh", "medium", "medium"]
+    assert _effort_sets(env) == ["xhigh", "medium"]
+
+
+async def test_a_restarted_process_reads_the_loaded_sessions_level(env):
+    # The session was saved at the level the last turn set; a new process
+    # loading it must not assume the spawn flag's level.
+    h = env.harness(effort="medium")
+    await h.run(turn("one", effort="low"))
+    await h.aclose()
+    h2 = env.harness(effort="medium")
+    await h2.run(turn("two", run_id="r2"))
+    assert any("session_load" in e for e in env.log())
+    assert _effort_sets(env) == ["low", "medium"]
+    assert _prompt_efforts(env) == ["low", "medium"]
+
+
+async def test_a_session_without_the_option_runs_the_turn_unchanged(env, caplog):
+    (env.home / "fake-no-effort.txt").write_text("1")
+    h = env.harness(effort="medium")
+    result = await h.run(turn("one", effort="low"))
+    await h.run(turn("two", run_id="r2", effort="low"))
+    assert result.output == "echo: one\n"
+    assert _effort_sets(env) == []
+    assert _effort_span(result) == {"requested": "low", "action": "skipped",
+                                    "reason": "not_offered"}
+    assert caplog.text.count("no reasoning_effort option") == 1  # logged once
+
+
+async def test_a_failing_effort_change_never_fails_the_turn(env, caplog):
+    (env.home / "fake-effort-fails.txt").write_text("1")
+    h = env.harness(effort="medium")
+    result = await h.run(turn("one", effort="low"))
+    assert result.output == "echo: one\n"
+    # An error other than invalid params is not retried with the other
+    # value shape.
+    assert _effort_sets(env) == ["low"]
+    assert _prompt_efforts(env) == ["medium"]
+    span = _effort_span(result)
+    assert span["action"] == "failed" and span["level"] == "medium"
+    assert span["error"] == "AcpRequestError: Internal error"
+    # An error answer means grok did not change it: the level stays known,
+    # so the next turn at that level makes no call.
+    await h.run(turn("two", run_id="r2"))
+    assert _effort_sets(env) == ["low"]
+    await h.run(turn("three", run_id="r3", effort="low"))
+    assert caplog.text.count("could not set reasoning effort") == 1  # logged once
+
+
+async def test_an_effort_grok_accepts_but_does_not_take_is_recorded(env):
+    (env.home / "fake-effort-ignored.txt").write_text("1")
+    h = env.harness(effort="medium")
+    result = await h.run(turn("one", effort="low"))
+    assert _prompt_efforts(env) == ["medium"]
+    assert _effort_span(result) == {"requested": "low", "target": "low", "level": "medium",
+                                    "action": "ignored"}
+
+
+async def test_http_turn_carries_its_effort_and_refuses_unknown_levels(app_with_grok, env):
+    from httpx import ASGITransport, AsyncClient
+    app_module = app_with_grok
+    async with AsyncClient(transport=ASGITransport(app=app_module.app), base_url="http://t") as c:
+        bad = await c.post("/instances/chat/turns", json={
+            "prompt": "one", "idempotency_key": "k0", "effort": "max"})
+        assert bad.status_code == 422, bad.text
+        bad = await c.post("/runs", json={"prompt": "one", "idempotency_key": "k00",
+                                          "instance": "chat", "use_history": True,
+                                          "effort": "max"})
+        assert bad.status_code == 422, bad.text
+        r = await c.post("/instances/chat/turns", json={
+            "prompt": "one", "idempotency_key": "k1", "effort": "low"})
+        assert r.status_code == 202, r.text
+        turn_id = r.json()["turn_id"]
+        for _ in range(500):
+            rec = (await c.get(f"/instances/chat/turns/{turn_id}")).json()
+            if rec["status"] != "running":
+                break
+            await asyncio.sleep(0.02)
+        assert rec["status"] == "succeeded", rec
+        assert any(s["name"] == "effort" and s["detail"]["level"] == "low"
+                   for s in rec["timings"]["spans"])
+        # The same field on a launch into the instance.
+        r = await c.post("/runs", json={"prompt": "two", "idempotency_key": "k2",
+                                        "instance": "chat", "use_history": True,
+                                        "effort": "xhigh"})
+        assert r.status_code == 202, r.text
+        for _ in range(500):
+            rec = (await c.get(f"/runs/{r.json()['run_id']}")).json()
+            if rec["status"] != "running":
+                break
+            await asyncio.sleep(0.02)
+        assert rec["status"] == "succeeded", rec
+    assert _effort_sets(env) == ["low", "xhigh"] and _prompt_efforts(env) == ["low", "xhigh"]
+
+
+async def test_with_no_configured_level_a_restart_still_goes_back_to_the_first_level(env):
+    # MIRAGEN_GROK_EFFORT unset (the default deployment). The restarted
+    # process loads the session at the level the last turn left (xhigh); it
+    # must not take that as the level to go back to.
+    h = env.harness()
+    await h.run(turn("one", effort="xhigh"))
+    assert _effort_baseline(env) == "high"  # kept when the session/new was seen
+    await h.aclose()
+    h2 = env.harness()
+    await h2.run(turn("two", run_id="r2"))
+    await h2.run(turn("three", run_id="r3"))
+    assert any("session_load" in e for e in env.log())
+    assert _prompt_efforts(env) == ["xhigh", "high", "high"]
+    assert _effort_sets(env) == ["xhigh", "high"]
+
+
+async def test_the_baseline_survives_rotation(env):
+    from miragen.harness.grok_lifecycle import Decision
+    h = env.harness()
+    await h.run(turn("one", effort="xhigh"))
+    await h._maintain("chat", Decision("rotate", "test"))
+    assert _effort_baseline(env) == "high"
+    await h.run(turn("two", run_id="r2", effort="xhigh"))
+    await h.aclose()
+    h2 = env.harness()
+    await h2.run(turn("three", run_id="r3"))
+    # The handoff note ran at the baseline; the new session's xhigh turn is
+    # undone after the restart too.
+    assert _prompt_efforts(env) == ["xhigh", "high", "xhigh", "high"]
+    assert _effort_sets(env) == ["xhigh", "high", "xhigh", "high"]
+
+
+async def test_an_instance_from_before_the_baseline_takes_its_sessions_level(env):
+    import json as _json
+    h = env.harness()
+    await h.run(turn("one"))
+    await h.aclose()
+    # State written before the baseline was kept: no key.
+    path = env.home / "miragen-instances.json"
+    state = _json.loads(path.read_text())
+    del state["chat"]["effort_baseline"]
+    path.write_text(_json.dumps(state))
+    h2 = env.harness()
+    await h2.run(turn("two", run_id="r2", effort="xhigh"))
+    assert _effort_baseline(env) == "high"  # read before the change, kept
+    await h2.aclose()
+    h3 = env.harness()
+    await h3.run(turn("three", run_id="r3"))
+    assert _prompt_efforts(env) == ["high", "xhigh", "high"]
+
+
+async def test_with_no_level_to_go_back_to_a_turn_effort_is_refused(env, caplog):
+    # grok lists the option without the level the session is at, and no
+    # level is configured: nothing could undo a turn's level.
+    (env.home / "fake-effort-no-current.txt").write_text("1")
+    h = env.harness()
+    first = await h.run(turn("one", effort="xhigh"))
+    await h.run(turn("two", run_id="r2", effort="low"))
+    assert _effort_sets(env) == []
+    assert _effort_span(first) == {"requested": "xhigh", "action": "skipped",
+                                   "reason": "no_baseline"}
+    assert caplog.text.count("could not be undone") == 1  # logged once
+    # With a configured level there is one to go back to.
+    await h.aclose()
+    h2 = env.harness(effort="medium")
+    await h2.run(turn("three", run_id="r3", effort="low"))
+    await h2.run(turn("four", run_id="r4"))
+    assert _effort_sets(env) == ["low", "medium"]
+
+
+async def test_an_effort_change_that_times_out_is_set_again_next_time(env, monkeypatch):
+    # grok applies the change after the harness stopped waiting for it: the
+    # level is unknown, so the next prompt sets its level again instead of
+    # trusting the one it last saw a change produce.
+    import miragen.harness.grok as grok_module
+    monkeypatch.setattr(grok_module, "EFFORT_SET_TIMEOUT_S", 0.3)
+    h = env.harness(effort="medium")
+    await h.run(turn("one", effort="xhigh"))
+    await h.run(turn("two", run_id="r2"))
+    # grok answers, and applies, the change only once turn three's prompt
+    # (sent after the harness stopped waiting) has been answered.
+    (env.home / "fake-effort-late.txt").write_text("1")
+    late = await h.run(turn("three", run_id="r3", effort="low"))
+    for _ in range(200):  # grok takes the change late
+        if any("late_effort" in e for e in env.log()):
+            break
+        await asyncio.sleep(0.02)
+    else:
+        raise AssertionError("the late change never landed")
+    await h.run(turn("four", run_id="r4"))
+    assert _prompt_efforts(env) == ["xhigh", "medium", "medium", "medium"]
+    assert _effort_sets(env) == ["xhigh", "medium", "low", "medium"]
+    # The level the timed-out turn ran at is not known, so the span says none.
+    assert _effort_span(late) == {"requested": "low", "target": "low", "action": "failed",
+                                  "error": "timed out after 0.3s"}
+
+
+@pytest.mark.parametrize("shape", ["bare", "wrapped"])
+async def test_either_value_shape_reaches_grok(env, shape):
+    # ACP's schema sends the bare id; grok's guide example wraps it. A grok
+    # that takes only the other answers invalid params, and the client
+    # retries once with it, then keeps sending that one.
+    (env.home / "fake-effort-shape.txt").write_text(shape)
+    h = env.harness(effort="medium")
+    first = await h.run(turn("one", effort="low"))
+    await h.run(turn("two", run_id="r2"))
+    assert _prompt_efforts(env) == ["low", "medium"]
+    assert _effort_span(first)["action"] == "set"
+    sent = [e["set_config_option"]["value"] for e in env.log() if "set_config_option" in e]
+    if shape == "bare":
+        assert sent == ["low", "medium"]
+    else:
+        assert sent == ["low", {"value": "low"}, {"value": "medium"}]
+
+
+async def test_a_configured_level_is_never_taken_for_the_default(env):
+    # The reviewer's probe: an instance created while a level is configured,
+    # then run with none. Its session is at the configured level, which is
+    # not grok's default, so it records no baseline.
+    from miragen.harness.grok_lifecycle import Decision
+    h = env.harness(effort="low")
+    await h.run(turn("one"))
+    assert _effort_baseline(env) is None  # not known, never the setting's level
+    await h.aclose()
+    h2 = env.harness()
+    skipped = await h2.run(turn("two", run_id="r2", effort="xhigh"))
+    assert _effort_span(skipped) == {"requested": "xhigh", "level": "low", "action": "skipped",
+                                     "reason": "no_baseline"}
+    await h2.run(turn("three", run_id="r3"))
+    assert _effort_sets(env) == []  # nothing to go back to: no call
+    # A fresh session started with nothing configured is at grok's default.
+    await h2._maintain("chat", Decision("rotate", "test"))
+    assert _effort_baseline(env) == "high"
+    await h2.run(turn("four", run_id="r4"))
+    await h2.run(turn("five", run_id="r5", effort="xhigh"))
+    await h2.run(turn("six", run_id="r6"))
+    # one, two, three, the handoff note, then the new session.
+    assert _prompt_efforts(env) == ["low", "low", "low", "low", "high", "xhigh", "high"]
+    assert _effort_sets(env) == ["xhigh", "high"]
+
+
+async def test_a_session_started_under_a_configured_level_records_no_baseline(env):
+    from miragen.harness.grok_lifecycle import Decision
+    h = env.harness()
+    await h.run(turn("one"))
+    assert _effort_baseline(env) == "high"
+    await h.aclose()
+    # Rotating under a configured level neither replaces the default...
+    h2 = env.harness(effort="low")
+    await h2.run(turn("two", run_id="r2"))
+    await h2._maintain("chat", Decision("rotate", "test"))
+    assert _effort_baseline(env) == "high"
+    # ...nor writes one for an instance that has none.
+    await h2.run(turn("x", instance="other", run_id="r3"))
+    await h2._maintain("other", Decision("rotate", "test"))
+    assert _effort_baseline(env, "other") is None
+
+
+async def test_a_change_under_a_configured_level_keeps_an_old_entry_from_adopting(env):
+    import json as _json
+    h = env.harness()
+    await h.run(turn("one"))
+    await h.aclose()
+    path = env.home / "miragen-instances.json"
+    state = _json.loads(path.read_text())
+    del state["chat"]["effort_baseline"]  # an entry from before the key
+    path.write_text(_json.dumps(state))
+    # Loaded under a configured level, no state is read for a turn that
+    # changes nothing...
+    h2 = env.harness(effort="high")
+    await h2.run(turn("two", run_id="r2"))
+    assert _effort_baseline(env) == "absent"
+    # ...but a change marks the entry first: its level is not grok's default.
+    await h2.run(turn("three", run_id="r3", effort="xhigh"))
+    assert _effort_baseline(env) is None
+    await h2.aclose()
+    h3 = env.harness()
+    await h3.run(turn("four", run_id="r4"))
+    skipped = await h3.run(turn("five", run_id="r5", effort="low"))
+    assert _effort_span(skipped)["reason"] == "no_baseline"
+    assert _prompt_efforts(env) == ["high", "high", "xhigh", "xhigh", "xhigh"]

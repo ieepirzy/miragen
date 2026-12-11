@@ -97,6 +97,8 @@ class TurnTimer:
             "list_tools_ms": self._sum("list_tools"),
             "lock_wait_ms": self._sum("lock_wait"),
             "compose_ms": self._sum("compose"),
+            # Changing the session's reasoning effort for this turn.
+            "effort_ms": self._sum("effort"),
             # Turn start to the first update of the try that answered (after
             # an overflow recovery, the second try's; see reset_first).
             "first_update_ms": self._first("first_update"),
