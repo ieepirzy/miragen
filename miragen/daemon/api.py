@@ -33,6 +33,7 @@ from miragen.daemon.core import (
     LifecycleCore,
     validate_profile_text,
 )
+from miragen.daemon.remotes import Remote, load_remotes, register_remotes
 from miragen.daemon.schedules import ScheduleStore
 from miragen.daemon.sessions.plane import SessionPlane
 from miragen.daemon.sessions.routes import SESSIONS_CAPABILITY, register_session_routes
@@ -136,6 +137,8 @@ def create_app(
     token: str = "",
     internal_token: str = "",
     contract_transport=None,
+    remotes: dict[str, Remote] | None = None,
+    remote_transport=None,
     sessions: SessionPlane | None = None,
     bridge_oauth: dict | None = None,
     bridge_run_tokens=None,
@@ -198,6 +201,8 @@ def create_app(
     @app.get("/health")
     def health() -> dict:
         capabilities = list(DAEMON_CAPABILITIES) if core is not None else []
+        if remotes:
+            capabilities.append("remote-agents/v1")
         if isolated:
             # Neither schedules nor the run-control contract are served on an
             # isolated daemon (core.py ISOLATED_AGENTS_ENV).
@@ -241,6 +246,11 @@ def create_app(
         if sessions.config.mcp.enabled:
             mount_bridge_mcp(app, sessions, token=token, oauth=bridge_oauth,
                              run_tokens=bridge_run_tokens)
+
+    if remotes:
+        if not token.strip():
+            raise ValueError("Remote agents require MIRAGEND_TOKEN")
+        register_remotes(app, guarded, remotes, remote_transport)
 
     if core is None:
         return app
@@ -1055,18 +1065,19 @@ def main() -> None:  # pragma: no cover - exercised only in a real deployment
     sessions = _build_session_plane(sessions_config) if sessions_config else None
     harness_setup = _build_harness_setup(sessions)
 
+    remotes = load_remotes(os.getenv("MIRAGEND_REMOTES_CONFIG"))
     lifecycle_enabled = os.getenv("MIRAGEND_LIFECYCLE", "on").lower() not in (
         "off", "0", "false", "no",
     )
     if not lifecycle_enabled:
-        if sessions is None:
+        if sessions is None and not remotes:
             raise SystemExit(
-                "MIRAGEND_LIFECYCLE=off and no MIRAGEND_SESSIONS_CONFIG: nothing to serve"
+                "MIRAGEND_LIFECYCLE=off and no sessions or remotes configured: nothing to serve"
             )
         app = create_app(
-            None, token=token, sessions=sessions,
-            bridge_oauth=bridge_oauth_from_env(sessions.state_dir) if sessions.config.mcp.enabled else None,
-            bridge_run_tokens=bridge_run_tokens_from_env() if sessions.config.mcp.enabled else None,
+            None, token=token, sessions=sessions, remotes=remotes,
+            bridge_oauth=bridge_oauth_from_env(sessions.state_dir) if sessions and sessions.config.mcp.enabled else None,
+            bridge_run_tokens=bridge_run_tokens_from_env() if sessions and sessions.config.mcp.enabled else None,
             harness_setup=harness_setup,
         )
         uvicorn.run(
@@ -1136,6 +1147,7 @@ def main() -> None:  # pragma: no cover - exercised only in a real deployment
     app = create_app(
         core,
         schedules,
+        remotes=remotes,
         token=token,
         internal_token=os.getenv("MIRAGEN_INTERNAL_TOKEN", ""),
         sessions=sessions,
