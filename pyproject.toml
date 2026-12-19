@@ -146,6 +146,8 @@ miragend-spoke = "miragen.daemon.spoke.main:main"
 # The stdlib-only harness adapter (miragen_hook/): what Claude Code / Codex
 # hook entries invoke. Imports nothing from `miragen` on purpose.
 miragen-hook = "miragen_hook.client:main"
+# The local console (docs/console.md): its own loopback process, never miragend.
+miragen-console = "miragen.console.server:main"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

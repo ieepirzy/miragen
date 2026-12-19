@@ -64,3 +64,6 @@ FUTURE_FEATURES.md
 
 # private deployment config
 .env
+
+# The console UI build (npm run build in console/)
+miragen/console/static/
