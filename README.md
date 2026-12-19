@@ -945,3 +945,42 @@ capabilities for client feature detection.
 ## License
 
 MIT
+
+### Connecting independently hosted agents
+
+Set `MIRAGEND_REMOTES_CONFIG` to a YAML file on the daemon host and set
+`MIRAGEND_TOKEN` for the daemon API. A desktop can use `MIRAGEND_LIFECYCLE=off`
+without Docker or a session configuration. Each alias points directly at an
+agent API accessible from this host. Example with LAN and Tailscale addresses:
+
+```yaml
+home:
+  url: https://agent.home.arpa:8000
+  token_file: home.token
+cloud:
+  url: https://agent.example.ts.net
+  token_file: cloud.token
+```
+
+Store each agent's MIRAGEN_INTERNAL_TOKEN in its own protected file relative
+to the YAML file or at an absolute path. Tokens are reread per request.
+Restart the daemon after editing the YAML. Plain HTTP sends tokens and
+conversation data in cleartext, so use HTTPS on unencrypted networks.
+
+When /health advertises remote-agents/v1, use the daemon bearer to fetch
+GET /remote-agents. Combine its agents array with the managed list when
+registry/v1 is present, keying by source and name. Each remote has a stable
+name (alias), status (online, offline or credential_error) and, when online,
+the reported agent name. Online means /health answered, which does not
+verify the token. Lifecycle actions apply only to managed entries.
+
+Under /remote-agents/{alias}, the following paths use agent response formats:
+
+- GET /instances and GET /history?instance=default&limit=20
+- POST /instances/{instance}/turns with JSON prompt and idempotency_key.
+  Use the returned turn_id as run_id for polling. Reuse the same key on retry after a timeout.
+- GET /runs?limit=20 and GET /runs/{run_id}
+- GET /runs/{run_id}/events?after=0, polling with next_after for subsequent pages
+
+A missing credential returns 503, connection or authentication failures 502,
+and timeouts 504. Other agent 4xx responses retain their status.
