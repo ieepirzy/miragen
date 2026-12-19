@@ -58,14 +58,31 @@ The gateway's `_record` also appends the call to the run's event stream as
 it happens:
 
 ```json
-{"type": "item.completed", "item": {"type": "tool_call", "name": "Bash",
-  "args": "{…}", "status": "completed"}, "class": "test"}
+{"type": "item.completed", "item": {"id": "c3", "type": "tool_call",
+  "name": "mcp__miragen__shell", "args": "{…}", "status": "completed"},
+  "class": "test"}
 ```
 
-The end-of-turn write then skips tool calls that were already streamed and
-writes only the `agent_message` item and `turn.completed` / `turn.failed`.
-A run with no live writer (an older image, or a writer that failed) keeps
-today's post-hoc write, so readers never see a turn with no tool calls.
+**Call ids.** `_record` gives each call an id, unique within the turn (a
+per-`TurnLog` counter is enough), and stores it on the `ToolCallRecord` as
+well as on the event. Name and args cannot identify a call: an agent can make
+the same call twice, and args are cut to `_ARGS_MAX`. The same id pairs
+`item.started` with `item.completed` if §8 Q1 is taken up.
+
+**The end-of-turn write.** It writes, per tool call, only the records whose id
+was *not* streamed, then the `agent_message` item and `turn.completed` /
+`turn.failed`. The decision is per call, not per turn: the writer keeps the
+set of ids it has appended, and an append that raised leaves its id out of
+the set. So:
+
+- no live writer (an older image): no ids streamed, every call is written
+  post-hoc, as today;
+- the live writer fails partway: the calls streamed before the failure are
+  not written again, and the rest are written at the end;
+- the writer streamed everything: only the message and the turn event remain.
+
+The gateway stops recording for a turn once the end-of-turn write starts, so
+no call can land between the two.
 
 **One writer per turn.** `EventWriter` scans the file for the last `seq` when
 it opens. Two writers open on the same file at once would both number from
@@ -74,15 +91,49 @@ one `EventWriter`, the gateway and the end-of-turn write both use it, and it
 closes when the turn ends. `append_event` (which opens its own writer) stays
 for writes outside a turn.
 
+**Finding the writer.** The gateway is one process serving every instance
+and every concurrent run of a profile, so the writer must never live at
+gateway scope. It hangs off the turn's `TurnLog`, which the gateway already
+resolves per call from the `(run_id, instance)` context (`_CURRENT`) set when
+the turn starts, and which carries `run_id`. A call made outside any turn
+(the read-only watch path sets the context to `(None, None)`) has no
+`TurnLog` and writes no event. Two runs at once therefore write to two
+files through two writers, each with its own `seq`.
+
 **Not covered:** native `WebSearch`/`WebFetch` under Claude Code. Those still
 appear only in the post-hoc write unless the harness's message stream exposes
 them during the turn (open question, §8).
 
 ### 3.2 PydanticAI
 
-A second hook next to the approval hooks writes the same events through the
-turn's writer when each tool call completes. Agent text arrives at the end,
-as today.
+A pydantic-ai `Hooks` capability (`tool_execute`), installed for every
+PydanticAI run, writes the same events through the turn's writer when each
+tool call completes, with the same call ids. It is separate from the
+approval hooks: `build_approval_hooks` returns nothing when a profile has
+no `approval_required`, which is most profiles. It wraps outside the
+approval gate, so it also sees denied calls and the approval events of §3.3.
+Agent text arrives at the end, as today.
+
+### 3.3 Approval events
+
+Nothing in the event stream says a turn is waiting on an approval today, so
+the `ask` class and the `blocked` phase (§4, §5) would have nothing to read.
+Wherever the approval gate runs for a turn (for gateway harnesses and in the
+PydanticAI hook), it writes two events through the turn's writer:
+
+```json
+{"type": "approval.requested", "approval_id": "…", "item_id": "c4",
+  "tool": "mcp__github__merge_pr", "class": "ask"}
+{"type": "approval.decided", "approval_id": "…", "decision": "approved"}
+```
+
+`decision` is `approved`, `denied` or `timed_out`. Under `strict`, the
+decision follows at once. A request decided by the async delivery path after
+the turn has ended writes `approval.decided` with `append_event` under the
+asking turn's run id, as §3.1 allows for writes outside a turn. The events
+carry no `tool_args`: those can hold secrets, and the console reads them
+from `/approvals` when it needs them.
+
 
 ## 4. Action classes (rules)
 
@@ -105,7 +156,7 @@ append-only; nothing is rewritten.
 | `test` | a shell call whose command starts with a known test runner (`pytest`, `npm test`, `go test`, `cargo test`, …) |
 | `shell` | any other shell call |
 | `coordinate` | MiraDesign, GitHub and other coordination MCP tools (`miradesign.*`, `gh pr …`) |
-| `ask` | approval requests and interventions |
+| `ask` | `approval.requested` (§3.3) |
 | `message` | `agent_message` items |
 | `prompt` | the user's or trigger's prompt |
 | `turn_end` | `turn.completed`, `turn.failed` |
@@ -134,7 +185,7 @@ only facts. `phases(events) -> list[Phase]` lives in the same module.
 | `change` | `edit` |
 | `verify` | `test` |
 | `coordinate` | `coordinate` |
-| `blocked` | `ask` (until it is answered) |
+| `blocked` | `ask`, until the matching `approval.decided` |
 | `done` | `turn_end` |
 
 **Sticky.** A phase holds until the evidence clearly says otherwise. One
@@ -154,8 +205,24 @@ An agent knows its own intent better than any rule. A runtime-library tool
 `report_phase(phase, note)`, would write `{"type": "phase.reported", …}` into
 the stream. The reader shows it marked as self-reported and lets it override
 the inferred phase while it is recent. An agent is the least trusted process
-in the system, so this is display only and nothing acts on it. Mirroring it
-into a MiraDesign work item's thread is out of scope here.
+in the system, so this is display only and nothing acts on it. The tool
+rejects a `phase` outside the vocabulary above and caps `note` (500
+characters). Mirroring it into a MiraDesign work item's thread is out of
+scope here.
+
+### 5.2 Showing agent-written text
+
+The console shows text an agent controls: `report_phase` notes, tool-call
+`args`, agent messages, and transcripts from §6. It shows them on the same
+loopback page as the Approve/Deny buttons and the token that its mutating
+routes need. All of that text is rendered as escaped text, never as HTML or
+Markdown that can carry markup or links that act, and is cut to a fixed
+length with the full value behind an explicit expand. Otherwise a
+prompt-injected agent could put script on the console's origin and approve
+its own pending call. The same holds for `class` and `phase` values read
+from an event: the reader maps unknown values to `tool` and to no phase, and
+never uses them as markup or CSS class names unchecked.
+
 
 ## 6. External sessions
 
@@ -199,8 +266,10 @@ Each is an app-code PR; none needs deploy config.
 
 1. `activity.py` with `classify` and its tests; `class` + `class_v` on the
    post-hoc events. Useful on its own: the console can group steps today.
-2. Live writes from the gateway, with one writer per turn and the end-of-turn
-   write skipping what was streamed.
+2. Live writes from the gateway: call ids, one writer per turn hung off the
+   `TurnLog`, and the end-of-turn write skipping streamed ids.
 3. The PydanticAI hook.
-4. `phases()` and its tests.
-5. `report_phase` in the runtime tool library (optional).
+4. `approval.requested` / `approval.decided` (§3.3); `ask` and `blocked`
+   depend on it.
+5. `phases()` and its tests.
+6. `report_phase` in the runtime tool library (optional).
