@@ -978,7 +978,7 @@ Under /remote-agents/{alias}, the following paths use agent response formats:
 
 - GET /instances and GET /history?instance=default&limit=20
 - POST /instances/{instance}/turns with JSON prompt and idempotency_key.
-  Reuse the same key on retry after a timeout.
+  Use the returned turn_id as run_id for polling. Reuse the same key on retry after a timeout.
 - GET /runs?limit=20 and GET /runs/{run_id}
 - GET /runs/{run_id}/events?after=0, polling with next_after for subsequent pages
 

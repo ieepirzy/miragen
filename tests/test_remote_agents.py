@@ -30,7 +30,7 @@ def test_remote_directory(tmp_path):
         if request.method == "POST":
             assert request.url.path == "/instances/default/turns"
             assert json.loads(request.content) == turn
-            return httpx.Response(202, json={"run_id": "abc"})
+            return httpx.Response(202, json={"turn_id": "abc", "instance": "default"})
         if request.url.path == "/runs/redirect":
             return httpx.Response(302, headers={"Location": "https://other.invalid"})
         return httpx.Response(200, json={"path": str(request.url)})
@@ -48,7 +48,9 @@ def test_remote_directory(tmp_path):
     base = "/remote-agents/home"
     turn = {"prompt": "hello", "idempotency_key": "one"}
     path = base + "/instances/default/turns"
-    assert client.post(path, json=turn).status_code == 202
+    response = client.post(path, json=turn)
+    assert response.status_code == 202
+    assert response.json()["turn_id"] == "abc"
     assert client.post(path, json={**turn, "credentials": {}}).status_code == 422
     for suffix in ["/runs/abc/events?after=4", "/history?instance=x&limit=5",
                    "/runs/abc", "/instances", "/runs?limit=1"]:
