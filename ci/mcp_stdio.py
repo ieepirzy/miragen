@@ -12,7 +12,8 @@ the fixtures' own. The seed is the largest realistic data the tools serve,
 with fixed ids so the configuration's cases can name them: 200 sessions
 with full-length first prompts over 50 projects, 60 full-length memory
 records, 250 artifacts in one run, a long design document and an artifact
-with 100 direct sources.
+with 100 direct sources, plus a record and an open run for the write
+cases to correct and close.
 """
 
 from __future__ import annotations
@@ -35,9 +36,13 @@ from tests.test_sessions_plane import Harness, envelope  # noqa: E402
 PROJECT = "github.com/org/repo"
 QUERY = "budjettimittaus"
 RECORD = "5e1d0600-0000-4000-8000-000000000001"
+# The record the write case corrects, kept apart from the ones read.
+CORRECTED = "5e1d0600-0000-4000-8000-000000000002"
 RUN = "5e1d0600-0000-4000-8000-000000000010"
 BIG = "5e1d0600-0000-4000-8000-000000000011"
 DERIVED = "5e1d0600-0000-4000-8000-000000000012"
+# An open run the store_close_run case closes.
+CLOSABLE = "5e1d0600-0000-4000-8000-000000000013"
 LOCAL = "claude-code:budget-local"
 SESSIONS = 200
 PROJECTS = 50
@@ -94,6 +99,7 @@ def _seed_store(store) -> None:
     store.runs[RUN] = {"id": RUN, "agent_id": "assistant", "task": _text(0, 200),
                        "namespace": "mira", "parent_run_id": None, "status": "running",
                        "finished_at": None}
+    store.runs[CLOSABLE] = {**store.runs[RUN], "id": CLOSABLE}
 
     def artifact(aid: str, content: str, sources=()) -> dict:
         return {"id": aid, "kind": "report", "content": content,
@@ -127,13 +133,14 @@ async def seed(workdir: Path) -> Harness:
                                 cwd=str(repo / "pkg"),
                                 project_remote="https://github.com/org/repo.git"))
     lifecycle, _, _ = await plane.lifecycle_for_project(plane.resolve_identity(PROJECT))
-    first = None
+    seeded = []
     for i in range(RECORDS):
         result = await lifecycle.remember(instance="seed", run_id=f"seed-{i}",
                                           content=_text(i, 2_000))
         assert result["status"] == "accepted", result
-        first = first or result["record_id"]
-    _rekey(h.service, first, RECORD)
+        seeded.append(result["record_id"])
+    _rekey(h.service, seeded[0], RECORD)
+    _rekey(h.service, seeded[1], CORRECTED)
     await plane.drain()
     _seed_store(h.fake_store)
     return h

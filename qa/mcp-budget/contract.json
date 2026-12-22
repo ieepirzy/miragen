@@ -44,6 +44,12 @@
               "rule": "budget",
               "reason": "548k chars for a 252-artifact run: over budget at its largest realistic input; paged/capped under the budget by miragen#265, exempt until it merges",
               "until": "2027-01-31"
+            },
+            {
+              "tool": "bridge/store_put_artifact",
+              "rule": "budget",
+              "reason": "~46k chars: the store echoes a 45,000-character write whole; shortened in the answer by miragen#265, exempt until it merges",
+              "until": "2027-01-31"
             }
           ]
         }

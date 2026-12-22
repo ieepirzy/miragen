@@ -43,7 +43,10 @@ async def test_every_tool_has_a_case_and_every_case_behaves_as_declared(tmp_path
             with pytest.raises(ToolError):
                 await mcp.call_tool(case["tool"], case["arguments"])
             continue
-        await mcp.call_tool(case["tool"], case["arguments"])
+        result = await mcp.call_tool(case["tool"], case["arguments"])
+        if case["id"] == "largest-write":
+            # A write case measures a write that happened, not a refusal.
+            assert _payload(result).get("status") in ("accepted", "running", "succeeded"), case
 
 
 async def test_the_seed_is_the_largest_realistic_data_under_fixed_ids(tmp_path):

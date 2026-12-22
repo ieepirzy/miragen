@@ -40,8 +40,8 @@ jobs:
     runs-on: mira-ci
     timeout-minutes: 30
     env:
-      # ieepirzy/tyyni at the merge of tyyni#131; a commit, never a branch.
-      TYYNI_REF: "ba4d1b69981a9eca89705dd06e1abe4b6a6bf3d9"
+      # ieepirzy/tyyni at the merge of tyyni#135; a commit, never a branch.
+      TYYNI_REF: "09ea76f467aacc66d79126205cd92e6a66e44155"
       # The cases may not shrink since base (mcp_response_budget's base).
       TYYNI_MCP_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
@@ -110,7 +110,7 @@ jobs:
         with:
           contract: work/qa/mcp-budget/contract.json
           output: work
-          contract-sha256: "df14e26c95465a87d1564673e4d09b2fb4117d84d2417f6481b6f4e958839069"
+          contract-sha256: "356e268c492b1d109a3524d3f1c92041a0f0db8df780b63bd6dd2a61021ed8e6"
           ref: ${{ env.TYYNI_REF }}
           token: ${{ steps.tyyni-token.outputs.token }}
           mcp-measure: "true"
