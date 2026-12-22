@@ -74,7 +74,9 @@ reviews, decisions, reports, diffs — with deterministic provenance.
   `suggested_namespaces` records extra relevance as unconfirmed suggestions.
 - `store_search(q, namespaces, kinds)`, `store_get_artifact(id)`,
   `store_lineage(id, direction)` read the store; `store_run_tree(run_id)` shows
-  everything a run produced.
+  everything a run produced. A result is kept to one response: follow
+  `next_cursor` (store_search), `next_content_offset` (a long artifact's
+  content) or `next_artifacts_offset` (a large run tree) for the rest.
 - `store_open_run(task, namespace)` / `store_close_run(run_id, status)` for
   work that should not sit under the session's run (a delegated sub-task).
   Session runs are closed by the daemon at session end.
@@ -88,4 +90,4 @@ research pass. Do not file scratch output or restate the transcript.
 
 - `bridge_status()` — what the bridge is connected to and the projects it knows.
 - `bridge_sessions()` — other sessions, their projects and runs (to find your
-  own run id or a sibling session's project).
+  own run id or a sibling session's project); follow `next_cursor` for more.
