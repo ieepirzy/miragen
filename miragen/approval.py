@@ -194,8 +194,8 @@ def approval_warnings(profile: AgentProfile, *, handler_registered: bool | None)
         ]
     if profile.approval_mode == "strict":
         warning = (
-            f"approval_mode: strict — {unless} every tool call matching approval_required "
-            f"({rules}) is refused. {_HOW_TO_ANSWER}"
+            f"approval_mode: strict — {unless} a tool call matching approval_required "
+            f"({rules}) that reaches the approval gate is refused. {_HOW_TO_ANSWER}"
         )
         if "approval_mode" not in profile.model_fields_set:
             warning += (

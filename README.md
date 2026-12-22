@@ -749,6 +749,8 @@ Capabilities are printed by name only (`MCP(github)`), never with their interpol
 
 When an agent tries to call a tool whose name matches a glob in `approval_required`, execution suspends until a human approves or denies it. miragen does not hardcode any notification channel — you wire in your own.
 
+The gate covers tool calls that pass through miragen. Tools that a harness or a model provider runs itself do not pass through it (see [harnesses](docs/design/harnesses.md)).
+
 ### How globs work
 
 ```yaml
