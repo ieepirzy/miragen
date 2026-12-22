@@ -31,6 +31,15 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from miragen.daemon.sessions.store import StoreAPIError, StoreUnavailable
+from miragen.memory.response_budget import (
+    cursor_at,
+    cut_inside,
+    fits,
+    fitting,
+    offset_cursor,
+    read_record,
+    window_size,
+)
 
 logger = logging.getLogger("miragend.bridge_mcp")
 
@@ -60,42 +69,14 @@ def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-# What one tool result may carry, in characters. Claude Code keeps a tool
-# result of up to 25,000 tokens (~40,000 characters of dense JSON) in the
-# model's context and saves a longer one to a file; claude.ai cuts at
-# ~150,000. Tyyni's MCP response budget gate (.tyyni/mcp-budget.json) holds
-# every tool to 40,000 and warns from 32,000, so a page stops at 30,000. A
-# `-> str` tool's result reaches the client twice, as text and as
-# structuredContent ({"result": "<the text, JSON-escaped>"}); the escaped one
-# is the larger, and is what _size counts.
-RESPONSE_BUDGET_CHARS = 30_000
-_OFFSET_CURSOR = re.compile(r"^o:(\d{1,6})$")
-
-
-def _size(value: Any) -> int:
-    return len(json.dumps(_dump(value), ensure_ascii=False))
-
-
-def _fitting(build: Callable[[list], Any], items: list, budget: int = RESPONSE_BUDGET_CHARS) -> int:
-    """How many leading `items` fit in `build(items[:n])` within the budget
-    (binary search: the size grows with n)."""
-    low, high = 0, len(items)
-    while low < high:
-        mid = (low + high + 1) // 2
-        if _size(build(items[:mid])) <= budget:
-            low = mid
-        else:
-            high = mid - 1
-    return low
-
-
-def _offset(cursor: str | None) -> int:
-    if cursor is None or cursor == "":
-        return 0
-    match = _OFFSET_CURSOR.match(cursor)
-    if match is None:
-        raise ValueError("cursor must be a next_cursor this tool returned")
-    return int(match.group(1))
+def _page(items: list, build: Callable[[list], Any], read_whole: Callable[[dict], str]) -> list:
+    """The leading items that fit in ``build``; when not even the first one
+    does, the first one shortened inside (cut_inside), never kept whole."""
+    count = fitting(build, items)
+    if count or not items:
+        return items[:count]
+    first = items[0]
+    return [cut_inside(first, lambda one: build([one]), read_whole(first))]
 
 
 def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
@@ -187,8 +168,8 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         """External sessions the daemon knows (key, harness, project, store
         run, namespace, first prompt), newest first — to find your own run
         or a sibling session's project. A page stops at `limit` sessions or
-        at the response budget, whichever comes first; with more to list,
-        the result carries next_cursor: pass it as `cursor` for the next page.
+        when the response is full; with more to list, the result carries
+        next_cursor: pass it as `cursor` for the next page.
 
         Args:
             active: Only sessions still active.
@@ -196,7 +177,7 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
             cursor: next_cursor from the previous page; omit for the newest.
         """
         plane = get_plane()
-        start = _offset(cursor)
+        start = offset_cursor(cursor)
         listed = plane.registry.list(active_only=active)
         rows = []
         for session in listed[start:start + max(1, min(limit, 200))]:
@@ -212,33 +193,44 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         def page(kept: list) -> dict:
             end = start + len(kept)
             return {"count": len(kept), "sessions": kept,
-                    "next_cursor": f"o:{end}" if end < len(listed) else None}
+                    "next_cursor": cursor_at(end) if end < len(listed) else None}
 
-        rows = rows[:max(1, _fitting(page, rows))]
-        return _dump(page(rows))
+        return _dump(page(_page(rows, page, lambda row: (
+            f"bridge_sessions(cursor={cursor_at(start)!r}, limit=1)"))))
 
     # ── memory ────────────────────────────────────────────────────────────────
 
     @mcp.tool()
     async def memory_recall(
         query: str, project: str | None = None, limit: int = 8, types: list[str] | None = None,
-        ctx: Context | None = None,
+        cursor: str | None = None, ctx: Context | None = None,
     ) -> str:
         """Search memory readable from a project (its own scope plus the
-        shared read layers): lexical recall over accepted records. An empty
-        result does not mean nothing is stored — it means nothing matched.
+        shared read layers): lexical recall over accepted records, best
+        match first, up to the 50 best. An empty result does not mean
+        nothing is stored — it means nothing matched. A page stops at
+        `limit` records or when the response is full; with more matches,
+        the result carries next_cursor: pass it as `cursor` (same query)
+        for the next ones.
 
         Args:
             query: Free text to match (Finnish or English).
             project: Repository remote/name or session key; omit for the default project.
-            limit: Max records (1-50).
+            limit: Max records on a page (1-50).
             types: Restrict to record types: observation, claim, procedure, intention.
+            cursor: next_cursor from the previous page of the same query.
         """
         plane, identity, lifecycle, write, detail = await _lifecycle(
             project or _connection_session(ctx))
+        start = offset_cursor(cursor)
+        size = max(1, min(int(limit), 50))
+        # Memory search has no cursor of its own: ask for everything up to
+        # the end of this page (at most the 50 best) and skip what earlier
+        # pages returned.
+        reach = min(50, start + size)
         body: dict[str, Any] = {
             "scope_ids": list(lifecycle.spec.scopes.read), "query_text": query,
-            "limit": max(1, min(int(limit), 50)),
+            "limit": reach,
         }
         if types:
             body["types"] = types
@@ -247,20 +239,22 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         except Exception as exc:  # noqa: BLE001 - reported, never raised at the model
             return _dump({"status": "persistence_unavailable", "detail": str(exc),
                           "project": identity.id, "scopes": body["scope_ids"]})
-        result = {"status": "ok", "project": identity.id, "scopes": body["scope_ids"],
-                  "scope_detail": detail, **found}
         items = found.get("items") if isinstance(found, dict) else None
-        if isinstance(items, list) and _size(result) > RESPONSE_BUDGET_CHARS:
-            # Ranked best first: the lowest-ranked matches give way, and the
-            # result says so (memory search has no cursor to continue from).
-            def page(kept: list) -> dict:
-                return {**result, "items": kept, "truncated": {
-                    "returned": len(kept), "omitted": len(items) - len(kept),
-                    "detail": "lower-ranked matches omitted to fit the response; narrow the "
-                              "query or the types, or read a record with memory_read"}}
+        if not isinstance(items, list):
+            return _dump({"status": "ok", "project": identity.id, "scopes": body["scope_ids"],
+                          "scope_detail": detail, **found})
+        rest = items[start:start + size]
+        more_beyond = len(items) >= reach and reach < 50
 
-            result = page(items[:_fitting(page, items)])
-        return _dump(result)
+        def page(kept: list) -> dict:
+            end = start + len(kept)
+            more = end < len(items) or more_beyond
+            return {"status": "ok", "project": identity.id, "scopes": body["scope_ids"],
+                    "scope_detail": detail, **found, "items": kept,
+                    "next_cursor": cursor_at(end) if more else None}
+
+        return _dump(page(_page(rest, page, lambda item: (
+            f"memory_read(record_id={item.get('record_id')!r}, payload_offset=0)"))))
 
     @mcp.tool()
     async def memory_for_resources(
@@ -321,16 +315,22 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
 
     @mcp.tool()
     async def memory_read(
-        record_id: str, project: str | None = None, ctx: Context | None = None,
+        record_id: str, project: str | None = None, payload_offset: int = 0,
+        ctx: Context | None = None,
     ) -> str:
-        """Read one memory record by id (current revision; history stays queryable).
+        """Read one memory record by id (current revision; history stays
+        queryable). A payload too long for one response comes as windows of
+        its JSON: payload_window.json is one window, next_payload_offset
+        where the next starts (pass it as `payload_offset`); join the
+        windows and parse.
 
         Args:
             record_id: The record id.
             project: Which project's principal view to read through (usually irrelevant).
+            payload_offset: Where in the payload's JSON to start; 0 for the beginning.
         """
         _, _, lifecycle, _, _ = await _lifecycle(project or _connection_session(ctx))
-        return _dump(await lifecycle.read(record_id))
+        return _dump(read_record(await lifecycle.read(record_id), payload_offset))
 
     @mcp.tool()
     async def memory_remember(
@@ -506,9 +506,9 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
     @mcp.tool()
     async def store_get_artifact(artifact_id: str, content_offset: int = 0) -> str:
         """Fetch one artifact with its one-hop edges. Content longer than
-        one response comes in windows: the result's content_window says
-        where this one starts and next_content_offset where the next does;
-        pass that as `content_offset` to read on.
+        one response comes in windows: content_window says where this one
+        starts and next_content_offset where the next does; pass that as
+        `content_offset` to read on.
 
         Args:
             artifact_id: The artifact id.
@@ -517,11 +517,11 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         plane = get_plane()
         result = await _store_call(plane, _store(plane).get_artifact(artifact_id))
         content = result.get("content") if isinstance(result, dict) else None
-        if not isinstance(content, str):
-            return _dump(result)
         offset = max(0, int(content_offset))
-        if offset == 0 and _size(result) <= RESPONSE_BUDGET_CHARS:
+        if not isinstance(content, str) or (offset == 0 and fits(result)):
             return _dump(result)
+        # Edges are one hop and small; a store that answered with very many
+        # would still be cut by the content window shrinking to its floor.
 
         def window(chars: int) -> dict:
             end = min(len(content), offset + chars)
@@ -529,40 +529,47 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
                 "offset": offset, "chars": end - offset, "total_chars": len(content),
                 "next_content_offset": end if end < len(content) else None}}
 
-        low, high = 0, max(0, len(content) - offset)
-        while low < high:
-            mid = (low + high + 1) // 2
-            if _size(window(mid)) <= RESPONSE_BUDGET_CHARS:
-                low = mid
-            else:
-                high = mid - 1
-        return _dump(window(max(low, 1)))
+        return _dump(window(window_size(window, max(0, len(content) - offset))))
 
     @mcp.tool()
-    async def store_lineage(artifact_id: str, direction: str = "up", max_depth: int = 10) -> str:
+    async def store_lineage(
+        artifact_id: str, direction: str = "up", max_depth: int = 10, cursor: str | None = None,
+    ) -> str:
         """Full-depth lineage tree of an artifact: `up` = what it derives
-        from, `down` = what derives from it.
+        from, `down` = what derives from it. A tree too large for one
+        response comes flattened in pages instead: `nodes` lists each node
+        breadth-first with its `parent` and `depth`, and next_cursor (pass
+        it as `cursor`, same arguments) continues the list.
 
         Args:
             artifact_id: The artifact id.
             direction: up | down.
             max_depth: Traversal depth (1-50).
+            cursor: next_cursor from the previous page.
         """
         plane = get_plane()
-        depth = max(1, min(int(max_depth), 50))
-        while True:
-            result = await _store_call(plane, _store(plane).lineage(
-                artifact_id, direction=direction, max_depth=depth,
-            ))
-            if depth == 1 or _size(result) <= RESPONSE_BUDGET_CHARS:
-                break
-            # Too deep for one response: the same tree, shallower.
-            depth = max(1, depth // 2)
-        if isinstance(result, dict) and depth < max(1, min(int(max_depth), 50)):
-            result = {**result, "depth_limited": {
-                "max_depth": depth, "detail": "the full tree does not fit one response; "
-                "call store_lineage on a deeper node to continue"}}
-        return _dump(result)
+        result = await _store_call(plane, _store(plane).lineage(
+            artifact_id, direction=direction, max_depth=max(1, min(int(max_depth), 50)),
+        ))
+        start = offset_cursor(cursor)
+        if not isinstance(result, dict) or "children" not in result or (
+                start == 0 and fits(result)):
+            return _dump(result)
+        nodes, queue = [], [(result, None, 0)]
+        while queue:
+            node, parent, depth = queue.pop(0)
+            nodes.append({**{k: v for k, v in node.items() if k != "children"},
+                          "parent": parent, "depth": depth})
+            queue += [(child, node.get("id"), depth + 1) for child in node.get("children") or []]
+        rest = nodes[start:]
+
+        def page(kept: list) -> dict:
+            end = start + len(kept)
+            return {"id": result.get("id"), "direction": direction, "total_nodes": len(nodes),
+                    "nodes": kept, "next_cursor": cursor_at(end) if end < len(nodes) else None}
+
+        return _dump(page(_page(rest, page, lambda node: (
+            f"store_get_artifact(artifact_id={node.get('id')!r})"))))
 
     @mcp.tool()
     async def store_search(
@@ -572,7 +579,7 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         """Search artifacts (full text over content and properties; confirmed
         namespace tags outrank suggested). Compact summaries — fetch full
         artifacts by id with store_get_artifact. A page stops at `limit`
-        items or at the response budget; with more to list, the result
+        items or when the response is full; with more to list, the result
         carries next_cursor: pass it as `cursor` for the next page.
 
         Args:
@@ -584,20 +591,28 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         """
         plane = get_plane()
         store = _store(plane)
-        limit = max(1, min(int(limit), 200))
 
         async def search(n: int):
             return await _store_call(plane, store.search(
                 q=q, namespaces=namespaces, kinds=kinds, limit=n, cursor=cursor or None,
             ))
 
-        result = await search(limit)
+        result = await search(max(1, min(int(limit), 200)))
         items = result.get("items") if isinstance(result, dict) else None
-        if isinstance(items, list) and _size(result) > RESPONSE_BUDGET_CHARS:
-            # Ask again for only what fits, so next_cursor is the store's own
-            # and continues exactly after the last item returned.
-            fits = max(1, _fitting(lambda kept: {**result, "items": kept}, items))
-            result = await search(fits)
+        if not isinstance(items, list) or fits(result):
+            return _dump(result)
+        # Ask again for only what fits, so next_cursor is the store's own and
+        # continues exactly after the last item returned.
+        count = fitting(lambda kept: {**result, "items": kept}, items)
+        result = await search(max(1, count))
+        items = result.get("items") if isinstance(result, dict) else None
+        if count == 0 and isinstance(items, list) and items:
+            # Not even one summary fits: shorten it inside; the artifact
+            # itself is read whole with store_get_artifact.
+            first = items[0]
+            result = {**result, "items": [cut_inside(
+                first, lambda one: {**result, "items": [one]},
+                f"store_get_artifact(artifact_id={first.get('id')!r})")]}
         return _dump(result)
 
     @mcp.tool()
@@ -609,10 +624,10 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
     @mcp.tool()
     async def store_run_tree(run_id: str, artifacts_offset: int = 0) -> str:
         """A run's delegation tree with artifact summaries — a session's
-        run shows everything it produced. A run with more artifacts than
-        one response holds lists them in pages: artifacts_page says how
-        many there are and next_artifacts_offset where the next page
-        starts; pass it as `artifacts_offset`.
+        run shows everything it produced. A run with more than one response
+        holds lists its artifacts in pages (artifacts_page: the total and
+        next_artifacts_offset, to pass as `artifacts_offset`) and its
+        sub-runs by id (store_run_tree on each one shows it).
 
         Args:
             run_id: The run.
@@ -622,18 +637,25 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         result = await _store_call(plane, _store(plane).run_tree(run_id))
         artifacts = result.get("artifacts") if isinstance(result, dict) else None
         offset = max(0, int(artifacts_offset))
-        if not isinstance(artifacts, list) or (
-                offset == 0 and _size(result) <= RESPONSE_BUDGET_CHARS):
+        if not isinstance(artifacts, list) or (offset == 0 and fits(result)):
             return _dump(result)
+        base = dict(result)
+        children = base.get("children")
+        if isinstance(children, list) and not fits({**base, "artifacts": []}):
+            # The sub-runs by id; each is its own store_run_tree.
+            base["children"] = [
+                {k: c.get(k) for k in ("id", "task", "status")} if isinstance(c, dict)
+                else c for c in children]
+            base["children_detail"] = "sub-runs by id: store_run_tree(run_id=<id>) shows each"
         rest = artifacts[offset:]
 
         def page(kept: list) -> dict:
             end = offset + len(kept)
-            return {**result, "artifacts": kept, "artifacts_page": {
+            return {**base, "artifacts": kept, "artifacts_page": {
                 "offset": offset, "returned": len(kept), "total": len(artifacts),
-                "next_artifacts_offset": end if end < len(artifacts) else None,
-                "detail": "fetch one artifact in full with store_get_artifact"}}
+                "next_artifacts_offset": end if end < len(artifacts) else None}}
 
-        return _dump(page(rest[:max(1, _fitting(page, rest))] if rest else []))
+        return _dump(page(_page(rest, page, lambda artifact: (
+            f"store_get_artifact(artifact_id={artifact.get('id')!r}, content_offset=0)"))))
 
     return mcp

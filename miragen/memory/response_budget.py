@@ -1,0 +1,156 @@
+"""Keep an MCP tool result within what a Claude client shows the model.
+
+Claude Code keeps a tool result of up to 25,000 tokens (~40,000 characters
+of dense JSON) in the model's context and saves a longer one to a file;
+claude.ai cuts at ~150,000. Tyyni's MCP response budget gate
+(.tyyni/mcp-budget.json) holds every tool to 40,000 characters and warns
+from 32,000, so a page here stops at RESPONSE_BUDGET_CHARS.
+
+Sizes are wire sizes, counted as Tyyni counts them: a tool that returns a
+JSON string sends it as a text block and again as structuredContent
+(``{"result": "<the text, JSON-escaped>"}``, compact separators); the larger
+of the two counts. Raw character counts undercount escaped text.
+
+Nothing is cut out of reach. A list is paged (an ``o:<n>`` cursor or an
+offset the result names); a value too long for one response comes in
+windows (an offset the result names); a field that has to be shortened
+inside an item says where the whole value is read.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from typing import Any
+
+RESPONSE_BUDGET_CHARS = 30_000
+_OFFSET_CURSOR = re.compile(r"^o:(\d{1,7})$")
+
+
+def dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def wire_size(value: Any) -> int:
+    """The larger of the text block and the structuredContent a tool that
+    returns ``dump(value)`` sends."""
+    text = dump(value)
+    structured = json.dumps({"result": text}, ensure_ascii=False, separators=(",", ":"))
+    return max(len(text), len(structured))
+
+
+def fits(value: Any, budget: int = RESPONSE_BUDGET_CHARS) -> bool:
+    return wire_size(value) <= budget
+
+
+def offset_cursor(cursor: str | None) -> int:
+    """The position an ``o:<n>`` cursor names; 0 for none."""
+    if cursor is None or cursor == "":
+        return 0
+    match = _OFFSET_CURSOR.match(cursor)
+    if match is None:
+        raise ValueError("cursor must be a next_cursor this tool returned")
+    return int(match.group(1))
+
+
+def cursor_at(position: int) -> str:
+    return f"o:{position}"
+
+
+def fitting(build: Callable[[list], Any], items: list, budget: int = RESPONSE_BUDGET_CHARS) -> int:
+    """How many leading ``items`` fit in ``build(items[:n])`` (binary search:
+    the size grows with n)."""
+    low, high = 0, len(items)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if wire_size(build(items[:mid])) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return low
+
+
+def window_size(build: Callable[[int], Any], total: int, budget: int = RESPONSE_BUDGET_CHARS) -> int:
+    """The longest window ``build(n)`` that fits, at least 1 when there is
+    anything left (binary search)."""
+    low, high = 0, total
+    while low < high:
+        mid = (low + high + 1) // 2
+        if wire_size(build(mid)) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return max(low, 1) if total else 0
+
+
+def _strings(value: Any, path: tuple = ()):
+    if isinstance(value, str):
+        yield path, len(value)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _strings(item, (*path, key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _strings(item, (*path, index))
+
+
+def _get(value: Any, path: tuple) -> Any:
+    for part in path:
+        value = value[part]
+    return value
+
+
+def _set(value: Any, path: tuple, new: Any) -> None:
+    for part in path[:-1]:
+        value = value[part]
+    value[path[-1]] = new
+
+
+def cut_inside(item: dict, build: Callable[[dict], Any], read_whole: str,
+               budget: int = RESPONSE_BUDGET_CHARS) -> dict:
+    """A copy of ``item`` whose longest strings are shortened until
+    ``build(copy)`` fits, recording each shortened field, its full length
+    and ``read_whole`` (the call that returns the whole value) under
+    ``truncated_fields``."""
+    copy = json.loads(dump(item))
+    cut: dict[str, int] = {}
+
+    def marked() -> dict:
+        if not cut:
+            return copy
+        return {**copy, "truncated_fields": {
+            "fields": dict(cut), "read_whole": read_whole}}
+
+    while wire_size(build(marked())) > budget:
+        strings = [(path, length) for path, length in _strings(copy) if length]
+        if not strings:
+            break
+        path, length = max(strings, key=lambda pair: pair[1])
+        name = ".".join(str(p) for p in path)
+        cut.setdefault(name, length)
+        keep = length // 2 if length > 32 else 0
+        _set(copy, path, _get(copy, path)[:keep])
+    return marked()
+
+
+def read_record(record: Any, payload_offset: int = 0, budget: int = RESPONSE_BUDGET_CHARS) -> Any:
+    """A memory record as memory_read returns it. A payload too long for one
+    response comes as windows of its JSON (payload_window.json, with
+    next_payload_offset); the revision's payload is then null and the
+    windows, joined, are its JSON."""
+    revision = record.get("revision") if isinstance(record, dict) else None
+    if not isinstance(revision, dict) or "payload" not in revision:
+        return record
+    offset = max(0, int(payload_offset))
+    if offset == 0 and fits(record, budget):
+        return record
+    text = dump(revision["payload"])
+
+    def window(chars: int) -> dict:
+        end = min(len(text), offset + chars)
+        return {**record, "revision": {**revision, "payload": None}, "payload_window": {
+            "json": text[offset:end], "offset": offset, "chars": end - offset,
+            "total_chars": len(text), "next_payload_offset": end if end < len(text) else None}}
+
+    return window(window_size(window, max(0, len(text) - offset), budget))

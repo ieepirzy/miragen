@@ -39,8 +39,10 @@ default project (a chat with no repository).
 
 - `memory_recall(query, project)` — explicit search. Automatic recall is
   selective; an absent packet never means the store is empty. Search when
-  missing prior context matters.
-- `memory_read(record_id)` — one record, by id.
+  missing prior context matters. More matches than one page: follow
+  `next_cursor` (pass it as `cursor` with the same query).
+- `memory_read(record_id)` — one record, by id. A very long payload comes in
+  windows of its JSON: follow `next_payload_offset`, then join and parse.
 - `memory_remember(content, project)` — propose ONE focused, self-contained
   durable observation (a changed preference, a verified fact about this
   project, a decision and its reason). Not a diary; not the transcript.
@@ -75,8 +77,11 @@ reviews, decisions, reports, diffs — with deterministic provenance.
 - `store_search(q, namespaces, kinds)`, `store_get_artifact(id)`,
   `store_lineage(id, direction)` read the store; `store_run_tree(run_id)` shows
   everything a run produced. A result is kept to one response: follow
-  `next_cursor` (store_search), `next_content_offset` (a long artifact's
-  content) or `next_artifacts_offset` (a large run tree) for the rest.
+  `next_cursor` (store_search, and store_lineage, whose large trees come as a
+  flat node list), `next_content_offset` (a long artifact's content) or
+  `next_artifacts_offset` (a large run tree) for the rest. A field shortened
+  inside an item lists itself under `truncated_fields` with the call that
+  reads it whole.
 - `store_open_run(task, namespace)` / `store_close_run(run_id, status)` for
   work that should not sit under the session's run (a delegated sub-task).
   Session runs are closed by the daemon at session end.
