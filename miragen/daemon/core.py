@@ -50,6 +50,7 @@ from miragen.daemon.spawn.docker_compose import (
     AgentIsolation,
     DockerComposeSpawnDriver,
 )
+from miragen.approval import approval_warnings
 from miragen.agent_type import (
     ALLOWED_HOSTS_ENV,
     ALLOWED_PROVIDERS_ENV,
@@ -387,6 +388,8 @@ def validate_profile_text(source: str, *, environ: Mapping[str, str] | None = No
     summary["profile_contract"] = profile.required_contract()
     if profile.api_version:
         summary["api_version"] = profile.api_version
+    # tools.py is not loaded here, so a handler it registers is unknown.
+    summary["warnings"] = approval_warnings(profile, handler_registered=None)
     return summary
 
 

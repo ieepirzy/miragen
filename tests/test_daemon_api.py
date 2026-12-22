@@ -276,6 +276,13 @@ def test_validate_endpoint(client):
     assert good.status_code == 200
     assert good.json()["valid"] is True
     assert good.json()["profile"]["name"] == "alpha"
+    assert good.json()["profile"]["warnings"] == []
+
+    gated = client.post("/validate", json={
+        "yaml_source": _yaml() + "approval_required: [delete_*]\napproval_mode: open\n"})
+    assert gated.status_code == 200, gated.text
+    [warning] = gated.json()["profile"]["warnings"]
+    assert "RUN WITHOUT ANYONE'S APPROVAL" in warning
 
     bad = client.post("/validate", json={"yaml_source": "nope: 1\n"})
     assert bad.status_code == 422

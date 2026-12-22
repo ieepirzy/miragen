@@ -584,6 +584,26 @@ class TestLifespanRunStore:
             async with app_module.lifespan(app):
                 assert app_module._run_store.retention == 7
 
+    @pytest.mark.parametrize("mode, said", [
+        ("open", "RUN WITHOUT ANYONE'S APPROVAL"), ("strict", "is refused"), ("queue", None),
+    ])
+    async def test_startup_says_what_an_unanswerable_gate_does(
+            self, tmp_path, monkeypatch, caplog, mode, said):
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+        monkeypatch.chdir(tmp_path)
+        profile = _make_profile(approval_required=["delete_*"], approval_mode=mode)
+        with patch("miragen.app.load_profile", return_value=profile), \
+             patch("miragen.app.build_agent", return_value=(MagicMock(), None)), \
+             patch("miragen.app._load_file_secrets"), \
+             patch("miragen.app.get_approval_handler", return_value=None), \
+             patch.object(app_module, "_scheduler", AsyncIOScheduler()), \
+             caplog.at_level("WARNING", logger="miragen.app"):
+            async with app_module.lifespan(app):
+                pass
+        about = [r.getMessage() for r in caplog.records if "approval_required" in r.getMessage()]
+        assert len(about) == (1 if said else 0) and (not said or said in about[0])
+
 
 class TestLifespanSchedulerRegistration:
     async def test_registers_cron_interval_and_startup_jobs(self):

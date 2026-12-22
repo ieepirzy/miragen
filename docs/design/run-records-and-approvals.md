@@ -167,7 +167,8 @@ on image >= X.Y (miragen_delete_agent + miragen_create_agent).`
 `approval_required` globs route matching tool calls through
 `_run_approval_gate` (`miragen/approval.py`), which blocks inside PydanticAI's
 `tool_execute` hook awaiting a registered handler or `approval_webhook`. If
-neither is configured it logs a warning and **auto-approves (fail open)**.
+neither was configured it logged a warning and **auto-approved (fail open)**;
+that is now only what an explicit `approval_mode: open` does (below).
 
 ### Design: in-process approval broker + HTTP resolution
 
@@ -193,7 +194,7 @@ sweep from Part 1 records as `interrupted`.
 ### Profile schema additions (`miragen/models.py`)
 
 ```yaml
-approval_mode: open        # open | strict | queue   (default: open)
+approval_mode: strict      # strict | queue | open   (default: strict)
 approval_timeout_s: 300    # queue mode: how long a request may wait
 ```
 
@@ -202,12 +203,26 @@ registered handler or webhook** is configured:
 
 | mode | behaviour |
 |---|---|
-| `open` | auto-approve with a warning — **today's behaviour, stays the default** (no breaking change) |
-| `strict` | deny with `ModelRetry("approval gate '<glob>' is unconfigured — denied (approval_mode: strict)")` |
+| `strict` | **the default**: deny with a `ModelRetry` that says the call was not run, that repeating it will not help, and how an operator can give the agent a way to ask |
 | `queue` | park in the broker; wait up to `approval_timeout_s`; timeout ⇒ deny with an explanatory ModelRetry |
+| `open` | run the call without anyone's approval, with a warning. Explicit only |
+
+`open` was the default when the modes were introduced, to avoid a breaking
+change. It was changed to `strict`: a profile that lists approval rules states
+that a person decides, and a missing channel must not turn that into a silent
+yes. `open` is reported by `miragen validate`, by miragend's `/validate`
+(`profile.warnings`) and in the log at start-up, not only at the call.
+
+Without `approval_required` the mode does nothing. Both `strict` and `open`
+load there, because dumps from either side of the change carry one of them, and
+a dump leaves the key out: a runtime from before the change refuses `strict`
+with no rules. With rules the dump always carries the mode, so an older runtime
+does not apply its own default. A dump from before the change with rules and
+`open` cannot be told from a deliberate `open`; it keeps running as `open` and
+is reported like any other.
 
 Precedence overall: registered handler > `approval_webhook` > `approval_mode`.
-A validator rejects `approval_mode`/`approval_timeout_s` when
+A validator rejects `approval_mode: queue`/`approval_timeout_s` when
 `approval_required` is unset (dead config = probable typo, consistent with the
 strict-schema philosophy).
 
@@ -254,8 +269,8 @@ Claude *surfacing* the request to the human.
 ## Sequencing & compatibility
 
 1. **miragen first** (one minor release): `RunStore`, broker, endpoints, schema
-   fields, startup sweep. All changes additive; `approval_mode` defaults to
-   today's behaviour; `RunResponse.run_id` is additive.
+   fields, startup sweep. All changes additive; `approval_mode` defaulted to
+   the behaviour of the time (since changed to `strict`, Part 2); `RunResponse.run_id` is additive.
 2. **miragen-mcp second:** the five new tools + graceful-degradation errors for
    agents on older images. No ordering hazard: old server + new agent image is
    fine (extra endpoints unused), new server + old image degrades with a clear
