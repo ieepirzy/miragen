@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import json
 
+import pytest
+from mcp.server.fastmcp.exceptions import ToolError
+
 from miragen.daemon.sessions.bridge_mcp import build_bridge_mcp
 from miragen.memory.response_budget import RESPONSE_BUDGET_CHARS, dump, wire_size
 from miragen.memory_mcp import build_memory_mcp
@@ -84,7 +87,10 @@ async def test_bridge_sessions_pages_under_the_budget_and_misses_none(tmp_path):
     assert pages > 1
     assert sorted(seen) == sorted(f"claude-code:b-{i:03d}" for i in range(200))
     small = await _call(mcp, "bridge_sessions", {"active": False, "limit": 5})
-    assert small["count"] == 5 and small["next_cursor"] == "o:5"
+    assert small["count"] == 5 and small["next_cursor"].startswith("o:5.")
+    # A cursor is bound to the call's arguments: another listing refuses it.
+    with pytest.raises(ToolError, match="other arguments"):
+        await mcp.call_tool("bridge_sessions", {"active": True, "cursor": small["next_cursor"]})
 
 
 async def test_memory_recall_pages_through_every_match_in_rank_order(tmp_path):
@@ -109,7 +115,10 @@ async def test_memory_recall_pages_through_every_match_in_rank_order(tmp_path):
     # A small page offers the next one: there are more matches than it showed.
     few = await _call(mcp, "memory_recall", {"query": "budjettimittaus", "project": PROJECT,
                                              "limit": 3})
-    assert len(few["items"]) == 3 and few["next_cursor"] == "o:3"
+    assert len(few["items"]) == 3 and few["next_cursor"].startswith("o:3.")
+    with pytest.raises(ToolError, match="other arguments"):
+        await mcp.call_tool("memory_recall", {"query": "something else", "project": PROJECT,
+                                              "cursor": few["next_cursor"]})
     after = await _call(mcp, "memory_recall", {"query": "budjettimittaus", "project": PROJECT,
                                                "limit": 3, "cursor": few["next_cursor"]})
     assert [i["record_id"] for i in after["items"]] == seen[3:6]
@@ -158,14 +167,20 @@ async def test_store_search_asks_again_for_what_fits_and_passes_the_cursor(tmp_p
         return {**result, "next_cursor": "store-cursor-2"}
 
     store.search = search
-    result = await _call(mcp, "store_search", {"q": "budjettimittaus", "limit": 200,
-                                               "cursor": "store-cursor-1"})
-    assert [c["limit"] for c in calls] == [200, len(result["items"])]
-    assert all(c["cursor"] == "store-cursor-1" for c in calls)
-    assert 0 < len(result["items"]) < 200 and result["next_cursor"] == "store-cursor-2"
-    calls.clear()
-    await _call(mcp, "store_search", {"q": "budjettimittaus", "limit": 10})
+    first = await _call(mcp, "store_search", {"q": "budjettimittaus", "limit": 10})
     assert [c["limit"] for c in calls] == [10] and calls[0]["cursor"] is None
+    # The store's cursor comes back inside the bridge's, bound to the search.
+    assert first["next_cursor"].startswith("s.") and first["next_cursor"].endswith(":store-cursor-2")
+    calls.clear()
+    result = await _call(mcp, "store_search", {"q": "budjettimittaus", "limit": 200,
+                                               "cursor": first["next_cursor"]})
+    assert [c["limit"] for c in calls] == [200, len(result["items"])]
+    assert all(c["cursor"] == "store-cursor-2" for c in calls)
+    assert 0 < len(result["items"]) < 200 and result["next_cursor"].endswith(":store-cursor-2")
+    with pytest.raises(ToolError, match="other arguments"):
+        await mcp.call_tool("store_search", {"q": "other", "cursor": first["next_cursor"]})
+    with pytest.raises(ToolError, match="next_cursor this tool returned"):
+        await mcp.call_tool("store_search", {"q": "budjettimittaus", "cursor": "store-cursor-1"})
 
 
 async def test_store_search_cuts_a_single_oversized_summary_inside(tmp_path):
@@ -179,7 +194,7 @@ async def test_store_search_cuts_a_single_oversized_summary_inside(tmp_path):
     store.search = search
     result = await _call(mcp, "store_search", {"q": "x", "limit": 5})
     item = result["items"][0]
-    assert item["id"] == "a-huge" and result["next_cursor"] == "c2"
+    assert item["id"] == "a-huge" and result["next_cursor"].endswith(":c2")
     assert item["truncated_fields"]["fields"] == {"preview": 80_000}
     assert item["truncated_fields"]["read_whole"] == "store_get_artifact(artifact_id='a-huge')"
 
@@ -252,9 +267,14 @@ async def test_a_large_lineage_tree_comes_flattened_in_pages(tmp_path):
         nodes += result["nodes"]
         pages += 1
         cursor = result["next_cursor"]
+        if pages == 1:
+            first_cursor = cursor
         if cursor is None:
             break
     assert pages > 1 and len(nodes) == 2_955
+    with pytest.raises(ToolError, match="other arguments"):
+        await mcp.call_tool("store_lineage", {"artifact_id": "root", "direction": "down",
+                                              "max_depth": 50, "cursor": first_cursor})
     assert nodes[0] == {"id": "root", "kind": "report", "parent": None, "depth": 0}
     assert {n["id"] for n in nodes} == {
         "root", *(f"root.{a}" for a in range(14)),
@@ -268,3 +288,21 @@ async def test_a_large_lineage_tree_comes_flattened_in_pages(tmp_path):
     store.lineage = small_lineage
     plain = await _call(mcp, "store_lineage", {"artifact_id": "root"})
     assert len(plain["children"]) == 3 and "nodes" not in plain
+
+
+async def test_store_put_artifact_answers_a_long_write_shortened_and_stores_it_whole(tmp_path):
+    h, mcp = _bridge(tmp_path)
+    _seed_store(h, count=0)
+    content = _long(3, 60_000)
+    result = await _call(mcp, "store_put_artifact", {
+        "kind": "report", "content": content, "run_id": RUN,
+        "properties": {"title": "a long design document"}})
+    assert result["status"] == "accepted"
+    artifact = result["artifact"]
+    assert h.fake_store.artifacts[artifact["id"]]["content"] == content
+    cut = artifact["truncated_fields"]
+    assert cut["fields"]["content"] == 60_000
+    assert cut["read_whole"] == f"store_get_artifact(artifact_id={artifact['id']!r}, content_offset=0)"
+    short = await _call(mcp, "store_put_artifact", {"kind": "note", "content": "short",
+                                                    "run_id": RUN})
+    assert short["artifact"]["content"] == "short" and "truncated_fields" not in short["artifact"]

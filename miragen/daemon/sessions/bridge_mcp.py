@@ -37,6 +37,8 @@ from miragen.memory.response_budget import (
     fits,
     fitting,
     offset_cursor,
+    unwrap_cursor,
+    wrap_cursor,
     read_record,
     window_size,
 )
@@ -177,7 +179,8 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
             cursor: next_cursor from the previous page; omit for the newest.
         """
         plane = get_plane()
-        start = offset_cursor(cursor)
+        bound = {"tool": "bridge_sessions", "active": bool(active)}
+        start = offset_cursor(cursor, bound)
         listed = plane.registry.list(active_only=active)
         rows = []
         for session in listed[start:start + max(1, min(limit, 200))]:
@@ -193,10 +196,10 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         def page(kept: list) -> dict:
             end = start + len(kept)
             return {"count": len(kept), "sessions": kept,
-                    "next_cursor": cursor_at(end) if end < len(listed) else None}
+                    "next_cursor": cursor_at(end, bound) if end < len(listed) else None}
 
         return _dump(page(_page(rows, page, lambda row: (
-            f"bridge_sessions(cursor={cursor_at(start)!r}, limit=1)"))))
+            f"bridge_sessions(cursor={cursor_at(start, bound)!r}, limit=1)"))))
 
     # ── memory ────────────────────────────────────────────────────────────────
 
@@ -222,7 +225,9 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         """
         plane, identity, lifecycle, write, detail = await _lifecycle(
             project or _connection_session(ctx))
-        start = offset_cursor(cursor)
+        bound = {"tool": "memory_recall", "query": query, "project": identity.id,
+                 "types": sorted(types or [])}
+        start = offset_cursor(cursor, bound)
         size = max(1, min(int(limit), 50))
         # Memory search has no cursor of its own: ask for everything up to
         # the end of this page (at most the 50 best) and skip what earlier
@@ -251,7 +256,7 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
             more = end < len(items) or more_beyond
             return {"status": "ok", "project": identity.id, "scopes": body["scope_ids"],
                     "scope_detail": detail, **found, "items": kept,
-                    "next_cursor": cursor_at(end) if more else None}
+                    "next_cursor": cursor_at(end, bound) if more else None}
 
         return _dump(page(_page(rest, page, lambda item: (
             f"memory_read(record_id={item.get('record_id')!r}, payload_offset=0)"))))
@@ -500,7 +505,15 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
             found = plane.find_session(session) if session else None
             if found is not None:
                 found.artifacts_written.append(f"tool:{result['id']}")
-            return _dump({"status": "accepted", "artifact": result})
+            accepted = {"status": "accepted", "artifact": result}
+            if not fits(accepted):
+                # The store echoes the content just written: a long one is
+                # shortened in the answer (it is stored whole) and read back
+                # with store_get_artifact.
+                accepted["artifact"] = cut_inside(
+                    result, lambda artifact: {**accepted, "artifact": artifact},
+                    f"store_get_artifact(artifact_id={result['id']!r}, content_offset=0)")
+            return _dump(accepted)
         return _dump(result)
 
     @mcp.tool()
@@ -551,7 +564,9 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         result = await _store_call(plane, _store(plane).lineage(
             artifact_id, direction=direction, max_depth=max(1, min(int(max_depth), 50)),
         ))
-        start = offset_cursor(cursor)
+        bound = {"tool": "store_lineage", "artifact_id": artifact_id, "direction": direction,
+                 "max_depth": max(1, min(int(max_depth), 50))}
+        start = offset_cursor(cursor, bound)
         if not isinstance(result, dict) or "children" not in result or (
                 start == 0 and fits(result)):
             return _dump(result)
@@ -566,7 +581,8 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         def page(kept: list) -> dict:
             end = start + len(kept)
             return {"id": result.get("id"), "direction": direction, "total_nodes": len(nodes),
-                    "nodes": kept, "next_cursor": cursor_at(end) if end < len(nodes) else None}
+                    "nodes": kept,
+                    "next_cursor": cursor_at(end, bound) if end < len(nodes) else None}
 
         return _dump(page(_page(rest, page, lambda node: (
             f"store_get_artifact(artifact_id={node.get('id')!r})"))))
@@ -591,11 +607,20 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         """
         plane = get_plane()
         store = _store(plane)
+        # The store's own cursor travels inside the bridge's, bound to the
+        # arguments that decide the result set: a cursor from another search
+        # is refused rather than paging that search's results here.
+        bound = {"tool": "store_search", "q": q, "namespaces": sorted(namespaces or []),
+                 "kinds": sorted(kinds or [])}
+        inner = unwrap_cursor(cursor, bound)
 
         async def search(n: int):
-            return await _store_call(plane, store.search(
-                q=q, namespaces=namespaces, kinds=kinds, limit=n, cursor=cursor or None,
+            result = await _store_call(plane, store.search(
+                q=q, namespaces=namespaces, kinds=kinds, limit=n, cursor=inner,
             ))
+            if isinstance(result, dict) and "next_cursor" in result:
+                result = {**result, "next_cursor": wrap_cursor(result["next_cursor"], bound)}
+            return result
 
         result = await search(max(1, min(int(limit), 200)))
         items = result.get("items") if isinstance(result, dict) else None

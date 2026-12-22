@@ -19,13 +19,17 @@ inside an item says where the whole value is read.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable
 from typing import Any
 
 RESPONSE_BUDGET_CHARS = 30_000
-_OFFSET_CURSOR = re.compile(r"^o:(\d{1,7})$")
+_OFFSET_CURSOR = re.compile(r"^o:(\d{1,7})\.([0-9a-f]{12})$")
+_WRAPPED_CURSOR = re.compile(r"^s\.([0-9a-f]{12}):(.+)$", re.S)
+_FOREIGN = ("this cursor belongs to a call with other arguments: repeat that call's "
+            "arguments with it, or omit cursor to start from the beginning")
 
 
 def dump(value: Any) -> str:
@@ -44,18 +48,48 @@ def fits(value: Any, budget: int = RESPONSE_BUDGET_CHARS) -> bool:
     return wire_size(value) <= budget
 
 
-def offset_cursor(cursor: str | None) -> int:
-    """The position an ``o:<n>`` cursor names; 0 for none."""
+def binding(arguments: dict[str, Any]) -> str:
+    """What a cursor is bound to: a digest of the arguments that decide the
+    result set (never the page size)."""
+    canonical = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()[:12]
+
+
+def offset_cursor(cursor: str | None, arguments: dict[str, Any]) -> int:
+    """The position an ``o:<n>.<binding>`` cursor names; 0 for none. A
+    cursor from a call with other arguments is refused: it would page
+    another result set."""
     if cursor is None or cursor == "":
         return 0
     match = _OFFSET_CURSOR.match(cursor)
     if match is None:
         raise ValueError("cursor must be a next_cursor this tool returned")
+    if match.group(2) != binding(arguments):
+        raise ValueError(_FOREIGN)
     return int(match.group(1))
 
 
-def cursor_at(position: int) -> str:
-    return f"o:{position}"
+def cursor_at(position: int, arguments: dict[str, Any]) -> str:
+    return f"o:{position}.{binding(arguments)}"
+
+
+def wrap_cursor(inner: Any, arguments: dict[str, Any]) -> str | None:
+    """A backend's own cursor, bound to this call's arguments."""
+    if inner in (None, "", False):
+        return None
+    return f"s.{binding(arguments)}:{inner}"
+
+
+def unwrap_cursor(cursor: str | None, arguments: dict[str, Any]) -> str | None:
+    """The backend cursor inside a wrap_cursor value; None for none."""
+    if cursor is None or cursor == "":
+        return None
+    match = _WRAPPED_CURSOR.match(cursor)
+    if match is None:
+        raise ValueError("cursor must be a next_cursor this tool returned")
+    if match.group(1) != binding(arguments):
+        raise ValueError(_FOREIGN)
+    return match.group(2)
 
 
 def fitting(build: Callable[[list], Any], items: list, budget: int = RESPONSE_BUDGET_CHARS) -> int:
