@@ -118,15 +118,24 @@ def window_size(build: Callable[[int], Any], total: int, budget: int = RESPONSE_
     return max(low, 1) if total else 0
 
 
-def _strings(value: Any, path: tuple = ()):
-    if isinstance(value, str):
-        yield path, len(value)
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            yield from _strings(item, (*path, key))
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from _strings(item, (*path, index))
+def _largest(value: Any, path: tuple = ()) -> tuple | None:
+    """The path of the value most worth shortening inside ``value``: down
+    into the largest child, as long as one child makes up most of it, to a
+    string or to a list or object whose size is spread over many entries.
+    None when nothing below ``value`` can be shortened."""
+    children = value.items() if isinstance(value, dict) else enumerate(value)
+    cuttable = [(len(dump(item)), key, item) for key, item in children
+                if isinstance(item, (str, list, dict)) and item]
+    if not cuttable:
+        return None
+    size, key, item = max(cuttable, key=lambda entry: entry[0])
+    here = (*path, key)
+    if isinstance(item, str):
+        return here
+    inner = _largest(item, here)
+    if inner is not None and 2 * len(dump(_get(item, inner[len(here):]))) > size:
+        return inner
+    return here
 
 
 def _get(value: Any, path: tuple) -> Any:
@@ -143,28 +152,39 @@ def _set(value: Any, path: tuple, new: Any) -> None:
 
 def cut_inside(item: dict, build: Callable[[dict], Any], read_whole: str,
                budget: int = RESPONSE_BUDGET_CHARS) -> dict:
-    """A copy of ``item`` whose longest strings are shortened until
-    ``build(copy)`` fits, recording each shortened field, its full length
-    and ``read_whole`` (the call that returns the whole value) under
-    ``truncated_fields``."""
+    """A copy of ``item`` whose largest values are shortened until
+    ``build(copy)`` fits. ``truncated_fields`` records each one: a string
+    under ``fields`` with its full length, a list or object (which keeps its
+    first entries) under ``items`` with its full number of entries, and
+    ``read_whole``, the call that returns the whole value."""
     copy = json.loads(dump(item))
-    cut: dict[str, int] = {}
+    fields: dict[str, int] = {}
+    items: dict[str, int] = {}
 
     def marked() -> dict:
-        if not cut:
+        if not fields and not items:
             return copy
         return {**copy, "truncated_fields": {
-            "fields": dict(cut), "read_whole": read_whole}}
+            **({"fields": dict(fields)} if fields else {}),
+            **({"items": dict(items)} if items else {}),
+            "read_whole": read_whole}}
 
     while wire_size(build(marked())) > budget:
-        strings = [(path, length) for path, length in _strings(copy) if length]
-        if not strings:
-            break
-        path, length = max(strings, key=lambda pair: pair[1])
+        path = _largest(copy)
+        if path is None:
+            # Nothing left to shorten (thousands of numbers side by side):
+            # name the call rather than send more than a client keeps.
+            return {"truncated_fields": {"items": {"": len(item)}, "read_whole": read_whole}}
+        value = _get(copy, path)
         name = ".".join(str(p) for p in path)
-        cut.setdefault(name, length)
-        keep = length // 2 if length > 32 else 0
-        _set(copy, path, _get(copy, path)[:keep])
+        length = len(value)
+        if isinstance(value, str):
+            fields.setdefault(name, length)
+            _set(copy, path, value[:length // 2 if length > 32 else 0])
+        else:
+            items.setdefault(name, length)
+            kept = list(value.items() if isinstance(value, dict) else value)[:length // 2]
+            _set(copy, path, dict(kept) if isinstance(value, dict) else kept)
     return marked()
 
 

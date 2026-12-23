@@ -87,6 +87,30 @@ class FakeStore:
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self._handle)
 
+    # The nodes Loimi's service.run_tree, artifact_lineage and
+    # _artifact_summary build: a summary has a preview, never the content.
+    def _summary(self, artifact_id: str) -> dict:
+        a = self.artifacts.get(artifact_id) or {"id": artifact_id, "kind": "report", "content": ""}
+        content = a.get("content")
+        return {"id": a["id"], "kind": a["kind"], "content_hash": "sha256:" + "0" * 64,
+                "content_preview": content[:200] if content is not None else None,
+                "content_ref": a.get("content_ref"), "producer": a.get("producer"),
+                "namespaces": a.get("namespaces", []),
+                "created_at": "2026-12-22T00:00:00Z", "as_of": None}
+
+    def _run_node(self, run_id: str) -> dict:
+        return {"run": self.runs.get(run_id),
+                "artifacts": [self._summary(a["id"]) for a in self.artifacts.values()
+                              if a["producer"]["run_id"] == run_id],
+                "children": [self._run_node(r["id"]) for r in self.runs.values()
+                             if r.get("parent_run_id") == run_id]}
+
+    def _lineage_node(self, artifact_id: str, via_edge: str | None = None) -> dict:
+        sources = (self.artifacts.get(artifact_id) or {}).get("sources", [])
+        node = {"artifact": self._summary(artifact_id),
+                "children": [self._lineage_node(s, "derived_from") for s in sources]}
+        return node if via_edge is None else {**node, "via_edge": via_edge}
+
     def _handle(self, request: httpx.Request) -> httpx.Response:
         import uuid
 
@@ -113,9 +137,7 @@ class FakeStore:
             return httpx.Response(200, json=run)
         if request.method == "GET" and path.endswith("/tree"):
             run_id = path.split("/")[3]
-            return httpx.Response(200, json={"run": self.runs.get(run_id), "artifacts": [
-                a for a in self.artifacts.values() if a["producer"]["run_id"] == run_id
-            ], "children": []})
+            return httpx.Response(200, json=self._run_node(run_id))
         if request.method == "POST" and path == "/v0/artifacts":
             run = self.runs.get(str(body["run_id"]))
             if run is None or run["status"] != "running":
@@ -134,8 +156,7 @@ class FakeStore:
             if artifact is None:
                 return httpx.Response(404, json={"detail": "no artifact", "code": "not_found"})
             if path.endswith("/lineage"):
-                return httpx.Response(200, json={"id": artifact["id"], "children": [
-                    {"id": s, "children": []} for s in artifact["sources"]]})
+                return httpx.Response(200, json=self._lineage_node(artifact["id"]))
             return httpx.Response(200, json={**artifact, "edges": [
                 {"other_id": s, "edge_type": "derived_from", "direction": "out"} for s in artifact["sources"]]})
         if request.method == "POST" and path == "/v0/search":

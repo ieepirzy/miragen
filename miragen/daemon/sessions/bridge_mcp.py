@@ -32,6 +32,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from miragen.daemon.sessions.store import StoreAPIError, StoreUnavailable
 from miragen.memory.response_budget import (
+    RESPONSE_BUDGET_CHARS,
     cursor_at,
     cut_inside,
     fits,
@@ -71,14 +72,69 @@ def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def _page(items: list, build: Callable[[list], Any], read_whole: Callable[[dict], str]) -> list:
+def _page(items: list, build: Callable[[list], Any], read_whole: Callable[[dict], str],
+          budget: int = RESPONSE_BUDGET_CHARS) -> list:
     """The leading items that fit in ``build``; when not even the first one
     does, the first one shortened inside (cut_inside), never kept whole."""
-    count = fitting(build, items)
+    count = fitting(build, items, budget)
     if count or not items:
         return items[:count]
     first = items[0]
-    return [cut_inside(first, lambda one: build([one]), read_whole(first))]
+    return [cut_inside(first, lambda one: build([one]), read_whole(first), budget)]
+
+
+def _artifact_page(artifact: dict, content_offset: int, properties_offset: int) -> dict:
+    """An artifact too large for one response. Its content comes in windows,
+    and so do properties that take too much room themselves (a document's
+    extracted_text, a paper's passages), as windows of their JSON."""
+    content, properties = artifact.get("content"), artifact.get("properties")
+    artifact_id = artifact["id"]
+    # Everything else is small, except the edges of a much-used source.
+    base = cut_inside(
+        {k: v for k, v in artifact.items() if k not in ("content", "properties")}, lambda rest: rest,
+        f"store_lineage(artifact_id={artifact_id!r}, direction='up' or 'down', max_depth=1)",
+        RESPONSE_BUDGET_CHARS // 3)
+    base = {**base, "content": None, "properties": properties}
+    more_content = isinstance(content, str) and content_offset < len(content)
+    room = RESPONSE_BUDGET_CHARS * 2 // 3 if more_content else RESPONSE_BUDGET_CHARS
+    if properties_offset or not fits(base, room):
+        text = _dump(properties)
+
+        def properties_window(chars: int) -> dict:
+            end = min(len(text), properties_offset + chars)
+            return {**base, "properties": None, "properties_window": {
+                "json": text[properties_offset:end], "offset": properties_offset,
+                "chars": max(0, end - properties_offset), "total_chars": len(text),
+                "next_properties_offset": end if end < len(text) else None}}
+
+        base = properties_window(
+            window_size(properties_window, max(0, len(text) - properties_offset), room))
+    if not isinstance(content, str):
+        return base
+
+    def content_window(chars: int) -> dict:
+        end = min(len(content), content_offset + chars)
+        return {**base, "content": content[content_offset:end], "content_window": {
+            "offset": content_offset, "chars": max(0, end - content_offset),
+            "total_chars": len(content),
+            "next_content_offset": end if end < len(content) else None}}
+
+    return content_window(window_size(content_window, max(0, len(content) - content_offset)))
+
+
+def _node_id(node: Any) -> Any:
+    """The artifact id of a store lineage node: {"artifact": {"id": …}, …}."""
+    artifact = node.get("artifact") if isinstance(node, dict) else None
+    return artifact.get("id") if isinstance(artifact, dict) else None
+
+
+def _sub_run(node: dict) -> dict:
+    """A run-tree child, {"run": …, "artifacts": […], "children": […]}, by
+    what is needed to choose it and open its own tree."""
+    run = node.get("run") or {}
+    return {"run": {k: run.get(k) for k in ("id", "task", "status")},
+            "artifact_count": len(node.get("artifacts") or []),
+            "child_count": len(node.get("children") or [])}
 
 
 def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
@@ -517,32 +573,30 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         return _dump(result)
 
     @mcp.tool()
-    async def store_get_artifact(artifact_id: str, content_offset: int = 0) -> str:
+    async def store_get_artifact(
+        artifact_id: str, content_offset: int = 0, properties_offset: int = 0,
+    ) -> str:
         """Fetch one artifact with its one-hop edges. Content longer than
         one response comes in windows: content_window says where this one
         starts and next_content_offset where the next does; pass that as
-        `content_offset` to read on.
+        `content_offset` to read on. Large properties (a document's
+        extracted_text) come the same way, as windows of their JSON:
+        properties_window.json is one window and next_properties_offset is
+        the next `properties_offset`; join the windows and parse. With both,
+        pass a finished one's total_chars as its offset to skip it.
 
         Args:
             artifact_id: The artifact id.
             content_offset: Where in the content to start (characters); 0 for the beginning.
+            properties_offset: Where in the properties' JSON to start; 0 for the beginning.
         """
         plane = get_plane()
         result = await _store_call(plane, _store(plane).get_artifact(artifact_id))
-        content = result.get("content") if isinstance(result, dict) else None
-        offset = max(0, int(content_offset))
-        if not isinstance(content, str) or (offset == 0 and fits(result)):
+        offsets = max(0, int(content_offset)), max(0, int(properties_offset))
+        if not isinstance(result, dict) or "id" not in result or (
+                offsets == (0, 0) and fits(result)):
             return _dump(result)
-        # Edges are one hop and small; a store that answered with very many
-        # would still be cut by the content window shrinking to its floor.
-
-        def window(chars: int) -> dict:
-            end = min(len(content), offset + chars)
-            return {**result, "content": content[offset:end], "content_window": {
-                "offset": offset, "chars": end - offset, "total_chars": len(content),
-                "next_content_offset": end if end < len(content) else None}}
-
-        return _dump(window(window_size(window, max(0, len(content) - offset))))
+        return _dump(_artifact_page(result, *offsets))
 
     @mcp.tool()
     async def store_lineage(
@@ -551,8 +605,8 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         """Full-depth lineage tree of an artifact: `up` = what it derives
         from, `down` = what derives from it. A tree too large for one
         response comes flattened in pages instead: `nodes` lists each node
-        breadth-first with its `parent` and `depth`, and next_cursor (pass
-        it as `cursor`, same arguments) continues the list.
+        breadth-first with its `parent` (that artifact's id) and `depth`, and
+        next_cursor (pass it as `cursor`, same arguments) continues the list.
 
         Args:
             artifact_id: The artifact id.
@@ -575,17 +629,17 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
             node, parent, depth = queue.pop(0)
             nodes.append({**{k: v for k, v in node.items() if k != "children"},
                           "parent": parent, "depth": depth})
-            queue += [(child, node.get("id"), depth + 1) for child in node.get("children") or []]
+            queue += [(child, _node_id(node), depth + 1) for child in node.get("children") or []]
         rest = nodes[start:]
 
         def page(kept: list) -> dict:
             end = start + len(kept)
-            return {"id": result.get("id"), "direction": direction, "total_nodes": len(nodes),
+            return {"id": _node_id(result), "direction": direction, "total_nodes": len(nodes),
                     "nodes": kept,
                     "next_cursor": cursor_at(end, bound) if end < len(nodes) else None}
 
         return _dump(page(_page(rest, page, lambda node: (
-            f"store_get_artifact(artifact_id={node.get('id')!r})"))))
+            f"store_get_artifact(artifact_id={_node_id(node)!r})"))))
 
     @mcp.tool()
     async def store_search(
@@ -647,40 +701,59 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         return _dump(await _store_call(plane, _store(plane).list_namespaces()))
 
     @mcp.tool()
-    async def store_run_tree(run_id: str, artifacts_offset: int = 0) -> str:
+    async def store_run_tree(
+        run_id: str, artifacts_offset: int = 0, children_offset: int = 0,
+    ) -> str:
         """A run's delegation tree with artifact summaries — a session's
         run shows everything it produced. A run with more than one response
-        holds lists its artifacts in pages (artifacts_page: the total and
-        next_artifacts_offset, to pass as `artifacts_offset`) and its
-        sub-runs by id (store_run_tree on each one shows it).
+        holds lists its own artifacts in pages (artifacts_page: the total
+        and next_artifacts_offset, to pass as `artifacts_offset`). Large
+        sub-runs come as a list of their runs with counts, in pages too
+        (children_page, next_children_offset, `children_offset`);
+        store_run_tree on a sub-run's run.id shows its own tree. With both,
+        pass a finished list's total as its offset to skip it.
 
         Args:
             run_id: The run.
             artifacts_offset: The first artifact to list; 0 for the beginning.
+            children_offset: The first sub-run to list; 0 for the beginning.
         """
         plane = get_plane()
         result = await _store_call(plane, _store(plane).run_tree(run_id))
-        artifacts = result.get("artifacts") if isinstance(result, dict) else None
-        offset = max(0, int(artifacts_offset))
-        if not isinstance(artifacts, list) or (offset == 0 and fits(result)):
+        first_artifact, first_child = max(0, int(artifacts_offset)), max(0, int(children_offset))
+        if not isinstance(result, dict) or "run" not in result or (
+                first_artifact == first_child == 0 and fits(result)):
             return _dump(result)
-        base = dict(result)
-        children = base.get("children")
-        if isinstance(children, list) and not fits({**base, "artifacts": []}):
-            # The sub-runs by id; each is its own store_run_tree.
-            base["children"] = [
-                {k: c.get(k) for k in ("id", "task", "status")} if isinstance(c, dict)
-                else c for c in children]
-            base["children_detail"] = "sub-runs by id: store_run_tree(run_id=<id>) shows each"
-        rest = artifacts[offset:]
+        artifacts, children = result.get("artifacts") or [], result.get("children") or []
+        run = result["run"]
+        if isinstance(run, dict):
+            run = cut_inside(run, lambda one: one, "no tool returns a longer run record",
+                             RESPONSE_BUDGET_CHARS // 4)
+        base = {**result, "run": run, "artifacts": [], "children": children}
+        # The sub-runs get what the artifacts leave when there are none to
+        # list, else at most two thirds of the response.
+        room = (RESPONSE_BUDGET_CHARS * 2 // 3 if first_artifact < len(artifacts)
+                else RESPONSE_BUDGET_CHARS - 500)
+        if first_child or not fits(base, room):
+
+            def children_page(kept: list) -> dict:
+                end = first_child + len(kept)
+                return {**base, "children": kept, "children_page": {
+                    "offset": first_child, "returned": len(kept), "total": len(children),
+                    "next_children_offset": end if end < len(children) else None,
+                    "detail": "store_run_tree(run_id=<run.id>) shows a sub-run's own tree"}}
+
+            base = children_page(_page(
+                [_sub_run(child) for child in children[first_child:]], children_page,
+                lambda child: f"store_run_tree(run_id={child['run']['id']!r})", room))
 
         def page(kept: list) -> dict:
-            end = offset + len(kept)
+            end = first_artifact + len(kept)
             return {**base, "artifacts": kept, "artifacts_page": {
-                "offset": offset, "returned": len(kept), "total": len(artifacts),
+                "offset": first_artifact, "returned": len(kept), "total": len(artifacts),
                 "next_artifacts_offset": end if end < len(artifacts) else None}}
 
-        return _dump(page(_page(rest, page, lambda artifact: (
-            f"store_get_artifact(artifact_id={artifact.get('id')!r}, content_offset=0)"))))
+        return _dump(page(_page(artifacts[first_artifact:], page, lambda artifact: (
+            f"store_get_artifact(artifact_id={artifact.get('id')!r})"))))
 
     return mcp

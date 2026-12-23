@@ -78,8 +78,10 @@ reviews, decisions, reports, diffs — with deterministic provenance.
   `store_lineage(id, direction)` read the store; `store_run_tree(run_id)` shows
   everything a run produced. A result is kept to one response: follow
   `next_cursor` (store_search, and store_lineage, whose large trees come as a
-  flat node list), `next_content_offset` (a long artifact's content) or
-  `next_artifacts_offset` (a large run tree) for the rest. A field shortened
+  flat node list), `next_content_offset` and `next_properties_offset` (a long
+  artifact's content and properties, e.g. a document's `extracted_text`), or
+  `next_artifacts_offset` and `next_children_offset` (a large run tree and its
+  sub-runs) for the rest. A field shortened
   inside an item lists itself under `truncated_fields` with the call that
   reads it whole.
 - `store_open_run(task, namespace)` / `store_close_run(run_id, status)` for
