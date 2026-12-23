@@ -552,7 +552,7 @@ class TestBridgeMcp:
             "kind": "decision", "content": "Ship it.", "run_id": session.run_id,
             "sources": [artifact["id"]]}))
         lineage = _text(await mcp.call_tool("store_lineage", {"artifact_id": derived["artifact"]["id"]}))
-        assert lineage["children"][0]["id"] == artifact["id"]
+        assert lineage["children"][0]["artifact"]["id"] == artifact["id"]
         found = _text(await mcp.call_tool("store_search", {"q": "sound"}))
         assert [i["id"] for i in found["items"]] == [artifact["id"]]
         got = _text(await mcp.call_tool("store_get_artifact", {"artifact_id": artifact["id"]}))
