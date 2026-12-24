@@ -295,6 +295,96 @@ def sum_usage(a: Optional[RunUsage], b: Optional[RunUsage]) -> Optional[RunUsage
     )
 
 
+class TimingTotals(BaseModel):
+    """Measured time, in whole milliseconds (docs/design/run-timing.md).
+
+    None = not measured, and says nothing about the real value; 0 = measured,
+    and there was none. A metric named in `partial` is a lower bound: part of
+    the turn or run it covers was not visible. The metrics overlap (a tool can
+    run while a model answers), so they neither add up to the elapsed time nor
+    may one be derived by subtracting the others from it."""
+
+    # Model requests this process timed itself, from sending the request to
+    # the end of the response: network, provider queueing and the provider
+    # client's own retries are inside. Failed requests count too.
+    model_request_count: Optional[int] = None
+    model_request_ms: Optional[int] = None  # the sum over requests
+    model_active_ms: Optional[int] = None  # the union: overlap counted once
+    # API time the PROVIDER or its CLI reported, on its own clock and by its
+    # own definition. Never compared with, or used to fill, model_request_ms.
+    provider_api_ms: Optional[int] = None
+    # Tool executions, without the approval wait before them.
+    tool_ms: Optional[int] = None  # the sum over calls
+    tool_active_ms: Optional[int] = None  # the union
+    # Unions: time in which at least one such wait was on.
+    approval_wait_ms: Optional[int] = None  # a gated tool call awaiting its decision
+    queue_wait_ms: Optional[int] = None  # behind another turn, a process start or session maintenance
+    partial: list[str] = Field(default_factory=list)
+
+
+# The additive metrics: a run's value is the sum over its turns.
+TIMING_METRICS = tuple(name for name in TimingTotals.model_fields if name != "partial")
+
+
+class TurnTiming(TimingTotals):
+    """One harness turn's measurements. `turn_id` is their identity: the same
+    turn recorded twice (a replay, a repeated finish) counts once."""
+
+    turn_id: str
+    started_at: Optional[datetime] = None  # UTC; for display, never for overlap
+    turn_ms: Optional[int] = None  # elapsed, start to end of the harness turn
+    # The monotonic clock the turn was timed on, and its reading at the start
+    # of the turn. Spans of two turns share a timeline only when their
+    # clock_id is equal.
+    clock_id: Optional[str] = None
+    clock_start_ms: Optional[int] = None
+    harness: Optional[str] = None
+    harness_revision: Optional[str] = None
+    model: Optional[str] = None  # as reported; None also when several answered
+    effort: Optional[str] = None  # the level in effect, when the harness knows it
+
+
+class RunTiming(TimingTotals):
+    """A run's measurements: the metrics summed over `turns`. Turns of a run
+    follow one another, so their unions add up; those of parallel runs do not."""
+
+    wall_ms: Optional[int] = None  # acceptance to finish, idle time included
+    # Acceptance to the start of the first harness turn: queueing, but also
+    # history and memory setup.
+    dispatch_ms: Optional[int] = None
+    idle_ms: Optional[int] = None  # suspended between turns; None = not tracked
+    turns: list[TurnTiming] = Field(default_factory=list)
+
+
+def run_timing(
+    turns: list[TurnTiming],
+    *,
+    wall_ms: Optional[int] = None,
+    dispatch_ms: Optional[int] = None,
+    idle_ms: Optional[int] = None,
+) -> RunTiming:
+    """Total `turns`, each turn_id once (the longer measurement wins). A
+    metric some turn lacks is the sum of the others, marked partial."""
+    distinct: dict[str, TurnTiming] = {}
+    for turn in turns:
+        seen = distinct.get(turn.turn_id)
+        if seen is None or (turn.turn_ms or 0) >= (seen.turn_ms or 0):
+            distinct[turn.turn_id] = turn
+    kept = list(distinct.values())
+    totals: dict[str, int] = {}
+    partial = []
+    for name in TIMING_METRICS:
+        values = [getattr(turn, name) for turn in kept]
+        known = [v for v in values if v is not None]
+        if not known:
+            continue
+        totals[name] = sum(known)
+        if len(known) < len(values) or any(name in turn.partial for turn in kept):
+            partial.append(name)
+    return RunTiming(**totals, partial=partial, wall_ms=wall_ms, dispatch_ms=dispatch_ms,
+                     idle_ms=idle_ms, turns=kept)
+
+
 def _int_or_none(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -515,6 +605,9 @@ class RunRecord(BaseModel):
     # Where the last turn's time went, when the harness measures it
     # (miragen/harness/timing.py: started_at, cold, total_ms, spans, summary).
     timings: Optional[dict] = None
+    # The whole run's comparable measurements, over every turn. None on
+    # records from before the field.
+    timing: Optional[RunTiming] = None
     # Why the instance moved to a new session during the last turn (Grok:
     # "context_overflow": it outgrew the model's window), else None. The
     # turn after it starts with only the harness's handoff facts, so a client

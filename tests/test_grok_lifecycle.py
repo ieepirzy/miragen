@@ -285,7 +285,11 @@ async def test_a_session_past_the_models_window_is_replaced_and_the_turn_retried
     await h.run(turn("x\nGROW 5000", run_id="r1"))
     old_sid = state(env)["session_id"]
     (env.home / "fake-window.txt").write_text("4000")      # the session no longer fits
+    (env.home / "fake-end-usage.json").write_text('{"inputTokens": 1, "apiDurationMs": 900}')
     res = await h.run(turn("hello", run_id="r2"))
+    # grok gave an API time for the answering try only: a lower bound.
+    measured = res.timings["turn"]
+    assert measured["provider_api_ms"] == 900 and measured["partial"] == ["provider_api_ms"]
     assert res.output.rstrip().endswith("echo: hello")
     assert res.session_rotated == "context_overflow"
     st = state(env)
