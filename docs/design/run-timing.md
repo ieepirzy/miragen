@@ -40,7 +40,7 @@ All integers, in milliseconds unless noted; all nullable.
 | `provider_api_ms` | API time the provider or its CLI reported |
 | `tool_ms`, `tool_active_ms` | tool executions, summed and as a union, without approval waits |
 | `approval_wait_ms` | union of waits on an approval decision within a turn |
-| `queue_wait_ms` | union of waits in the harness behind another turn or session maintenance |
+| `queue_wait_ms` | union of waits in the harness behind another turn, another instance's process start, or session maintenance |
 | `partial` | names of the metrics above that are lower bounds (a list, never null) |
 | `wall_ms` | acceptance to finish, idle time included (`duration_s`) |
 | `dispatch_ms` | acceptance to the first harness turn: queueing plus history and memory setup |
@@ -76,7 +76,7 @@ on one Linux host can share it. Elsewhere it is unique to the process.
 | `provider_api_ms` | null | grok's `apiDurationMs`; partial when a refused try was retried | null |
 | Tools | each execution | calls through the gateway; partial with grok's web built-ins on | null |
 | Approval waits | yes | yes | null |
-| Queue waits | null | instance lock and session maintenance | null |
+| Queue waits | null | instance lock, waiting to start a process, session maintenance and replacement | null |
 
 A model request made inside a tool (a sub-agent) is that tool's time. An
 approval decided after its turn ended (`approval_delivery: async`) delays no

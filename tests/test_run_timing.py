@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -191,6 +192,23 @@ async def test_waiting_for_an_approval_is_not_tool_time(monkeypatch):
     assert measured.approval_wait_ms >= 200 and measured.tool_ms < 150
 
 
+async def test_a_sub_agents_requests_are_the_tools_time_not_the_turns():
+    def answer(messages, info):
+        time.sleep(0.05)
+        return ModelResponse(parts=[TextPart("inner")])
+
+    inner = Agent(FunctionModel(answer), capabilities=[TurnTimingCapability()])
+    outer = Agent(FunctionModel(_tool_then_answer), capabilities=[TurnTimingCapability()])
+
+    @outer.tool_plain
+    async def build() -> str:
+        return (await inner.run("sub")).output
+
+    measured = _measured(await _harness(outer).run(_turn()))
+    assert measured.model_request_count == 2 and measured.tool_ms >= 100
+    assert measured.partial == []
+
+
 async def test_a_failed_run_keeps_what_was_measured_and_counts_the_failed_request():
     def boom(messages, info):
         raise RuntimeError("provider down")
@@ -261,6 +279,62 @@ async def test_the_gateway_times_the_approval_apart_from_the_tool(env, monkeypat
     env.gateway.profile = grok_profile().model_copy(update={"approval_required": ["speak"]})
     measured = _measured(await h.run(grok_turn('CALL speak {"text": "x"}')))
     assert measured.approval_wait_ms >= 200 and measured.tool_ms < 150
+
+
+async def test_waiting_to_start_a_process_is_queue_time(env):  # noqa: F811
+    """Two cold instances: the second waits behind the first one's start, and
+    then for the first process to stop (the cap is one)."""
+    h = env.harness(max_processes=1)
+    spawn, drop = h._spawn, h._drop
+
+    async def slow_spawn(instance, **kw):
+        if instance == "a":
+            await asyncio.sleep(0.4)
+        return await spawn(instance, **kw)
+
+    async def slow_drop(instance):
+        await asyncio.sleep(0.3)
+        await drop(instance)
+
+    h._spawn, h._drop = slow_spawn, slow_drop
+    first = asyncio.create_task(h.run(grok_turn("one", instance="a", run_id="r1")))
+    await asyncio.sleep(0.1)
+    second = asyncio.create_task(h.run(grok_turn("two", instance="b", run_id="r2")))
+    waits = [_measured(r) for r in await asyncio.gather(first, second)]
+    assert waits[0].queue_wait_ms < 200
+    assert waits[1].queue_wait_ms >= 250 and waits[1].partial == []
+
+    third = await h.run(grok_turn("three", instance="c", run_id="r3"))    # evicts an idle one
+    assert _measured(third).queue_wait_ms >= 300
+
+
+@pytest.mark.parametrize("stuck", ["tool", "approval"])
+async def test_what_a_timed_out_turn_was_waiting_for_is_a_lower_bound(
+        env, monkeypatch, stuck):  # noqa: F811
+    from miragen.harness.grok import GrokHarnessError
+    release = asyncio.Event()
+
+    async def wait(*_a, **_k):
+        await release.wait()
+        return ApprovalResponse(approved=False)
+
+    if stuck == "tool":
+        monkeypatch.setattr(env.gateway, "_execute", wait)
+    else:
+        monkeypatch.setattr(factory, "_approval_handler", wait)
+    h = env.harness(turn_timeout_s=1.0)
+    if stuck == "approval":
+        env.gateway.profile = grok_profile().model_copy(update={"approval_required": ["speak"]})
+    try:
+        with pytest.raises(GrokHarnessError, match="exceeded") as err:
+            await h.run(grok_turn('CALL speak {"text": "x"}'))
+    finally:
+        release.set()
+    measured = TurnTiming.model_validate(err.value.timings["turn"])
+    if stuck == "tool":
+        assert measured.tool_ms >= 300 and measured.partial == ["tool_ms", "tool_active_ms"]
+    else:
+        assert measured.approval_wait_ms >= 300 and measured.partial == ["approval_wait_ms"]
 
 
 # ── acceptance: resume, retry, replay ────────────────────────────────────────
@@ -384,6 +458,14 @@ def test_wall_time_and_dispatch_are_the_records_and_an_unmeasured_run_says_so(tm
     began = (record.started_at + timedelta(milliseconds=1500)).isoformat()
     timed = _finish(store, record, {**_timings(_t("a")), "started_at": began})
     assert timed.timing.dispatch_ms == 1500
+
+
+def test_a_clock_set_back_makes_elapsed_time_unknown_not_negative(tmp_path):
+    store = RunStore(tmp_path)
+    ahead = _start(store).model_copy(update={"started_at": datetime.now(UTC) + timedelta(hours=1)})
+    timings = {**_timings(_t("a")), "started_at": datetime.now(UTC).isoformat()}
+    timed = _finish(store, ahead, timings).timing
+    assert timed.wall_ms is None and timed.dispatch_ms is None
 
 
 def test_a_malformed_measurement_never_fails_the_finish(tmp_path):

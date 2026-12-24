@@ -42,7 +42,8 @@ SPANS_CAP = 400
 MODEL, TOOL, APPROVAL, QUEUE = "model", "tool", "approval", "queue"
 # Which spans make up each measured kind of time.
 KINDS = {"model_request": MODEL, "tool_call": TOOL, "approval_wait": APPROVAL,
-         "lock_wait": QUEUE, "lifecycle_wait": QUEUE}
+         "lock_wait": QUEUE, "lifecycle_wait": QUEUE, "spawn_wait": QUEUE,
+         "overflow_recovery": QUEUE}
 _METRICS = {MODEL: ("model_request_count", "model_request_ms", "model_active_ms"),
             TOOL: ("tool_ms", "tool_active_ms"),
             APPROVAL: ("approval_wait_ms",), QUEUE: ("queue_wait_ms",)}

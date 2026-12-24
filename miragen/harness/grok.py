@@ -596,28 +596,39 @@ class GrokHarness(MiraRunEnv):
                                             compactions=0, context_tokens=0, memory_writes=0)
         return session_id
 
-    async def _agent_for(self, instance: str, *, ephemeral: bool) -> _Agent:
+    async def _agent_for(self, instance: str, *, ephemeral: bool,
+                         timer: TurnTimer | None = None) -> _Agent:
+        """The instance's process, started if need be. `timer` gets the time
+        before a start as a `spawn_wait` span: behind another instance's
+        spawn, and stopping idle processes to make room."""
         # A running process needs no lock: a warm turn must never wait behind
         # another instance's spawn (a prewarm holds the lock for ~15 s).
         agent = self._agents.get(instance)
         if agent is not None and agent.acp.alive:
             agent.reserved += 1
             return agent
-        async with self._spawn_lock:
-            agent = self._agents.get(instance)
-            if agent is not None and agent.acp.alive:
+        waited = timer.begin("spawn_wait") if timer is not None else 0
+        try:
+            async with self._spawn_lock:
+                agent = self._agents.get(instance)
+                if agent is not None and agent.acp.alive:
+                    agent.reserved += 1
+                    return agent
+                if agent is not None:  # died since last turn: resume via session/load
+                    self._agents.pop(instance, None)
+                    with contextlib.suppress(Exception):
+                        await agent.acp.close()
+                await self._evict_for_capacity()
+                if timer is not None:
+                    timer.end(waited)
+                agent = await self._spawn(instance, ephemeral=ephemeral)
                 agent.reserved += 1
+                self._agents[instance] = agent
+                self._ensure_reaper()
                 return agent
-            if agent is not None:  # died since last turn: resume via session/load
-                self._agents.pop(instance, None)
-                with contextlib.suppress(Exception):
-                    await agent.acp.close()
-            await self._evict_for_capacity()
-            agent = await self._spawn(instance, ephemeral=ephemeral)
-            agent.reserved += 1
-            self._agents[instance] = agent
-            self._ensure_reaper()
-            return agent
+        finally:   # the wait was cancelled, or another turn had started it
+            if timer is not None:
+                timer.end(waited)
 
     async def prewarm(self) -> list[str]:
         """Start the configured instances' processes ahead of their first
@@ -883,7 +894,7 @@ class GrokHarness(MiraRunEnv):
         await self._remember_mirarun(instance, ephemeral, turn.mirarun)
         acquired = time.monotonic()
         try:
-            agent = await self._agent_for(instance, ephemeral=ephemeral)
+            agent = await self._agent_for(instance, ephemeral=ephemeral, timer=timer)
         finally:
             self._forget_mirarun(instance)
         timer.add("agent", acquired, time.monotonic())

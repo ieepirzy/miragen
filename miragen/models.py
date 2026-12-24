@@ -318,7 +318,7 @@ class TimingTotals(BaseModel):
     tool_active_ms: Optional[int] = None  # the union
     # Unions: time in which at least one such wait was on.
     approval_wait_ms: Optional[int] = None  # a gated tool call awaiting its decision
-    queue_wait_ms: Optional[int] = None  # behind another turn or session maintenance
+    queue_wait_ms: Optional[int] = None  # behind another turn, a process start or session maintenance
     partial: list[str] = Field(default_factory=list)
 
 
