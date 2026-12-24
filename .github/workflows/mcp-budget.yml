@@ -1,0 +1,122 @@
+# Tyyni's MCP response budget gate (mcp_response_budget): every tool of the
+# memory bridge's MCP servers (miragend's bridge /mcp and a run's
+# /mcp/memory), called at its largest realistic input against seeded
+# fixture data, must fit the Claude clients' tool-result limits, so an agent
+# never acts on a result its client cut off. Template and design:
+# ieepirzy/tyyni examples/ci/tyyni-mcp-budget.yml,
+# docs/design/mcp-response-budget.md.
+#
+# The servers run as ci/mcp_stdio.py builds them: on the tests' plane (the
+# in-process ephemeral Loimi and the fake artifact store), so the job needs
+# no service and no credential but Tyyni's read token.
+#
+# Runs only when the MCP surface changes: the `surface` step reads the list
+# from BASE's .tyyni/mcp-budget.json. With no change the job succeeds at once
+# with "skipped: no MCP change" in its summary, so the check always reports
+# (a workflow `paths:` filter would leave a required check pending). Pushes
+# to main and the nightly run always measure, so drift from code outside
+# the surface is still caught. It runs the PR's code, so pull_request only.
+#
+# Self-hosted (mira-ci) from the start; the repository's other jobs stay where
+# they are. The repository is public: a pull request from a fork would run
+# its code on the self-hosted runner, so the job runs only for branches of
+# this repository (and pushes and the schedule).
+name: MCP response budget
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 3 * * *"
+permissions:
+  contents: read
+concurrency:
+  group: mcp-budget-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  mcp-budget:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: mira-ci
+    timeout-minutes: 30
+    env:
+      # ieepirzy/tyyni at the merge of tyyni#135; a commit, never a branch.
+      TYYNI_REF: "09ea76f467aacc66d79126205cd92e6a66e44155"
+      # The cases may not shrink since base (mcp_response_budget's base).
+      TYYNI_MCP_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: work
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: tyyni-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.TYYNI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TYYNI_APP_PRIVATE_KEY }}
+          owner: ieepirzy
+          repositories: tyyni
+          permission-contents: read
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ieepirzy/tyyni
+          ref: ${{ env.TYYNI_REF }}
+          token: ${{ steps.tyyni-token.outputs.token }}
+          path: .tyyni
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.29"
+          enable-cache: false
+      - id: surface
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          if [ -z "$BASE" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "measuring: ${{ github.event_name }} always measures" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          code=0
+          why=$(uv run --quiet --project .tyyni --python 3.13 tyyni mcp-surface-changed \
+            --repo work --base "$BASE" --head "$HEAD") || code=$?
+          case "$code" in
+            0) echo "changed=true" >> "$GITHUB_OUTPUT" ;;
+            # 10, never 1: Python exits 1 on any uncaught error.
+            10) echo "changed=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "changed=true" >> "$GITHUB_OUTPUT"; why="filter error ($code): measuring" ;;
+          esac
+          echo "$why" >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.surface.outputs.changed == 'false'
+        run: |
+          echo "### MCP response budget: skipped: no MCP change" >> "$GITHUB_STEP_SUMMARY"
+      # The same install as the Tests workflow; `python` on PATH is then the
+      # interpreter the configuration's commands start.
+      - if: steps.surface.outputs.changed == 'true'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - if: steps.surface.outputs.changed == 'true'
+        working-directory: work
+        run: |
+          pip install -e ./packages/grok-build-client
+          pip install -e ".[dev,claude-code]"
+      - if: steps.surface.outputs.changed == 'true'
+        uses: ./.tyyni
+        with:
+          contract: work/qa/mcp-budget/contract.json
+          output: work
+          contract-sha256: "356e268c492b1d109a3524d3f1c92041a0f0db8df780b63bd6dd2a61021ed8e6"
+          ref: ${{ env.TYYNI_REF }}
+          token: ${{ steps.tyyni-token.outputs.token }}
+          mcp-measure: "true"
+      # The sizes table and the verdict in the job log too, not only in the
+      # step summary, so the PR's reviewers and agents can read them by API.
+      - if: always() && steps.surface.outputs.changed == 'true'
+        run: |
+          cat "$RUNNER_TEMP"/tyyni-mcp-obs-*/mcp_sizes.md 2>/dev/null || true
+          [ -f tyyni-result.json ] && uv run --quiet --project .tyyni --python 3.13 tyyni summary tyyni-result.json || true
