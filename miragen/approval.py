@@ -281,10 +281,7 @@ GATED_TOOL_RETRIES = 5
 
 @dataclass
 class _GatedToolset(WrapperToolset):
-    """All of the agent's tools, behind the gate. Around the toolset rather
-    than in a tool hook: this is where a call's arguments are final (a hook
-    may still rewrite them after another hook saw them), and where each tool's
-    retry budget is set."""
+    """The agent's tools, with the refusal budget set on each gated one."""
 
     profile: AgentProfile
 
@@ -295,20 +292,14 @@ class _GatedToolset(WrapperToolset):
             for name, tool in (await self.wrapped.get_tools(ctx)).items()
         }
 
-    async def call_tool(self, name: str, tool_args: Any, ctx: Any, tool: Any) -> Any:
-        async def run(args: Any) -> Any:
-            return await self.wrapped.call_tool(name, args, ctx, tool)
-
-        return await _run_approval_gate(self.profile, name, tool_args, run)
-
 
 @dataclass
-class ApprovalGate(AbstractCapability):
+class GatedToolBudget(AbstractCapability):
     profile: AgentProfile
 
     def get_ordering(self) -> CapabilityOrdering:
         # Outside the two that add tools of their own (search_tools,
-        # load_capability), so that a rule covers those as well.
+        # load_capability), so that those get the budget as well.
         return CapabilityOrdering(position="outermost", wraps=[ToolSearch, DeferredCapabilityLoader])
 
     def get_wrapper_toolset(self, toolset: Any) -> Any:
@@ -316,17 +307,24 @@ class ApprovalGate(AbstractCapability):
 
 
 @dataclass
-class ProviderToolGuard(AbstractCapability):
-    """Stops a model request that offers the provider a tool the rules cover.
-    The loader already refuses or replaces those; this catches the ones only
-    known at run time (a custom capability that builds its provider tool per
-    run). It reads the request's list of provider tools, not raw model
-    settings: code the operator wrote is trusted not to add tools there."""
+class ApprovalGate(AbstractCapability):
+    """The gate around each tool call, and around each model request: one that
+    offers the provider a tool the rules cover is not sent. The loader already
+    refuses or replaces those; this catches the ones only known at run time (a
+    custom capability that builds its provider tool per run). It reads the
+    request's list of provider tools, not raw model settings: code the operator
+    wrote is trusted not to add tools there."""
 
     profile: AgentProfile
 
     def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(position="innermost")  # after every other change
+        # Inside every other hook, so that it sees the arguments the tool will
+        # run with and the request as it is sent, after they changed it.
+        return CapabilityOrdering(position="innermost")
+
+    async def wrap_tool_execute(self, ctx: Any, *, call: Any, tool_def: Any, args: Any,
+                                handler: Any) -> Any:
+        return await _run_approval_gate(self.profile, call.tool_name, args, handler)
 
     async def wrap_model_request(self, ctx: Any, *, request_context: Any, handler: Any) -> Any:
         tool = ungated_provider_tool(
@@ -344,4 +342,4 @@ def build_approval_gate(profile: AgentProfile) -> list[AbstractCapability]:
     none without rules, so no overhead is added."""
     if not profile.approval_required:
         return []
-    return [ApprovalGate(profile), ProviderToolGuard(profile)]
+    return [GatedToolBudget(profile), ApprovalGate(profile)]
