@@ -292,6 +292,11 @@ never guarded and advertises `capabilities` for version-skew detection):
 - **Lifecycle** — `POST /agents` (create from a validated profile),
   `PUT /agents/{name}/config`, `POST /agents/{name}/start|stop|restart`,
   `DELETE /agents/{name}`, `GET /agents/{name}/logs`
+- **Runs and approvals** (agent-runs/v1) — `GET /agents/{name}/runs`,
+  `GET /agents/{name}/runs/{run_id}`, `GET /agents/{name}/runs/{run_id}/events?after=`,
+  `GET /agents/{name}/approvals`, `POST /agents/{name}/approvals/{request_id}`
+  (forwarded to the agent with its `X-Miragen-Token`; answers are audited and
+  not served when agents are isolated)
 - **Tools** — `GET/POST /agents/{name}/tools`,
   `GET/PATCH/DELETE /agents/{name}/tools/{tool}`
 - **Files** — `GET/PUT/PATCH /agents/{name}/files`
@@ -596,6 +601,8 @@ memory:
 ```
 
 **External sessions** (Claude Code / Codex / Grok Build launched from a shell or by mirarun, not by MiraGen) join the same substrate through `miragend`'s session plane and the stdlib-only `miragen-hook` adapter; the local `miragend` writes the Codex and Grok Build hooks, Codex hook trust and the bridge MCP entry itself (`harness_setup`) — see [docs/external-sessions.md](docs/external-sessions.md).
+
+**The local console** (`miragen-console`) is a small loopback web UI beside `miragend`: what needs you, what is running, and each run's steps classified and grouped into phases, across local agents, remote agents and external sessions — see [docs/console.md](docs/console.md).
 
 Agents get `memory_checkpoint` / `memory_remember` / `memory_read` tools; the same surface is also served as the `/mcp/memory` MCP mount. **Native harness hooks**: `miragen memory-hook <harness>` is a hook bridge for harnesses that run shell hooks (nothing in miragen installs it any more: the retired codex executor wrote it into `CODEX_HOME/hooks.json`, and the codex harness keeps that file out). It reads one hook event on stdin, captures it idempotently, answers session starts with the guidance + working-state packet as `additionalContext`, and fails open — a broken memory service never blocks the agent. (`hooks.mode: native_required` is still accepted, but nothing enforces it since the executor tier, its only consumer, was retired.) A write counts as saved only when the tool answers `accepted` — outages degrade **explicitly** (`persistence_unavailable`, a degraded line in the injected guide, counters on `/health`), never as "no relevant memories". Deliver both env vars into managed containers via `MIRAGEND_AGENT_ENV_PASSTHROUGH`.
 
