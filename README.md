@@ -749,7 +749,7 @@ Capabilities are printed by name only (`MCP(github)`), never with their interpol
 
 When an agent tries to call a tool whose name matches a glob in `approval_required`, execution suspends until a human approves or denies it. miragen does not hardcode any notification channel — you wire in your own.
 
-The gate covers tool calls that pass through miragen. Tools that a harness or a model provider runs itself do not pass through it (see [harnesses](docs/design/harnesses.md)).
+The gate covers tool calls that pass through miragen. Tools that a subscription harness runs itself do not pass through it (see [harnesses](docs/design/harnesses.md)). On API models, miragen keeps the provider from running what a rule covers; see [MCP, web and image tools on API models](#mcp-web-and-image-tools-on-api-models).
 
 ### How globs work
 
@@ -761,6 +761,20 @@ approval_required:
 ```
 
 Standard `fnmatch` glob syntax. Patterns are checked against the tool name at call time.
+
+### MCP, web and image tools on API models
+
+Without approval rules, a provider that supports it calls MCP servers, web search, web fetch and image generation itself. miragen never sees those calls, so with `approval_required` set:
+
+- **Every `MCP` capability** is called by miragen, whatever the rules say: a server's tool names are not known when the profile loads.
+  - Tools are named `<name>_<tool>`, as on harness models. A rule may use that name or the server's own: `crm_delete_*` and `delete_*` both match `crm_delete_contact`. Without a `name` the tool keeps the server's name.
+  - `name` may contain only letters, digits, `_` and `-`.
+  - `allowed_tools` (the server's own names), `bearer_token_env`, run-scoped credentials and `defer_loading` work as before. With `defer_loading`, a rule such as `*` also asks before `load_capability` and `search_tools`.
+  - Each call is a round trip from the agent's container to the server, followed by another model request. A tool that is refused or fails six times in a row fails the run.
+- **`WebSearch`, `WebFetch` and `ImageGeneration`** change only when a rule matches them, by capability name, provider name or local name (`WebSearch`, `web_search`, `duckduckgo_search`; `WebFetch`, `web_fetch`; `ImageGeneration`, `image_generation`, `generate_image`). miragen then runs the local version: DuckDuckGo, a fetch from the container, or the `fallback_model`. With `WebFetch: {local: false}`, or `ImageGeneration` without a `fallback_model`, there is none and the profile does not load.
+- **A custom capability** that hands the provider a tool a rule matches, or any MCP server, does not load. If it only does so during a run, the model request is not sent.
+
+**Upgrading.** Conversations saved while the provider called an MCP server contain its calls in the provider's own format, and the server is no longer sent with the request. Start such conversations afresh.
 
 ### register_approval_handler
 

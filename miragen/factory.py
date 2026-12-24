@@ -137,7 +137,8 @@ def build_agent(
     # run-scoped MCP bearer token). Capabilities are constructed here, so an
     # agent that needs one is built per run rather than reused from startup.
     capabilities = resolve_capabilities(
-        profile.spec.capabilities or [], secret_env=secret_env
+        profile.spec.capabilities or [], secret_env=secret_env,
+        approval_rules=profile.approval_required,
     )
 
     approval_hooks = build_approval_hooks(profile)

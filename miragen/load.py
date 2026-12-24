@@ -15,13 +15,16 @@ from pydantic_ai.capabilities import (
     WebFetch,
     ImageGeneration,
     MCP,
+    PrefixTools,
 )
+from pydantic_ai.mcp import MCPToolset
 
 from miragen.agent_type import (
     allowed_hosts_from_env,
     allowed_providers_from_env,
     check_agent_type,
 )
+from miragen.approval import rules_name, tool_aliases, ungated_provider_tool
 from miragen.models import AgentProfile
 from miragen.peer import build_peer_capability
 
@@ -46,6 +49,9 @@ _CAPABILITY_REGISTRY: dict[str, Any] = {
     "MCP":             lambda cfg: _build_mcp(cfg),
     "Peer":            lambda cfg: build_peer_capability(cfg),
 }
+_BUILTIN_CAPABILITIES = dict(_CAPABILITY_REGISTRY)
+# Built-ins (besides MCP) that a model provider runs itself where it can.
+_PROVIDER_RUN = frozenset({"WebSearch", "WebFetch", "ImageGeneration"})
 
 
 # Config keys the MCP capability accepts from a profile.
@@ -63,7 +69,7 @@ _MCP_CONFIG_KEYS = frozenset(
 _GATEWAY_ONLY_MCP_KEYS = frozenset({"oauth", "bridge_session", "optional"})
 
 
-def _build_mcp(cfg: dict) -> Any:
+def _build_mcp(cfg: dict, *, gated: bool = False) -> Any:
     """Build the MCP capability, passing through per-agent tool scoping.
 
     `allowed_tools` restricts which of the server's tools this agent may call,
@@ -76,6 +82,10 @@ def _build_mcp(cfg: dict) -> Any:
     `defer_loading` hides the server's tools from the model until it discovers
     them through tool search, so an agent attached to several servers does not
     pay every schema's context cost on every request.
+
+    `gated` (the profile has approval rules): miragen calls the server itself.
+    Otherwise a provider with native MCP support calls it, and the approval
+    gate never sees the call.
     """
     gateway_only = sorted(set(cfg) & _GATEWAY_ONLY_MCP_KEYS)
     if gateway_only:
@@ -105,6 +115,9 @@ def _build_mcp(cfg: dict) -> Any:
     if not isinstance(defer, bool):
         raise ValueError(f"MCP 'defer_loading' must be true or false, got: {defer!r}")
 
+    if gated:
+        return _build_gated_mcp(cfg, allowed, defer)
+
     return MCP(
         url=cfg["url"],
         id=cfg.get("name"),
@@ -112,6 +125,65 @@ def _build_mcp(cfg: dict) -> Any:
         authorization_token=cfg.get("authorization_token"),
         allowed_tools=allowed,
         defer_loading=defer,
+    )
+
+
+# What every provider accepts in a tool name.
+_TOOL_PREFIX_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+# Refusals and tool errors in a row, per tool, before the run is failed.
+# PydanticAI's default of 1 would end a run on the second refused call; a
+# provider calling the server itself puts no limit on them.
+_GATED_MCP_RETRIES = 5
+
+
+def _build_gated_mcp(cfg: dict, allowed: list[str] | None, defer: bool) -> Any:
+    """The MCP capability with miragen as the client, so that every call goes
+    through the approval gate. Tools are named ``<name>_<tool>``, as the tool
+    gateway names them on harness models; without a `name`, ``<tool>``."""
+    name = cfg.get("name")
+    if name and not _TOOL_PREFIX_RE.fullmatch(name):
+        raise ValueError(
+            f"MCP 'name' {name!r}: with approval_required it prefixes the server's tool "
+            "names, so it may contain only letters, digits, '_' and '-'"
+        )
+    # Providers take the bare token and add the scheme. A value that already
+    # carries one ("Bearer …") is sent as it is.
+    token = cfg.get("authorization_token")
+    if token and " " not in token:
+        token = f"Bearer {token}"
+    capability = MCP(
+        url=cfg["url"],
+        id=name,
+        native=False,
+        local=MCPToolset(
+            cfg["url"],
+            headers={"Authorization": token} if token else None,
+            include_instructions=True,  # as MCP's own local client does
+            max_retries=_GATED_MCP_RETRIES,
+        ),
+        allowed_tools=allowed,
+        defer_loading=defer,
+    )
+    return PrefixTools(wrapped=capability, prefix=name) if name else capability
+
+
+def _build_gated_builtin(name: str, cfg: dict) -> Any:
+    """A web or image capability that an approval rule matches: the local tool
+    only, which goes through the gate. Refused where there is none."""
+    if name == "WebSearch":
+        return WebSearch(native=False, local="duckduckgo")
+    if name == "WebFetch" and cfg.get("local", True) is not False:
+        return WebFetch(native=False, local=cfg.get("local", True))
+    if name == "ImageGeneration" and cfg.get("fallback_model"):
+        return ImageGeneration(native=False, fallback_model=cfg["fallback_model"])
+    fix = {
+        "WebFetch": "remove 'local: false' so that miragen fetches the page itself",
+        "ImageGeneration": "set 'fallback_model' so that miragen makes the call itself",
+    }[name]
+    raise ValueError(
+        f"{name}: an approval_required rule matches it, but the model provider would run "
+        f"it and approval could not be asked. Either {fix}, or change the rule."
     )
 
 
@@ -134,6 +206,7 @@ def resolve_capabilities(
     raw: list[str | dict],
     *,
     secret_env: dict[str, str] | None = None,
+    approval_rules: list[str] | None = None,
 ) -> list[AbstractCapability[Any]]:
     """
     Turn the raw YAML capability list into instantiated PydanticAI capability objects.
@@ -149,6 +222,12 @@ def resolve_capabilities(
     same precedence the executor adapters use for their own
     `bearer_token_env` lookup, so a run-scoped credential wins over the
     static one and a profile with neither still loads.
+
+    `approval_rules` is the profile's approval_required. With any rule, miragen
+    calls every MCP server itself: a server's tool names are not known here, so
+    no rule can be said not to match one. A web or image capability changes only
+    when a rule matches it. Whatever the provider would still run although a
+    rule matches it is refused.
     """
     resolved = []
 
@@ -180,7 +259,28 @@ def resolve_capabilities(
             if token:
                 cfg["authorization_token"] = token
 
-        resolved.append(_CAPABILITY_REGISTRY[name](cfg))
+        # Only the built-in factories: a custom capability registered under one
+        # of these names keeps its own, and is checked below.
+        builtin = _CAPABILITY_REGISTRY[name] is _BUILTIN_CAPABILITIES.get(name)
+        if approval_rules and builtin and name == "MCP":
+            capability = _build_mcp(cfg, gated=True)
+        elif builtin and name in _PROVIDER_RUN and rules_name(approval_rules, *tool_aliases(name)):
+            capability = _build_gated_builtin(name, cfg)
+        else:
+            capability = _CAPABILITY_REGISTRY[name](cfg)
+
+        if approval_rules and isinstance(capability, AbstractCapability):
+            native = capability.get_native_tools()
+            ungated = ungated_provider_tool(approval_rules, native)
+            if ungated is None and native and rules_name(approval_rules, name):
+                ungated = name
+            if ungated is not None:
+                raise ValueError(
+                    f"Capability '{name}' gives the model provider '{ungated}' to run itself, "
+                    "where approval_required can't gate it. Give it a local tool instead, or "
+                    "remove the capability or the rules."
+                )
+        resolved.append(capability)
 
     return resolved
 
@@ -312,7 +412,7 @@ def load_profile(
     # load time; a gateway harness validates its capabilities when it builds.
     if profile.spec is not None and profile.spec.capabilities \
             and profile_harness(profile) == PYDANTIC_AI:
-        resolve_capabilities(profile.spec.capabilities)
+        resolve_capabilities(profile.spec.capabilities, approval_rules=profile.approval_required)
 
     if profile.spec is not None and profile.spec.skills \
             and profile_harness(profile) not in (PYDANTIC_AI, "claude-code"):

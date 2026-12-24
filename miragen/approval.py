@@ -7,7 +7,9 @@ from typing import Any
 
 import httpx
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.native_tools import MCPServerTool
+from pydantic_ai.native_tools._tool_search import ToolSearchTool
 
 from miragen.models import AgentProfile, ApprovalRequest, ApprovalResponse
 
@@ -55,6 +57,60 @@ def approval_gated(profile: AgentProfile, *tool_names: str, args: dict | None = 
         if hit != negated:
             return True
     return False
+
+
+# One web or image tool, all its names: the capability in the profile, the
+# provider's own tool, and the local tool that stands in for it. A rule naming
+# any of them means the tool, whichever one runs.
+_TOOL_ALIASES = (
+    frozenset({"WebSearch", "web_search", "duckduckgo_search"}),
+    frozenset({"WebFetch", "web_fetch"}),
+    frozenset({"ImageGeneration", "image_generation", "generate_image"}),
+)
+
+
+def tool_aliases(name: str) -> frozenset[str]:
+    return next((names for names in _TOOL_ALIASES if name in names), frozenset({name}))
+
+
+def rules_name(rules: list[str] | None, *tool_names: str) -> bool:
+    """Can some call of a tool with one of these names match a rule? Argument
+    conditions count as a match: the arguments are not known yet."""
+    return any(
+        fnmatch.fnmatch(name, parse_approval_rule(rule)[0])
+        for rule in rules or [] for name in tool_names
+    )
+
+
+def _gate_names(profile: AgentProfile, tool_name: str) -> set[str]:
+    """The names a rule may use for a tool on the PydanticAI tier. An MCP tool
+    is offered as ``<capability>_<tool>`` and also matches as ``<tool>``, as
+    in the tool gateway."""
+    names = set(tool_aliases(tool_name))
+    for entry in (profile.spec.capabilities or []) if profile.spec else []:
+        server = (entry.get("MCP") or {}).get("name") if isinstance(entry, dict) else None
+        if server and tool_name.startswith(f"{server}_"):
+            names.add(tool_name[len(server) + 1:])
+    return names
+
+
+def ungated_provider_tool(rules: list[str] | None, native_tools: Any) -> str | None:
+    """The first tool in `native_tools` that the model provider would run
+    itself although a rule can match it; None when there is none.
+
+    The provider's calls never reach the gate. An MCP server's tool names are
+    not known here, so with any rule at all it counts as matched."""
+    if not rules:
+        return None
+    for tool in native_tools or ():
+        kind = getattr(tool, "kind", None)
+        if kind is None:
+            continue  # built per run: checked when the request is made
+        if isinstance(tool, ToolSearchTool):
+            continue  # finds deferred tools' definitions; calling one is gated
+        if isinstance(tool, MCPServerTool) or rules_name(rules, *tool_aliases(kind)):
+            return tool.unique_id
+    return None
 
 
 async def decide_approval(
@@ -118,7 +174,7 @@ async def _run_approval_gate(
     """
     tool_name = call.tool_name
     call_args = call.args_as_dict() or {}
-    if not approval_gated(profile, tool_name, args=call_args):
+    if not approval_gated(profile, *_gate_names(profile, tool_name), args=call_args):
         return await handler(args)
     try:
         response = await decide_approval(profile, tool_name, call_args)
@@ -209,7 +265,10 @@ def approval_warnings(profile: AgentProfile, *, handler_registered: bool | None)
 
 def build_approval_hooks(profile: AgentProfile) -> Hooks | None:
     """
-    Build a Hooks capability that gates tool calls matching approval_required globs.
+    Build a Hooks capability that gates tool calls matching approval_required globs,
+    and stops a model request that would hand the provider a tool the rules cover.
+    The loader already refuses or replaces those; this catches the ones only known
+    at run time (a custom capability that builds its provider tool per run).
     Returns None if approval_required is not set or empty — no overhead added.
     """
     if not profile.approval_required:
@@ -218,4 +277,14 @@ def build_approval_hooks(profile: AgentProfile) -> Hooks | None:
     async def approval_gate(ctx: Any, /, *, call: Any, tool_def: Any, args: Any, handler: Any) -> Any:
         return await _run_approval_gate(profile, call, args, handler)
 
-    return Hooks(tool_execute=approval_gate)
+    async def no_ungated_provider_tools(ctx: Any, request_context: Any, /) -> Any:
+        tool = ungated_provider_tool(
+            profile.approval_required, request_context.model_request_parameters.native_tools)
+        if tool is not None:
+            raise UserError(
+                f"[{profile.name}] '{tool}' would be run by the model provider, where "
+                "approval_required can't gate it; the request was not sent"
+            )
+        return request_context
+
+    return Hooks(tool_execute=approval_gate, before_model_request=no_ungated_provider_tools)

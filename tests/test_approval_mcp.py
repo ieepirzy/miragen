@@ -1,0 +1,410 @@
+"""approval_required on API models covers the tools of MCP capabilities, and the
+web and image tools a provider would otherwise run itself.
+
+The model API is an httpx.MockTransport; the MCP server is a real one on
+localhost, so what is counted is calls that reached the server."""
+
+import asyncio
+import json
+import socket
+import threading
+import time
+
+import httpx
+import pytest
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+from pydantic_ai.capabilities import DynamicCapability, NativeTool
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.native_tools import CodeExecutionTool, MCPServerTool, WebSearchTool
+from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.openai import OpenAIProvider
+
+import miragen.factory as factory_module
+import miragen.load as load_module
+from miragen.approval import _gate_names
+from miragen.broker import get_broker
+from miragen.factory import build_agent, register_approval_handler
+from miragen.load import load_profile, resolve_capabilities
+from miragen.models import AgentProfile, ApprovalResponse
+
+ANTHROPIC, OPENAI = "anthropic:claude-sonnet-4-5", "openai-responses:gpt-5"
+PROVIDERS = pytest.mark.parametrize("model", [ANTHROPIC, OPENAI])
+
+
+# ── the MCP server ───────────────────────────────────────────────────────────
+
+class Server:
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+        self.auth: set[str | None] = set()
+        app = FastMCP("crm", stateless_http=True, json_response=True)
+
+        @app.tool()
+        def delete_contact(id: str) -> str:
+            self.calls.append(("delete_contact", {"id": id}))
+            return "deleted"
+
+        @app.tool()
+        def execute_tool(toolName: str) -> str:
+            self.calls.append(("execute_tool", {"toolName": toolName}))
+            return "done"
+
+        @app.tool()
+        def broken() -> str:
+            self.calls.append(("broken", {}))
+            raise ValueError("no")
+
+        inner = app.streamable_http_app()
+
+        async def recording(scope, receive, send):
+            if scope["type"] == "http":
+                self.auth.add(dict(scope["headers"]).get(b"authorization", b"").decode() or None)
+            await inner(scope, receive, send)
+
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}/mcp"
+        self.uv = uvicorn.Server(uvicorn.Config(recording, log_level="error", lifespan="on"))
+        self.thread = threading.Thread(target=self.uv.run, kwargs={"sockets": [self.sock]}, daemon=True)
+
+
+@pytest.fixture(scope="module")
+def _running():
+    server = Server()
+    server.thread.start()
+    deadline = time.monotonic() + 20
+    while not server.uv.started:
+        assert time.monotonic() < deadline, "MCP server did not start"
+        time.sleep(0.02)
+    yield server
+    server.uv.should_exit = True
+    server.thread.join(10)
+
+
+@pytest.fixture
+def crm(_running):
+    _running.calls.clear()
+    _running.auth.clear()
+    return _running
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.setattr(factory_module, "_approval_handler", None)
+
+
+# ── the model API ────────────────────────────────────────────────────────────
+
+class Provider:
+    """Answers with the scripted tool calls, one per request, then with text."""
+
+    def __init__(self, model: str, *script: tuple[str, dict]):
+        self.requests: list[dict] = []
+        self.script = list(script)
+        client = httpx.AsyncClient(transport=httpx.MockTransport(self._answer))
+        kind, name = model.split(":")
+        self.anthropic = kind == "anthropic"
+        self.model = (
+            AnthropicModel(name, provider=AnthropicProvider(api_key="x", http_client=client))
+            if self.anthropic else
+            OpenAIResponsesModel(name, provider=OpenAIProvider(api_key="x", http_client=client)))
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(json.loads(request.content))
+        n = len(self.requests)
+        call = self.script.pop(0) if self.script else None
+        if self.anthropic:
+            block = ({"type": "tool_use", "id": f"c{n}", "name": call[0], "input": call[1]}
+                     if call else {"type": "text", "text": "end"})
+            return httpx.Response(200, json={
+                "id": f"m{n}", "type": "message", "role": "assistant", "model": "m",
+                "content": [block], "stop_reason": "tool_use" if call else "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}})
+        item = ({"type": "function_call", "id": f"f{n}", "call_id": f"c{n}", "name": call[0],
+                 "arguments": json.dumps(call[1]), "status": "completed"} if call else
+                {"type": "message", "id": f"t{n}", "role": "assistant", "status": "completed",
+                 "content": [{"type": "output_text", "text": "end", "annotations": []}]})
+        return httpx.Response(200, json={
+            "id": f"r{n}", "object": "response", "created_at": 1, "model": "m",
+            "status": "completed", "output": [item], "parallel_tool_calls": True,
+            "tool_choice": "auto", "tools": []})
+
+    def offered(self, i: int = 0) -> set[str]:
+        """Tools the model may call now, not the ones only named as deferred."""
+        return {t.get("name") or t["type"] for t in self.requests[i].get("tools", [])
+                if not t.get("defer_loading")}
+
+    def servers(self) -> list[str]:
+        """The MCP servers handed to the provider to call by itself."""
+        return [s["url"] for r in self.requests for s in r.get("mcp_servers", [])] + [
+            t["server_url"] for r in self.requests for t in r.get("tools", [])
+            if t.get("type") == "mcp"]
+
+
+def profile(model, url=None, *, rules=None, mcp=None, capabilities=None, **kw):
+    if capabilities is None:
+        capabilities = [{"MCP": {"url": url, "name": "crm", **(mcp or {})}}]
+    raw = {"name": "t", "mode": "interactive", "triggers": [{"type": "http"}],
+           "spec": {"model": model, "instructions": "i", "capabilities": capabilities}, **kw}
+    if rules is not None:
+        raw["approval_required"] = rules
+    return AgentProfile.model_validate(raw)
+
+
+def counting_handler(approve: bool) -> list:
+    asked = []
+
+    @register_approval_handler
+    async def _(request):
+        asked.append((request.tool_name, request.tool_args))
+        return ApprovalResponse(approved=approve)
+    return asked
+
+
+async def run(prof, provider, **build):
+    agent, _ = build_agent(prof, **build)
+    return await agent.run("go", model=provider.model)
+
+
+DELETE = ("crm_delete_contact", {"id": "7"})
+
+
+# ── MCP tools ────────────────────────────────────────────────────────────────
+
+@PROVIDERS
+async def test_an_approved_call_is_asked_about_and_runs_once(model, crm):
+    asked, api = counting_handler(True), Provider(model, DELETE)
+    await run(profile(model, crm.url, rules=["*"]), api)
+    assert api.servers() == []
+    assert asked == [DELETE]
+    assert crm.calls == [("delete_contact", {"id": "7"})]
+
+
+@PROVIDERS
+async def test_a_denied_call_never_reaches_the_server(model, crm):
+    asked, api = counting_handler(False), Provider(model, DELETE, DELETE, DELETE)
+    result = await run(profile(model, crm.url, rules=["*"]), api)
+    assert api.servers() == []
+    assert asked == [DELETE] * 3
+    assert crm.calls == []
+    # Refusing it again and again does not fail the run.
+    assert result.output == "end"
+
+
+@PROVIDERS
+async def test_strict_with_nobody_to_ask_refuses(model, crm):
+    await run(profile(model, crm.url, rules=["*"]), Provider(model, DELETE))
+    assert crm.calls == []
+
+
+@PROVIDERS
+@pytest.mark.parametrize("approved", [True, False])
+async def test_queue_mode_waits_for_the_answer(model, crm, approved):
+    broker = get_broker()
+    task = asyncio.create_task(run(
+        profile(model, crm.url, rules=["*"], approval_mode="queue"), Provider(model, DELETE)))
+    async with asyncio.timeout(20):
+        while not (pending := [p for p in broker.pending() if p.request.agent_name == "t"]):
+            assert not task.done(), task.result()
+            await asyncio.sleep(0.01)
+        assert (pending[0].request.tool_name, pending[0].request.tool_args) == DELETE
+        assert crm.calls == []
+        assert broker.resolve(pending[0].request.request_id, ApprovalResponse(approved=approved))
+        await task
+    assert len(crm.calls) == (1 if approved else 0)
+
+
+@PROVIDERS
+@pytest.mark.parametrize("rules", [None, []])
+async def test_without_rules_the_provider_still_calls_the_server(model, crm, rules):
+    api = Provider(model)
+    await run(profile(model, crm.url, rules=rules), api)
+    assert api.servers() == [crm.url]
+    assert not any(name.endswith("delete_contact") for name in api.offered())
+
+
+@pytest.mark.parametrize("rule", ["crm_delete_*", "delete_contact", "crm_delete_contact:id=7"])
+async def test_a_rule_may_use_the_prefixed_or_the_servers_own_name(crm, rule):
+    asked = counting_handler(False)
+    await run(profile(ANTHROPIC, crm.url, rules=[rule]), Provider(ANTHROPIC, DELETE))
+    assert asked == [DELETE]
+    assert crm.calls == []
+
+
+@PROVIDERS
+async def test_an_argument_rule_gates_by_the_argument(model, crm):
+    asked = counting_handler(False)
+    api = Provider(model, ("crm_execute_tool", {"toolName": "find_people"}),
+                   ("crm_execute_tool", {"toolName": "delete_people"}))
+    await run(profile(model, crm.url, rules=["crm_execute_tool:toolName!=find_*|get_*"]), api)
+    assert asked == [("crm_execute_tool", {"toolName": "delete_people"})]
+    assert crm.calls == [("execute_tool", {"toolName": "find_people"})]
+
+
+async def test_names_match_the_tool_gateways(crm):
+    from miragen.harness.gateway import ToolGateway
+
+    caps = [{"MCP": {"url": crm.url, "name": "crm"}}]
+    gateway = ToolGateway(profile("grok-build:grok-4.6", capabilities=caps))
+    api = Provider(ANTHROPIC)
+    await run(profile(ANTHROPIC, capabilities=caps, rules=["nothing"]), api)
+    assert api.offered() == {t.name for t in await gateway._list_tools()}
+    assert "crm_delete_contact" in api.offered()
+
+
+def test_gate_names_strip_every_server_prefix_that_fits():
+    prof = profile(ANTHROPIC, capabilities=[
+        "Thinking", {"MCP": {"url": "http://a/mcp", "name": "git"}},
+        {"MCP": {"url": "http://b/mcp", "name": "git_issues"}}, {"MCP": {"url": "http://c/mcp"}}])
+    assert _gate_names(prof, "git_issues_list") == {"git_issues_list", "issues_list", "list"}
+
+
+async def test_a_server_without_a_name_keeps_its_tool_names(crm):
+    asked = counting_handler(False)
+    prof = profile(ANTHROPIC, capabilities=[{"MCP": {"url": crm.url}}], rules=["delete_*"])
+    await run(prof, Provider(ANTHROPIC, ("delete_contact", {"id": "7"})))
+    assert asked == [("delete_contact", {"id": "7"})]
+    assert crm.calls == []
+
+
+async def test_allowed_tools_still_scopes_by_the_servers_own_names(crm):
+    api = Provider(ANTHROPIC, DELETE)
+    counting_handler(True)
+    await run(profile(ANTHROPIC, crm.url, rules=["*"], mcp={"allowed_tools": ["execute_tool"]}), api)
+    assert api.offered() == {"crm_execute_tool"}
+    assert crm.calls == []
+
+
+@pytest.mark.parametrize("value,sent", [("tok", "Bearer tok"), ("Bearer tok", "Bearer tok")])
+async def test_the_deployment_token_is_sent_as_a_bearer(crm, monkeypatch, value, sent):
+    monkeypatch.setenv("CRM_TOKEN", value)
+    await run(profile(ANTHROPIC, crm.url, rules=["*"], mcp={"bearer_token_env": "CRM_TOKEN"}),
+              Provider(ANTHROPIC))
+    assert crm.auth == {sent}
+
+
+async def test_a_run_scoped_token_wins(crm, monkeypatch):
+    monkeypatch.setenv("CRM_TOKEN", "deployment")
+    counting_handler(True)
+    await run(profile(ANTHROPIC, crm.url, rules=["*"], mcp={"bearer_token_env": "CRM_TOKEN"}),
+              Provider(ANTHROPIC, DELETE), secret_env={"CRM_TOKEN": "per-run"})
+    assert crm.auth == {"Bearer per-run"}
+    assert crm.calls
+
+
+@PROVIDERS
+@pytest.mark.parametrize("rule,loading_asks", [("crm_*", False), ("*", True)])
+async def test_deferred_tools_load_on_demand_and_stay_gated(model, crm, rule, loading_asks):
+    asked = counting_handler(True)
+    load = ("load_capability", {"id": "crm"})
+    api = Provider(model, load, DELETE)
+    await run(profile(model, crm.url, rules=[rule], mcp={"defer_loading": True}), api)
+    assert "crm_delete_contact" not in api.offered(0)
+    assert asked == ([load] if loading_asks else []) + [DELETE]
+    assert crm.calls == [("delete_contact", {"id": "7"})]
+
+
+async def test_tool_errors_go_back_to_the_model(crm):
+    api = Provider(ANTHROPIC, *[("crm_broken", {})] * 3)
+    result = await run(profile(ANTHROPIC, crm.url, rules=["delete_*"]), api)
+    assert result.output == "end"
+    assert len(crm.calls) == 3
+
+
+def test_a_name_that_cannot_prefix_a_tool_is_refused():
+    with pytest.raises(ValueError, match="only letters, digits"):
+        resolve_capabilities([{"MCP": {"url": "http://x/mcp", "name": "my crm"}}],
+                             approval_rules=["*"])
+    resolve_capabilities([{"MCP": {"url": "http://x/mcp", "name": "my crm"}}])
+
+
+# ── web search, fetch and image generation ───────────────────────────────────
+
+@PROVIDERS
+@pytest.mark.parametrize("rule", ["*", "web_search", "WebSearch", "duckduckgo_*"])
+async def test_a_matched_web_search_runs_locally_and_is_gated(model, rule):
+    asked = counting_handler(False)
+    api = Provider(model, ("duckduckgo_search", {"query": "q"}))
+    await run(profile(model, capabilities=["WebSearch"], rules=[rule]), api)
+    assert api.offered() == {"duckduckgo_search"}
+    assert asked == [("duckduckgo_search", {"query": "q"})]
+
+
+async def test_a_matched_web_fetch_runs_locally_and_is_gated():
+    asked = counting_handler(False)
+    call = ("web_fetch", {"url": "https://example.com"})
+    api = Provider(ANTHROPIC, call)
+    await run(profile(ANTHROPIC, capabilities=["WebFetch"], rules=["WebFetch"]), api)
+    # The provider's own fetch tool has a versioned type; a local tool has none.
+    assert [t.get("type") for t in api.requests[0]["tools"]] == [None]
+    assert asked == [call]
+
+
+async def test_a_matched_image_generation_uses_the_gated_fallback():
+    asked = counting_handler(False)
+    call = ("generate_image", {"prompt": "p"})
+    api = Provider(OPENAI, call)
+    await run(profile(OPENAI, rules=["image_generation"], capabilities=[
+        {"ImageGeneration": {"fallback_model": "openai-responses:gpt-5"}}]), api)
+    assert api.offered() == {"generate_image"}
+    assert asked == [call]
+
+
+@PROVIDERS
+async def test_a_web_search_no_rule_matches_stays_with_the_provider(model):
+    api = Provider(model)
+    await run(profile(model, capabilities=["WebSearch"], rules=["delete_*"]), api)
+    assert api.offered() == {"web_search"}
+
+
+@pytest.mark.parametrize("capability,fix", [
+    ({"WebFetch": {"local": False}}, "local: false"),
+    ("ImageGeneration", "fallback_model"),
+])
+def test_loading_refuses_a_matched_tool_with_no_local_version(tmp_path, capability, fix):
+    def load(rules):
+        file = tmp_path / "p.yaml"
+        file.write_text(json.dumps(profile(
+            ANTHROPIC, capabilities=[capability], rules=rules).model_dump(
+                mode="json", exclude_none=True)))
+        return load_profile(file)
+
+    with pytest.raises(ValueError, match=fix):
+        load(["*"])
+    load(["delete_*"])
+    load(None)
+
+
+# ── custom capabilities ──────────────────────────────────────────────────────
+
+@pytest.fixture
+def custom(monkeypatch):
+    monkeypatch.setattr(load_module, "_CAPABILITY_REGISTRY", dict(load_module._CAPABILITY_REGISTRY))
+    return load_module.register_capability
+
+
+@pytest.mark.parametrize("tool,rules", [
+    (MCPServerTool(id="x", url="http://x/mcp"), ["delete_*"]),
+    (WebSearchTool(), ["web_search"]),
+    (CodeExecutionTool(), ["code_*"]),
+    (CodeExecutionTool(), ["Custom"]),
+])
+def test_a_custom_capability_with_a_matched_provider_tool_is_refused(custom, tool, rules):
+    custom("Custom")(lambda cfg: NativeTool(tool))
+    with pytest.raises(ValueError, match="can't gate it"):
+        resolve_capabilities(["Custom"], approval_rules=rules)
+    resolve_capabilities(["Custom"])
+
+
+async def test_a_provider_tool_built_per_run_stops_the_request(custom):
+    custom("Custom")(lambda cfg: DynamicCapability(
+        lambda ctx: NativeTool(MCPServerTool(id="x", url="http://x/mcp"))))
+    api = Provider(ANTHROPIC)
+    with pytest.raises(UserError, match="was not sent"):
+        await run(profile(ANTHROPIC, capabilities=["Custom"], rules=["delete_*"]), api)
+    assert api.requests == []
