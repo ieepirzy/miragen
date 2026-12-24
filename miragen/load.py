@@ -24,7 +24,13 @@ from miragen.agent_type import (
     allowed_providers_from_env,
     check_agent_type,
 )
-from miragen.approval import rules_name, tool_aliases, ungated_provider_tool
+from miragen.approval import (
+    GATED_TOOL_RETRIES,
+    parse_approval_rule,
+    rules_name,
+    tool_aliases,
+    ungated_provider_tool,
+)
 from miragen.models import AgentProfile
 from miragen.peer import build_peer_capability
 
@@ -131,18 +137,13 @@ def _build_mcp(cfg: dict, *, gated: bool = False) -> Any:
 # What every provider accepts in a tool name.
 _TOOL_PREFIX_RE = re.compile(r"[A-Za-z0-9_-]+")
 
-# Refusals and tool errors in a row, per tool, before the run is failed.
-# PydanticAI's default of 1 would end a run on the second refused call; a
-# provider calling the server itself puts no limit on them.
-_GATED_MCP_RETRIES = 5
-
 
 def _build_gated_mcp(cfg: dict, allowed: list[str] | None, defer: bool) -> Any:
     """The MCP capability with miragen as the client, so that every call goes
     through the approval gate. Tools are named ``<name>_<tool>``, as the tool
     gateway names them on harness models; without a `name`, ``<tool>``."""
     name = cfg.get("name")
-    if name and not _TOOL_PREFIX_RE.fullmatch(name):
+    if name is not None and not (isinstance(name, str) and _TOOL_PREFIX_RE.fullmatch(name)):
         raise ValueError(
             f"MCP 'name' {name!r}: with approval_required it prefixes the server's tool "
             "names, so it may contain only letters, digits, '_' and '-'"
@@ -160,7 +161,7 @@ def _build_gated_mcp(cfg: dict, allowed: list[str] | None, defer: bool) -> Any:
             cfg["url"],
             headers={"Authorization": token} if token else None,
             include_instructions=True,  # as MCP's own local client does
-            max_retries=_GATED_MCP_RETRIES,
+            max_retries=GATED_TOOL_RETRIES,  # errors of tools no rule matches, too
         ),
         allowed_tools=allowed,
         defer_loading=defer,
@@ -263,6 +264,11 @@ def resolve_capabilities(
         # of these names keeps its own, and is checked below.
         builtin = _CAPABILITY_REGISTRY[name] is _BUILTIN_CAPABILITIES.get(name)
         if approval_rules and builtin and name == "MCP":
+            if any(parse_approval_rule(rule)[0] == "MCP" for rule in approval_rules):
+                raise ValueError(
+                    "approval_required: 'MCP' names a capability, not a tool, and would match "
+                    "nothing. Use '<name>_*' for one server's tools, or '*' for every tool."
+                )
             capability = _build_mcp(cfg, gated=True)
         elif builtin and name in _PROVIDER_RUN and rules_name(approval_rules, *tool_aliases(name)):
             capability = _build_gated_builtin(name, cfg)

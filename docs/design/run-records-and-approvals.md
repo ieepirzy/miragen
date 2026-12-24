@@ -165,8 +165,8 @@ on image >= X.Y (miragen_delete_agent + miragen_create_agent).`
 ### Current behaviour (for context)
 
 `approval_required` globs route matching tool calls through
-`_run_approval_gate` (`miragen/approval.py`), which blocks inside PydanticAI's
-`tool_execute` hook awaiting a registered handler or `approval_webhook`. If
+`_run_approval_gate` (`miragen/approval.py`), which blocks the tool call
+(in a wrapper around the agent's toolset) awaiting a registered handler or `approval_webhook`. If
 neither was configured it logged a warning and **auto-approved (fail open)**;
 that is now only what an explicit `approval_mode: open` does (below).
 

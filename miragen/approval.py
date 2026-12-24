@@ -3,13 +3,19 @@ from __future__ import annotations
 import fnmatch
 import logging
 import uuid
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
-from pydantic_ai.capabilities import Hooks
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
+from pydantic_ai.capabilities._tool_search import ToolSearch
+from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.native_tools import MCPServerTool
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
+from pydantic_ai.toolsets import WrapperToolset
+from pydantic_core import to_jsonable_python
 
 from miragen.models import AgentProfile, ApprovalRequest, ApprovalResponse
 
@@ -59,13 +65,14 @@ def approval_gated(profile: AgentProfile, *tool_names: str, args: dict | None = 
     return False
 
 
-# One web or image tool, all its names: the capability in the profile, the
+# One tool, all its names: the capability in the profile, the
 # provider's own tool, and the local tool that stands in for it. A rule naming
 # any of them means the tool, whichever one runs.
 _TOOL_ALIASES = (
     frozenset({"WebSearch", "web_search", "duckduckgo_search"}),
     frozenset({"WebFetch", "web_fetch"}),
     frozenset({"ImageGeneration", "image_generation", "generate_image"}),
+    frozenset({"Peer", "call_agent"}),
 )
 
 
@@ -162,18 +169,22 @@ def with_approver_note(response: ApprovalResponse, result: Any) -> Any:
 
 async def _run_approval_gate(
     profile: AgentProfile,
-    call: Any,
+    tool_name: str,
     args: Any,
     handler: Any,
 ) -> Any:
     """
-    The PydanticAI hook's use of the gate: pass through ungated calls; for
+    The PydanticAI tier's use of the gate: pass through ungated calls; for
     gated ones, deny with ModelRetry or run the tool (prefixing any approver
     note). The decision itself is decide_approval, shared with the tool
     gateway.
+
+    `args` are the arguments the tool will run with. Rules and approvers get
+    them as JSON values, since a local tool's may be dates, models and so on.
     """
-    tool_name = call.tool_name
-    call_args = call.args_as_dict() or {}
+    call_args = to_jsonable_python(args, bytes_mode="base64", fallback=repr)
+    if not isinstance(call_args, dict):
+        call_args = {"arguments": call_args}
     if not approval_gated(profile, *_gate_names(profile, tool_name), args=call_args):
         return await handler(args)
     try:
@@ -263,28 +274,74 @@ def approval_warnings(profile: AgentProfile, *, handler_registered: bool | None)
     return []
 
 
-def build_approval_hooks(profile: AgentProfile) -> Hooks | None:
-    """
-    Build a Hooks capability that gates tool calls matching approval_required globs,
-    and stops a model request that would hand the provider a tool the rules cover.
-    The loader already refuses or replaces those; this catches the ones only known
-    at run time (a custom capability that builds its provider tool per run).
-    Returns None if approval_required is not set or empty — no overhead added.
-    """
-    if not profile.approval_required:
-        return None
+# Refusals and errors in a row, per tool, before the run is failed. PydanticAI's
+# default of 1 would end a run on the second refused call.
+GATED_TOOL_RETRIES = 5
 
-    async def approval_gate(ctx: Any, /, *, call: Any, tool_def: Any, args: Any, handler: Any) -> Any:
-        return await _run_approval_gate(profile, call, args, handler)
 
-    async def no_ungated_provider_tools(ctx: Any, request_context: Any, /) -> Any:
+@dataclass
+class _GatedToolset(WrapperToolset):
+    """All of the agent's tools, behind the gate. Around the toolset rather
+    than in a tool hook: this is where a call's arguments are final (a hook
+    may still rewrite them after another hook saw them), and where each tool's
+    retry budget is set."""
+
+    profile: AgentProfile
+
+    async def get_tools(self, ctx: Any) -> dict[str, Any]:
+        return {
+            name: replace(tool, max_retries=max(tool.max_retries, GATED_TOOL_RETRIES))
+            if rules_name(self.profile.approval_required, *_gate_names(self.profile, name)) else tool
+            for name, tool in (await self.wrapped.get_tools(ctx)).items()
+        }
+
+    async def call_tool(self, name: str, tool_args: Any, ctx: Any, tool: Any) -> Any:
+        async def run(args: Any) -> Any:
+            return await self.wrapped.call_tool(name, args, ctx, tool)
+
+        return await _run_approval_gate(self.profile, name, tool_args, run)
+
+
+@dataclass
+class ApprovalGate(AbstractCapability):
+    profile: AgentProfile
+
+    def get_ordering(self) -> CapabilityOrdering:
+        # Outside the two that add tools of their own (search_tools,
+        # load_capability), so that a rule covers those as well.
+        return CapabilityOrdering(position="outermost", wraps=[ToolSearch, DeferredCapabilityLoader])
+
+    def get_wrapper_toolset(self, toolset: Any) -> Any:
+        return _GatedToolset(wrapped=toolset, profile=self.profile)
+
+
+@dataclass
+class ProviderToolGuard(AbstractCapability):
+    """Stops a model request that offers the provider a tool the rules cover.
+    The loader already refuses or replaces those; this catches the ones only
+    known at run time (a custom capability that builds its provider tool per
+    run). It reads the request's list of provider tools, not raw model
+    settings: code the operator wrote is trusted not to add tools there."""
+
+    profile: AgentProfile
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position="innermost")  # after every other change
+
+    async def wrap_model_request(self, ctx: Any, *, request_context: Any, handler: Any) -> Any:
         tool = ungated_provider_tool(
-            profile.approval_required, request_context.model_request_parameters.native_tools)
+            self.profile.approval_required, request_context.model_request_parameters.native_tools)
         if tool is not None:
             raise UserError(
-                f"[{profile.name}] '{tool}' would be run by the model provider, where "
+                f"[{self.profile.name}] '{tool}' would be run by the model provider, where "
                 "approval_required can't gate it; the request was not sent"
             )
-        return request_context
+        return await handler(request_context)
 
-    return Hooks(tool_execute=approval_gate, before_model_request=no_ungated_provider_tools)
+
+def build_approval_gate(profile: AgentProfile) -> list[AbstractCapability]:
+    """The capabilities that enforce approval_required on the PydanticAI tier;
+    none without rules, so no overhead is added."""
+    if not profile.approval_required:
+        return []
+    return [ApprovalGate(profile), ProviderToolGuard(profile)]

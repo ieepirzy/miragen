@@ -5,6 +5,7 @@ The model API is an httpx.MockTransport; the MCP server is a real one on
 localhost, so what is counted is calls that reached the server."""
 
 import asyncio
+import datetime
 import json
 import socket
 import threading
@@ -14,8 +15,8 @@ import httpx
 import pytest
 import uvicorn
 from mcp.server.fastmcp import FastMCP
-from pydantic_ai.capabilities import DynamicCapability, NativeTool
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.capabilities import DynamicCapability, Hooks, NativeTool
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.native_tools import CodeExecutionTool, MCPServerTool, WebSearchTool
@@ -26,7 +27,7 @@ import miragen.factory as factory_module
 import miragen.load as load_module
 from miragen.approval import _gate_names
 from miragen.broker import get_broker
-from miragen.factory import build_agent, register_approval_handler
+from miragen.factory import build_agent, register, register_approval_handler
 from miragen.load import load_profile, resolve_capabilities
 from miragen.models import AgentProfile, ApprovalResponse
 
@@ -316,10 +317,21 @@ async def test_tool_errors_go_back_to_the_model(crm):
     assert len(crm.calls) == 3
 
 
-def test_a_name_that_cannot_prefix_a_tool_is_refused():
+@pytest.mark.parametrize("rule", ["MCP", "MCP:id=7"])
+def test_a_rule_naming_the_mcp_capability_is_refused(rule):
+    with pytest.raises(ValueError, match="names a capability, not a tool"):
+        resolve_capabilities([{"MCP": {"url": "http://x/mcp", "name": "crm"}}],
+                             approval_rules=["delete_*", rule])
+
+
+@pytest.mark.parametrize("name", ["my crm", 123, ""])
+def test_a_name_that_cannot_prefix_a_tool_is_refused(name):
     with pytest.raises(ValueError, match="only letters, digits"):
-        resolve_capabilities([{"MCP": {"url": "http://x/mcp", "name": "my crm"}}],
+        resolve_capabilities([{"MCP": {"url": "http://x/mcp", "name": name}}],
                              approval_rules=["*"])
+
+
+def test_the_name_is_free_without_rules():
     resolve_capabilities([{"MCP": {"url": "http://x/mcp", "name": "my crm"}}])
 
 
@@ -408,3 +420,84 @@ async def test_a_provider_tool_built_per_run_stops_the_request(custom):
     with pytest.raises(UserError, match="was not sent"):
         await run(profile(ANTHROPIC, capabilities=["Custom"], rules=["delete_*"]), api)
     assert api.requests == []
+
+
+async def test_a_provider_tool_added_by_a_model_request_hook_stops_the_request(custom):
+    async def add(ctx, *, request_context, handler):
+        request_context.model_request_parameters.native_tools.append(CodeExecutionTool())
+        return await handler(request_context)
+
+    custom("Custom")(lambda cfg: Hooks(model_request=add))
+    api = Provider(ANTHROPIC)
+    with pytest.raises(UserError, match="was not sent"):
+        await run(profile(ANTHROPIC, capabilities=["Custom"], rules=["code_*"]), api)
+    assert api.requests == []
+
+
+# ── every gated tool ─────────────────────────────────────────────────────────
+
+GATED = pytest.mark.parametrize("capability,call", [
+    ("WebSearch", ("duckduckgo_search", {"query": "q"})),
+    ("WebFetch", ("web_fetch", {"url": "https://example.com"})),
+    ({"Peer": {"agents": ["a"]}}, ("call_agent", {"agent": "a", "prompt": "p"})),
+    ("deferred", ("load_capability", {"id": "crm"})),
+    ("deferred", ("search_tools", {"queries": ["crm"]})),
+])
+
+
+@GATED
+@pytest.mark.parametrize("refusals,fails", [(5, False), (6, True)])
+async def test_a_run_survives_five_refusals_in_a_row(crm, capability, call, refusals, fails):
+    if capability == "deferred":
+        capability = {"MCP": {"url": crm.url, "name": "crm", "defer_loading": True}}
+    asked = counting_handler(False)
+    going = run(profile(ANTHROPIC, capabilities=[capability], rules=["*"]),
+                Provider(ANTHROPIC, *[call] * refusals))
+    if fails:
+        with pytest.raises(UnexpectedModelBehavior, match="exceeded max retries"):
+            await going
+    else:
+        assert (await going).output == "end"
+    assert asked == [call] * refusals
+
+
+async def test_a_rule_may_name_the_peer_capability():
+    asked = counting_handler(False)
+    call = ("call_agent", {"agent": "a", "prompt": "p"})
+    await run(profile(ANTHROPIC, capabilities=[{"Peer": {"agents": ["a"]}}], rules=["Peer"]),
+              Provider(ANTHROPIC, call))
+    assert asked == [call]
+
+
+@pytest.mark.parametrize("hook", ["before", "wrap"])
+async def test_the_approver_sees_the_arguments_that_run(crm, custom, hook):
+    async def before(ctx, *, call, tool_def, args):
+        return {"id": "CHANGED"}
+
+    async def wrap(ctx, *, call, tool_def, args, handler):
+        return await handler({"id": "CHANGED"})
+
+    custom("Rewrites")(lambda cfg: (
+        Hooks(before_tool_execute=before) if hook == "before" else Hooks(tool_execute=wrap)))
+    asked = counting_handler(True)
+    await run(profile(ANTHROPIC, rules=["crm_*:id=CHANGED"], capabilities=[
+        {"MCP": {"url": crm.url, "name": "crm"}}, "Rewrites"]), Provider(ANTHROPIC, DELETE))
+    assert asked == [("crm_delete_contact", {"id": "CHANGED"})]
+    assert crm.calls == [("delete_contact", {"id": "CHANGED"})]
+
+
+async def test_a_local_tools_typed_arguments_are_shown_as_json(monkeypatch):
+    monkeypatch.setattr(factory_module, "_TOOL_REGISTRY", {})
+    ran = []
+
+    @register
+    def delete_before(ctx, day: datetime.date) -> str:
+        ran.append(day)
+        return "ok"
+
+    asked = counting_handler(True)
+    await run(profile(ANTHROPIC, capabilities=[], tools=["delete_before"],
+                      rules=["delete_*:day=2026-*"]),
+              Provider(ANTHROPIC, ("delete_before", {"day": "2026-01-02"})))
+    assert asked == [("delete_before", {"day": "2026-01-02"})]
+    assert ran == [datetime.date(2026, 1, 2)]
