@@ -760,9 +760,11 @@ approval_required:
   - "fs_write"     # exact match
 ```
 
-Standard `fnmatch` glob syntax. Patterns are checked against the tool name at call time, and argument conditions against the arguments the tool will run with. A capability name also works for `WebSearch`, `WebFetch`, `ImageGeneration` and `Peer`, but not for `MCP`: name the tools, for example `crm_*`.
+Standard `fnmatch` glob syntax. Patterns are checked against the tool name at call time, and argument conditions against the arguments. On API models both the arguments the model wrote and the ones the tool will run with are checked, and a match on either asks. A value that is not plain text by then (a number, bytes, a secret, an object) always asks. A capability name also works for `WebSearch`, `WebFetch`, `ImageGeneration` and `Peer`, but not for `MCP`: name the tools, for example `crm_*`.
 
 An MCP server chooses its own tool names and can change them. If it renames `delete_contact` to `remove_contact`, `delete_*` no longer matches. Only `*`, or `<name>_*` for one server, covers whatever it offers.
+
+The approver sees the arguments the tool will run with, with secrets (`SecretStr`) masked. Your own code can still change them after that: a toolset that wraps the tools, or a capability ordered inside the gate (`innermost` and passed to `agent.run`, or placed inside `ApprovalGate` explicitly).
 
 On API models, a gated tool that is refused or fails six times in a row fails the run.
 
@@ -776,7 +778,7 @@ Without approval rules, a provider that supports it calls MCP servers, web searc
   - `allowed_tools` (the server's own names), `bearer_token_env`, run-scoped credentials and `defer_loading` work as before. With `defer_loading`, a rule such as `*` also asks before `load_capability` and `search_tools`.
   - Each call is a round trip from the agent's container to the server, followed by another model request.
 - **`WebSearch`, `WebFetch` and `ImageGeneration`** change only when a rule matches them, by capability name, provider name or local name (`WebSearch`, `web_search`, `duckduckgo_search`; `WebFetch`, `web_fetch`; `ImageGeneration`, `image_generation`, `generate_image`). miragen then runs the local version: DuckDuckGo, a fetch from the container, or the `fallback_model`. With `WebFetch: {local: false}`, or `ImageGeneration` without a `fallback_model`, there is none and the profile does not load.
-- **A custom capability** that hands the provider a tool a rule matches, or any MCP server, does not load. If the tool only turns up in a request's list of provider tools during a run, that request is not sent. Beyond that, your own code is trusted: provider tools it adds through raw model settings, or an agent it rebuilds, are not checked.
+- **A custom capability** that hands the provider a tool a rule matches, or any MCP server, does not load. If the tool only turns up in a request's list of provider tools during a run, that request is not sent. Beyond that, your own code is trusted: provider tools it adds through raw model settings, or an agent it rebuilds with `agent.override(spec=...)`, are not checked.
 
 **Upgrading.** Conversations saved while the provider called an MCP server contain its calls in the provider's own format, and the server is no longer sent with the request. Start such conversations afresh.
 

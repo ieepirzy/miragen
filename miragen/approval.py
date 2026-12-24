@@ -4,9 +4,14 @@ import fnmatch
 import logging
 import uuid
 from dataclasses import dataclass, replace
+from datetime import date, time
+from enum import Enum
+from pathlib import PurePath
 from typing import Any
+from uuid import UUID
 
 import httpx
+from pydantic import BaseModel
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities._tool_search import ToolSearch
@@ -167,9 +172,40 @@ def with_approver_note(response: ApprovalResponse, result: Any) -> Any:
     return result
 
 
+def _as_text(value: Any) -> str | None:
+    """A validated argument as the text a rule can be matched against, or None
+    when its text form may not be what the tool gets (bytes, a secret, a model,
+    any type of the operator's own): approval_gated then asks."""
+    if isinstance(value, Enum):
+        value = value.value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, (date, time, UUID, PurePath)):
+        return str(to_jsonable_python(value))
+    return None
+
+
+def _matchable(args: Any) -> dict[str, str | None]:
+    """The final arguments by the names the model used. PydanticAI hands a
+    tool with one model parameter that model, under the parameter's name."""
+    values = args if isinstance(args, dict) else {}
+    if len(values) == 1 and isinstance(only := next(iter(values.values())), BaseModel):
+        values = {**values, **dict(only)}
+    return {name: _as_text(value) for name, value in values.items()}
+
+
+def _shown(args: Any) -> dict[str, Any]:
+    """The final arguments as JSON, for the approver. Secrets stay masked."""
+    try:
+        shown = to_jsonable_python(args, bytes_mode="utf8", fallback=repr)
+    except ValueError:  # bytes that are not text
+        shown = to_jsonable_python(args, bytes_mode="base64", fallback=repr)
+    return shown if isinstance(shown, dict) else {"arguments": shown}
+
+
 async def _run_approval_gate(
     profile: AgentProfile,
-    tool_name: str,
+    call: Any,
     args: Any,
     handler: Any,
 ) -> Any:
@@ -179,16 +215,17 @@ async def _run_approval_gate(
     note). The decision itself is decide_approval, shared with the tool
     gateway.
 
-    `args` are the arguments the tool will run with. Rules and approvers get
-    them as JSON values, since a local tool's may be dates, models and so on.
+    `args` are the arguments the tool will run with, after validation and
+    hooks; `call` has the ones the model wrote. A rule matching either asks:
+    each can say something the other hides. The approver sees `args`.
     """
-    call_args = to_jsonable_python(args, bytes_mode="base64", fallback=repr)
-    if not isinstance(call_args, dict):
-        call_args = {"arguments": call_args}
-    if not approval_gated(profile, *_gate_names(profile, tool_name), args=call_args):
+    tool_name = call.tool_name
+    names = _gate_names(profile, tool_name)
+    if not (approval_gated(profile, *names, args=call.args_as_dict())
+            or approval_gated(profile, *names, args=_matchable(args))):
         return await handler(args)
     try:
-        response = await decide_approval(profile, tool_name, call_args)
+        response = await decide_approval(profile, tool_name, _shown(args))
     except ApprovalDenied as exc:
         raise ModelRetry(str(exc)) from exc
     return with_approver_note(response, await handler(args))
@@ -324,7 +361,7 @@ class ApprovalGate(AbstractCapability):
 
     async def wrap_tool_execute(self, ctx: Any, *, call: Any, tool_def: Any, args: Any,
                                 handler: Any) -> Any:
-        return await _run_approval_gate(self.profile, call.tool_name, args, handler)
+        return await _run_approval_gate(self.profile, call, args, handler)
 
     async def wrap_model_request(self, ctx: Any, *, request_context: Any, handler: Any) -> Any:
         tool = ungated_provider_tool(

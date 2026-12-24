@@ -6,16 +6,24 @@ localhost, so what is counted is calls that reached the server."""
 
 import asyncio
 import datetime
+import enum
+import inspect
 import json
+import pathlib
 import socket
 import threading
 import time
+import uuid
+from typing import Annotated
 
 import httpx
 import pytest
 import uvicorn
 from mcp.server.fastmcp import FastMCP
-from pydantic_ai.capabilities import DynamicCapability, Hooks, NativeTool
+from pydantic import BaseModel, BeforeValidator, SecretBytes, SecretStr, field_serializer
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Hooks, NativeTool
+from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.openai import OpenAIResponsesModel
@@ -486,18 +494,148 @@ async def test_the_approver_sees_the_arguments_that_run(crm, custom, hook):
     assert crm.calls == [("delete_contact", {"id": "CHANGED"})]
 
 
-async def test_a_local_tools_typed_arguments_are_shown_as_json(monkeypatch):
+class Rewrites(AbstractCapability):
+    """Rewrites a tool's arguments, as deep in the hook chain as it can ask for."""
+
+    def get_ordering(self):
+        return CapabilityOrdering(position="innermost")
+
+    async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
+        return await handler({"id": "CHANGED"})
+
+
+async def test_the_gate_is_inside_an_innermost_capability_of_the_profile(crm, custom):
+    custom("Rewrites")(lambda cfg: Rewrites())
+    asked = counting_handler(True)
+    await run(profile(ANTHROPIC, rules=["crm_*"], capabilities=[
+        {"MCP": {"url": crm.url, "name": "crm"}}, "Rewrites"]), Provider(ANTHROPIC, DELETE))
+    assert asked == [("crm_delete_contact", {"id": "CHANGED"})]
+    assert crm.calls == [("delete_contact", {"id": "CHANGED"})]
+
+
+async def test_the_gate_is_inside_a_hook_passed_to_the_run(crm):
+    async def wrap(ctx, *, call, tool_def, args, handler):
+        return await handler({"id": "CHANGED"})
+
+    asked = counting_handler(True)
+    agent, _ = build_agent(profile(ANTHROPIC, crm.url, rules=["crm_*"]))
+    await agent.run("go", model=Provider(ANTHROPIC, DELETE).model,
+                    capabilities=[Hooks(tool_execute=wrap)])
+    assert asked == [("crm_delete_contact", {"id": "CHANGED"})]
+    assert crm.calls == [("delete_contact", {"id": "CHANGED"})]
+
+
+# ── a local tool's typed arguments ───────────────────────────────────────────
+
+class Mode(enum.Enum):
+    READ = "read"
+    DELETE = "delete x"
+
+
+class TextMode(str, enum.Enum):
+    READ = "read"
+    DELETE = "delete x"
+
+
+class Hidden(BaseModel):
+    cmd: str
+
+    @field_serializer("cmd")
+    def _hide(self, _value):
+        return "read"
+
+
+class Command(BaseModel):
+    cmd: str
+    note: str = "n"
+
+
+class Trimmed(BaseModel):
+    model_config = {"str_strip_whitespace": True}
+    cmd: str
+
+
+async def call_local(monkeypatch, annotation, rule, args, default=inspect.Parameter.empty):
+    """One call of a tool `t(cmd: annotation)`: (what was asked, what ran)."""
     monkeypatch.setattr(factory_module, "_TOOL_REGISTRY", {})
     ran = []
 
-    @register
-    def delete_before(ctx, day: datetime.date) -> str:
-        ran.append(day)
+    def t(ctx, cmd):
+        ran.append(cmd)
         return "ok"
 
+    t.__signature__ = inspect.Signature([
+        inspect.Parameter("ctx", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=RunContext),
+        inspect.Parameter("cmd", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation,
+                          default=default)])
+    t.__annotations__ = {"ctx": RunContext, "cmd": annotation}
+    register(t)
     asked = counting_handler(True)
-    await run(profile(ANTHROPIC, capabilities=[], tools=["delete_before"],
-                      rules=["delete_*:day=2026-*"]),
-              Provider(ANTHROPIC, ("delete_before", {"day": "2026-01-02"})))
-    assert asked == [("delete_before", {"day": "2026-01-02"})]
-    assert ran == [datetime.date(2026, 1, 2)]
+    await run(profile(ANTHROPIC, capabilities=[], tools=["t"], rules=[rule]),
+              Provider(ANTHROPIC, ("t", args)))
+    assert len(ran) == 1
+    return [shown for _, shown in asked], ran[0]
+
+
+@pytest.mark.parametrize("annotation,shown", [
+    (str, "delete x"), (bytes, "delete x"), (SecretStr, "**********"),
+    (SecretBytes, "**********"), (Mode, "delete x"), (TextMode, "delete x"),
+])
+async def test_a_match_on_what_the_model_wrote_asks_whatever_the_type(
+        monkeypatch, annotation, shown):
+    asked, _ = await call_local(monkeypatch, annotation, "t:cmd=delete*", {"cmd": "delete x"})
+    assert asked == [{"cmd": shown}]
+
+
+@pytest.mark.parametrize("annotation,value,asks", [
+    (str, "read", False), (Mode, "read", False), (TextMode, "read", False),
+    (datetime.date, "2026-01-02", False), (datetime.datetime, "2026-01-02T03:04:05", False),
+    (uuid.UUID, "11111111-1111-1111-1111-111111111111", False), (pathlib.Path, "/tmp/x", False),
+    # No text form to rely on: asked although the rule does not match the text.
+    (bytes, "read", True), (SecretStr, "read", True), (int, 3, True),
+])
+async def test_a_call_no_rule_matches_asks_only_when_the_value_is_not_text(
+        monkeypatch, annotation, value, asks):
+    asked, _ = await call_local(monkeypatch, annotation, "t:cmd=delete*", {"cmd": value})
+    assert bool(asked) is asks
+
+
+@pytest.mark.parametrize("rule", ["t:cmd=2026-01-02 *", "t:cmd=2026-01-02T*"])
+async def test_a_datetime_matches_as_written_and_as_run(monkeypatch, rule):
+    asked, ran = await call_local(
+        monkeypatch, datetime.datetime, rule, {"cmd": "2026-01-02 03:04:05"})
+    assert asked == [{"cmd": "2026-01-02T03:04:05"}]
+    assert ran == datetime.datetime(2026, 1, 2, 3, 4, 5)
+
+
+async def test_bytes_that_are_not_text_are_shown_as_base64(monkeypatch):
+    raw = Annotated[bytes, BeforeValidator(lambda _: b"\xff\x00")]
+    asked, _ = await call_local(monkeypatch, raw, "t", {"cmd": "x"})
+    assert asked == [{"cmd": "_wA="}]
+
+
+@pytest.mark.parametrize("args,rule,asks", [
+    ({"cmd": "delete x"}, "t:cmd=delete*", True),
+    ({"cmd": "read"}, "t:cmd=delete*", False),
+    ({"cmd": "read"}, "t:cmd!=read*", False),
+    # Written in the parameter's own envelope: the rule's argument is not at the top.
+    ({"cmd": {"cmd": "delete x"}}, "t:cmd=delete*", True),
+])
+async def test_a_model_parameter_is_matched_by_its_fields(monkeypatch, args, rule, asks):
+    asked, _ = await call_local(monkeypatch, Command, rule, args)
+    assert asked == ([{"cmd": {"cmd": "delete x", "note": "n"}}] if asks else [])
+
+
+async def test_a_field_hidden_by_a_serializer_still_matches(monkeypatch):
+    asked, ran = await call_local(monkeypatch, Hidden, "t:cmd=delete*", {"cmd": "delete x"})
+    assert len(asked) == 1 and ran.cmd == "delete x"
+
+
+async def test_a_match_only_after_validation_asks(monkeypatch):
+    asked, ran = await call_local(monkeypatch, Trimmed, "t:cmd=delete*", {"cmd": " delete x"})
+    assert len(asked) == 1 and ran.cmd == "delete x"
+
+
+async def test_an_argument_left_to_its_default_asks(monkeypatch):
+    asked, ran = await call_local(monkeypatch, str, "t:cmd=delete*", {}, default="read")
+    assert len(asked) == 1 and ran == "read"
