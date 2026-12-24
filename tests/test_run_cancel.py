@@ -5,8 +5,11 @@ handling is in test_run_cancel_harnesses.py."""
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -20,7 +23,7 @@ from miragen import broker as broker_module
 from miragen import run_control
 from miragen.approval import build_approval_hooks
 from miragen.broker import get_broker
-from miragen.harness import HarnessResult
+from miragen.harness import HarnessResult, procs
 from miragen.harness.base import HarnessTurn, cuttable
 from miragen.harness.gateway import ToolGateway
 from miragen.harness.pydantic_ai import TurnTimingCapability
@@ -716,3 +719,107 @@ async def test_a_stop_during_the_ending_after_a_disconnect_does_not_interrupt_it
     assert (await world.abandon(run_id)).json()["status"] == "running"
     assert (await world.ended(run_id))["status"] == "abandoned"
     assert tidied == ["process ended"]
+
+
+# ── a process that cannot be ended ───────────────────────────────────────────
+
+@pytest.fixture
+async def unkillable(monkeypatch):
+    """A process SIGKILL does not reach (one running as another user, say)."""
+    if not Path("/proc").is_dir():
+        pytest.skip("needs /proc")
+    child = await asyncio.create_subprocess_exec("sleep", "600")
+    kill = procs._kill
+    monkeypatch.setattr(procs, "CLOSE_GRACE_S", 0.1)
+    monkeypatch.setattr(procs, "GIVE_UP_S", 0.3)
+    monkeypatch.setattr(procs, "_kill", lambda _proc: None)
+
+    class Harness:
+        name = "fake"
+        settles = False
+
+        async def run(self, turn):
+            started.set()
+            if self.settles:
+                turn.partial.settled = True
+                await procs.kill_all({proc})
+                return HarnessResult(output="result")
+            try:
+                await asyncio.sleep(60)
+            finally:
+                await procs.uncancelled(procs.kill_all({proc}))
+
+    proc, started = procs.spawned(child), asyncio.Event()
+    yield SimpleNamespace(harness=Harness(), started=started, name=f"{child.pid} sleep",
+                          allow=lambda: monkeypatch.setattr(procs, "_kill", kill))
+    if child.returncode is None:
+        child.kill()
+    await child.wait()
+
+
+async def test_a_run_whose_process_cannot_be_ended_never_reads_as_stopped(
+        world, unkillable, monkeypatch):
+    monkeypatch.setattr(app_module, "STOP_WAIT_S", 1)
+    monkeypatch.setattr(app_module, "_harness", unkillable.harness)
+    run_id = await world.launch()
+    await unkillable.started.wait()
+    record = (await world.abandon(run_id)).json()
+    assert record["status"] == "running" and record["still_alive"] == [unkillable.name]
+    assert app_module._active_runs == 1
+    unkillable.allow()
+    record = await world.ended(run_id)
+    assert record["status"] == "abandoned" and record["still_alive"] is None
+
+
+async def test_a_result_does_not_wait_for_ever_for_such_a_process(world, unkillable, monkeypatch):
+    monkeypatch.setattr(app_module, "_harness", unkillable.harness)
+    unkillable.harness.settles = True
+    record = await world.ended(await world.launch())
+    assert (record["status"], record["output"]) == ("succeeded", "result")
+    assert record["still_alive"] == [unkillable.name]
+
+
+def test_shutting_down_is_bounded_and_does_not_call_the_run_stopped(tmp_path, monkeypatch):
+    store = RunStore(root=tmp_path / "runs")
+    child = subprocess.Popen(["sleep", "600"])
+    for name, value in {"_profile": _profile(), "_run_store": store, "_live_runs": {},
+                        "_shutting_down": False, "SHUTDOWN_WAIT_S": 0.3}.items():
+        monkeypatch.setattr(app_module, name, value)
+    monkeypatch.setattr(procs, "CLOSE_GRACE_S", 0.1)
+    monkeypatch.setattr(procs, "_kill", lambda _proc: None)
+
+    class Harness:
+        name = "fake"
+
+        async def run(self, turn):
+            try:
+                await asyncio.sleep(60)
+            finally:
+                await procs.uncancelled(procs.kill_all({(child.pid, procs._stat(child.pid)[1])}))
+
+    monkeypatch.setattr(app_module, "_harness", Harness())
+
+    async def serve():
+        record = app_module._start_run(agent_name="a", trigger="http", prompt="go")
+        app_module._spawn_background(app_module.run_agent("go", record=record))
+        await asyncio.sleep(0.05)
+        await app_module.abandon_run(record.run_id)
+        await app_module._shut_down_runs()
+        return record.run_id
+
+    monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.5)
+    server = threading.Thread(target=lambda: done.append(asyncio.run(serve())), daemon=True)
+    done: list[str] = []
+    try:
+        server.start()
+        server.join(20)
+        assert done, "shutting down waits for a process it cannot end"
+    finally:
+        child.kill()
+        child.wait()
+        server.join(10)
+    left = store.get(done[0])
+    assert left.status == "running" and left.still_alive == [f"{child.pid} sleep"]
+    store.sweep_interrupted()  # the next start
+    swept = store.get(done[0])
+    assert swept.status == "interrupted" and swept.cancel_requested_at is not None

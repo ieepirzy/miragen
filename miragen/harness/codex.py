@@ -61,7 +61,7 @@ from miragen.harness.grok_lifecycle import (
     Decision, Handoff, Ledger, LifecyclePolicy, SessionStats, ThresholdPolicy,
     accepted_memory_writes, load_policy, memory_save_prompt, rotation_prompt,
 )
-from miragen.harness.procs import end_process, ended, uncancelled
+from miragen.harness.procs import Proc, end_process, ended, spawned, uncancelled
 from miragen.harness.served import ServedLedger
 from miragen.models import AgentProfile, RunUsage
 
@@ -166,6 +166,7 @@ class AppServer:
                  on_request: Callable[[str, dict], Awaitable[dict]]):
         self.argv, self.env, self.cwd, self._on_request = argv, env, cwd, on_request
         self.proc: asyncio.subprocess.Process | None = None
+        self.started_as: Proc | None = None
         self._next = 0
         self._pending: dict[int, asyncio.Future] = {}
         # threadId -> queue of notifications for that thread
@@ -182,6 +183,7 @@ class AppServer:
         self.proc = await asyncio.create_subprocess_exec(
             *self.argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=self.env, cwd=self.cwd, limit=2 ** 24)
+        self.started_as = spawned(self.proc)
         self._tasks = [asyncio.create_task(self._read()), asyncio.create_task(self._drain_stderr())]
         # experimentalApi: dynamic tools (the gateway's tools) are experimental.
         await self.request("initialize", {"clientInfo": {"name": "miragen", "version": "1"},
@@ -438,8 +440,8 @@ class CodexHarness(MiraRunEnv):
 
     async def _end(self, server: AppServer, instance: str) -> None:
         """End an app-server and everything it started."""
-        await uncancelled(end_process(server.proc.pid if server.proc is not None else None,
-                                      server.close(), self._mark(instance)))
+        await uncancelled(end_process(server.started_as, server.close(),
+                                      self._mark(instance)))
 
     # ── server requests: gateway tool calls run, everything else is denied ──
     async def _on_request(self, instance: str, method: str, params: dict) -> dict:

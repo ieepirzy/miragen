@@ -5,6 +5,7 @@ SDK talking to a scripted CLI)."""
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -56,6 +57,7 @@ for line in sys.stdin:
         send({"type": "control_response", "response": {
             "subtype": "success", "request_id": msg["request_id"], "response": {}}})
     elif msg.get("type") == "user":
+        if MODE == "dies": sys.exit(3)
         spawn()
         send({"type": "assistant", "session_id": "s", "parent_tool_use_id": None, "message": {
             "id": "m1", "role": "assistant", "model": "sonnet",
@@ -383,7 +385,7 @@ async def test_a_stop_while_a_refused_run_is_tidied_up(client, grok_env, pids, m
 async def test_a_client_that_never_finishes_closing_does_not_hold_up_the_end(monkeypatch):
     monkeypatch.setattr(procs, "CLOSE_GRACE_S", 0.3)
     child = await asyncio.create_subprocess_exec("sleep", "600")
-    ending = asyncio.create_task(procs.end_process(child.pid, asyncio.sleep(600)))
+    ending = asyncio.create_task(procs.end_process(procs.spawned(child), asyncio.sleep(600)))
     done, _ = await asyncio.wait({ending}, timeout=15)
     alive = _running(child.pid)
     if alive:
@@ -391,3 +393,108 @@ async def test_a_client_that_never_finishes_closing_does_not_hold_up_the_end(mon
     await child.wait()
     ending.cancel()
     assert done and not alive
+
+
+@needs_proc
+@pytest.mark.parametrize("name", ["codex", "claude-code"])
+async def test_nothing_of_a_one_off_run_is_left_behind_when_stopped_during_its_tidying(
+        client, envs, tmp_path, monkeypatch, name):
+    """Its CLI died, so there is no result; the stop comes while the rest is
+    being tidied up. The working folder goes too, not only the processes."""
+    if name == "codex":
+        harness, prompt = envs["codex"].harness(), "DIE"
+    else:
+        harness, prompt = _claude(tmp_path, "dies"), "go"
+    client.use(harness)
+    monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.05)
+    ending, go_on = asyncio.Event(), asyncio.Event()
+    end = harness._end
+
+    async def slow_end(*args):
+        ending.set()
+        await go_on.wait()
+        await end(*args)
+
+    monkeypatch.setattr(harness, "_end", slow_end)
+    run_id = (await client.post("/run/async", json={"prompt": prompt})).json()["run_id"]
+    await asyncio.wait_for(ending.wait(), 60)
+    folder = harness.settings.workdirs / f"run-{run_id}"
+    assert folder.is_dir()
+    assert (await client.post(f"/runs/{run_id}/abandon")).json()["status"] == "running"
+    go_on.set()
+    assert (await _ended(client, run_id))["status"] == "abandoned"
+    assert not folder.exists()
+
+
+# ── only ever the run's own processes ───────────────────────────────────────
+
+@needs_proc
+@HARNESSES
+async def test_a_dead_clis_pid_may_belong_to_somebody_else_by_now(
+        client, request, envs, tmp_path, pids, monkeypatch, name):
+    """The CLI died and was reaped, and its pid was given to a new process
+    with a child of its own (played by `bystander`)."""
+    harness, works, _ = _setup(name, request, envs, tmp_path, pids.path)
+    client.use(harness)
+    bystander = await asyncio.create_subprocess_exec("sleep", "600")
+    try:
+        run_id = await _launch(client, works)
+        cli_pid, *commands = await pids.read()
+        real_stat, real_pids = procs._stat, procs._pids
+
+        def reused(pid):
+            if pid == cli_pid:
+                return 1, "a later start", "S"
+            if pid == bystander.pid:
+                return cli_pid, real_stat(pid)[1], "S"
+            return real_stat(pid)
+
+        os.kill(cli_pid, 9)
+        await _until(lambda: real_stat(cli_pid) is None)
+        monkeypatch.setattr(procs, "_stat", reused)
+        monkeypatch.setattr(procs, "_pids", lambda: [*real_pids(), cli_pid])
+        await client.post(f"/runs/{run_id}/abandon")
+        await _ended(client, run_id)
+        assert _running(bystander.pid)
+        assert [pid for pid in commands if _running(pid)] == []
+    finally:
+        monkeypatch.undo()
+        bystander.kill()
+        await bystander.wait()
+        await harness.aclose()
+
+
+@needs_proc
+async def test_a_process_is_known_by_its_start_time_not_its_pid():
+    child = await asyncio.create_subprocess_exec("sleep", "600")
+    try:
+        real = procs.spawned(child)
+        stale = (real[0], "1")
+        assert procs.running(real) and not procs.running(stale)
+        assert procs.process_tree(real) == {real} and procs.process_tree(stale) == set()
+        procs._kill(stale)
+        await asyncio.wait_for(procs.kill_all({stale}), 5)
+        await asyncio.sleep(0.1)
+        assert child.returncode is None and procs.running(real)
+        await procs.kill_all({real})
+        await child.wait()
+        assert procs.spawned(child) is None  # reaped: the pid is anybody's
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+
+
+@needs_proc
+async def test_a_kernel_without_pidfds_still_kills(monkeypatch):
+    def unsupported(_pid):
+        raise OSError(errno.ENOSYS, "not implemented")
+
+    child = await asyncio.create_subprocess_exec("sleep", "600")
+    proc = procs.spawned(child)
+    monkeypatch.setattr(os, "pidfd_open", unsupported)
+    procs._kill((child.pid, "1"))
+    await asyncio.sleep(0.1)
+    assert procs.running(proc)
+    await asyncio.wait_for(procs.kill_all({proc}), 10)
+    await child.wait()

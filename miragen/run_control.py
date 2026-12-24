@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from miragen.harness.base import HarnessTurn
-from miragen.harness.procs import ended
+from miragen.harness.procs import ended, report_alive
 from miragen.models import RunRecord
 
 # How a stopped run ends. `abandoned` has always been in RunStatus as a final
@@ -42,12 +42,14 @@ class RunCancelled(Exception):
 
 
 class LiveRun:
-    def __init__(self, record: RunRecord | None) -> None:
+    def __init__(self, record: RunRecord | None,
+                 save: Callable[[RunRecord], None] = lambda _record: None) -> None:
         self.record = record
+        self._save = save
         self.turn: HarnessTurn | None = None
         self.requested = False
         self.finished = asyncio.Event()
-        self._cut = False
+        self.cut = False
         self._task: asyncio.Task | None = None
 
     def request(self, cut: Callable[[], None]) -> bool:
@@ -61,43 +63,57 @@ class LiveRun:
         self.cut_short(cut)
         return True
 
-    def cut_short(self, cut: Callable[[], None]) -> None:
+    def cut_short(self, also: Callable[[], None]) -> None:
         """End the run now, if its turn has no ending yet. Once only: a second
         cancel would interrupt the harness while it ends its child process."""
         settled = self.turn is not None and self.turn.partial.settled
-        if self._cut or settled or (self._task is not None and self._task.done()):
+        if self.cut or settled or (self._task is not None and self._task.done()):
             return
-        self._cut = True
-        cut()
+        self.cut = True
+        also()
         if self._task is not None:
             self._task.cancel()
+
+    def _still_alive(self, processes: list[str]) -> bool:
+        """What SIGKILL did not end goes on the record. True: keep waiting,
+        for a run that was cut may only read as ended when it has."""
+        if self.finished.is_set():
+            return False
+        if self.record is not None and self.record.still_alive != (processes or None):
+            self.record.still_alive = processes or None
+            self._save(self.record)
+        return self.cut
 
     async def step(self, coro: Coroutine[Any, Any, Any]) -> Any:
         """Await one part of the run. Raises RunCancelled if the run was cut
         before it began or during it; a part that completed anyway returns its
         result (the natural ending won). Never returns while it still runs."""
         run_id = self.record.run_id if self.record is not None else None
-        if self._cut or self.requested:
+        if self.cut or self.requested:
             coro.close()
             raise RunCancelled(run_id)
-        task = self._task = asyncio.create_task(coro)
+        token = report_alive.set(self._still_alive)
+        try:
+            task = self._task = asyncio.create_task(coro)
+        finally:
+            report_alive.reset(token)
         try:
             await asyncio.wait({task})
         except asyncio.CancelledError:
             # Our own caller went away (shutdown). A turn already cut is left
             # to finish ending.
-            if not self._cut:
-                self._cut = True
+            if not self.cut:
+                self.cut = True
                 task.cancel()
             await ended(task)
             raise
         try:
             return task.result()
         except asyncio.CancelledError as exc:
-            if self._cut:
+            if self.cut:
                 raise RunCancelled(run_id, exc) from None
             raise
         except Exception as exc:
-            if self._cut:  # the harness reported being cut as its own error
+            if self.cut:  # the harness reported being cut as its own error
                 raise RunCancelled(run_id, exc) from exc
             raise

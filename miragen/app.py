@@ -570,7 +570,7 @@ _live_runs: dict[str, LiveRun] = {}
 def _start_run(**fields) -> RunRecord:
     """Persist a new run and make it stoppable from that moment on."""
     record = _run_store.start(**fields)
-    _live_runs[record.run_id] = LiveRun(record)
+    _live_runs[record.run_id] = LiveRun(record, _run_store.save)
     return record
 
 
@@ -578,7 +578,28 @@ def _live_run(record: RunRecord | None) -> LiveRun:
     """The run's handle; a run without a record has one nobody can reach."""
     if record is None:
         return LiveRun(None)
-    return _live_runs.setdefault(record.run_id, LiveRun(record))
+    save = _run_store.save if _run_store is not None else lambda _record: None
+    return _live_runs.setdefault(record.run_id, LiveRun(record, save))
+
+
+# Set when the process goes: a run cut but not ended by then is left
+# `running`, and the next start calls it `interrupted`.
+_shutting_down = False
+SHUTDOWN_WAIT_S = 10.0
+
+
+async def _shut_down_runs() -> None:
+    """Give the runs being stopped a last chance to end properly."""
+    global _shutting_down
+    ending = [asyncio.create_task(live.finished.wait())
+              for live in _live_runs.values() if live.cut]
+    if ending:
+        _, late = await asyncio.wait(ending, timeout=SHUTDOWN_WAIT_S)
+        for task in late:
+            task.cancel()
+        if late:
+            logger.warning("shutting down with %d run(s) still being stopped", len(late))
+    _shutting_down = True
 
 
 def _retire_run(run_id: str) -> None:
@@ -614,6 +635,9 @@ async def _record_cut(
     gateway = getattr(_harness, "gateway", None)
     if gateway is not None:
         await gateway.drained(record.run_id)
+    if _shutting_down:
+        # Cancelled with everything else, not ended: what it started may live.
+        return
     partial = live.turn.partial.result if live.turn is not None else None
     calls = partial.tool_calls if partial is not None else []
     output = output or (partial.output if partial is not None else None) or None
@@ -1199,7 +1223,8 @@ def _load_file_secrets() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _profile, _agent, _limits, _harness, _gateway, _inbox, _bridge_memory, _speak_guidance, _run_store, _schedule_store, \
-        _telemetry, _voice, _memory, _scheduling
+        _telemetry, _voice, _memory, _scheduling, _shutting_down
+    _shutting_down = False
 
     _load_file_secrets()
 
@@ -1384,6 +1409,7 @@ async def lifespan(app: FastAPI):
             try:
                 yield
             finally:
+                await _shut_down_runs()
                 if prewarm_task is not None and not prewarm_task.done():
                     prewarm_task.cancel()
                     with suppress(BaseException):

@@ -82,7 +82,7 @@ from miragen.harness.engineer import (
     remove_workdir, workspace_cwd, write_git_files,
 )
 from miragen.harness.gateway import ToolGateway, _capability_entries
-from miragen.harness.procs import end_process, ended, uncancelled
+from miragen.harness.procs import Proc, end_process, ended, spawned, uncancelled
 from miragen.harness.served import ServedLedger
 from miragen.memory.claude_code import SCRUBBED_ENV, WORKER_ENV
 from miragen.models import AgentProfile, CallUsage, RunUsage, anthropic_usage_fields
@@ -226,6 +226,7 @@ class _Agent:
     client: Any  # ClaudeSDKClient
     session_id: str
     ephemeral: bool
+    proc: Proc | None = None  # the CLI, as it was started
     stderr: deque = field(default_factory=lambda: deque(maxlen=40))
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_used: float = field(default_factory=time.monotonic)
@@ -240,10 +241,9 @@ class _Agent:
         return self.reserved > 0 or self.lock.locked()
 
 
-def _cli_pid(client: Any) -> int | None:
-    """The CLI's pid (the SDK keeps it private)."""
-    process = getattr(getattr(client, "_transport", None), "_process", None)
-    return getattr(process, "pid", None)
+def _cli(client: Any) -> Proc | None:
+    """The CLI's process (the SDK keeps it private)."""
+    return spawned(getattr(getattr(client, "_transport", None), "_process", None))
 
 
 def _run_token_digest(token: str | None) -> str | None:
@@ -867,7 +867,7 @@ class ClaudeCodeHarness(MiraRunEnv):
         try:
             await client.connect()
         except BaseException as exc:
-            await self._end(client, instance)
+            await self._end(client, _cli(client), instance)
             if known and isinstance(exc, Exception):
                 # A session file that exists but won't resume (corrupt,
                 # incompatible): don't fail every turn on it — start over.
@@ -879,6 +879,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                 with contextlib.suppress(Exception):
                     remove_workdir(workdir, ignore_errors=True)
             raise
+        proc = _cli(client)
         if not ephemeral and not known:
             entry = self._load_state().get(instance) or {}
             sessions = [*(entry.get("sessions") or []), session_id]
@@ -888,9 +889,9 @@ class ClaudeCodeHarness(MiraRunEnv):
                     seq=int(entry.get("seq") or 0) or self._first_seq(instance),
                     session_started_at=time.time())
             except BaseException:
-                await self._end(client, instance)  # nobody else knows of it yet
+                await self._end(client, proc, instance)  # nobody else knows of it yet
                 raise
-        return _Agent(instance=instance, client=client, session_id=session_id,
+        return _Agent(instance=instance, client=client, proc=proc, session_id=session_id,
                       ephemeral=ephemeral, stderr=stderr)
 
     def _seq(self, instance: str, entry: dict) -> int:
@@ -939,10 +940,10 @@ class ClaudeCodeHarness(MiraRunEnv):
             with contextlib.suppress(Exception):
                 await uncancelled(agent.client.disconnect())
 
-    async def _end(self, client: Any, instance: str) -> None:
+    async def _end(self, client: Any, proc: Proc | None, instance: str) -> None:
         """End a CLI and every command it or an earlier process of this
         instance started: they all carry the instance's gateway token."""
-        await uncancelled(end_process(_cli_pid(client), client.disconnect(),
+        await uncancelled(end_process(proc, client.disconnect(),
                                       self.gateway.credential(instance)))
 
     async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
@@ -952,7 +953,7 @@ class ClaudeCodeHarness(MiraRunEnv):
             if ephemeral or agent.dead:
                 if self._agents.get(agent.instance) is agent:
                     del self._agents[agent.instance]
-                await self._end(agent.client, agent.instance)
+                await self._end(agent.client, agent.proc, agent.instance)
         finally:
             agent.reserved -= 1
         if ephemeral:  # nothing of a one-off run outlives it

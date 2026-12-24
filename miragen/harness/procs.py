@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import os
 import signal
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,8 @@ Proc = tuple[int, str]
 # How long a CLI may take to close by itself (it saves its session), and then
 # how long its client may take to notice that the process is gone.
 CLOSE_GRACE_S = 5.0
+# How long to wait for a process that SIGKILL does not end.
+GIVE_UP_S = 15.0
 _POLL_S = 0.1
 
 
@@ -76,7 +79,17 @@ def running(proc: Proc) -> bool:
     return stat is not None and stat[1] == proc[1] and stat[2] not in "ZX"
 
 
-def process_tree(*pids: int | None) -> set[Proc]:
+def spawned(process: Any) -> Proc | None:
+    """Who a child process is, for finding it again later: its pid alone goes
+    to another process once the child has been reaped. Taken when it starts
+    (`process` is asyncio's or anyio's); None when it is already gone."""
+    if process is None or process.returncode is not None:
+        return None
+    stat = _stat(process.pid)
+    return (process.pid, stat[1]) if stat is not None else None
+
+
+def process_tree(*procs: Proc | None) -> set[Proc]:
     """The processes and their descendants."""
     children: dict[int, list[int]] = {}
     starts: dict[int, str] = {}
@@ -85,7 +98,7 @@ def process_tree(*pids: int | None) -> set[Proc]:
             children.setdefault(stat[0], []).append(pid)
             starts[pid] = stat[1]
     found: set[Proc] = set()
-    todo = [pid for pid in pids if pid is not None]
+    todo = [p[0] for p in procs if p is not None and starts.get(p[0]) == p[1]]
     while todo:
         pid = todo.pop()
         if pid in starts and (pid, starts[pid]) not in found:
@@ -112,47 +125,92 @@ def marked(marker: str | None) -> set[Proc]:
     return found
 
 
+def _kill(proc: Proc) -> None:
+    """SIGKILL exactly this process: the pidfd is opened before its start time
+    is checked, so the signal cannot reach a later owner of the pid."""
+    try:
+        fd = os.pidfd_open(proc[0])
+    except ProcessLookupError:
+        return
+    except OSError:  # a kernel or sandbox without pidfds
+        if running(proc):
+            with contextlib.suppress(OSError):
+                os.kill(proc[0], signal.SIGKILL)
+        return
+    try:
+        if running(proc):
+            with contextlib.suppress(OSError):  # gone, or not ours to signal
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+    finally:
+        os.close(fd)
+
+
+def _describe(procs: set[Proc]) -> list[str]:
+    """`pid name` of each. Never the arguments: they can hold a secret."""
+    names = []
+    for pid, _ in sorted(procs):
+        try:
+            names.append(f"{pid} {Path(f'/proc/{pid}/comm').read_text().strip()}")
+        except OSError:
+            names.append(str(pid))
+    return names
+
+
+# Told what does not end on SIGKILL (and [] once it has, after all). Returns
+# whether to go on waiting for it. Set for everything a run does.
+report_alive: contextvars.ContextVar[Callable[[list[str]], bool] | None] = contextvars.ContextVar(
+    "miragen_report_alive", default=None)
+
+
 async def kill_all(procs: set[Proc], marker: str | None = None) -> None:
     """SIGKILL `procs`, what they started and what carries `marker`; return
-    once none of them runs. Not bounded: the caller is about to say that
-    nothing runs any more, so it must be true."""
-    since, warned = time.monotonic(), False
+    once none of them runs. What cannot be killed (it runs as another user, or
+    is stuck in the kernel) is reported; the wait for it ends after GIVE_UP_S,
+    unless the run was told to stop: that one must not read as stopped."""
+    since, told, report = time.monotonic(), None, report_alive.get()
     while True:
         left = {p for p in procs | marked(marker) if running(p)}
         if not left:
+            if told and report is not None:
+                report([])
             return
-        procs = left | process_tree(*(pid for pid, _ in left))
-        for pid, _ in procs:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGKILL)
-        if not warned and time.monotonic() - since > CLOSE_GRACE_S:
-            warned = True
-            logger.warning("processes %s do not end on SIGKILL; still waiting",
-                           sorted(pid for pid, _ in left))
-        await asyncio.sleep(0.02)
+        procs = left | process_tree(*left)
+        for proc in procs:
+            _kill(proc)
+        waited = time.monotonic() - since
+        if waited > CLOSE_GRACE_S:
+            alive = _describe(left)
+            if alive != told:
+                told = alive
+                logger.warning("processes that do not end on SIGKILL: %s", ", ".join(alive))
+            hold = report(alive) if report is not None else False
+            if waited > GIVE_UP_S and not hold:
+                logger.warning("giving up on them")
+                return
+        await asyncio.sleep(0.02 if waited < 1 else 0.5)
 
 
-async def end_process(pid: int | None, close: Coroutine[Any, Any, Any],
+async def end_process(root: Proc | None, close: Coroutine[Any, Any, Any],
                       marker: str | None = None) -> None:
     """End a CLI with its client's own `close`, then kill all that is left of
     it. The CLI gets CLOSE_GRACE_S to close by itself. What it started is
     killed as soon as the CLI is gone: a descendant that holds the CLI's
-    pipes would keep the client waiting."""
-    tree = process_tree(pid)
-    root = next((p for p in tree if p[0] == pid), None)
+    pipes would keep the client waiting. `root` is who the CLI was when it
+    was started (spawned())."""
+    tree = process_tree(root)
     closing = asyncio.create_task(close)
     deadline = time.monotonic() + CLOSE_GRACE_S
     while not closing.done() and time.monotonic() < deadline:
         await asyncio.wait({closing}, timeout=_POLL_S)
         if root is not None and not running(root):
             break
-        tree |= process_tree(pid)
+        tree |= process_tree(root)
     await kill_all(tree, marker)
     if not closing.done():
         await asyncio.wait({closing}, timeout=CLOSE_GRACE_S)
     if not closing.done():
-        logger.warning("the client of process %s did not finish closing; giving up on it", pid)
+        logger.warning("the client of process %s did not finish closing; giving up on it", root)
         closing.cancel()
         await asyncio.wait({closing}, timeout=1)
     if closing.done() and not closing.cancelled() and closing.exception() is not None:
-        logger.info("closing process %s: %r", pid, closing.exception())
+        logger.info("closing process %s: %r", root, closing.exception())

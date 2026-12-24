@@ -607,6 +607,9 @@ class RunRecord(BaseModel):
     # When someone asked for the run to be stopped. With status `running`: it
     # has been asked to and has not stopped yet.
     cancel_requested_at: Optional[datetime] = None
+    # Processes of this run that could not be ended ("pid name"), as last
+    # seen. A run told to stop reads `running` while there are any.
+    still_alive: Optional[list[str]] = None
     duration_s: Optional[float] = None
     usage: Optional[RunUsage] = None
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)

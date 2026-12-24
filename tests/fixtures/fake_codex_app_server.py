@@ -119,6 +119,8 @@ def run_turn(tid, turn, text):
             message(tid, turn, "all done")
         else:
             time.sleep(600)
+    elif prompt == "DIE":
+        os._exit(3)
     elif prompt == "HISTORY":
         message(tid, turn, f"turns={len(threads[tid])} carried={carried.get(tid, 0)}")
     elif prompt == "FAIL":

@@ -57,7 +57,7 @@ from miragen.harness.base import (
     usage_so_far,
 )
 from miragen.harness.gateway import ToolGateway
-from miragen.harness.procs import end_process, ended, uncancelled
+from miragen.harness.procs import Proc, end_process, ended, spawned, uncancelled
 from miragen.harness.served import ServedLedger
 from miragen.harness.timing import APPROVAL, QUEUE, TOOL, TurnTimer
 from miragen.harness.grok_lifecycle import (
@@ -288,6 +288,7 @@ class _Agent:
     ephemeral: bool
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_used: float = field(default_factory=time.monotonic)
+    proc: Proc | None = None  # grok, as it was started
     dead: bool = False  # a turn in it was cut: its process is ended with the turn
     # Turns that hold this agent (reserved under the spawn lock, before the
     # turn takes `lock`): eviction and the reaper never touch a reserved agent.
@@ -546,8 +547,10 @@ class GrokHarness(MiraRunEnv):
             strict_auth=True,
         )
         startup: dict = {"t_spawn": time.monotonic(), "effort": effort}
+        proc = None
         try:
             await acp.start()
+            proc = spawned(acp._proc)
             opened = time.monotonic()
             session_id = await self._open_session(acp, instance, str(workdir), ephemeral=ephemeral,
                                                   startup=startup)
@@ -557,9 +560,9 @@ class GrokHarness(MiraRunEnv):
             if acp.close_reason:  # it died on its own: say why, not just "closed"
                 logger.warning("grok harness: agent for %s died while starting: %s",
                                instance, acp.close_reason)
-            await self._end(acp, instance)  # never leave a half-started agent running
+            await self._end(acp, proc or spawned(acp._proc), instance)  # never leave a half-started agent running
             raise
-        return _Agent(instance=instance, acp=acp, session_id=session_id, ephemeral=ephemeral,
+        return _Agent(instance=instance, acp=acp, proc=proc, session_id=session_id, ephemeral=ephemeral,
                       startup=startup)
 
     async def _open_session(self, acp: AcpSession, instance: str, cwd: str, *,
@@ -685,11 +688,11 @@ class GrokHarness(MiraRunEnv):
             with contextlib.suppress(Exception):
                 await uncancelled(agent.acp.close())
 
-    async def _end(self, acp: AcpSession, instance: str) -> None:
+    async def _end(self, acp: AcpSession, proc: Proc | None, instance: str) -> None:
         """End a grok process and every command it or an earlier process of
         this instance started: they all carry the instance's gateway token.
         (close() kills its process group; a command can leave that.)"""
-        await uncancelled(end_process(getattr(acp._proc, "pid", None), acp.close(),
+        await uncancelled(end_process(proc, acp.close(),
                                       self.gateway.credential(instance)))
 
     async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
@@ -699,7 +702,7 @@ class GrokHarness(MiraRunEnv):
             if ephemeral or agent.dead:
                 if self._agents.get(agent.instance) is agent:
                     del self._agents[agent.instance]
-                await self._end(agent.acp, agent.instance)
+                await self._end(agent.acp, agent.proc, agent.instance)
         finally:
             agent.reserved -= 1
 

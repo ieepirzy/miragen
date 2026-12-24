@@ -372,6 +372,13 @@ long as they take, since they cannot be interrupted: a synchronous tool, or
 one that uses `asyncio.to_thread`; an MCP or gateway tool's own tidying up; and git while it
 prepares an engineer's workspace (at most 10 minutes per git command).
 
+A process that SIGKILL does not end (it runs as another user, or is stuck in
+the kernel) is named in the record's `still_alive`, as `"<pid> <name>"`. A
+run that was stopped reads `running` for as long as there is one. A run with
+an ending of its own waits 15 s for it, then ends with `still_alive` set.
+When the agent shuts down, runs being stopped get 10 s; what is not over by
+then reads `interrupted` after the next start, with `cancel_requested_at`.
+
 What stays out of reach: work a tool handed to another service (a peer
 agent's run, say), and threads or processes a custom tool manages by itself.
 Such a call is recorded as `unknown`.
