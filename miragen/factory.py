@@ -160,6 +160,12 @@ def build_agent(
             )
         )
 
+    # Times each model request and tool call for the run's timing measurements.
+    # Lazy import: the harness package imports this module.
+    from miragen.harness.pydantic_ai import TurnTimingCapability
+
+    capabilities.append(TurnTimingCapability())
+
     limits_kwargs: dict[str, int] = {}
     if profile.spec.max_steps:
         limits_kwargs["request_limit"] = profile.spec.max_steps

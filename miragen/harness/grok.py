@@ -56,7 +56,7 @@ from miragen.harness.base import (
 )
 from miragen.harness.gateway import ToolGateway
 from miragen.harness.served import ServedLedger
-from miragen.harness.timing import TurnTimer
+from miragen.harness.timing import APPROVAL, QUEUE, TOOL, TurnTimer
 from miragen.harness.grok_lifecycle import (
     OVERFLOW_REASON, Decision, Handoff, Ledger, LifecyclePolicy, SessionStats, ThresholdPolicy,
     accepted_memory_writes, load_policy, memory_save_prompt, rotation_prompt,
@@ -728,7 +728,7 @@ class GrokHarness(MiraRunEnv):
         the error) says `session_rotated = "context_overflow"`, and the
         timings cover both tries and the replacement between them (span
         `overflow_recovery`; `first_update_ms` is the try that answered)."""
-        timer = TurnTimer()
+        timer = TurnTimer(NAME)
         rotated: str | None = None
         try:
             try:
@@ -766,6 +766,8 @@ class GrokHarness(MiraRunEnv):
                 result = await self._timed_turn(turn, on_text, timer)
                 timer.cold = bool(cold or timer.cold)
                 result.session_rotated = rotated
+                # The refused try's API time went unreported.
+                timer.mark_provider_partial()
         except Exception as exc:
             timings = self._safe_timings(timer, None, turn, failed=True)
             with contextlib.suppress(Exception):
@@ -839,6 +841,35 @@ class GrokHarness(MiraRunEnv):
         api = usage.api_duration_ms if usage is not None else None
         return timer.as_dict(model_api_ms=api)
 
+    @staticmethod
+    def _note_session(agent: _Agent, timer: TurnTimer) -> None:
+        """The model and effort grok lists for the session, as it runs now."""
+        options = (getattr(agent.acp, "config_options", None) or {}).get(agent.session_id)
+        listed = effort_option(options)
+        timer.effort = agent.effort_now.get(agent.session_id, listed[0] if listed else None)
+        for option in options if isinstance(options, list) else []:
+            if isinstance(option, dict) and option.get("id") == "model":
+                model = option.get("currentValue")
+                timer.model = model if isinstance(model, str) else None
+
+    def _harvest_waits(self, log: Any, timer: TurnTimer) -> None:
+        """What the gateway saw of the turn's tools. It serves every tool but
+        grok's own web built-ins, whose time grok does not report: with those
+        on, tool time is a lower bound, and unknown when the gateway saw none.
+        Requests to the model are not visible at all, only their reported sum."""
+        timer.observe(APPROVAL)
+        if self.builtins:
+            timer.mark_partial(TOOL)
+        else:
+            timer.observe(TOOL)
+        if any("end" not in t for t in log.timings):
+            timer.mark_partial(TOOL)
+        if any("end" not in w for w in log.approval_waits):
+            timer.mark_partial(APPROVAL)
+        for wait in log.approval_waits:
+            timer.add("approval_wait", wait["start"], wait.get("end") or time.monotonic(),
+                      tool=wait["tool"], unfinished=None if "end" in wait else True)
+
     async def _timed_turn(self, turn: HarnessTurn, on_text: Callable[[str], None] | None,
                           timer: TurnTimer) -> HarnessResult:
         instance, ephemeral = self._key(turn)
@@ -884,6 +915,7 @@ class GrokHarness(MiraRunEnv):
             waited = time.monotonic()
             async with agent.lock:
                 timer.add("lock_wait", waited, time.monotonic())
+                timer.observe(QUEUE)
                 agent.last_used = time.monotonic()
                 # Under the lock: a turn queued behind the one that delivers
                 # the handoff must not send it again.
@@ -899,6 +931,7 @@ class GrokHarness(MiraRunEnv):
                                 text_in = self._compose(turn, instructions_update=deliver_update,
                                                         handoff=handoff)
                             await self._apply_effort(agent, turn.effort, timer)
+                            self._note_session(agent, timer)
                             timer.event("prompt_sent", chars=len(text_in))
                             first = True
                             async for update in agent.acp.prompt(agent.session_id, text_in):
@@ -955,8 +988,10 @@ class GrokHarness(MiraRunEnv):
                     finally:
                         # Also when the turn timed out or the agent died: the
                         # slow tool is what a failed turn's waterfall is for.
+                        self._harvest_waits(log, timer)
                         for t in log.timings:
-                            timer.add("tool_call", t["start"], t.get("end"), tool=t.get("tool"),
+                            timer.add("tool_call", t["start"], t.get("end") or time.monotonic(),
+                                      unfinished=None if t.get("end") else True, tool=t.get("tool"),
                                       upstream=t.get("upstream"), ok=t.get("ok"),
                                       connect_ms=t.get("connect_ms"), call_ms=t.get("call_ms"),
                                       reauthorized=t.get("reauthorized"))
