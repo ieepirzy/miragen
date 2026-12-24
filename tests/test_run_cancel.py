@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextlib import asynccontextmanager
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -653,3 +654,65 @@ async def test_a_stopped_runs_time_is_measured(world):
     await asyncio.sleep(0.2)
     timing = (await world.abandon(run_id)).json()["timing"]
     assert timing["tool_ms"] >= 190 and timing["model_request_count"] == 1
+
+
+async def test_a_stop_after_the_ending_takes_nothing_from_the_run(world, monkeypatch):
+    """The turn failed and only its process is being ended: the run ends
+    `failed`, with its error, and the approval it queued still stands."""
+    monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.1)
+    settled, go_on = asyncio.Event(), asyncio.Event()
+
+    async def execute(_response):
+        return {"executed": True}
+
+    class Harness:
+        name = "fake"
+
+        async def run(self, turn):
+            get_broker().submit_async(
+                ApprovalRequest(agent_name="a", tool_name="t", tool_args={}, request_id="q"),
+                60, execute, run_id=turn.run_id)
+            turn.partial.settled = True
+            settled.set()
+            await go_on.wait()
+            raise RuntimeError("usage limit")
+
+    monkeypatch.setattr(app_module, "_harness", Harness())
+    run_id = await world.launch()
+    await settled.wait()
+    assert (await world.abandon(run_id)).json()["status"] == "running"
+    go_on.set()
+    record = await world.ended(run_id)
+    assert (record["status"], record["error"]) == ("failed", "usage limit")
+    assert [p.request.request_id for p in get_broker().pending()] == ["q"]
+
+
+async def test_a_stop_during_the_ending_after_a_disconnect_does_not_interrupt_it(
+        world, monkeypatch):
+    monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.05)
+    started, ending, tidied = asyncio.Event(), asyncio.Event(), []
+
+    class Harness:
+        name = "fake"
+
+        @asynccontextmanager
+        async def stream(self, turn):
+            try:
+                started.set()
+                await asyncio.sleep(60)
+                yield
+            except asyncio.CancelledError:
+                ending.set()
+                await asyncio.sleep(0.3)
+                tidied.append("process ended")
+                raise
+
+    monkeypatch.setattr(app_module, "_harness", Harness())
+    stream = Stream()
+    await started.wait()
+    [run_id] = app_module._live_runs
+    await stream.disconnect()
+    await ending.wait()
+    assert (await world.abandon(run_id)).json()["status"] == "running"
+    assert (await world.ended(run_id))["status"] == "abandoned"
+    assert tidied == ["process ended"]

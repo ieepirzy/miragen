@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -340,5 +341,6 @@ async def test_dropping_an_idle_process_never_waits_for_what_holds_its_pipes(cod
     harness = codex_env.harness()
     await harness.run(codex.turn(f"SPAWN {pids.path} DONE"))
     server_pid, *_ = await pids.read()
+    os.kill(server_pid, signal.SIGSTOP)  # deaf to the end of its input too
     await asyncio.wait_for(harness._drop("chat"), 15)
     assert not _running(server_pid)
