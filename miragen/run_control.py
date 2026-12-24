@@ -14,13 +14,14 @@ from collections.abc import Callable, Coroutine
 from datetime import datetime, timezone
 from typing import Any
 
+from miragen.harness.base import HarnessTurn
+from miragen.harness.procs import ended
 from miragen.models import RunRecord
 
-# How a stopped run ends. `abandoned` is the status, not a new word, because
-# a MiraRun or spoke deployed before run-cancel/v1 knows it as terminal
-# everywhere; `cancelled` is missing from MiraRun's chat-turn statuses and
-# from the spoke's stopped statuses, where a run would look alive forever.
-# No model-tier run ends `abandoned` any other way.
+# How a stopped run ends. `abandoned` has always been in RunStatus as a final
+# state, so a client from before run-cancel/v1 reads it as one; a new word
+# could read as still running to it. No model-tier run ends `abandoned` any
+# other way.
 STOPPED_STATUS = "abandoned"
 STOPPED_EXIT_REASON = "cancelled"
 STOPPED_ERROR = "the run was stopped on request"
@@ -30,9 +31,9 @@ STOP_WAIT_S = 5.0
 
 
 class RunCancelled(Exception):
-    """The run was stopped on request."""
+    """The run was cut short: stopped on request, or its client went away."""
 
-    def __init__(self, run_id: str, cut: BaseException | None = None) -> None:
+    def __init__(self, run_id: str | None, cut: BaseException | None = None) -> None:
         super().__init__(f"run {run_id} was stopped on request")
         self.run_id = run_id
         # Where the turn's time went, which a harness puts on whatever ends
@@ -41,49 +42,62 @@ class RunCancelled(Exception):
 
 
 class LiveRun:
-    def __init__(self, record: RunRecord) -> None:
+    def __init__(self, record: RunRecord | None) -> None:
         self.record = record
+        self.turn: HarnessTurn | None = None
         self.requested = False
         self.finished = asyncio.Event()
+        self._cut = False
         self._task: asyncio.Task | None = None
 
     def request(self, cut: Callable[[], None]) -> bool:
-        """Ask the run to stop. Once only: a second cancel would interrupt
-        the harness while it is ending its child process. `cut` stops what
-        runs outside the turn's own task (gateway tool calls)."""
+        """Ask the run to stop; False when it was asked before. `cut` stops
+        what runs outside the turn's own task (gateway tool calls)."""
         if self.requested:
             return False
         self.requested = True
-        self.record.cancel_requested_at = datetime.now(timezone.utc)
-        if self._task is not None and not self._task.done():
-            cut()
-            self._task.cancel()
+        if self.record is not None:
+            self.record.cancel_requested_at = datetime.now(timezone.utc)
+        self.cut_short(cut)
         return True
 
+    def cut_short(self, cut: Callable[[], None]) -> None:
+        """End the run now, if its turn has no ending yet. Once only: a second
+        cancel would interrupt the harness while it ends its child process."""
+        settled = self.turn is not None and self.turn.partial.settled
+        if self._cut or settled or (self._task is not None and self._task.done()):
+            return
+        self._cut = True
+        cut()
+        if self._task is not None:
+            self._task.cancel()
+
     async def step(self, coro: Coroutine[Any, Any, Any]) -> Any:
-        """Await one part of the run. Raises RunCancelled if a stop was
-        requested before it began or cut it short; a part that completed
-        anyway returns its result (the natural ending won)."""
-        if self.requested:
+        """Await one part of the run. Raises RunCancelled if the run was cut
+        before it began or during it; a part that completed anyway returns its
+        result (the natural ending won). Never returns while it still runs."""
+        run_id = self.record.run_id if self.record is not None else None
+        if self._cut or self.requested:
             coro.close()
-            raise RunCancelled(self.record.run_id)
+            raise RunCancelled(run_id)
         task = self._task = asyncio.create_task(coro)
         try:
             await asyncio.wait({task})
         except asyncio.CancelledError:
-            # Our own caller went away (shutdown, a dropped connection). A
-            # turn already asked to stop is left to finish doing so.
-            if not self.requested:
+            # Our own caller went away (shutdown). A turn already cut is left
+            # to finish ending.
+            if not self._cut:
+                self._cut = True
                 task.cancel()
-            await asyncio.wait({task})
+            await ended(task)
             raise
         try:
             return task.result()
         except asyncio.CancelledError as exc:
-            if self.requested:
-                raise RunCancelled(self.record.run_id, exc) from None
+            if self._cut:
+                raise RunCancelled(run_id, exc) from None
             raise
         except Exception as exc:
-            if self.requested:  # the harness reported being cut as its own error
-                raise RunCancelled(self.record.run_id, exc) from exc
+            if self._cut:  # the harness reported being cut as its own error
+                raise RunCancelled(run_id, exc) from exc
             raise

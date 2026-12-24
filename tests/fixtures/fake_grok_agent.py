@@ -17,6 +17,8 @@ Prompt directives (one per line) script the "model":
                             until the turn has ended, which takes half a
                             second after session/cancel; a kill before then
                             leaves it empty
+  SPAWN <pid file>          start a command in a session of its own and one that
+                            is detached altogether; write the pids there
   HISTORY                   answer with the session's turn count and rules
   OVERFLOWIF                refuse the turn's next model request if the context is
                             now past fake-window.txt (an overflow mid-turn)
@@ -51,6 +53,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -332,6 +335,11 @@ def handle_prompt(rid, params):
             update(sid, {"sessionUpdate": "response_completed", "usage": {
                 "input_tokens": data["context"] - 100, "output_tokens": 5,
                 "cache_read_input_tokens": 100, "cache_creation_input_tokens": 0}})
+        elif line.startswith("SPAWN "):
+            child = subprocess.Popen(["sleep", "600"], start_new_session=True)
+            detached = subprocess.run(["sh", "-c", "sleep 600 >/dev/null 2>&1 & echo $!"],
+                                      start_new_session=True, capture_output=True, text=True).stdout
+            Path(line.split()[1]).write_text(json.dumps([os.getpid(), child.pid, int(detached)]))
         elif line == "HISTORY":
             chunk(sid, f"turns={len(data['turns'])} rules={data.get('rules')!r}\n")
         elif line.startswith("GROW "):

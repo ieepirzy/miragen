@@ -52,10 +52,12 @@ from grok_build_client import AcpRequestError, AcpSession
 
 from miragen.harness.grok_hermetic import hermetic_home_dir, write_hermetic_home
 from miragen.harness.base import (
-    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, parse_harness_model,
+    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, cuttable,
+    parse_harness_model,
     usage_so_far,
 )
 from miragen.harness.gateway import ToolGateway
+from miragen.harness.procs import end_process, ended, uncancelled
 from miragen.harness.served import ServedLedger
 from miragen.harness.timing import TurnTimer
 from miragen.harness.grok_lifecycle import (
@@ -286,6 +288,7 @@ class _Agent:
     ephemeral: bool
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_used: float = field(default_factory=time.monotonic)
+    dead: bool = False  # a turn in it was cut: its process is ended with the turn
     # Turns that hold this agent (reserved under the spawn lock, before the
     # turn takes `lock`): eviction and the reaper never touch a reserved agent.
     reserved: int = 0
@@ -554,7 +557,7 @@ class GrokHarness(MiraRunEnv):
             if acp.close_reason:  # it died on its own: say why, not just "closed"
                 logger.warning("grok harness: agent for %s died while starting: %s",
                                instance, acp.close_reason)
-            await acp.close()  # never leave a half-started agent running
+            await self._end(acp, instance)  # never leave a half-started agent running
             raise
         return _Agent(instance=instance, acp=acp, session_id=session_id, ephemeral=ephemeral,
                       startup=startup)
@@ -610,9 +613,7 @@ class GrokHarness(MiraRunEnv):
                 agent.reserved += 1
                 return agent
             if agent is not None:  # died since last turn: resume via session/load
-                self._agents.pop(instance, None)
-                with contextlib.suppress(Exception):
-                    await agent.acp.close()
+                await self._drop(instance)
             await self._evict_for_capacity()
             agent = await self._spawn(instance, ephemeral=ephemeral)
             agent.reserved += 1
@@ -671,7 +672,37 @@ class GrokHarness(MiraRunEnv):
         agent = self._agents.pop(instance, None)
         if agent is not None:
             with contextlib.suppress(Exception):
-                await agent.acp.close()
+                await uncancelled(agent.acp.close())
+
+    async def _end(self, acp: AcpSession, instance: str) -> None:
+        """End a grok process and every command it or an earlier process of
+        this instance started: they all carry the instance's gateway token.
+        (close() kills its process group; a command can leave that.)"""
+        await uncancelled(end_process(getattr(acp._proc, "pid", None), acp.close(),
+                                      self.gateway.credential(instance)))
+
+    async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
+        """The end of a turn, for its process. The agent stays reserved until
+        its process is gone, so nothing else drops it and calls it done."""
+        try:
+            if ephemeral or agent.dead:
+                if self._agents.get(agent.instance) is agent:
+                    del self._agents[agent.instance]
+                await self._end(agent.acp, agent.instance)
+        finally:
+            agent.reserved -= 1
+
+    async def _wind_down(self, agent: _Agent) -> None:
+        """Let a turn that is being cut end before its process is killed:
+        under ACP the agent answers session/cancel by ending the prompt
+        'cancelled' once it has wound the turn down. A kill before then can
+        catch it writing the session file, and the next turn's session/load
+        gets a session it cannot read."""
+        agent.dead = True
+        with contextlib.suppress(Exception):
+            # Around the sending too: a grok that reads nothing blocks it.
+            async with asyncio.timeout(CANCEL_SETTLE_S):
+                await agent.acp.cancel(agent.session_id, settle_s=CANCEL_SETTLE_S)
 
     def _ensure_reaper(self) -> None:
         if self._reaper is None or self._reaper.done():
@@ -893,6 +924,12 @@ class GrokHarness(MiraRunEnv):
                 stderr_mark = agent.acp.stderr_mark()
                 with self.gateway.turn(instance, turn.run_id,
                                        secret_env=turn.secret_env) as log:
+                    def so_far() -> HarnessResult:
+                        return HarnessResult(
+                            output="".join(chunks), tool_calls=list(log.calls),
+                            usage=usage_so_far([anthropic_usage_fields(r) for r in responses],
+                                               context_tokens=context_tokens))
+
                     try:
                         async with asyncio.timeout(self.settings.turn_timeout_s):
                             after_tool = False
@@ -933,37 +970,24 @@ class GrokHarness(MiraRunEnv):
                                         on_text(text)
                                 elif kind == "error":
                                     failure = update  # the prompt's last update
+                                    turn.partial.result = so_far()
                                 elif kind == "end":
                                     end = update
+                                    turn.partial.settled = True
                                     timer.event("end", stop=update.get("stopReason"))
                             if (handoff is not None and failure is None and end
                                     and end.get("stopReason") not in ("cancelled", "refusal")):
                                 # Delivered: cleared before the lock goes.
                                 await self._update_instance(instance, handoff=None, handoff_extra=None)
                     except TimeoutError:
-                        # Let the cancelled turn end before the process is
-                        # killed: under ACP the agent answers session/cancel
-                        # by ending the prompt 'cancelled' once it has wound
-                        # the turn down. A kill before then can catch it
-                        # writing the session file, and the next turn's
-                        # session/load gets a session it cannot read.
-                        with contextlib.suppress(Exception):
-                            await agent.acp.cancel(agent.session_id,
-                                                   settle_s=CANCEL_SETTLE_S)
-                        await self._drop(instance)
+                        await self._wind_down(agent)
                         raise GrokHarnessError(
                             f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
                     except asyncio.CancelledError:
                         # Stopped on request, or the caller went away: as for
                         # a timeout, the process must not carry on with it.
-                        turn.partial.result = HarnessResult(
-                            output="".join(chunks), tool_calls=list(log.calls),
-                            usage=usage_so_far([anthropic_usage_fields(r) for r in responses],
-                                               context_tokens=context_tokens))
-                        with contextlib.suppress(Exception):
-                            await agent.acp.cancel(agent.session_id,
-                                                   settle_s=CANCEL_SETTLE_S)
-                        await self._drop(instance)
+                        turn.partial.result = so_far()
+                        await self._wind_down(agent)
                         raise
                     finally:
                         # Also when the turn timed out or the agent died: the
@@ -976,9 +1000,7 @@ class GrokHarness(MiraRunEnv):
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
-            agent.reserved -= 1
-            if ephemeral:
-                await self._drop(instance)
+            await uncancelled(self._finish(agent, ephemeral=ephemeral))
         if failure is not None:
             await self._turn_failed(agent, failure, stderr_mark,
                                     progressed=progressed or bool(calls), ephemeral=ephemeral,
@@ -1007,20 +1029,19 @@ class GrokHarness(MiraRunEnv):
                              tool_calls=calls)
 
     async def run(self, turn: HarnessTurn) -> HarnessResult:
-        return await self._turn(turn, None)
+        return await cuttable(turn, self._turn(turn, None))
 
     @contextlib.asynccontextmanager
     async def stream(self, turn: HarnessTurn) -> AsyncIterator[TaskStream]:
         stream = TaskStream()
-        task = asyncio.create_task(self._turn(turn, stream.push))
+        task = asyncio.create_task(cuttable(turn, self._turn(turn, stream.push)))
         stream.attach(task)
         try:
             yield stream
         finally:
             if not task.done():
                 task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
+                await ended(task)
 
     # ── session lifecycle ────────────────────────────────────────────────
     def _pending_handoff(self, instance: str) -> Handoff | None:
@@ -1478,6 +1499,8 @@ class GrokHarness(MiraRunEnv):
                 await asyncio.wait_for(asyncio.shield(task), timeout=5)
         if self._reaper is not None:
             self._reaper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reaper  # it may be ending a process right now
         for instance in list(self._agents):
             await self._drop(instance)
 

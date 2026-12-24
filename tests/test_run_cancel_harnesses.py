@@ -9,6 +9,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -17,8 +18,10 @@ pytest.importorskip("grok_build_client")
 pytest.importorskip("claude_agent_sdk")
 
 import miragen.app as app_module
+from miragen import broker as broker_module
 from miragen.harness.claude_code import ClaudeCodeHarness, ClaudeCodeSettings
 from miragen.harness.gateway import ToolGateway
+from miragen.harness.procs import uncancelled
 from miragen.runs import RunStore
 from tests import test_codex_harness as codex
 from tests import test_grok_harness as grok
@@ -27,26 +30,40 @@ from tests.test_claude_code_harness import profile as claude_profile
 codex_env, codex_bin = codex.env, codex.codex_bin
 grok_env, grok_bin, home = grok.env, grok.grok_bin, grok.home
 
-# An agent CLI that takes a turn, starts a command, and then ignores every
-# request to stop, end of input and SIGTERM included.
+# An agent CLI that takes a turn, starts two commands (one in a session of its
+# own holding its pipes, one detached altogether), and ignores every request
+# to stop, end of input and SIGTERM included. MODE says how far it gets.
 STUBBORN_CLI = """
 import json, os, signal, subprocess, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if "-v" in sys.argv or "--version" in sys.argv:
     print("9.9.9 (Claude Code)"); sys.exit()
 def send(o): print(json.dumps(o), flush=True)
+def spawn():
+    child = subprocess.Popen(["sleep", "600"], start_new_session=True)
+    detached = subprocess.run(["sh", "-c", "sleep 600 >/dev/null 2>&1 & echo $!"],
+                              start_new_session=True, capture_output=True, text=True).stdout
+    open(PIDS + ".new", "w").write(json.dumps([os.getpid(), child.pid, int(detached)]))
+    os.replace(PIDS + ".new", PIDS)
+if MODE == "never connects":
+    spawn()
+    time.sleep(600)
 for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("type") == "control_request" and msg["request"]["subtype"] == "initialize":
         send({"type": "control_response", "response": {
             "subtype": "success", "request_id": msg["request_id"], "response": {}}})
     elif msg.get("type") == "user":
-        child = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        spawn()
         send({"type": "assistant", "session_id": "s", "parent_tool_use_id": None, "message": {
             "id": "m1", "role": "assistant", "model": "sonnet",
             "content": [{"type": "text", "text": "Working on it."}],
             "usage": {"input_tokens": 7, "cache_read_input_tokens": 100, "output_tokens": 1}}})
-        open(PIDS, "w").write(json.dumps([os.getpid(), child.pid]))
+        if MODE == "finishes":
+            send({"type": "result", "subtype": "success", "duration_ms": 1, "duration_api_ms": 1,
+                  "is_error": False, "num_turns": 1, "session_id": "s", "result": "ok",
+                  "usage": {"input_tokens": 7, "cache_read_input_tokens": 100,
+                            "output_tokens": 30}})
         while True: time.sleep(1)
 """
 
@@ -158,33 +175,170 @@ async def test_codex_stops_its_process(client, codex_env):
     assert not _running(pid) and harness.status()["processes"] == []
 
 
-@pytest.mark.skipif(not Path("/proc").is_dir(), reason="needs /proc")
-async def test_claude_code_and_the_commands_it_started_end_even_when_it_is_deaf(
-        client, tmp_path, monkeypatch):
-    pids = tmp_path / "pids.json"
+def _claude(tmp_path, mode: str) -> ClaudeCodeHarness:
     cli = tmp_path / "claude"
-    cli.write_text(f"#!{sys.executable}\nPIDS = {str(pids)!r}\n{STUBBORN_CLI}")
+    cli.write_text(f"#!{sys.executable}\nPIDS = {str(tmp_path / 'pids.json')!r}\nMODE = {mode!r}\n"
+                   f"{STUBBORN_CLI}")
     cli.chmod(0o755)
-    monkeypatch.setattr("miragen.harness.claude_code.INTERRUPT_S", 0.5)
     profile = claude_profile()
-    harness = ClaudeCodeHarness(profile, ToolGateway(profile), ClaudeCodeSettings(
+    return ClaudeCodeHarness(profile, ToolGateway(profile), ClaudeCodeSettings(
         claude_home=tmp_path / "claude-home", workdirs=tmp_path / "work",
         gateway_url="http://127.0.0.1:9/", cli_path=str(cli)))
+
+
+@pytest.fixture
+def pids(tmp_path):
+    """The pids a scripted CLI wrote: itself, then the commands it started."""
+    path = tmp_path / "pids.json"
+
+    async def read() -> list[int]:
+        await _until(lambda: path.exists() and path.read_text())
+        found = json.loads(path.read_text())
+        assert all(map(_running, found)), "the commands should be running by now"
+        return found
+
+    yield SimpleNamespace(path=path, read=read)
+    for pid in json.loads(path.read_text()) if path.exists() else []:
+        if _running(pid):
+            os.kill(pid, 9)
+
+
+@pytest.fixture
+def envs(codex_env, grok_env):
+    return {"codex": codex_env, "grok": grok_env}
+
+
+# How each harness's CLI is made to start its commands and then work on.
+def _setup(name: str, request, envs, tmp_path, pid_file):
+    """(harness, a prompt that works on, a prompt that finishes)"""
+    if name == "claude-code":
+        mode = "finishes" if "finished" in request.node.name else "works"
+        return _claude(tmp_path, mode), "go", "go"
+    if name == "codex":
+        return (envs["codex"].harness(),
+                f"SPAWN {pid_file}", f"SPAWN {pid_file} DONE")
+    return (envs["grok"].harness(),
+            f"SPAWN {pid_file}\nSAY Working on it.\nSLEEP",
+            f"SPAWN {pid_file}\nSAY Working on it.")
+
+
+HARNESSES = pytest.mark.parametrize("name", ["grok-build", "codex", "claude-code"])
+needs_proc = pytest.mark.skipif(not Path("/proc").is_dir(), reason="needs /proc")
+
+
+@needs_proc
+@HARNESSES
+async def test_abandoned_means_no_process_of_it_is_left(
+        client, request, envs, tmp_path, pids, monkeypatch, name):
+    """Not the CLI, not a command in its own session that holds the CLI's
+    pipes, not one that is detached from it altogether."""
+    monkeypatch.setattr("miragen.harness.claude_code.INTERRUPT_S", 0.5)
+    monkeypatch.setattr("miragen.harness.codex.INTERRUPT_S", 0.5)
+    harness, works, _ = _setup(name, request, envs, tmp_path, pids.path)
     client.use(harness)
     try:
-        run_id = await _launch(client, "go")
-        await _until(lambda: pids.exists() and pids.read_text())
-        cli_pid, command_pid = json.loads(pids.read_text())
+        run_id = await _launch(client, works)
+        found = await pids.read()
         await asyncio.sleep(0.5)
-        assert _running(cli_pid) and _running(command_pid)
         record = (await client.post(f"/runs/{run_id}/abandon")).json()
+        assert [pid for pid in found if _running(pid)] == []
         assert record["status"] == "abandoned", record
-        assert record["output"] == "Working on it."
-        assert record["usage"]["input_tokens"] == 107
-        assert record["usage"]["output_tokens"] is None  # provisional: not claimed
-        await _until(lambda: not _running(cli_pid) and not _running(command_pid))
+        assert record["output"] == ("working on it" if name == "codex" else "Working on it.")
+        if name == "claude-code":
+            assert record["usage"]["input_tokens"] == 107
+            assert record["usage"]["output_tokens"] is None  # provisional: not claimed
+        assert harness.status()["processes"] == []
     finally:
         await harness.aclose()
-        for pid in json.loads(pids.read_text()) if pids.exists() else []:
-            if _running(pid):
-                os.kill(pid, 9)
+
+
+@needs_proc
+@HARNESSES
+async def test_a_stop_while_a_finished_one_off_run_is_tidied_up(
+        client, request, envs, tmp_path, pids, monkeypatch, name):
+    """The result is there and the CLI is being ended: the stop neither
+    interrupts that nor loses the result, and nothing is said to have ended
+    before the processes have."""
+    harness, _, finishes = _setup(name, request, envs, tmp_path, pids.path)
+    client.use(harness)
+    monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.05)
+    ending, go_on = asyncio.Event(), asyncio.Event()
+    end = harness._end
+
+    async def slow_end(*args):
+        async def ended_slowly():
+            ending.set()
+            await go_on.wait()
+            await end(*args)
+        await uncancelled(ended_slowly())
+
+    monkeypatch.setattr(harness, "_end", slow_end)
+    try:
+        run_id = (await client.post("/run/async", json={"prompt": finishes})).json()["run_id"]
+        found = await pids.read()
+        await asyncio.wait_for(ending.wait(), 60)
+        for _ in range(2):
+            early = (await client.post(f"/runs/{run_id}/abandon")).json()
+            assert early["status"] == "running" and early["cancel_requested_at"]
+        assert app_module._active_runs == 1
+        go_on.set()
+        record = await _ended(client, run_id)
+        assert [pid for pid in found if _running(pid)] == []
+        assert record["status"] == "succeeded"
+        assert record["output"] == ("all done" if name == "codex" else "Working on it.")
+        assert record["usage"]["output_tokens"] > 1
+        assert (await client.post(f"/runs/{run_id}/abandon")).status_code == 409
+    finally:
+        go_on.set()
+        await harness.aclose()
+
+
+@needs_proc
+async def test_a_stop_while_the_cli_is_still_starting(client, tmp_path, pids):
+    harness = _claude(tmp_path, "never connects")
+    client.use(harness)
+    run_id = await _launch(client, "go")
+    found = await pids.read()
+    record = (await client.post(f"/runs/{run_id}/abandon")).json()
+    assert record["status"] == "abandoned"
+    assert [pid for pid in found if _running(pid)] == []
+
+
+@needs_proc
+async def test_a_process_being_dropped_is_ended_even_if_the_dropper_is_cancelled(codex_env):
+    """A turn that is stopped while it makes room for its own process."""
+    harness = codex_env.harness()
+    await harness.run(codex.turn("hello"))
+    pid = harness._agents["chat"].server.proc.pid
+    dropping = asyncio.create_task(harness._drop("chat"))
+    await asyncio.sleep(0)
+    for _ in range(3):
+        dropping.cancel()
+        await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await dropping
+    assert not _running(pid)
+
+
+async def test_a_queued_approval_cannot_act_for_a_stopped_run(client, grok_env, monkeypatch):
+    monkeypatch.setattr(broker_module, "_broker", broker_module.ApprovalBroker())
+    harness = grok_env.harness()
+    grok_env.gateway.profile = grok.profile().model_copy(update={
+        "approval_required": ["speak"], "approval_mode": "queue", "approval_delivery": "async"})
+    client.use(harness)
+    run_id = await _launch(client, 'CALL speak {"text": "x"}\nSLEEP')
+    [waiting] = await _until(lambda: broker_module.get_broker().pending())
+    record = (await client.post(f"/runs/{run_id}/abandon")).json()
+    assert record["status"] == "abandoned"
+    assert broker_module.get_broker().pending() == []
+    late = await client.post(f"/approvals/{waiting.request.request_id}", json={"approved": True})
+    assert late.status_code == 404
+
+
+@needs_proc
+async def test_dropping_an_idle_process_never_waits_for_what_holds_its_pipes(codex_env, pids):
+    harness = codex_env.harness()
+    await harness.run(codex.turn(f"SPAWN {pids.path} DONE"))
+    server_pid, *_ = await pids.read()
+    await asyncio.wait_for(harness._drop("chat"), 15)
+    assert not _running(server_pid)

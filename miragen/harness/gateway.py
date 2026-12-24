@@ -56,6 +56,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
 from miragen.approval import ApprovalDenied, approval_gated, decide_approval, with_approver_note
+from miragen.harness.threads import tracked_threads
 from miragen.models import AgentProfile, ToolCallRecord
 
 logger = logging.getLogger("miragen.gateway")
@@ -118,6 +119,7 @@ class _LocalTool:
 class _InFlight:
     """A tool call being served: running, or still waiting for approval."""
 
+    log: "TurnLog"
     name: str
     arguments: dict
     running: bool = False
@@ -135,7 +137,6 @@ class TurnLog:
     # This turn's run-scoped upstream credentials, by environment variable
     # name. In memory only, never in repr, cleared when the turn ends.
     secret_env: dict[str, str] | None = field(default=None, repr=False)
-    in_flight: set[_InFlight] = field(default_factory=set, repr=False)
     stopped: bool = False  # the run was stopped: no call may start
 
 
@@ -216,6 +217,7 @@ class ToolGateway:
         self._credentials: dict[str, str] = {}   # token -> instance
         self._by_instance: dict[str, str] = {}   # instance -> token
         self._active: dict[str, TurnLog] = {}    # instance -> the turn in progress
+        self._in_flight: set[_InFlight] = set()  # whichever turn they are of, ended ones too
         self._cut: dict[str, set[asyncio.Task]] = {}   # run_id -> calls a stop cancelled
         self._upstreams: dict[str, _Upstream] = {}
         self._local: dict[str, _LocalTool] = {}
@@ -323,17 +325,18 @@ class ToolGateway:
         the turn's task and would otherwise carry on after it. Each is
         recorded without a result: miragen cannot tell whether one that was
         running took effect, and undoes nothing."""
-        for log in self._active.values():
-            if log.run_id != run_id or log.stopped:
+        calls = [call for call in self._in_flight if call.log.run_id == run_id]
+        for call in calls:
+            if call.log.stopped or call.task is None:
                 continue
-            for call in log.in_flight:
-                log.calls.append(ToolCallRecord(
-                    tool_name=call.name, args=_args_json(call.arguments), ok=False,
-                    outcome="unknown" if call.running else "not_run"))
-                if call.task is not None:
-                    call.task.cancel()
-                    self._cut.setdefault(run_id, set()).add(call.task)
-            log.stopped = True
+            call.log.calls.append(ToolCallRecord(
+                tool_name=call.name, args=_args_json(call.arguments), ok=False,
+                outcome="unknown" if call.running else "not_run"))
+            call.task.cancel()
+            self._cut.setdefault(run_id, set()).add(call.task)
+        for log in [*self._active.values(), *(call.log for call in calls)]:
+            if log.run_id == run_id:
+                log.stopped = True
 
     async def drained(self, run_id: str) -> None:
         """Return once every call cut_run() cancelled has really ended."""
@@ -491,9 +494,9 @@ class ToolGateway:
             return _error(f"this run was stopped; '{name}' was not run")
         # Its own task, so that stopping the run can end the call without
         # touching the MCP request (or codex reader) that carries it.
-        call = _InFlight(name, arguments)
+        call = _InFlight(log, name, arguments)
         call.task = asyncio.create_task(self._serve_call(log, call, instance))
-        log.in_flight.add(call)
+        self._in_flight.add(call)
         try:
             return await call.task
         except asyncio.CancelledError:
@@ -502,7 +505,7 @@ class ToolGateway:
                 return _error(f"this run was stopped while '{name}' was in progress")
             raise
         finally:
-            log.in_flight.discard(call)
+            self._in_flight.discard(call)
 
     async def _serve_call(self, log: TurnLog, call: _InFlight, instance: str) -> types.CallToolResult:
         name, arguments = call.name, call.arguments
@@ -529,8 +532,13 @@ class ToolGateway:
         timing: dict = {"tool": name, "upstream": target.name if kind == "upstream" else None,
                         "start": time.monotonic()}
         try:
-            result = await self._execute(kind, target, raw, arguments, log.run_id, instance,
-                                         timing=timing)
+            with tracked_threads() as threads:
+                try:
+                    result = await self._execute(kind, target, raw, arguments, log.run_id,
+                                                 instance, timing=timing)
+                except asyncio.CancelledError:
+                    await threads.idle()  # a thread it started works on until it is done
+                    raise
         except Exception as exc:
             logger.warning("gateway tool %s failed: %s", name, exc)
             timing.update(end=time.monotonic(), ok=False)

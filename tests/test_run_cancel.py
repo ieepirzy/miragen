@@ -11,7 +11,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
 import miragen.app as app_module
@@ -20,7 +20,9 @@ from miragen import run_control
 from miragen.approval import build_approval_hooks
 from miragen.broker import get_broker
 from miragen.harness import HarnessResult
+from miragen.harness.base import HarnessTurn, cuttable
 from miragen.harness.gateway import ToolGateway
+from miragen.harness.threads import TrackedPool
 from miragen.models import AgentProfile, ApprovalRequest, ApprovalResponse
 from miragen.runs import RunStore
 
@@ -438,3 +440,206 @@ async def test_a_stream_refused_before_its_run_exists_frees_its_slot(world, monk
     with pytest.raises(ValueError, match="no such template"):
         await world.client.post("/run/stream", json={"prompt": "go"})
     assert app_module._active_runs == 0
+
+
+# ── never "ended" while something of the run still works ─────────────────────
+
+class Stream:
+    """A POST /run/stream whose client can go away, as a server reports it."""
+
+    def __init__(self) -> None:
+        self.gone = asyncio.Event()
+        self._asked = False
+        self.task = asyncio.create_task(app_module.app(
+            {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+             "path": "/run/stream", "raw_path": b"/run/stream", "query_string": b"",
+             "root_path": "", "scheme": "http", "server": ("t", 80), "client": ("c", 1),
+             "headers": [(b"content-type", b"application/json")]}, self._receive, self._send))
+
+    async def _receive(self):
+        if not self._asked:
+            self._asked = True
+            return {"type": "http.request", "body": b'{"prompt": "go"}', "more_body": False}
+        await self.gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(self, _message) -> None:
+        pass
+
+    async def disconnect(self) -> None:
+        self.gone.set()
+        await asyncio.wait_for(self.task, 10)
+
+
+@pytest.fixture
+def blocking(world):
+    """An agent streaming a reply whose tool blocks a thread."""
+    world.release, entered = threading.Event(), threading.Event()
+
+    def work(n: int) -> str:
+        entered.set()
+        world.release.wait(60)
+        world.effects.append("finished")
+        return "ok"
+
+    async def reply(messages, info):
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name="work", json_args='{"n": 1}', tool_call_id="call-1")}
+        else:
+            yield "done"
+
+    agent = Agent(FunctionModel(stream_function=reply))
+    agent.tool_plain(work)
+    app_module._agent = agent
+
+    async def busy() -> str:
+        async with asyncio.timeout(20):
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+        [run_id] = app_module._live_runs
+        return run_id
+
+    world.busy = busy
+    yield world
+    world.release.set()
+
+
+@pytest.mark.parametrize("first", ["disconnect", "abandon"])
+async def test_a_stopped_stream_ends_only_when_its_tool_has(blocking, monkeypatch, first):
+    monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.1)
+    stream = Stream()
+    run_id = await blocking.busy()
+    if first == "disconnect":
+        await stream.disconnect()
+    assert (await blocking.abandon(run_id)).json()["status"] == "running"
+    if first == "abandon":
+        await stream.disconnect()
+    await asyncio.sleep(0.1)
+    again = (await blocking.abandon(run_id)).json()
+    assert again["status"] == "running" and again["cancel_requested_at"]
+    assert app_module._active_runs == 1 and blocking.effects == []
+    blocking.release.set()
+    record = await blocking.ended(run_id)
+    assert blocking.effects == ["finished"]
+    assert (record["status"], record["exit_reason"]) == ("abandoned", "cancelled")
+    async with asyncio.timeout(10):
+        while app_module._active_runs:
+            await asyncio.sleep(0.01)
+
+
+async def test_a_stream_nobody_reads_any_more_is_ended_and_recorded(blocking):
+    stream = Stream()
+    run_id = await blocking.busy()
+    await stream.disconnect()
+    await asyncio.sleep(0.1)
+    assert (await blocking.record(run_id))["status"] == "running"
+    assert app_module._active_runs == 1
+    blocking.release.set()
+    record = await blocking.ended(run_id)
+    assert (record["status"], record["exit_reason"]) == ("interrupted", "client_disconnected")
+    assert record["cancel_requested_at"] is None
+    assert (await blocking.abandon(run_id)).status_code == 409
+
+
+async def test_a_tools_cleanup_and_its_threads_are_waited_for(world, monkeypatch):
+    """The harness has ended, but a call it made through the gateway has not:
+    it tidies up, and a thread it handed work to goes on."""
+    monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.1)
+    asyncio.get_running_loop().set_default_executor(TrackedPool())
+    started, release, tidied = threading.Event(), threading.Event(), []
+
+    def in_a_thread() -> None:
+        started.set()
+        release.wait(60)
+        world.effects.append("thread done")
+
+    async def work() -> str:
+        """Work."""
+        try:
+            await asyncio.to_thread(in_a_thread)
+        finally:
+            await asyncio.sleep(0.3)
+            tidied.append(1)
+        return "ok"
+
+    class Harness:
+        name = "fake"
+        gateway = ToolGateway(_profile(), runtime_tools=[work])
+
+        async def run(self, turn):
+            with self.gateway.turn("chat", turn.run_id):
+                asyncio.create_task(self.gateway.call_tool("work", {}, instance="chat"))
+                await asyncio.sleep(60)
+
+    monkeypatch.setattr(app_module, "_harness", Harness())
+    run_id = await world.launch()
+    try:
+        async with asyncio.timeout(20):
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+        assert (await world.abandon(run_id)).json()["status"] == "running"
+        await asyncio.sleep(0.5)
+        assert tidied == [1] and (await world.record(run_id))["status"] == "running"
+    finally:
+        release.set()
+    assert (await world.ended(run_id))["status"] == "abandoned"
+    assert world.effects == ["thread done"]
+
+
+async def test_only_the_calls_cleanup_is_left(world, monkeypatch):
+    """As above without a thread: what the run's record waits for."""
+    tidied = []
+
+    async def work() -> str:
+        """Work."""
+        try:
+            world.started.set()
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(0.3)
+            tidied.append(1)
+        return "ok"
+
+    class Harness:
+        name = "fake"
+        gateway = ToolGateway(_profile(), runtime_tools=[work])
+
+        async def run(self, turn):
+            with self.gateway.turn("chat", turn.run_id):
+                asyncio.create_task(self.gateway.call_tool("work", {}, instance="chat"))
+                await asyncio.sleep(60)
+
+    monkeypatch.setattr(app_module, "_harness", Harness())
+    run_id = await world.launch()
+    await world.started.wait()
+    assert (await world.abandon(run_id)).json()["status"] == "abandoned"
+    assert tidied == [1]
+
+
+async def test_a_turn_is_cut_once_and_not_at_all_when_settled():
+    log = []
+
+    async def body(settle: bool):
+        turn.partial.settled = settle
+        try:
+            await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)
+            log.append("tidied")
+            raise
+        return "result"
+
+    for settle in (False, True):
+        turn = HarnessTurn(prompt="p", instance=None)
+        task = asyncio.create_task(cuttable(turn, body(settle)))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        for _ in range(3):
+            task.cancel()
+            await asyncio.sleep(0)
+        if settle:
+            assert await task == "result"
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert log == ["tidied"]

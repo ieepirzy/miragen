@@ -48,6 +48,7 @@ from miragen.harness import (
     build_model_harness, forget_inactive_harnesses, profile_harness,
     pydantic_ai_model,
 )
+from miragen.harness.threads import TrackedPool
 from miragen.load import load_profile
 from miragen.profile_contract import SUPPORTED_PROFILE_CONTRACTS
 from miragen.models import (
@@ -573,9 +574,10 @@ def _start_run(**fields) -> RunRecord:
     return record
 
 
-def _live_run(record: RunRecord | None) -> LiveRun | None:
+def _live_run(record: RunRecord | None) -> LiveRun:
+    """The run's handle; a run without a record has one nobody can reach."""
     if record is None:
-        return None
+        return LiveRun(None)
     return _live_runs.setdefault(record.run_id, LiveRun(record))
 
 
@@ -591,10 +593,6 @@ def _finish_run(record: RunRecord, **outcome) -> None:
     _retire_run(record.run_id)
 
 
-async def _step(live: LiveRun | None, coro):
-    return await (live.step(coro) if live is not None else coro)
-
-
 def _cut_run(run_id: str) -> None:
     """Stop what runs for a run outside its turn's own task."""
     gateway = getattr(_harness, "gateway", None)
@@ -603,37 +601,47 @@ def _cut_run(run_id: str) -> None:
     get_broker().withdraw_run(run_id)
 
 
-async def _record_stopped(
-    record: RunRecord, turn: HarnessTurn | None = None, *, output: str | None = None,
+async def _record_cut(
+    record: RunRecord | None, live: LiveRun, *, output: str | None = None,
     timings: dict | None = None,
 ) -> None:
-    """End a stopped run, keeping what it had done. Called once the turn's
-    task is over, so its child process and tool calls are too."""
+    """End a run that was cut short, keeping what it had done. Called once
+    the turn's task is over, so its child process is too; its tool calls are
+    waited for here."""
+    if record is None:
+        return
+    _cut_run(record.run_id)  # an approval it queued while it was ending, too
     gateway = getattr(_harness, "gateway", None)
     if gateway is not None:
         await gateway.drained(record.run_id)
-    partial = turn.partial.result if turn is not None else None
+    partial = live.turn.partial.result if live.turn is not None else None
     calls = partial.tool_calls if partial is not None else []
     output = output or (partial.output if partial is not None else None) or None
     usage = partial.usage if partial is not None else None
+    if live.requested:
+        ending = {"status": STOPPED_STATUS, "exit_reason": STOPPED_EXIT_REASON,
+                  "error": STOPPED_ERROR}
+    else:
+        ending = {"status": "interrupted", "exit_reason": "client_disconnected",
+                  "error": "the client this run was streaming to went away"}
     if _run_store is not None:
         _finish_run(
-            record, status=STOPPED_STATUS, exit_reason=STOPPED_EXIT_REASON, error=STOPPED_ERROR,
-            output=output, usage=usage, tool_calls=calls, tool_call_count=len(calls),
-            tool_call_failures=sum(1 for c in calls if not c.ok),
+            record, **ending, output=output, usage=usage, tool_calls=calls,
+            tool_call_count=len(calls), tool_call_failures=sum(1 for c in calls if not c.ok),
             timings=timings,
         )
         _write_model_run_events(record.run_id, tool_calls=calls, usage=usage, output=output,
-                                cancelled=True)
+                                error=ending["error"], cancelled=live.requested)
         _record_audio_artifacts(record.run_id)
+    status = "cancelled" if live.requested else "interrupted"
     if _memory is not None:
         await _memory.finish_turn(
             instance=record.instance, run_id=record.run_id, trigger=record.trigger,
-            status="cancelled", summary=output, error=STOPPED_ERROR,
+            status=status, summary=output, error=ending["error"],
         )
     if _bridge_memory is not None:
         await _bridge_memory.finish(instance=record.instance, run_id=record.run_id,
-                                    output=output, status="cancelled")
+                                    output=output, status=status)
 
 
 async def _memory_context(
@@ -700,18 +708,36 @@ async def run_agent(
     # degrade explicitly; they never fail the run.
     live = _live_run(record)
     try:
-        memory_text = await _step(live, _memory_context(
+        return await _run_live(
+            live, prompt, use_history=use_history, record=record,
+            mcp_secret_env=mcp_secret_env, instance=instance, effort=effort)
+    finally:
+        # However it ended (its own ending is written by then, unless the
+        # process is shutting down), nothing of it runs any more.
+        if record is not None:
+            _retire_run(record.run_id)
+
+
+async def _run_live(
+    live: LiveRun,
+    prompt: str,
+    *,
+    use_history: bool,
+    record: RunRecord | None,
+    mcp_secret_env: dict[str, str] | None,
+    instance: str | None,
+    effort: Effort | None,
+) -> str:
+    """run_agent's turn, stoppable at every step."""
+    try:
+        memory_text = await live.step(_memory_context(
             instance=instance,
             run_id=record.run_id if record is not None else None,
             trigger=record.trigger if record is not None else "direct",
             prompt=prompt,
         ))
     except RunCancelled:
-        await _record_stopped(record)
-        raise
-    except BaseException:
-        if record is not None:
-            _retire_run(record.run_id)
+        await _record_cut(record, live)
         raise
 
     history_instance = instance or DEFAULT_INSTANCE
@@ -725,6 +751,7 @@ async def run_agent(
         mirarun=_mirarun_refs(record),
         effort=effort,
     )
+    live.turn = turn
     harness = _model_harness()
 
     run_ctx = (
@@ -741,7 +768,7 @@ async def run_agent(
     instance_token = _current_instance.set(instance)
     try:
         with run_ctx as run_span:
-            result = await _step(live, harness.run(turn))
+            result = await live.step(harness.run(turn))
             if run_span is not None and result.usage is not None:
                 if result.usage.input_tokens:
                     run_span.set_attribute("gen_ai.usage.input_tokens", result.usage.input_tokens)
@@ -754,7 +781,7 @@ async def run_agent(
                     run_span.set_attribute("gen_ai.usage.cache_creation.input_tokens",
                                            result.usage.cache_write_tokens)
     except RunCancelled as e:
-        await _record_stopped(record, turn, timings=e.timings)
+        await _record_cut(record, live, timings=e.timings)
         raise
     except Exception as e:
         if record is not None and _run_store is not None:
@@ -771,10 +798,6 @@ async def run_agent(
         if _bridge_memory is not None:
             await _bridge_memory.finish(instance=instance, run_id=record.run_id if record else None,
                                         output=None, status="failed")
-        raise
-    except BaseException:
-        if record is not None:
-            _retire_run(record.run_id)  # shutting down: nothing runs any more
         raise
     finally:
         _current_run_id.reset(run_id_token)
@@ -1188,6 +1211,9 @@ async def lifespan(app: FastAPI):
     _telemetry = telemetry_from_env(_profile)
     if _telemetry is not None:
         logger.info("OTLP telemetry enabled")
+
+    # asyncio.to_thread in a tool: a stopped run waits for it (harness/threads.py).
+    asyncio.get_running_loop().set_default_executor(TrackedPool(thread_name_prefix="miragen"))
 
     _migrate_legacy_history()
 
@@ -1836,10 +1862,11 @@ async def abandon_run(run_id: str):
     live = _live_runs.get(record.run_id)
     if record.status == "running":
         if live is None:
-            # Its turn is gone without having written an ending (a dropped
-            # /run/stream connection): nothing to stop, so end the record.
-            record.cancel_requested_at = datetime.now(timezone.utc)
-            await _record_stopped(record)
+            # A live run is forgotten only once nothing of it runs. So nothing
+            # does; its ending was never written (the disk was full, say).
+            stale = LiveRun(record)
+            stale.request(lambda: None)
+            await _record_cut(record, stale)
         else:
             if live.request(lambda: _cut_run(record.run_id)):
                 _run_store.save(live.record)
@@ -2802,11 +2829,11 @@ async def run_stream(request: RunRequest):
 
         live = _live_run(record)
         try:
-            memory_text = await _step(live, _memory_context(
+            memory_text = await live.step(_memory_context(
                 instance=instance, run_id=record.run_id if record is not None else None,
                 trigger="http", prompt=prompt))
         except RunCancelled as e:
-            await _record_stopped(record)
+            await _record_cut(record, live)
             raise _stopped_409(e) from None
         turn = HarnessTurn(
             prompt=prompt,
@@ -2815,24 +2842,29 @@ async def run_stream(request: RunRequest):
             run_id=record.run_id if record is not None else None,
             extra_instructions=memory_text,
         )
+        live.turn = turn
         harness = _model_harness()
-    except Exception:
+    except BaseException:
         release()
         if record is not None:
             _retire_run(record.run_id)
         raise
 
-    async def _drive(push: Callable[[str], None]):
-        async with harness.stream(turn) as stream:
-            async for chunk in stream:
-                push(chunk)
-            return stream.result
+    chunks: list[str] = []
+    stream = TaskStream()
 
-    async def event_stream():
-        chunks: list[str] = []
+    async def _drive():
+        async with harness.stream(turn) as deltas:
+            async for chunk in deltas:
+                chunks.append(chunk)
+                stream.push(chunk)
+            return deltas.result
+
+    async def _run_stream():
+        """The turn, in a task of its own: it owns the run until everything
+        of it has ended, whatever becomes of the response that reads it."""
         # §18.2: streaming runs get the same run-span/context wrapper as
-        # ordinary runs — identity stamped on every child span, cleanup on
-        # cancellation/failure via the try/finally around the generator.
+        # ordinary runs — identity stamped on every child span.
         run_ctx = (
             _telemetry.run_span(
                 "agent run",
@@ -2844,75 +2876,79 @@ async def run_stream(request: RunRequest):
             else nullcontext()
         )
         try:
-          with run_ctx as run_span:
-            # The turn runs in its own task, so a stop request can end it
-            # without tearing down this response.
-            stream = TaskStream()
-            task = asyncio.create_task(_step(live, _drive(stream.push)))
-            stream.attach(task)
-            try:
-                async for chunk in stream:
-                    chunks.append(chunk)
-                    yield f"data: {chunk}\n\n"
-                stream_result = stream.result
-            except RunCancelled as e:
-                await _record_stopped(record, turn, output="".join(chunks), timings=e.timings)
-                # No [DONE]: the reply is not complete.
-                yield "event: cancelled\ndata:\n\n"
-                return
-            except Exception as e:
+            with run_ctx as run_span:
+                try:
+                    result = await live.step(_drive())
+                except RunCancelled as e:
+                    await _record_cut(record, live, output="".join(chunks), timings=e.timings)
+                    raise
+                except Exception as e:
+                    if record is not None and _run_store is not None:
+                        _finish_run(record, status="failed", error=str(e),
+                                    output="".join(chunks) or None,
+                                    timings=getattr(e, "timings", None),
+                                    session_rotated=getattr(e, "session_rotated", None))
+                        _write_model_run_events(record.run_id, error=str(e))
+                        if _memory is not None:
+                            await _memory.finish_turn(
+                                instance=instance, run_id=record.run_id,
+                                trigger="http", status="failed", error=str(e),
+                            )
+                    raise
+                output = "".join(chunks)
                 if record is not None and _run_store is not None:
-                    _finish_run(record, status="failed", error=str(e), output="".join(chunks) or None,
-                                timings=getattr(e, "timings", None),
-                                session_rotated=getattr(e, "session_rotated", None))
-                    _write_model_run_events(record.run_id, error=str(e))
+                    usage, tool_calls = result.usage, result.tool_calls
+                    _finish_run(
+                        record,
+                        status="succeeded",
+                        output=output,
+                        usage=usage,
+                        tool_calls=tool_calls,
+                        tool_call_count=len(tool_calls),
+                        tool_call_failures=sum(1 for c in tool_calls if not c.ok),
+                        timings=getattr(result, "timings", None),
+                        session_rotated=getattr(result, "session_rotated", None),
+                    )
+                    _write_model_run_events(
+                        record.run_id, tool_calls=tool_calls, usage=usage, output=output
+                    )
                     if _memory is not None:
                         await _memory.finish_turn(
                             instance=instance, run_id=record.run_id,
-                            trigger="http", status="failed", error=str(e),
+                            trigger="http", status="succeeded", summary=output,
                         )
-                raise
-            finally:
-                if not task.done():  # the client went away
-                    task.cancel()
-                    with suppress(BaseException):
-                        await task
-                    if live is not None and live.requested:
-                        await _record_stopped(record, turn, output="".join(chunks))
-            if record is not None and _run_store is not None:
-                usage, tool_calls = stream_result.usage, stream_result.tool_calls
-                _finish_run(
-                    record,
-                    status="succeeded",
-                    output="".join(chunks),
-                    usage=usage,
-                    tool_calls=tool_calls,
-                    tool_call_count=len(tool_calls),
-                    tool_call_failures=sum(1 for c in tool_calls if not c.ok),
-                    timings=getattr(stream_result, "timings", None),
-                    session_rotated=getattr(stream_result, "session_rotated", None),
-                )
-                _write_model_run_events(
-                    record.run_id, tool_calls=tool_calls, usage=usage, output="".join(chunks)
-                )
-                if _memory is not None:
-                    await _memory.finish_turn(
-                        instance=instance, run_id=record.run_id,
-                        trigger="http", status="succeeded", summary="".join(chunks),
-                    )
-                if _bridge_memory is not None:
-                    await _bridge_memory.finish(instance=instance, run_id=record.run_id,
-                                                output="".join(chunks), status="succeeded")
-                if run_span is not None and usage is not None:
-                    if usage.input_tokens:
-                        run_span.set_attribute("gen_ai.usage.input_tokens", usage.input_tokens)
-                    if usage.output_tokens:
-                        run_span.set_attribute("gen_ai.usage.output_tokens", usage.output_tokens)
-            yield "data: [DONE]\n\n"
+                    if _bridge_memory is not None:
+                        await _bridge_memory.finish(instance=instance, run_id=record.run_id,
+                                                    output=output, status="succeeded")
+                    if run_span is not None and usage is not None:
+                        if usage.input_tokens:
+                            run_span.set_attribute("gen_ai.usage.input_tokens", usage.input_tokens)
+                        if usage.output_tokens:
+                            run_span.set_attribute("gen_ai.usage.output_tokens", usage.output_tokens)
+                return result
         finally:
             if record is not None:
                 _retire_run(record.run_id)
             release()
+
+    task = _spawn_background(_run_stream())
+    # Retrieved here too: after a disconnect nobody reads how it ended.
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    stream.attach(task)
+
+    async def event_stream():
+        try:
+            async for chunk in stream:
+                yield f"data: {chunk}\n\n"
+        except RunCancelled:
+            # No [DONE]: the reply is not complete.
+            yield "event: cancelled\ndata:\n\n"
+        else:
+            yield "data: [DONE]\n\n"
+        finally:
+            # The client went away: end the turn. Its task sees it through.
+            if not task.done():
+                live.cut_short(lambda: _cut_run(record.run_id) if record is not None else None)
 
     headers = {"X-Miragen-Run-Id": record.run_id} if record is not None else None
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers=headers)

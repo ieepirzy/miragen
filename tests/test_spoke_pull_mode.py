@@ -796,9 +796,11 @@ def test_a_stopped_run_is_relayed_until_the_agent_says_it_has_ended():
     intent = world.running()
     world.deliver(intent, kind="abandon")
     world.agent.events = [{"seq": 1, "type": "run.cancel_requested"}]
-    world.spoke.tick()
+    for _ in range(3):  # nothing new to relay, but the run has not ended
+        world.spoke.tick()
+        assert world.spoke.runs
     assert world.hub.settles[0][1]["status"] == "accepted"
-    assert world.hub.pages[-1][1]["run"]["status"] == "running" and world.spoke.runs
+    assert {page["run"]["status"] for _, page in world.hub.pages} == {"running"}
     world.agent.events.append({"seq": 2, "type": "turn.cancelled"})
     world.agent.status = "abandoned"
     world.spoke.tick()

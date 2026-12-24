@@ -340,26 +340,39 @@ run workspace). An agent without the capability in `/health` answers 400.
 - **Callers waiting on the run:** `POST /run` answers `409`; `/run/stream`
   ends with `event: cancelled` and no `[DONE]`; `on_complete` does not fire.
 
-**Why `abandoned` and not a new `cancelled` status.** MiraRun's projector
-knows both as terminal, but a deployed MiraRun's chat turns
-(`BACKEND_TERMINAL`), its spoke result route (`_TURN_STATUSES`) and an older
-spoke's `STOPPED_RUN_STATUSES` know only `abandoned`. A status they don't
-know reads as still running there: a chat turn that never ends, a run
-relayed forever. No model-tier run ends `abandoned` any other way, and
-`exit_reason` says why.
+**Why `abandoned` and not a new status.** It has always been in the record's
+vocabulary as a final state, so clients from before this capability read it
+as one. A word they don't know could read as still running. No model-tier run
+ends `abandoned` any other way, and `exit_reason` says why.
 
-**How long it takes**, by harness (the bounds are the code's; not timed
-against the real CLIs):
+**`abandoned` is written last.** The run keeps its slot and reads `running`
+until its model request, its tool calls and every process of its CLI have
+ended: commands it started in a session of their own and detached ones
+included. A stop that arrives when the turn has its result, and only its
+process is being ended, changes nothing: the run ends as it would have.
 
-| Harness | What a stop does | Takes |
+**How long it takes**, by harness. "At worst" is a CLI that ignores
+everything, measured with scripted CLIs, not the real ones. If the harness's own client
+hangs as well, the code gives up on it after 16 s in all.
+
+| Harness | What a stop does | At worst |
 |---|---|---|
-| pydantic-ai | Drops the model request or async tool. A synchronous tool runs in a thread nothing can interrupt: the run stays `running` until it returns. | at once; a synchronous tool: its own time |
-| Grok | `session/cancel`, up to 5 s to save the session, then its process group is killed | at most about 10 s |
-| Claude Code | Interrupt, up to 5 s for the turn's final usage; then the SDK's close (end of input, SIGTERM, SIGKILL), and whatever its commands left running is killed | at most about 25 s, for a CLI that ignores everything |
-| Codex | `turn/interrupt` (up to 5 s), end of input (3 s), then kill | at most about 8 s |
+| pydantic-ai | Drops the model request or async tool, and waits for the tool to tidy up. | at once, see below |
+| Grok | `session/cancel` and up to 5 s to save the session, then a kill. | about 6 s |
+| Codex | `turn/interrupt` (up to 5 s), end of input (3 s), then a kill. | about 9 s |
+| Claude Code | Interrupt (up to 5 s, for the final usage), end of input (5 s), then a kill. | about 11 s |
 
-A command that detached itself completely from its CLI, and work a tool
-handed to another service, are out of reach.
+Three things have no bound of their own, and the run reads `running` for as
+long as they take, since they cannot be interrupted: a synchronous tool, or
+one that uses `asyncio.to_thread`; an MCP or gateway tool's own tidying up; and git while it
+prepares an engineer's workspace (at most 10 minutes per git command).
+
+What stays out of reach: work a tool handed to another service (a peer
+agent's run, say), and threads or processes a custom tool manages by itself.
+Such a call is recorded as `unknown`.
+
+**A `/run/stream` client that goes away** ends its run too: `interrupted`,
+`exit_reason: client_disconnected`, or `abandoned` if it was also stopped.
 
 A spoke forwards an `abandon` delivery to this route at most once and then
 relays the run until its record says it has ended. A 409 settles the delivery

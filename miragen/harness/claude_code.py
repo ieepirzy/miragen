@@ -74,15 +74,15 @@ from pathlib import Path
 from typing import Any
 
 from miragen.harness.base import (
-    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, parse_harness_model,
-    usage_so_far,
+    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, cuttable,
+    parse_harness_model, usage_so_far,
 )
 from miragen.harness.engineer import (
     SubagentDepthPolicy, WorkspaceError, git_env, harness_spec, is_engineer, provision_workspace,
     remove_workdir, workspace_cwd, write_git_files,
 )
 from miragen.harness.gateway import ToolGateway, _capability_entries
-from miragen.harness.procs import Proc, kill_survivors, process_tree
+from miragen.harness.procs import end_process, ended, uncancelled
 from miragen.harness.served import ServedLedger
 from miragen.memory.claude_code import SCRUBBED_ENV, WORKER_ENV
 from miragen.models import AgentProfile, CallUsage, RunUsage, anthropic_usage_fields
@@ -231,8 +231,6 @@ class _Agent:
     last_used: float = field(default_factory=time.monotonic)
     reserved: int = 0
     dead: bool = False
-    # A cancelled turn's processes, killed if they outlive the disconnect.
-    tree: set[Proc] = field(default_factory=set)
     # sha256 of the MiraDesign run token the plugin's MCP server last
     # connected with (None: no token), or _MCP_UNKNOWN.
     mcp_run_token: str | None = _MCP_UNKNOWN
@@ -241,11 +239,11 @@ class _Agent:
     def busy(self) -> bool:
         return self.reserved > 0 or self.lock.locked()
 
-    @property
-    def pid(self) -> int | None:
-        """The CLI's pid (the SDK keeps it private)."""
-        process = getattr(getattr(self.client, "_transport", None), "_process", None)
-        return getattr(process, "pid", None)
+
+def _cli_pid(client: Any) -> int | None:
+    """The CLI's pid (the SDK keeps it private)."""
+    process = getattr(getattr(client, "_transport", None), "_process", None)
+    return getattr(process, "pid", None)
 
 
 def _run_token_digest(token: str | None) -> str | None:
@@ -834,9 +832,15 @@ class ClaudeCodeHarness(MiraRunEnv):
         if not self.engineer:
             return None
         try:
-            return await provision_workspace(self.settings.claude_home,
-                                             self.settings.workdirs / instance, self.profile,
-                                             self._repo_locks)
+            # Not cut short: git runs in a thread, and would go on there.
+            return await uncancelled(provision_workspace(
+                self.settings.claude_home, self.settings.workdirs / instance, self.profile,
+                self._repo_locks))
+        except asyncio.CancelledError:
+            if ephemeral:
+                with contextlib.suppress(Exception):
+                    remove_workdir(self.settings.workdirs / instance, ignore_errors=True)
+            raise
         except WorkspaceError as exc:
             if ephemeral:
                 with contextlib.suppress(Exception):
@@ -863,8 +867,7 @@ class ClaudeCodeHarness(MiraRunEnv):
         try:
             await client.connect()
         except BaseException as exc:
-            with contextlib.suppress(Exception):
-                await client.disconnect()
+            await self._end(client, instance)
             if known and isinstance(exc, Exception):
                 # A session file that exists but won't resume (corrupt,
                 # incompatible): don't fail every turn on it — start over.
@@ -879,9 +882,14 @@ class ClaudeCodeHarness(MiraRunEnv):
         if not ephemeral and not known:
             entry = self._load_state().get(instance) or {}
             sessions = [*(entry.get("sessions") or []), session_id]
-            await self._update_instance(instance, session_id=session_id, sessions=sessions,
-                                        seq=int(entry.get("seq") or 0) or self._first_seq(instance),
-                                        session_started_at=time.time())
+            try:
+                await self._update_instance(
+                    instance, session_id=session_id, sessions=sessions,
+                    seq=int(entry.get("seq") or 0) or self._first_seq(instance),
+                    session_started_at=time.time())
+            except BaseException:
+                await self._end(client, instance)  # nobody else knows of it yet
+                raise
         return _Agent(instance=instance, client=client, session_id=session_id,
                       ephemeral=ephemeral, stderr=stderr)
 
@@ -929,7 +937,33 @@ class ClaudeCodeHarness(MiraRunEnv):
         agent = self._agents.pop(instance, None)
         if agent is not None:
             with contextlib.suppress(Exception):
-                await agent.client.disconnect()
+                await uncancelled(agent.client.disconnect())
+
+    async def _end(self, client: Any, instance: str) -> None:
+        """End a CLI and every command it or an earlier process of this
+        instance started: they all carry the instance's gateway token."""
+        await uncancelled(end_process(_cli_pid(client), client.disconnect(),
+                                      self.gateway.credential(instance)))
+
+    async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
+        """The end of a turn, for its process. The agent stays reserved until
+        its process is gone, so nothing else drops it and calls it done."""
+        try:
+            if ephemeral or agent.dead:
+                if self._agents.get(agent.instance) is agent:
+                    del self._agents[agent.instance]
+                await self._end(agent.client, agent.instance)
+        finally:
+            agent.reserved -= 1
+        if ephemeral:  # nothing of a one-off run outlives it
+            path = self._session_file(agent.session_id)
+            if path is not None:
+                path.unlink()
+                shutil.rmtree(path.with_suffix(""), ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    path.parent.rmdir()
+            with contextlib.suppress(Exception):
+                remove_workdir(self.settings.workdirs / agent.instance, ignore_errors=True)
 
     def _ensure_reaper(self) -> None:
         if self._reaper is None or self._reaper.done():
@@ -1028,10 +1062,12 @@ class ClaudeCodeHarness(MiraRunEnv):
                                                 on_text(text)
                                 elif isinstance(message, ResultMessage):
                                     result = message
+                                    turn.partial.settled = True
                     except TimeoutError:
-                        with contextlib.suppress(Exception):
-                            await agent.client.interrupt()
                         agent.dead = True
+                        with contextlib.suppress(Exception):
+                            async with asyncio.timeout(INTERRUPT_S):
+                                await agent.client.interrupt()
                         raise ClaudeCodeHarnessError(
                             f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
                     except asyncio.CancelledError:
@@ -1040,7 +1076,6 @@ class ClaudeCodeHarness(MiraRunEnv):
                         # and be read as the next turn's reply, and its tool calls
                         # would run under the next turn: stop it and respawn.
                         agent.dead = True
-                        agent.tree = process_tree(agent.pid)
                         with contextlib.suppress(Exception):
                             # Bounded: the SDK waits a minute for a wedged CLI.
                             async with asyncio.timeout(INTERRUPT_S):
@@ -1050,9 +1085,11 @@ class ClaudeCodeHarness(MiraRunEnv):
                                 async for message in agent.client.receive_response():
                                     if isinstance(message, AssistantMessage):
                                         _note_response(responses, message)
+                                        if not message.parent_tool_use_id:
+                                            chunks += [b.text for b in message.content
+                                                       if isinstance(b, TextBlock)]
                                     elif isinstance(message, ResultMessage):
                                         result = message
-                        agent.tree |= process_tree(agent.pid)
                         turn.partial.result = HarnessResult(
                             output="".join(chunks), tool_calls=list(log.calls),
                             usage=_partial_usage(result, responses))
@@ -1066,21 +1103,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
-            agent.reserved -= 1
-            if ephemeral or agent.dead:
-                async with self._spawn_lock:
-                    if self._agents.get(instance) is agent:
-                        await self._drop(instance)
-                kill_survivors(agent.tree)
-            if ephemeral:  # nothing of a one-off run outlives it
-                path = self._session_file(agent.session_id)
-                if path is not None:
-                    path.unlink()
-                    shutil.rmtree(path.with_suffix(""), ignore_errors=True)
-                    with contextlib.suppress(OSError):
-                        path.parent.rmdir()
-                with contextlib.suppress(Exception):
-                    remove_workdir(self.settings.workdirs / instance, ignore_errors=True)
+            await uncancelled(self._finish(agent, ephemeral=ephemeral))
         if result is None:
             raise ClaudeCodeHarnessError("claude ended the turn without a result")
         if not ephemeral:
@@ -1107,20 +1130,19 @@ class ClaudeCodeHarness(MiraRunEnv):
             self.served.mark(instance, NAME, seq)
 
     async def run(self, turn: HarnessTurn) -> HarnessResult:
-        return await self._turn(turn, None)
+        return await cuttable(turn, self._turn(turn, None))
 
     @contextlib.asynccontextmanager
     async def stream(self, turn: HarnessTurn) -> AsyncIterator[TaskStream]:
         stream = TaskStream()
-        task = asyncio.create_task(self._turn(turn, stream.push))
+        task = asyncio.create_task(cuttable(turn, self._turn(turn, stream.push)))
         stream.attach(task)
         try:
             yield stream
         finally:
             if not task.done():
                 task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
+                await ended(task)
 
     # ── sessions ─────────────────────────────────────────────────────────
     def session_info(self, instance: str) -> dict | None:
@@ -1186,6 +1208,8 @@ class ClaudeCodeHarness(MiraRunEnv):
     async def aclose(self) -> None:
         if self._reaper is not None:
             self._reaper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reaper  # it may be ending a process right now
         for instance in list(self._agents):
             await self._drop(instance)
 

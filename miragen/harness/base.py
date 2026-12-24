@@ -19,10 +19,10 @@ harvest and resumable threads, never went through here.)
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from miragen.models import RunUsage, ToolCallRecord, mirarun_env
 
@@ -53,6 +53,9 @@ class TurnPartial:
     turn task is cancelled fills it, ends its child process, and re-raises."""
 
     result: "HarnessResult | None" = None
+    # The turn has its ending; only tidying up is left. A cancellation from
+    # here on neither interrupts the tidying nor loses the result.
+    settled: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,6 +151,27 @@ class TaskStream:
         if self._result is None:
             raise RuntimeError("stream not finished")
         return self._result
+
+
+async def cuttable(turn: HarnessTurn, coro: Coroutine[Any, Any, "HarnessResult"]) -> "HarnessResult":
+    """Run a turn so that cancelling it is safe at any moment: the turn is cut
+    at most once (a second cancellation would interrupt the ending of its
+    process), not at all once it has settled, and this returns only when the
+    turn has really ended."""
+    task = asyncio.create_task(coro)
+    cancelled = 0
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            if not cancelled and not turn.partial.settled:
+                task.cancel()
+            cancelled += 1
+    result = task.result()  # raises what ended the turn, a cut included
+    if (current := asyncio.current_task()) is not None:
+        for _ in range(cancelled):
+            current.uncancel()
+    return result
 
 
 class InstanceBusyError(RuntimeError):

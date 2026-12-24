@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -20,37 +19,15 @@ from pydantic_ai import Agent, capture_run_messages
 
 from miragen.approval import awaiting_approval
 from miragen.harness.base import (
-    PYDANTIC_AI, HarnessResult, HarnessTurn, LoadHistory, SaveHistory,
+    PYDANTIC_AI, HarnessResult, HarnessTurn, LoadHistory, SaveHistory, cuttable,
 )
+from miragen.harness.threads import TOOL_THREADS, tracked_threads
 from miragen.runs import extract_partial_details, extract_run_details
 
 logger = logging.getLogger(__name__)
 
 # (secret_env, extra_instructions) -> (agent, limits)
 BuildRunAgent = Callable[[dict | None, str | None], tuple[Any, Any]]
-
-
-# Where synchronous tools run: as many at once as pydantic-ai's own default.
-_TOOL_THREADS = ThreadPoolExecutor(max_workers=40, thread_name_prefix="miragen-tool")
-
-
-class _TurnThreads(Executor):
-    """One turn's view of _TOOL_THREADS. Cancelling the turn leaves a
-    synchronous tool running in its thread; this is how to wait for it."""
-
-    def __init__(self) -> None:
-        self._futures: set[Future] = set()
-
-    def submit(self, fn, /, *args, **kwargs) -> Future:
-        future = _TOOL_THREADS.submit(fn, *args, **kwargs)
-        self._futures.add(future)
-        future.add_done_callback(self._futures.discard)
-        return future
-
-    async def idle(self) -> None:
-        running = [asyncio.wrap_future(f) for f in list(self._futures)]
-        if running:
-            await asyncio.wait(running)
 
 
 class PydanticAIHarness:
@@ -95,9 +72,9 @@ class PydanticAIHarness:
         would be refused by the model on the next one."""
         waiting: set[str] = set()
         token = awaiting_approval.set(waiting)
-        threads = _TurnThreads()
         try:
-            with Agent.using_thread_executor(threads), capture_run_messages() as messages:
+            with (tracked_threads() as threads, Agent.using_thread_executor(TOOL_THREADS),
+                  capture_run_messages() as messages):
                 try:
                     yield
                 except asyncio.CancelledError:
@@ -111,6 +88,9 @@ class PydanticAIHarness:
             awaiting_approval.reset(token)
 
     async def run(self, turn: HarnessTurn) -> HarnessResult:
+        return await cuttable(turn, self._run(turn))
+
+    async def _run(self, turn: HarnessTurn) -> HarnessResult:
         agent, limits = self._agent_for(turn)
         history = self._history(turn)
         async with self._keep_partial(turn, history):
@@ -151,6 +131,7 @@ class _PydanticStream:
             usage, tool_calls = None, []
         self._result = HarnessResult(output="".join(self._chunks), usage=usage,
                                      tool_calls=tool_calls)
+        self._turn.partial.settled = True
 
     @property
     def partial_output(self) -> str:
