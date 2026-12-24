@@ -20,6 +20,7 @@ pytest.importorskip("claude_agent_sdk")
 
 import miragen.app as app_module
 from miragen import broker as broker_module
+from miragen.harness import procs
 from miragen.harness.claude_code import ClaudeCodeHarness, ClaudeCodeSettings
 from miragen.harness.gateway import ToolGateway
 from miragen.harness.procs import uncancelled
@@ -340,7 +341,53 @@ async def test_a_queued_approval_cannot_act_for_a_stopped_run(client, grok_env, 
 async def test_dropping_an_idle_process_never_waits_for_what_holds_its_pipes(codex_env, pids):
     harness = codex_env.harness()
     await harness.run(codex.turn(f"SPAWN {pids.path} DONE"))
-    server_pid, *_ = await pids.read()
+    server_pid, *commands = await pids.read()
     os.kill(server_pid, signal.SIGSTOP)  # deaf to the end of its input too
-    await asyncio.wait_for(harness._drop("chat"), 15)
+    dropping = asyncio.create_task(harness._drop("chat"))
+    done, _ = await asyncio.wait({dropping}, timeout=15)
+    for pid in commands:
+        os.kill(pid, 9)  # lets go of the pipes, so that a failure ends too
+    await dropping
+    assert done
     assert not _running(server_pid)
+
+
+@needs_proc
+async def test_a_stop_while_a_refused_run_is_tidied_up(client, grok_env, pids, monkeypatch):
+    """No result this time, so the stop decides the ending; it still does not
+    interrupt the ending of the process, and what the run had said is kept."""
+    harness = grok_env.harness()
+    client.use(harness)
+    monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.05)
+    ending, go_on = asyncio.Event(), asyncio.Event()
+    end = harness._end
+
+    async def slow_end(*args):
+        ending.set()
+        await go_on.wait()
+        await end(*args)
+
+    monkeypatch.setattr(harness, "_end", slow_end)
+    run_id = (await client.post("/run/async", json={
+        "prompt": f"SPAWN {pids.path}\nSAY so far\nFAIL"})).json()["run_id"]
+    found = await pids.read()
+    await asyncio.wait_for(ending.wait(), 60)
+    assert (await client.post(f"/runs/{run_id}/abandon")).json()["status"] == "running"
+    go_on.set()
+    record = await _ended(client, run_id)
+    assert (record["status"], record["output"]) == ("abandoned", "so far")
+    assert [pid for pid in found if _running(pid)] == []
+
+
+@needs_proc
+async def test_a_client_that_never_finishes_closing_does_not_hold_up_the_end(monkeypatch):
+    monkeypatch.setattr(procs, "CLOSE_GRACE_S", 0.3)
+    child = await asyncio.create_subprocess_exec("sleep", "600")
+    ending = asyncio.create_task(procs.end_process(child.pid, asyncio.sleep(600)))
+    done, _ = await asyncio.wait({ending}, timeout=15)
+    alive = _running(child.pid)
+    if alive:
+        child.kill()
+    await child.wait()
+    ending.cancel()
+    assert done and not alive
