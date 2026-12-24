@@ -2782,6 +2782,7 @@ async def run_stream(request: RunRequest):
     # Held for the life of the stream: the generator below releases it, and
     # its finally runs on client disconnect too (GeneratorExit).
     release = _admit_or_429(instance)
+    record = None
 
     try:
         prompt = _apply_trigger_prompt(request.prompt)

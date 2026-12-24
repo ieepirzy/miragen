@@ -427,3 +427,14 @@ async def test_an_async_approval_of_a_stopped_run_is_withdrawn():
     assert await broker.resolve_async("mine", ApprovalResponse(approved=True)) is None
     assert ran == [] and broker.outcome("mine")["withdrawn"] is True
     assert (await broker.resolve_async("theirs", ApprovalResponse(approved=True)))["executed"]
+
+
+async def test_a_stream_refused_before_its_run_exists_frees_its_slot(world, monkeypatch):
+    def broken(_prompt):
+        raise ValueError("no such template")
+
+    world.use()
+    monkeypatch.setattr(app_module, "_apply_trigger_prompt", broken)
+    with pytest.raises(ValueError, match="no such template"):
+        await world.client.post("/run/stream", json={"prompt": "go"})
+    assert app_module._active_runs == 0
