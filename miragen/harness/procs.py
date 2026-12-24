@@ -126,23 +126,33 @@ def marked(marker: str | None) -> set[Proc]:
 
 
 def _kill(proc: Proc) -> None:
-    """SIGKILL exactly this process: the pidfd is opened before its start time
-    is checked, so the signal cannot reach a later owner of the pid."""
-    try:
-        fd = os.pidfd_open(proc[0])
-    except ProcessLookupError:
-        return
-    except OSError:  # a kernel or sandbox without pidfds
-        if running(proc):
-            with contextlib.suppress(OSError):
-                os.kill(proc[0], signal.SIGKILL)
-        return
-    try:
-        if running(proc):
-            with contextlib.suppress(OSError):  # gone, or not ours to signal
-                signal.pidfd_send_signal(fd, signal.SIGKILL)
-    finally:
-        os.close(fd)
+    """SIGKILL exactly this process. With pidfds, the pidfd is opened before
+    the start time is checked, so the signal cannot reach a later owner of the
+    pid. Without them (some Python builds, kernels and sandboxes) the start
+    time is checked right before the signal."""
+    open_fd = getattr(os, "pidfd_open", None)
+    send = getattr(signal, "pidfd_send_signal", None)
+    if open_fd is not None and send is not None:
+        try:
+            fd = open_fd(proc[0])
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+        else:
+            try:
+                if running(proc):
+                    send(fd, signal.SIGKILL)
+                return
+            except (ProcessLookupError, PermissionError):  # gone, or not ours to signal
+                return
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+    if running(proc):
+        with contextlib.suppress(OSError):
+            os.kill(proc[0], signal.SIGKILL)
 
 
 def _describe(procs: set[Proc]) -> list[str]:
@@ -162,29 +172,36 @@ report_alive: contextvars.ContextVar[Callable[[list[str]], bool] | None] = conte
     "miragen_report_alive", default=None)
 
 
+# Set once the runs being stopped have had their last chance (app.py): from
+# then on nothing waits for what cannot be killed, or the agent never exits.
+shutting_down = False
+
+
 async def kill_all(procs: set[Proc], marker: str | None = None) -> None:
     """SIGKILL `procs`, what they started and what carries `marker`; return
     once none of them runs. What cannot be killed (it runs as another user, or
     is stuck in the kernel) is reported; the wait for it ends after GIVE_UP_S,
-    unless the run was told to stop: that one must not read as stopped."""
+    unless the run was told to stop: that one must not read as stopped. It
+    does not when shutting_down cuts the wait short either: what is left has
+    been reported."""
     since, told, report = time.monotonic(), None, report_alive.get()
     while True:
         left = {p for p in procs | marked(marker) if running(p)}
         if not left:
-            if told and report is not None:
+            if report is not None:
                 report([])
             return
         procs = left | process_tree(*left)
         for proc in procs:
             _kill(proc)
         waited = time.monotonic() - since
-        if waited > CLOSE_GRACE_S:
+        if waited > CLOSE_GRACE_S or (shutting_down and waited > 1):
             alive = _describe(left)
             if alive != told:
                 told = alive
                 logger.warning("processes that do not end on SIGKILL: %s", ", ".join(alive))
             hold = report(alive) if report is not None else False
-            if waited > GIVE_UP_S and not hold:
+            if shutting_down or (waited > GIVE_UP_S and not hold):
                 logger.warning("giving up on them")
                 return
         await asyncio.sleep(0.02 if waited < 1 else 0.5)

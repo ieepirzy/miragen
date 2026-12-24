@@ -771,6 +771,22 @@ async def test_a_run_whose_process_cannot_be_ended_never_reads_as_stopped(
     assert record["status"] == "abandoned" and record["still_alive"] is None
 
 
+async def test_cutting_the_wait_short_at_shutdown_does_not_make_it_stopped(
+        world, unkillable, monkeypatch):
+    monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.5)
+    monkeypatch.setattr(app_module, "_harness", unkillable.harness)
+    monkeypatch.setattr(procs, "shutting_down", False)
+    run_id = await world.launch()
+    await unkillable.started.wait()
+    await world.abandon(run_id)
+    procs.shutting_down = True
+    async with asyncio.timeout(20):
+        while app_module._active_runs:  # nothing waits any more
+            await asyncio.sleep(0.05)
+    record = await world.record(run_id)
+    assert record["status"] == "running" and record["still_alive"] == [unkillable.name]
+
+
 async def test_a_result_does_not_wait_for_ever_for_such_a_process(world, unkillable, monkeypatch):
     monkeypatch.setattr(app_module, "_harness", unkillable.harness)
     unkillable.harness.settles = True

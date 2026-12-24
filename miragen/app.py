@@ -48,6 +48,7 @@ from miragen.harness import (
     build_model_harness, forget_inactive_harnesses, profile_harness,
     pydantic_ai_model,
 )
+from miragen.harness import procs
 from miragen.harness.threads import TrackedPool
 from miragen.load import load_profile
 from miragen.profile_contract import SUPPORTED_PROFILE_CONTRACTS
@@ -597,6 +598,7 @@ async def _shut_down_runs() -> None:
             task.cancel()
         if late:
             logger.warning("shutting down with %d run(s) still being stopped", len(late))
+    procs.shutting_down = True
 
 
 def _retire_run(run_id: str) -> None:
@@ -632,6 +634,9 @@ async def _record_cut(
     gateway = getattr(_harness, "gateway", None)
     if gateway is not None:
         await gateway.drained(record.run_id)
+    if record.still_alive:
+        # Only when shutting down cut the wait short: it has not stopped.
+        return
     partial = live.turn.partial.result if live.turn is not None else None
     calls = partial.tool_calls if partial is not None else []
     output = output or (partial.output if partial is not None else None) or None
@@ -1218,6 +1223,7 @@ def _load_file_secrets() -> None:
 async def lifespan(app: FastAPI):
     global _profile, _agent, _limits, _harness, _gateway, _inbox, _bridge_memory, _speak_guidance, _run_store, _schedule_store, \
         _telemetry, _voice, _memory, _scheduling
+    procs.shutting_down = False
 
     _load_file_secrets()
 

@@ -10,6 +10,7 @@ import json
 import os
 import signal
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -499,3 +500,59 @@ async def test_a_kernel_without_pidfds_still_kills(monkeypatch):
     assert procs.running(proc)
     await asyncio.wait_for(procs.kill_all({proc}), 10)
     await child.wait()
+
+
+@needs_proc
+@pytest.mark.parametrize("missing", ["pidfd_open", "pidfd_send_signal"])
+async def test_a_python_without_pidfds_still_kills_and_only_its_own(monkeypatch, missing):
+    child = await asyncio.create_subprocess_exec("sleep", "600")
+    proc = procs.spawned(child)
+    monkeypatch.delattr(os if missing == "pidfd_open" else signal, missing, raising=False)
+    try:
+        procs._kill((child.pid, "1"))
+        await asyncio.sleep(0.1)
+        assert procs.running(proc)
+        await asyncio.wait_for(procs.kill_all({proc}), 10)
+    finally:
+        if procs.running(proc):
+            child.kill()
+        await child.wait()
+
+
+@needs_proc
+def test_shutting_down_with_a_codex_command_that_cannot_be_killed(tmp_path, codex_bin, monkeypatch):
+    """Codex ends its process where the turn is cut and again where the turn
+    ends: neither may wait once the agent is shutting down."""
+    pid_file = tmp_path / "pids.json"
+    store = RunStore(root=tmp_path / "app-runs")
+    monkeypatch.setattr("miragen.harness.codex.INTERRUPT_S", 0.2)
+    monkeypatch.setattr(procs, "CLOSE_GRACE_S", 0.5)
+    monkeypatch.setattr(procs, "shutting_down", False)
+    monkeypatch.setattr(procs, "_kill", lambda _proc: None)
+    for name, value in {"_run_store": store, "_live_runs": {}, "_profile": codex.profile(),
+                        "STOP_WAIT_S": 0.1, "SHUTDOWN_WAIT_S": 3}.items():
+        monkeypatch.setattr(app_module, name, value)
+
+    async def serve():
+        app_module._harness = codex.Env(tmp_path, codex_bin).harness()
+        record = app_module._start_run(agent_name="a", trigger="http", prompt="go")
+        app_module._spawn_background(app_module.run_agent(f"SPAWN {pid_file}", record=record))
+        await _until(pid_file.exists)
+        await app_module.abandon_run(record.run_id)
+        await app_module._shut_down_runs()
+        left.append(record.run_id)
+
+    left: list[str] = []
+    monkeypatch.setattr(app_module, "_harness", None)
+    server = threading.Thread(target=lambda: asyncio.run(serve()), daemon=True)
+    server.start()
+    server.join(75)
+    hung = server.is_alive()
+    for pid in json.loads(pid_file.read_text()):
+        if _running(pid):
+            os.kill(pid, 9)
+    server.join(20)
+    assert left and not hung
+    record = store.get(left[0])
+    assert record.status == "running" and record.cancel_requested_at
+    assert [name for name in record.still_alive or [] if name.endswith(" sleep")]
