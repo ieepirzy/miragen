@@ -22,20 +22,27 @@ Then open <http://127.0.0.1:8430/>.
 | Source | What the console reads | Can it act? |
 |---|---|---|
 | miragend | `/health`, `/agents`, `/sessions/v1/sessions` | no lifecycle actions yet |
-| Local agents | each agent's own `/runs`, `/runs/{id}/events`, `/approvals` | answers queued approvals |
+| Local agents | miragend's `/agents/{name}/runs`, `…/runs/{id}/events`, `…/approvals` (agent-runs/v1) | answers queued approvals |
 | Remote agents | miragend's `/remote-agents/*` (remote-agents/v1) | read-only |
 | External sessions | miragend's sessions plane | read-only |
 
 Every row says which source it came from. Approvals that another control plane owns (a
 MiraRun intervention) are answered there, so they keep their audit trail.
 
-A local agent is read at the `endpoint` miragend advertises for it. On Compose that is a
-container name on `miragen-net`, which the host cannot resolve: set
-`MIRAGEND_AGENT_ENDPOINT_TEMPLATE` on miragend to an address the host can reach, or give the
-console its own template with `--agent-url` (`MIRAGEN_CONSOLE_AGENT_URL`, with `{name}` for
-the agent's name). Agents that
-require `MIRAGEN_INTERNAL_TOKEN` need the same value here (`MIRAGEN_INTERNAL_TOKEN` or
-`MIRAGEN_INTERNAL_TOKEN_FILE`).
+The console needs one address and one credential: miragend's, with `MIRAGEND_TOKEN`.
+miragend already knows each local agent's internal address and holds its
+`X-Miragen-Token`, so it forwards the console's reads and approval answers
+(agent-runs/v1, `miragen/daemon/agent_runs.py`). That also works on Compose, where the
+agents' addresses are container names the host cannot resolve. Each answer is written
+to miragend's audit log as `agent.approval.answer`. A daemon run with isolated agents
+serves the reads but takes no answers: the control plane that drives those agents owns
+their decisions.
+
+Against a miragend from before agent-runs/v1, the console asks each agent directly at
+the `endpoint` miragend advertises. `--agent-url` (`MIRAGEN_CONSOLE_AGENT_URL`, `{name}`
+is replaced with the agent's name) forces that direct route with an address of your
+choosing. Either way the console then needs the agents' token too (`MIRAGEN_INTERNAL_TOKEN`
+or `MIRAGEN_INTERNAL_TOKEN_FILE`).
 
 ## Classes and phases
 

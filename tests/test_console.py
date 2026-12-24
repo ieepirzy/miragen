@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from miragen.console.demo import DemoSources
-from miragen.console.server import create_app
+from miragen.console.server import create_app, main
 from miragen.console.sources import LiveSources
 
 PORT = 8430
@@ -90,7 +90,9 @@ def _live(handler):
                        transport=httpx.MockTransport(handler))
 
 
-async def test_live_overview_labels_sources_and_reads_local_approvals():
+async def test_an_older_miragend_means_asking_local_agents_directly():
+    """No agent-runs/v1 on /health and a bare /agents list: a daemon from
+    before the proxy. Local approvals come from the agent itself."""
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -152,7 +154,65 @@ async def test_a_down_miragend_is_a_down_source_not_an_error():
     assert data["sources"][0]["status"] == "down" and data["agents"] == []
 
 
+def _miragend(seen):
+    """miragend as it answers today: {count, agents}, agent-runs/v1 advertised."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.host, request.url.path))
+        assert request.url.host == "miragend", "the console must not reach an agent directly"
+        assert request.headers["authorization"] == "Bearer d-tok"
+        assert "x-miragen-token" not in request.headers
+        path = request.url.path
+        if path == "/health":
+            return httpx.Response(200, json={"status": "ok", "capabilities": ["lifecycle/v1", "agent-runs/v1"]})
+        if path == "/agents":
+            return httpx.Response(200, json={"count": 2, "agents": [
+                {"name": "triage", "status": "running", "endpoint": "http://triage:8000"},
+                {"name": "idle", "status": "exited", "endpoint": "http://idle:8000"}]})
+        if path == "/agents/triage/approvals":
+            return httpx.Response(200, json={"count": 1, "version": 1, "approvals": [{"request": {
+                "request_id": "r1", "tool_name": "merge", "tool_args": {}, "agent_name": "triage"},
+                "created_at": "t", "expires_at": "t"}]})
+        if path == "/agents/triage/runs":
+            return httpx.Response(200, json={"count": 1, "runs": [{"run_id": "run1"}]})
+        if path == "/agents/triage/runs/run1/events":
+            return httpx.Response(200, json={"events": [{"seq": 1, "type": "turn.completed"}], "has_more": False})
+        if path == "/agents/triage/approvals/r1" and request.method == "POST":
+            assert json.loads(request.content) == {"approved": True, "prompt": "ok"}
+            return httpx.Response(200, json={"resolved": True})
+        return httpx.Response(404, json={"detail": "not found"})
+    return handler
+
+
+async def test_local_agents_are_read_and_answered_through_miragend():
+    seen: list = []
+    sources = _live(_miragend(seen))
+    data = await sources.overview()
+    assert [a["id"] for a in data["agents"]] == ["local:triage", "local:idle"]
+    assert data["approvals"][0]["request_id"] == "r1"
+    assert (await sources.runs("local", "triage", 5))["runs"][0]["run_id"] == "run1"
+    assert [e["seq"] for e in await sources.events("local", "triage", "run1", 0)] == [1]
+    assert await sources.resolve_approval("triage", "r1", True, "ok") == {"resolved": True}
+    await sources.aclose()
+    assert {x["id"]: x["status"] for x in data["sources"]}["sessions"] == "off"
+    # Only running agents are asked for approvals.
+    assert ("GET", "miragend", "/agents/idle/approvals") not in seen
+
+
+async def test_an_agent_url_template_still_goes_direct():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "miragend":
+            return httpx.Response(200, json={"capabilities": ["agent-runs/v1"]})
+        assert request.url.host == "localhost" and request.url.port == 18000
+        assert request.headers["x-miragen-token"] == "a-tok"
+        return httpx.Response(200, json={"count": 0, "runs": []})
+
+    sources = LiveSources(miragend_url="http://miragend", miragend_token="d-tok", agent_token="a-tok",
+                          agent_url_template="http://localhost:18000",
+                          transport=httpx.MockTransport(handler))
+    assert (await sources.runs("local", "triage", 5))["count"] == 0
+    await sources.aclose()
+
+
 def test_main_refuses_a_non_loopback_bind():
-    from miragen.console.server import main
     with pytest.raises(SystemExit):
         main(["--host", "0.0.0.0", "--demo"])

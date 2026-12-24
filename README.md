@@ -292,6 +292,11 @@ never guarded and advertises `capabilities` for version-skew detection):
 - **Lifecycle** — `POST /agents` (create from a validated profile),
   `PUT /agents/{name}/config`, `POST /agents/{name}/start|stop|restart`,
   `DELETE /agents/{name}`, `GET /agents/{name}/logs`
+- **Runs and approvals** (agent-runs/v1) — `GET /agents/{name}/runs`,
+  `GET /agents/{name}/runs/{run_id}`, `GET /agents/{name}/runs/{run_id}/events?after=`,
+  `GET /agents/{name}/approvals`, `POST /agents/{name}/approvals/{request_id}`
+  (forwarded to the agent with its `X-Miragen-Token`; answers are audited and
+  not served when agents are isolated)
 - **Tools** — `GET/POST /agents/{name}/tools`,
   `GET/PATCH/DELETE /agents/{name}/tools/{tool}`
 - **Files** — `GET/PUT/PATCH /agents/{name}/files`

@@ -24,11 +24,13 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from miragen.console.demo import DemoSources
 from miragen.console.sources import (
     NAME,
     SOURCES,
@@ -173,7 +175,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=int(os.environ.get("MIRAGEN_CONSOLE_PORT", "8430")))
     parser.add_argument("--miragend", default=os.environ.get("MIRAGEND_URL", "http://127.0.0.1:8420"))
     parser.add_argument("--agent-url", default=os.environ.get("MIRAGEN_CONSOLE_AGENT_URL"),
-                        help="address of a local agent, with {name}; default: the endpoint miragend advertises")
+                        help="ask local agents directly at this address ({name} is replaced) instead of through miragend; needs MIRAGEN_INTERNAL_TOKEN")
     parser.add_argument("--demo", action="store_true", help="serve example data; no miragend needed")
     parser.add_argument("--dev-origin", action="append", default=[],
                         help="also accept writes from this origin (the Vite dev server)")
@@ -186,14 +188,12 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"--host must be a loopback IP address, not {args.host!r}")
 
     if args.demo:
-        from miragen.console.demo import DemoSources
         sources: Sources = DemoSources()
     else:
         sources = LiveSources(miragend_url=args.miragend, miragend_token=_secret("MIRAGEND_TOKEN"),
                               agent_token=_secret("MIRAGEN_INTERNAL_TOKEN"),
                               agent_url_template=args.agent_url)
 
-    import uvicorn
     app = create_app(sources, port=args.port, extra_origins=tuple(args.dev_origin))
     print(f"miragen console: http://127.0.0.1:{args.port}/" + ("  (example data)" if args.demo else ""))
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning", proxy_headers=False)

@@ -86,8 +86,15 @@ class RunEvents:
         }
 
 
+AGENT_RUNS = "agent-runs/v1"
+
+
 class LiveSources:
-    """miragend plus the local agents' own APIs."""
+    """Everything through miragend: its registry, sessions and remote agents,
+    and local agents' runs and approvals through agent-runs/v1, so the
+    console needs one address and one token. A daemon too old to serve
+    agent-runs/v1 (or an explicit agent_url_template) means asking the
+    agents directly, with their X-Miragen-Token."""
 
     mode = "live"
 
@@ -102,6 +109,8 @@ class LiveSources:
             timeout=6, transport=transport, trust_env=False)
         self._agent_url_template = agent_url_template
         self._endpoints: dict[str, str] = {}
+        # Learned from /health on each overview; True until a daemon says otherwise.
+        self._via_daemon = True
 
     async def aclose(self) -> None:
         await self._daemon.aclose()
@@ -141,7 +150,11 @@ class LiveSources:
             self._safe(self._get(self._daemon, "/sessions/v1/sessions")),
         )
         sources = [_source("miragend", "miragend", health)]
+        if isinstance(health, dict):
+            self._via_daemon = AGENT_RUNS in (health.get("capabilities") or [])
         rows: list[dict] = []
+        if isinstance(agents, dict):  # {count, agents}; a bare list from older daemons
+            agents = agents.get("agents")
         if isinstance(agents, list):
             for agent in agents:
                 if not isinstance(agent, dict) or not NAME.match(str(agent.get("name", ""))):
@@ -178,6 +191,9 @@ class LiveSources:
                         "counters", "first_prompt", "started_at", "last_seen_at", "run_status")})
             sources.append({"id": "sessions", "label": "External sessions", "status": "ok",
                             "detail": f"{len(session_rows)} known"})
+        elif isinstance(sessions, SourceError) and sessions.status == 404:
+            sources.append({"id": "sessions", "label": "External sessions", "status": "off",
+                            "detail": "not served by this miragend"})
         approvals = await self._approvals([r for r in rows if r["source"] == "local"
                                            and r["status"] == "running"])
         return {"mode": self.mode, "sources": sources, "agents": rows,
@@ -186,7 +202,8 @@ class LiveSources:
     async def _approvals(self, agents: list[dict]) -> list[dict]:
         async def one(agent: dict) -> list[dict]:
             try:
-                data = await self._get(self._agents, self._endpoint(agent["name"]) + "/approvals")
+                client, base = self._local_base(agent["name"])
+                data = await self._get(client, f"{base}/approvals")
             except SourceError:
                 return []
             out = []
@@ -212,9 +229,14 @@ class LiveSources:
         except SourceError as error:
             return error
 
+    def _local_base(self, agent: str) -> tuple[httpx.AsyncClient, str]:
+        if self._via_daemon and not self._agent_url_template:
+            return self._daemon, f"/agents/{agent}"
+        return self._agents, self._endpoint(agent)
+
     def _run_base(self, source: str, agent: str) -> tuple[httpx.AsyncClient, str]:
         if source == "local":
-            return self._agents, self._endpoint(agent)
+            return self._local_base(agent)
         return self._daemon, f"/remote-agents/{agent}"
 
     async def runs(self, source: str, agent: str, limit: int) -> dict:
@@ -242,13 +264,16 @@ class LiveSources:
         body: dict[str, Any] = {"approved": approved}
         if note:
             body["prompt"] = note
+        client, base = self._local_base(agent)
         try:
-            response = await self._agents.post(
-                f"{self._endpoint(agent)}/approvals/{request_id}", json=body, timeout=60)
+            # miragend waits up to 120 s on the agent; an async approval runs its call first.
+            response = await client.post(f"{base}/approvals/{request_id}", json=body, timeout=130)
         except httpx.HTTPError:
             raise SourceError("the agent did not answer") from None
         if response.status_code == 404:
             raise SourceError("already answered or expired", 404)
+        if response.status_code == 405:
+            raise SourceError("this miragend does not take answers (isolated agents)", 405)
         if response.is_error:
             raise SourceError(f"the agent answered {response.status_code}")
         return response.json()

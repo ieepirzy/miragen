@@ -26,11 +26,13 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from miragen.daemon.agent_runs import AGENT_RUNS_CAPABILITY, register_agent_runs
 from miragen.daemon.contract import CONTRACT_CAPABILITIES, register_contract_routes
 from miragen.daemon.core import (
     AGENT_NAME_PATTERN,
     DaemonError,
     LifecycleCore,
+    derive_agent_token,
     validate_profile_text,
 )
 from miragen.daemon.remotes import Remote, load_remotes, register_remotes
@@ -51,6 +53,7 @@ DAEMON_CAPABILITIES = (
     "transfer/v1",
     "schedules/v1",
     "validate/v1",
+    AGENT_RUNS_CAPABILITY,
 )
 
 
@@ -282,6 +285,16 @@ def create_app(
     @app.get("/agents/{name}", dependencies=guarded)
     def get_agent(name: str) -> dict:
         return core.get_agent(name)
+
+    # -- runs and approvals, read through the daemon (agent_runs.py) ---------
+
+    def agent_token(name: str) -> str:
+        if not internal_token:
+            return ""
+        return derive_agent_token(internal_token, name) if isolated else internal_token
+
+    register_agent_runs(app, core, guarded, agent_token=agent_token,
+                        transport=contract_transport, isolated=isolated)
 
     # -- lifecycle ----------------------------------------------------------
 

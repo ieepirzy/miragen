@@ -170,7 +170,7 @@ watch(runId, () => (following.value = true))
       <h2 class="caption muted">Where this comes from</h2>
       <p class="callout muted">
         <template v-if="source === 'remote'">A remote agent, read through miragend's remote-agents connection. The console only reads it.</template>
-        <template v-else>A local agent, read from its own API. Classes and phases are worked out here by fixed rules, with no model involved.</template>
+        <template v-else>A local agent, read through miragend. Classes and phases are worked out here by fixed rules, with no model involved.</template>
       </p>
     </aside>
   </div>
