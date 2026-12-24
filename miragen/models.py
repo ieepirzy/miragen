@@ -34,8 +34,16 @@ from pydantic import (
 class ApprovalRequest(BaseModel):
     agent_name: str
     tool_name: str
-    tool_args: dict
+    tool_args: dict  # what the tool will run with; secrets as "**********"
     request_id: str  # uuid4
+    # Left out of the JSON when there is nothing to say.
+    written_args: Optional[dict] = Field(
+        default=None, exclude_if=lambda v: v is None,
+        description="What the model wrote, when tool_args does not show the same. "
+                    "On a tool that takes a secret, whatever tool_args does not show is masked.")
+    hidden_args: Optional[list[str]] = Field(
+        default=None, exclude_if=lambda v: v is None,
+        description="Paths in tool_args whose value is masked, or may not be shown in full.")
 
 
 class ApprovalResponse(BaseModel):

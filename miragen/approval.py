@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import base64
 import fnmatch
 import logging
 import uuid
-from dataclasses import dataclass, replace
-from datetime import date, time
+from collections.abc import Iterator
+from dataclasses import dataclass, is_dataclass, replace
+from dataclasses import fields as fields_of
+from datetime import date, time, timedelta
+from decimal import Decimal
 from enum import Enum
 from pathlib import PurePath
 from typing import Any
 from uuid import UUID
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel, Secret, SecretBytes, SecretStr
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities._tool_search import ToolSearch
@@ -127,6 +131,7 @@ def ungated_provider_tool(rules: list[str] | None, native_tools: Any) -> str | N
 
 async def decide_approval(
     profile: AgentProfile, tool_name: str, tool_args: dict[str, Any],
+    *, written_args: dict[str, Any] | None = None, hidden_args: list[str] | None = None,
 ) -> ApprovalResponse:
     """Harness-neutral approval decision for a call that IS gated.
 
@@ -141,6 +146,8 @@ async def decide_approval(
         tool_name=tool_name,
         tool_args=tool_args,
         request_id=str(uuid.uuid4()),
+        written_args=written_args,
+        hidden_args=hidden_args,
     )
 
     handler_fn = get_approval_handler()
@@ -190,17 +197,109 @@ def _matchable(args: Any) -> dict[str, str | None]:
     tool with one model parameter that model, under the parameter's name."""
     values = args if isinstance(args, dict) else {}
     if len(values) == 1 and isinstance(only := next(iter(values.values())), BaseModel):
-        values = {**values, **dict(only)}
+        aliases = {
+            alias: getattr(only, name) for name, field in type(only).model_fields.items()
+            for alias in (field.alias, field.validation_alias) if isinstance(alias, str)
+        }
+        values = {**values, **aliases, **dict(only)}
     return {name: _as_text(value) for name, value in values.items()}
 
 
-def _shown(args: Any) -> dict[str, Any]:
-    """The final arguments as JSON, for the approver. Secrets stay masked."""
-    try:
-        shown = to_jsonable_python(args, bytes_mode="utf8", fallback=repr)
-    except ValueError:  # bytes that are not text
-        shown = to_jsonable_python(args, bytes_mode="base64", fallback=repr)
-    return shown if isinstance(shown, dict) else {"arguments": shown}
+_MASK = "**********"
+
+
+def _shown(value: Any, path: str, hidden: list[str]) -> Any:
+    """A final argument as JSON, for the approver. Read field by field: a
+    model's own serializer may leave out or replace what the tool will use.
+    Adds to `hidden` where a secret is masked, and where a type only shows
+    what it chooses to."""
+    def inside(name: Any, item: Any) -> Any:
+        return _shown(item, f"{path}.{name}" if path else str(name), hidden)
+
+    if isinstance(value, (SecretStr, SecretBytes, Secret)):
+        hidden.append(path)
+        return _MASK
+    if isinstance(value, Enum):
+        return _shown(value.value, path, hidden)
+    if isinstance(value, RootModel):
+        return _shown(value.root, path, hidden)
+    if isinstance(value, BaseModel):
+        fields = {f.serialization_alias or name: getattr(value, name, None)
+                  for name, f in type(value).model_fields.items()}
+        return {k: inside(k, v) for k, v in {**fields, **(value.model_extra or {})}.items()}
+    if is_dataclass(value) and not isinstance(value, type):
+        return {f.name: inside(f.name, getattr(value, f.name, None)) for f in fields_of(value)}
+    if isinstance(value, dict):
+        return {str(_shown(k, path, hidden)): inside(k, v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [inside(i, item) for i, item in enumerate(value)]
+    if isinstance(value, bytes):
+        try:
+            return value.decode()
+        except UnicodeDecodeError:
+            return base64.b64encode(value).decode()
+    if isinstance(value, str):
+        return str.__str__(value)
+    if value is None or isinstance(value, _PLAIN):
+        return to_jsonable_python(value)
+    hidden.append(path)
+    return to_jsonable_python(value, bytes_mode="base64", fallback=repr)
+
+
+# Types whose JSON form is the whole value.
+_PLAIN = (bool, int, float, Decimal, date, time, timedelta, UUID, PurePath)
+
+
+def _leaves(value: Any) -> Iterator[Any]:
+    if isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _leaves(item)
+    else:
+        yield value
+
+
+def _masked(written: Any, visible: set[str]) -> Any:
+    if isinstance(written, dict):
+        return {k: _masked(v, visible) for k, v in written.items()}
+    if isinstance(written, list):
+        return [_masked(v, visible) for v in written]
+    return written if written is None or str(written) in visible else _MASK
+
+
+def _says(shown: Any, written: Any) -> bool:
+    """Does `shown` have everything in `written`? It may have more, such as
+    defaults."""
+    if isinstance(written, dict):
+        return isinstance(shown, dict) and all(
+            k in shown and _says(shown[k], v) for k, v in written.items())
+    if isinstance(written, list):
+        return isinstance(shown, list) and len(shown) == len(written) and all(
+            map(_says, shown, written))
+    return type(shown) is type(written) and shown == written
+
+
+def _for_approver(call: Any, args: Any, schema: Any) -> dict[str, Any]:
+    """The parts of an ApprovalRequest that say what will run (`tool_args`),
+    and what the model wrote if that says something else."""
+    hidden: list[str] = []
+    shown = _shown(args, "", hidden)
+    if not isinstance(shown, dict):
+        shown = {"arguments": shown}
+    written: Any = call.args_as_dict()
+    # Where a secret sits in the written arguments is not certain (aliases,
+    # validators, hooks), so on such a tool only what is visible above is kept.
+    if _MASK in _leaves(shown) or _takes_a_secret(schema):
+        written = _masked(written, {str(leaf) for leaf in _leaves(shown)})
+    only = next(iter(shown.values())) if len(shown) == 1 else None
+    same = _says(shown, written) or (isinstance(only, dict) and _says(only, written))
+    return {"tool_args": shown, "written_args": None if same else written,
+            "hidden_args": hidden or None}
+
+
+def _takes_a_secret(schema: Any) -> bool:
+    if isinstance(schema, dict):
+        return schema.get("format") == "password" or any(map(_takes_a_secret, schema.values()))
+    return isinstance(schema, list) and any(map(_takes_a_secret, schema))
 
 
 async def _run_approval_gate(
@@ -208,6 +307,7 @@ async def _run_approval_gate(
     call: Any,
     args: Any,
     handler: Any,
+    schema: Any = None,
 ) -> Any:
     """
     The PydanticAI tier's use of the gate: pass through ungated calls; for
@@ -217,7 +317,8 @@ async def _run_approval_gate(
 
     `args` are the arguments the tool will run with, after validation and
     hooks; `call` has the ones the model wrote. A rule matching either asks:
-    each can say something the other hides. The approver sees `args`.
+    each can say something the other hides. The approver sees `args`, and what
+    the model wrote where that differs.
     """
     tool_name = call.tool_name
     names = _gate_names(profile, tool_name)
@@ -225,7 +326,7 @@ async def _run_approval_gate(
             or approval_gated(profile, *names, args=_matchable(args))):
         return await handler(args)
     try:
-        response = await decide_approval(profile, tool_name, _shown(args))
+        response = await decide_approval(profile, tool_name, **_for_approver(call, args, schema))
     except ApprovalDenied as exc:
         raise ModelRetry(str(exc)) from exc
     return with_approver_note(response, await handler(args))
@@ -361,7 +462,8 @@ class ApprovalGate(AbstractCapability):
 
     async def wrap_tool_execute(self, ctx: Any, *, call: Any, tool_def: Any, args: Any,
                                 handler: Any) -> Any:
-        return await _run_approval_gate(self.profile, call, args, handler)
+        return await _run_approval_gate(
+            self.profile, call, args, handler, tool_def.parameters_json_schema)
 
     async def wrap_model_request(self, ctx: Any, *, request_context: Any, handler: Any) -> Any:
         tool = ungated_provider_tool(

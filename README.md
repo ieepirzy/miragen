@@ -760,11 +760,16 @@ approval_required:
   - "fs_write"     # exact match
 ```
 
-Standard `fnmatch` glob syntax. Patterns are checked against the tool name at call time, and argument conditions against the arguments. On API models both the arguments the model wrote and the ones the tool will run with are checked, and a match on either asks. A value that is not plain text by then (a number, bytes, a secret, an object) always asks. A capability name also works for `WebSearch`, `WebFetch`, `ImageGeneration` and `Peer`, but not for `MCP`: name the tools, for example `crm_*`.
+Standard `fnmatch` glob syntax. Patterns are checked against the tool name at call time, and argument conditions against the arguments. On API models both the arguments the model wrote and the ones the tool will run with are checked, and a match on either asks. A value that is not plain text by then (a number, bytes, a secret, an object) always asks. On a tool with one model parameter, a condition may use a field's name or its alias, but not an `AliasPath` or `AliasChoices`: those always ask. A capability name also works for `WebSearch`, `WebFetch`, `ImageGeneration` and `Peer`, but not for `MCP`: name the tools, for example `crm_*`.
 
 An MCP server chooses its own tool names and can change them. If it renames `delete_contact` to `remove_contact`, `delete_*` no longer matches. Only `*`, or `<name>_*` for one server, covers whatever it offers.
 
-The approver sees the arguments the tool will run with, with secrets (`SecretStr`) masked. Your own code can still change them after that: a toolset that wraps the tools, or a capability ordered inside the gate (`innermost` and passed to `agent.run`, or placed inside `ApprovalGate` explicitly).
+The approver sees the arguments the tool will run with in `tool_args`, field by field: a model's own serializer or `exclude=True` hides nothing there. Two more fields appear in the request only when there is something to say:
+
+- `written_args`: what the model wrote, when `tool_args` does not show the same.
+- `hidden_args`: the paths in `tool_args` that are masked (`SecretStr`, `SecretBytes`, `Secret`, shown as `**********`) or belong to a type of your own that may not show its whole value. A sensitive value in any other type is shown, so give such arguments a secret type.
+
+Your own code can still change them after that: a toolset that wraps the tools, or a capability ordered inside the gate (`innermost` and passed to `agent.run`, or placed inside `ApprovalGate` explicitly).
 
 On API models, a gated tool that is refused or fails six times in a row fails the run.
 
@@ -790,8 +795,13 @@ from miragen import register_approval_handler, ApprovalRequest, ApprovalResponse
 
 @register_approval_handler
 async def _(request: ApprovalRequest) -> ApprovalResponse:
-    # request.agent_name, .tool_name, .tool_args, .request_id
+    # request.agent_name, .tool_name, .tool_args, .request_id,
+    # and .written_args, .hidden_args (None unless they say something more)
     msg = f"Approve {request.tool_name}({request.tool_args})?"
+    if request.written_args:
+        msg += f" The model wrote: {request.written_args}"
+    if request.hidden_args:
+        msg += f" Not shown in full: {', '.join(request.hidden_args)}"
     approved = await send_telegram_and_wait(msg)
     return ApprovalResponse(approved=approved)
 ```

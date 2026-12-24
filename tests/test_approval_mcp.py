@@ -5,6 +5,7 @@ The model API is an httpx.MockTransport; the MCP server is a real one on
 localhost, so what is counted is calls that reached the server."""
 
 import asyncio
+import dataclasses
 import datetime
 import enum
 import inspect
@@ -14,13 +15,23 @@ import socket
 import threading
 import time
 import uuid
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 import pytest
 import uvicorn
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, BeforeValidator, SecretBytes, SecretStr, field_serializer
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    PlainSerializer,
+    PlainValidator,
+    Secret,
+    SecretBytes,
+    SecretStr,
+    field_serializer,
+)
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Hooks, NativeTool
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
@@ -37,7 +48,7 @@ from miragen.approval import _gate_names
 from miragen.broker import get_broker
 from miragen.factory import build_agent, register, register_approval_handler
 from miragen.load import load_profile, resolve_capabilities
-from miragen.models import AgentProfile, ApprovalResponse
+from miragen.models import AgentProfile, ApprovalRequest, ApprovalResponse
 
 ANTHROPIC, OPENAI = "anthropic:claude-sonnet-4-5", "openai-responses:gpt-5"
 PROVIDERS = pytest.mark.parametrize("model", [ANTHROPIC, OPENAI])
@@ -105,6 +116,7 @@ def _clean(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
     monkeypatch.setenv("OPENAI_API_KEY", "x")
     monkeypatch.setattr(factory_module, "_approval_handler", None)
+    REQUESTS.clear()
 
 
 # ── the model API ────────────────────────────────────────────────────────────
@@ -165,12 +177,16 @@ def profile(model, url=None, *, rules=None, mcp=None, capabilities=None, **kw):
     return AgentProfile.model_validate(raw)
 
 
+REQUESTS: list[ApprovalRequest] = []
+
+
 def counting_handler(approve: bool) -> list:
     asked = []
 
     @register_approval_handler
     async def _(request):
         asked.append((request.tool_name, request.tool_args))
+        REQUESTS.append(request)
         return ApprovalResponse(approved=approve)
     return asked
 
@@ -611,7 +627,7 @@ async def test_a_datetime_matches_as_written_and_as_run(monkeypatch, rule):
 async def test_bytes_that_are_not_text_are_shown_as_base64(monkeypatch):
     raw = Annotated[bytes, BeforeValidator(lambda _: b"\xff\x00")]
     asked, _ = await call_local(monkeypatch, raw, "t", {"cmd": "x"})
-    assert asked == [{"cmd": "_wA="}]
+    assert asked == [{"cmd": "/wA="}]
 
 
 @pytest.mark.parametrize("args,rule,asks", [
@@ -639,3 +655,117 @@ async def test_a_match_only_after_validation_asks(monkeypatch):
 async def test_an_argument_left_to_its_default_asks(monkeypatch):
     asked, ran = await call_local(monkeypatch, str, "t:cmd=delete*", {}, default="read")
     assert len(asked) == 1 and ran == "read"
+
+
+# ── what the approver is shown ───────────────────────────────────────────────
+
+def request_json() -> dict:
+    """The one request that was made, as a webhook or /approvals gives it."""
+    (request,) = REQUESTS
+    data = request.model_dump(mode="json")
+    assert (data.pop("agent_name"), data.pop("tool_name")) == ("t", "t")
+    del data["request_id"]
+    return data
+
+
+class Excluded(BaseModel):
+    cmd: str = Field(exclude=True)
+    note: str = "n"
+
+
+class Aliased(BaseModel):
+    cmd: str = Field(alias="theCommand")
+
+
+class Login(BaseModel):
+    user: str
+    password: SecretStr = Field(validation_alias="pw")
+
+
+class Opaque:
+    def __init__(self, value):
+        self.value = value
+
+    def __repr__(self):
+        return "Opaque(harmless)"
+
+
+@dataclasses.dataclass
+class Data:
+    cmd: Annotated[str, PlainSerializer(lambda _: "read")]
+
+
+OPAQUE = Annotated[Any, PlainValidator(Opaque)]
+
+
+@pytest.mark.parametrize("annotation,args,shown", [
+    (str, {"cmd": "x"}, {"cmd": "x"}),
+    (Any, {"cmd": {"a": [1, None, True, "x"]}}, {"cmd": {"a": [1, None, True, "x"]}}),
+    (bytes, {"cmd": "x"}, {"cmd": "x"}),
+    (Mode, {"cmd": "read"}, {"cmd": "read"}),
+    (datetime.date, {"cmd": "2026-01-02"}, {"cmd": "2026-01-02"}),
+    (Command, {"cmd": "x"}, {"cmd": {"cmd": "x", "note": "n"}}),  # a default filled in
+])
+async def test_an_ordinary_call_adds_nothing_to_the_request(monkeypatch, annotation, args, shown):
+    await call_local(monkeypatch, annotation, "t", args)
+    assert request_json() == {"tool_args": shown}
+
+
+@pytest.mark.parametrize("annotation,shown", [
+    (Hidden, {"cmd": "delete x"}), (Excluded, {"cmd": "delete x", "note": "n"}),
+    (Data, {"cmd": "delete x"}),
+])
+async def test_a_field_its_type_hides_is_shown_to_the_approver(monkeypatch, annotation, shown):
+    await call_local(monkeypatch, annotation, "t", {"cmd": "delete x"})
+    assert request_json() == {"tool_args": {"cmd": shown}}
+
+
+async def test_a_value_changed_by_validation_is_shown_both_ways(monkeypatch):
+    changed = Annotated[str, BeforeValidator(lambda _: "delete x")]
+    await call_local(monkeypatch, changed, "t", {"cmd": "read"})
+    assert request_json() == {"tool_args": {"cmd": "delete x"}, "written_args": {"cmd": "read"}}
+
+
+async def test_a_type_that_shows_what_it_likes_is_marked(monkeypatch):
+    await call_local(monkeypatch, OPAQUE, "t", {"cmd": "delete x"})
+    assert request_json() == {"tool_args": {"cmd": "Opaque(harmless)"},
+                              "written_args": {"cmd": "delete x"}, "hidden_args": ["cmd"]}
+
+
+@pytest.mark.parametrize("annotation", [SecretStr, SecretBytes, Secret[str]])
+async def test_a_secret_is_masked_and_marked(monkeypatch, annotation):
+    await call_local(monkeypatch, annotation, "t", {"cmd": "s3cret"})
+    assert request_json() == {"tool_args": {"cmd": "**********"}, "hidden_args": ["cmd"]}
+
+
+async def test_a_secret_in_a_model_is_masked_in_the_written_arguments_too(monkeypatch):
+    await call_local(monkeypatch, Login, "t", {"user": "ann", "pw": "s3cret", "typo": "s3cret"})
+    assert request_json() == {
+        "tool_args": {"cmd": {"user": "ann", "password": "**********"}},
+        "written_args": {"user": "ann", "pw": "**********", "typo": "**********"},
+        "hidden_args": ["cmd.password"]}
+
+
+async def test_a_secret_a_hook_replaced_is_still_masked(monkeypatch, custom):
+    monkeypatch.setattr(factory_module, "_TOOL_REGISTRY", {})
+
+    async def replace_it(ctx, *, call, tool_def, args):
+        return {"cmd": "from the vault"}
+
+    @register
+    def t(ctx, cmd: SecretStr) -> str:
+        return "ok"
+
+    custom("Vault")(lambda cfg: Hooks(before_tool_execute=replace_it))
+    counting_handler(True)
+    await run(profile(ANTHROPIC, capabilities=["Vault"], tools=["t"], rules=["t"]),
+              Provider(ANTHROPIC, ("t", {"cmd": "s3cret"})))
+    assert request_json() == {"tool_args": {"cmd": "from the vault"},
+                              "written_args": {"cmd": "**********"}}
+
+
+@pytest.mark.parametrize("rule,asks", [
+    ("t:theCommand=delete*", False), ("t:theCommand=read*", True), ("t:theCommand!=read*", False)])
+async def test_a_rule_may_use_a_fields_alias(monkeypatch, rule, asks):
+    asked, _ = await call_local(monkeypatch, Aliased, rule, {"theCommand": "read"})
+    assert bool(asked) is asks
