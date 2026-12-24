@@ -133,7 +133,10 @@ class TurnLog:
     # One per tool call, for the turn's timings (Mira#86): monotonic start/end,
     # and for an upstream call the session open (auth + initialize) apart from
     # the call itself.
+    # An entry is here from the call's start, without `end` while it runs.
     timings: list[dict] = field(default_factory=list)
+    # The same for each wait on an approval decision.
+    approval_waits: list[dict] = field(default_factory=list)
     # This turn's run-scoped upstream credentials, by environment variable
     # name. In memory only, never in repr, cleared when the turn ends.
     secret_env: dict[str, str] | None = field(default=None, repr=False)
@@ -518,10 +521,14 @@ class ToolGateway:
         if approval_gated(self.profile, name, raw, args=arguments):
             if self.profile.approval_delivery == "async" and not _approval_handler_registered():
                 return self._defer(log, name, arguments, kind, target, raw, instance)
+            wait: dict = {"tool": name, "start": time.monotonic()}
+            log.approval_waits.append(wait)
             try:
                 response = await decide_approval(self.profile, name, arguments)
             except ApprovalDenied as exc:
                 return self._record(log, name, arguments, ok=False, result=_error(str(exc)))
+            finally:
+                wait["end"] = time.monotonic()
             if self._active.get(instance) is not log:
                 # The turn that asked ended (timeout, cancel) while the approval
                 # waited: nothing may run on behalf of a turn that is gone.
@@ -531,6 +538,7 @@ class ToolGateway:
         call.running = True
         timing: dict = {"tool": name, "upstream": target.name if kind == "upstream" else None,
                         "start": time.monotonic()}
+        log.timings.append(timing)
         try:
             with tracked_threads() as threads:
                 try:
@@ -542,10 +550,8 @@ class ToolGateway:
         except Exception as exc:
             logger.warning("gateway tool %s failed: %s", name, exc)
             timing.update(end=time.monotonic(), ok=False)
-            log.timings.append(timing)
             return self._record(log, name, arguments, ok=False, result=_error(f"{type(exc).__name__}: {exc}"))
         timing.update(end=time.monotonic(), ok=not result.isError)
-        log.timings.append(timing)
         if response is not None and response.prompt:
             result = result.model_copy(update={"content": [
                 types.TextContent(type="text", text=with_approver_note(response, "").rstrip())

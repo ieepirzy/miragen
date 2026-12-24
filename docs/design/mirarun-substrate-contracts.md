@@ -254,6 +254,11 @@ setup_s      Σ per-turn workspace-preparation time
 resume_count number of reopen transitions
 ```
 
+`timing` on the run record holds the measurements that compare across
+harnesses (model request time summed and as a union, provider-reported API
+time, tool, approval and queue waits). It is additive and null on older records;
+see [run-timing.md](run-timing.md). Its `model_active_ms` is not `active_s`.
+
 `RunUsage` gains `cached_input_tokens` (normalized flat key or OpenAI-style
 `input_tokens_details.cached_tokens`), summed across turns like the other
 token fields.

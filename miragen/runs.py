@@ -14,9 +14,12 @@ from miragen.models import (
     RunProvenance,
     RunRecord,
     RunSummary,
+    RunTiming,
     RunUsage,
     ToolCallRecord,
+    TurnTiming,
     budget_tokens,
+    run_timing,
 )
 
 _PROMPT_MAX = 20_000
@@ -116,6 +119,7 @@ class RunStore:
         keeps them."""
         finished_at = datetime.now(timezone.utc)
         duration_s = (finished_at - record.started_at).total_seconds()
+        timings, turn = _take_turn(timings)
         # A resumed run (an executor-tier record from before the
         # retirement) keeps its first started_at: the gap to this turn would
         # include the earlier turns and the blocked time.
@@ -138,6 +142,7 @@ class RunStore:
             "tool_call_failures": tool_call_failures if tool_call_failures is not None else record.tool_call_failures,
             # The finishing turn's own (None clears an earlier turn's).
             "timings": timings,
+            "timing": _run_timing(record, turn, timings, duration_s),
             "session_rotated": session_rotated,
         })
         self._write(updated)
@@ -544,3 +549,43 @@ def _with_dispatch(timings: dict | None, run_started: datetime) -> dict | None:
     summary = dict(timings.get("summary") or {})
     summary["dispatch_ms"] = gap_ms
     return {**timings, "summary": summary}
+
+
+def _take_turn(timings: dict | None) -> tuple[dict | None, TurnTiming]:
+    """The harness's TurnTiming, carried under `turn` in its timings, and the
+    timings without it (its id stays, to join the spans to the turn). A turn
+    nothing measured gets one with every metric None, so that the run's totals
+    show the gap."""
+    if isinstance(timings, dict) and "turn" in timings:
+        rest = {k: v for k, v in timings.items() if k != "turn"}
+        try:
+            turn = TurnTiming.model_validate(timings["turn"])
+            return {**rest, "turn_id": turn.turn_id}, turn
+        except ValueError:   # measurement never fails a finish
+            timings = rest
+    return timings, TurnTiming(turn_id=uuid.uuid4().hex)
+
+
+def _run_timing(record: RunRecord, turn: TurnTiming, timings: dict | None,
+                duration_s: float) -> RunTiming:
+    earlier = list(record.timing.turns) if record.timing is not None else []
+    if not earlier and record.resume_count:
+        # Resumed from a record without measurements: its turns are a gap.
+        earlier = [TurnTiming(turn_id=f"{record.run_id}:unmeasured")]
+    if record.timing is not None:
+        dispatch_ms = record.timing.dispatch_ms
+    else:
+        summary = timings.get("summary") if isinstance(timings, dict) else None
+        dispatch_ms = _whole_ms((summary or {}).get("dispatch_ms"))
+    return run_timing(
+        [*earlier, turn],
+        wall_ms=_whole_ms(duration_s * 1000),
+        dispatch_ms=dispatch_ms,
+        idle_ms=None if record.blocked_s is None else _whole_ms(record.blocked_s * 1000),
+    )
+
+
+def _whole_ms(value: float | None) -> int | None:
+    # Differences of wall-clock times: a clock set back makes them negative,
+    # which is unknown, not 0.
+    return None if value is None or value < 0 else round(value)

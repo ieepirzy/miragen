@@ -11,23 +11,101 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from importlib.metadata import version
 from typing import Any
 
 from pydantic_ai import Agent, capture_run_messages
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 
 from miragen.approval import awaiting_approval
 from miragen.harness.base import (
     PYDANTIC_AI, HarnessResult, HarnessTurn, LoadHistory, SaveHistory, cuttable,
 )
 from miragen.harness.threads import TOOL_THREADS, tracked_threads
+from miragen.harness.timing import APPROVAL, MODEL, TOOL, TurnTimer, current_timer
 from miragen.runs import extract_partial_details, extract_run_details
 
 logger = logging.getLogger(__name__)
 
 # (secret_env, extra_instructions) -> (agent, limits)
 BuildRunAgent = Callable[[dict | None, str | None], tuple[Any, Any]]
+
+
+# Fewer spans than a CLI harness keeps: these come on top of the per-request
+# `usage.calls`, and a record has to stay small enough to be pushed to a hub.
+SPANS_KEPT = 200
+
+
+class TurnTimingCapability(AbstractCapability[Any]):
+    """Times each model request and tool execution into the current turn's
+    TurnTimer. Innermost, so an approval gate or any other hook around a tool
+    call is not taken for the tool's own time. An agent built without it
+    leaves the measurements unknown instead of 0."""
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position="innermost")
+
+    async def for_run(self, ctx: Any) -> "TurnTimingCapability":
+        timer = current_timer.get()
+        if timer is not None:
+            timer.observe(MODEL, TOOL, APPROVAL)
+        return self
+
+    async def wrap_model_request(self, ctx: Any, *, request_context: Any, handler: Any) -> Any:
+        timer = current_timer.get()
+        if timer is None:
+            return await handler(request_context)
+        token = timer.begin("model_request", id=uuid.uuid4().hex[:12])
+        try:
+            response = await handler(request_context)
+        except BaseException:
+            timer.end(token, ok=False)
+            raise
+        timer.end(token, model=getattr(response, "model_name", None))
+        return response
+
+    async def wrap_tool_execute(self, ctx: Any, *, call: Any, tool_def: Any, args: Any,
+                                handler: Any) -> Any:
+        timer = current_timer.get()
+        if timer is None:
+            return await handler(args)
+        # A model request made inside a tool (a sub-agent) is that tool's time.
+        nested = current_timer.set(None)
+        token = timer.begin("tool_call", tool=call.tool_name)
+        ok = False
+        try:
+            result = await handler(args)
+            ok = True
+            return result
+        finally:
+            timer.end(token, ok=ok)
+            current_timer.reset(nested)
+
+
+def _timings(timer: TurnTimer, usage: Any) -> dict | None:
+    """The turn's timings; measuring never fails a turn."""
+    try:
+        models = {call.model for call in (usage.calls if usage is not None else None) or []}
+        timer.model = models.pop() if len(models) == 1 else None
+        return timer.as_dict()
+    except Exception:
+        logger.debug("pydantic-ai harness: timings failed", exc_info=True)
+        return None
+
+
+def _carry_timings(exc: BaseException, timer: TurnTimer) -> None:
+    """A failed turn's timings travel on its error, as the app tier expects."""
+    with suppress(Exception):
+        exc.timings = _timings(timer, None)  # type: ignore[attr-defined]
+
+
+def _new_timer() -> TurnTimer:
+    timer = TurnTimer(PYDANTIC_AI, spans_cap=SPANS_KEPT)
+    timer.harness_revision = version("pydantic-ai-slim")
+    return timer
 
 
 class PydanticAIHarness:
@@ -91,29 +169,52 @@ class PydanticAIHarness:
         return await cuttable(turn, self._run(turn))
 
     async def _run(self, turn: HarnessTurn) -> HarnessResult:
-        agent, limits = self._agent_for(turn)
-        history = self._history(turn)
-        async with self._keep_partial(turn, history):
-            result = await agent.run(turn.prompt, usage_limits=limits, message_history=history)
-        self._persist(turn, result.all_messages())
-        usage, tool_calls = extract_run_details(result)
-        return HarnessResult(output=str(result.output), usage=usage, tool_calls=tool_calls)
+        timer = _new_timer()
+        token = current_timer.set(timer)
+        try:
+            agent, limits = self._agent_for(turn)
+            history = self._history(turn)
+            async with self._keep_partial(turn, history):
+                result = await agent.run(turn.prompt, usage_limits=limits, message_history=history)
+            self._persist(turn, result.all_messages())
+            usage, tool_calls = extract_run_details(result)
+        except BaseException as exc:
+            _carry_timings(exc, timer)
+            raise
+        finally:
+            current_timer.reset(token)
+        return HarnessResult(output=str(result.output), usage=usage, tool_calls=tool_calls,
+                             timings=_timings(timer, usage))
 
     @asynccontextmanager
     async def stream(self, turn: HarnessTurn) -> AsyncIterator["_PydanticStream"]:
-        agent, limits = self._agent_for(turn)
-        history = self._history(turn)
-        async with self._keep_partial(turn, history):
-            async with agent.run_stream(turn.prompt, usage_limits=limits,
-                                        message_history=history) as stream:
-                yield _PydanticStream(self, turn, stream)
+        timer = _new_timer()
+        # The model requests and tool calls up to the final response start while
+        # the stream opens. Cleared by setting, not resetting: a generator may
+        # be closed from another context, where a reset raises.
+        current_timer.set(timer)
+        try:
+            agent, limits = self._agent_for(turn)
+            history = self._history(turn)
+            async with self._keep_partial(turn, history):
+                async with agent.run_stream(turn.prompt, usage_limits=limits,
+                                            message_history=history) as stream:
+                    current_timer.set(None)
+                    yield _PydanticStream(self, turn, stream, timer)
+        except BaseException as exc:
+            _carry_timings(exc, timer)
+            raise
+        finally:
+            current_timer.set(None)
 
     async def aclose(self) -> None:
         return None
 
 
 class _PydanticStream:
-    def __init__(self, harness: PydanticAIHarness, turn: HarnessTurn, stream: Any):
+    def __init__(self, harness: PydanticAIHarness, turn: HarnessTurn, stream: Any,
+                 timer: TurnTimer):
+        self._timer = timer
         self._harness = harness
         self._turn = turn
         self._stream = stream
@@ -124,13 +225,17 @@ class _PydanticStream:
         async for chunk in self._stream.stream_text(delta=True):
             self._chunks.append(chunk)
             yield chunk
+        # The final request's hook returns only once the stream is closed; its
+        # response is complete now.
+        self._timer.end_all("model_request")
         self._harness._persist(self._turn, self._stream.all_messages())
         try:
             usage, tool_calls = extract_run_details(self._stream)
         except Exception:
             usage, tool_calls = None, []
         self._result = HarnessResult(output="".join(self._chunks), usage=usage,
-                                     tool_calls=tool_calls)
+                                     tool_calls=tool_calls,
+                                     timings=_timings(self._timer, usage))
         self._turn.partial.settled = True
 
     @property

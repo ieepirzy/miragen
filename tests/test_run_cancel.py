@@ -22,6 +22,7 @@ from miragen.broker import get_broker
 from miragen.harness import HarnessResult
 from miragen.harness.base import HarnessTurn, cuttable
 from miragen.harness.gateway import ToolGateway
+from miragen.harness.pydantic_ai import TurnTimingCapability
 from miragen.harness.threads import TrackedPool
 from miragen.models import AgentProfile, ApprovalRequest, ApprovalResponse
 from miragen.runs import RunStore
@@ -643,3 +644,12 @@ async def test_a_turn_is_cut_once_and_not_at_all_when_settled():
             with pytest.raises(asyncio.CancelledError):
                 await task
     assert log == ["tidied"]
+
+
+async def test_a_stopped_runs_time_is_measured(world):
+    world.use(capabilities=[TurnTimingCapability()])
+    run_id = await world.launch()
+    await world.started.wait()
+    await asyncio.sleep(0.2)
+    timing = (await world.abandon(run_id)).json()["timing"]
+    assert timing["tool_ms"] >= 190 and timing["model_request_count"] == 1
