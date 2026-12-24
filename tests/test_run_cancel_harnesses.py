@@ -478,7 +478,8 @@ async def test_a_process_is_known_by_its_start_time_not_its_pid():
         assert child.returncode is None and procs.running(real)
         await procs.kill_all({real})
         await child.wait()
-        assert procs.spawned(child) is None  # reaped: the pid is anybody's
+        # Reaped: the pid is anybody's now (this process's, say).
+        assert procs.spawned(SimpleNamespace(pid=os.getpid(), returncode=-9)) is None
     finally:
         if child.returncode is None:
             child.kill()
