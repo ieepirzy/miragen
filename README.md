@@ -749,7 +749,7 @@ Capabilities are printed by name only (`MCP(github)`), never with their interpol
 
 When an agent tries to call a tool whose name matches a glob in `approval_required`, execution suspends until a human approves or denies it. miragen does not hardcode any notification channel — you wire in your own.
 
-The gate covers tool calls that pass through miragen. Tools that a harness or a model provider runs itself do not pass through it (see [harnesses](docs/design/harnesses.md)).
+The gate covers tool calls that pass through miragen. Tools that a subscription harness runs itself do not pass through it (see [harnesses](docs/design/harnesses.md)). On API models, miragen keeps the provider from running what a rule covers; see [MCP, web and image tools on API models](#mcp-web-and-image-tools-on-api-models).
 
 ### How globs work
 
@@ -760,7 +760,32 @@ approval_required:
   - "fs_write"     # exact match
 ```
 
-Standard `fnmatch` glob syntax. Patterns are checked against the tool name at call time.
+Standard `fnmatch` glob syntax. Patterns are checked against the tool name at call time, and argument conditions against the arguments. On API models both the arguments the model wrote and the ones the tool will run with are checked, and a match on either asks. A value that is not plain text by then (a number, bytes, a secret, an object) always asks. On a tool with one model parameter, a condition may use a field's name or its alias, but not an `AliasPath` or `AliasChoices`: those always ask. A capability name also works for `WebSearch`, `WebFetch`, `ImageGeneration` and `Peer`, but not for `MCP`: name the tools, for example `crm_*`.
+
+An MCP server chooses its own tool names and can change them. If it renames `delete_contact` to `remove_contact`, `delete_*` no longer matches. Only `*`, or `<name>_*` for one server, covers whatever it offers.
+
+The approver sees the arguments the tool will run with in `tool_args`, field by field: a model's own serializer or `exclude=True` hides nothing there. Two more fields appear in the request only when there is something to say:
+
+- `written_args`: what the model wrote, when `tool_args` does not show the same.
+- `hidden_args`: the paths in `tool_args` that are masked (`SecretStr`, `SecretBytes`, `Secret`, shown as `**********`) or belong to a type of your own that may not show its whole value. A sensitive value in any other type is shown, so give such arguments a secret type.
+
+Your own code can still change them after that: a toolset that wraps the tools, or a capability ordered inside the gate (`innermost` and passed to `agent.run`, or placed inside `ApprovalGate` explicitly).
+
+On API models, a gated tool that is refused or fails six times in a row fails the run.
+
+### MCP, web and image tools on API models
+
+Without approval rules, a provider that supports it calls MCP servers, web search, web fetch and image generation itself. miragen never sees those calls, so with `approval_required` set:
+
+- **Every `MCP` capability** is called by miragen, whatever the rules say: a server's tool names are not known when the profile loads.
+  - Tools are named `<name>_<tool>`, as on harness models. A rule may use that name or the server's own: `crm_delete_*` and `delete_*` both match `crm_delete_contact`. Without a `name` the tool keeps the server's name.
+  - `name` may contain only letters, digits, `_` and `-`.
+  - `allowed_tools` (the server's own names), `bearer_token_env`, run-scoped credentials and `defer_loading` work as before. With `defer_loading`, a rule such as `*` also asks before `load_capability` and `search_tools`.
+  - Each call is a round trip from the agent's container to the server, followed by another model request.
+- **`WebSearch`, `WebFetch` and `ImageGeneration`** change only when a rule matches them, by capability name, provider name or local name (`WebSearch`, `web_search`, `duckduckgo_search`; `WebFetch`, `web_fetch`; `ImageGeneration`, `image_generation`, `generate_image`). miragen then runs the local version: DuckDuckGo, a fetch from the container, or the `fallback_model`. With `WebFetch: {local: false}`, or `ImageGeneration` without a `fallback_model`, there is none and the profile does not load.
+- **A custom capability** that hands the provider a tool a rule matches, or any MCP server, does not load. If the tool only turns up in a request's list of provider tools during a run, that request is not sent. Beyond that, your own code is trusted: provider tools it adds through raw model settings, or an agent it rebuilds with `agent.override(spec=...)`, are not checked.
+
+**Upgrading.** Conversations saved while the provider called an MCP server contain its calls in the provider's own format, and the server is no longer sent with the request. Start such conversations afresh.
 
 ### register_approval_handler
 
@@ -770,8 +795,13 @@ from miragen import register_approval_handler, ApprovalRequest, ApprovalResponse
 
 @register_approval_handler
 async def _(request: ApprovalRequest) -> ApprovalResponse:
-    # request.agent_name, .tool_name, .tool_args, .request_id
+    # request.agent_name, .tool_name, .tool_args, .request_id,
+    # and .written_args, .hidden_args (None unless they say something more)
     msg = f"Approve {request.tool_name}({request.tool_args})?"
+    if request.written_args:
+        msg += f" The model wrote: {request.written_args}"
+    if request.hidden_args:
+        msg += f" Not shown in full: {', '.join(request.hidden_args)}"
     approved = await send_telegram_and_wait(msg)
     return ApprovalResponse(approved=approved)
 ```

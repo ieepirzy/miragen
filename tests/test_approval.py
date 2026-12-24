@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from pydantic_ai.exceptions import ModelRetry
 
 import miragen.factory as factory_module
-from miragen.approval import _run_approval_gate, approval_warnings, build_approval_hooks
+from miragen.approval import _run_approval_gate, approval_warnings, build_approval_gate
 from miragen.factory import register_approval_handler, get_approval_handler
 from miragen.models import AgentProfile, ApprovalRequest, ApprovalResponse
 
@@ -66,22 +66,11 @@ class TestRegisterApprovalHandler:
         assert get_approval_handler() is None
 
 
-# ── build_approval_hooks ──────────────────────────────────────────────────────
+# ── build_approval_gate ──────────────────────────────────────────────────────
 
-class TestBuildApprovalHooks:
-    def test_returns_none_when_no_patterns(self):
-        profile = _profile()
-        assert build_approval_hooks(profile) is None
-
-    def test_returns_none_when_empty_patterns(self):
-        profile = _profile(approval_required=[])
-        assert build_approval_hooks(profile) is None
-
-    def test_returns_hooks_when_patterns_set(self):
-        from pydantic_ai.capabilities import Hooks
-        profile = _profile(approval_required=["delete_*"])
-        result = build_approval_hooks(profile)
-        assert isinstance(result, Hooks)
+@pytest.mark.parametrize("rules,built", [(None, False), ([], False), (["delete_*"], True)])
+def test_the_gate_is_built_only_when_there_are_rules(rules, built):
+    assert bool(build_approval_gate(_profile(approval_required=rules))) is built
 
 
 # ── _run_approval_gate — pass-through ─────────────────────────────────────────
@@ -92,7 +81,7 @@ class TestApprovalGatePassThrough:
         call = _mock_call("safe_tool")
         handler = AsyncMock(return_value="result")
 
-        result = await _run_approval_gate(profile, call, {}, handler)
+        result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         assert result == "result"
         handler.assert_awaited_once()
@@ -102,7 +91,7 @@ class TestApprovalGatePassThrough:
         call = _mock_call("delete_everything")
         handler = AsyncMock(return_value="result")
 
-        result = await _run_approval_gate(profile, call, {}, handler)
+        result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
         assert result == "result"
 
     async def test_glob_wildcard_matches(self):
@@ -113,7 +102,7 @@ class TestApprovalGatePassThrough:
         approval = AsyncMock(return_value=ApprovalResponse(approved=True))
         factory_module._approval_handler = approval
 
-        result = await _run_approval_gate(profile, call, {}, handler)
+        result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
         assert result == "deleted"
 
     async def test_multiple_patterns_any_match(self):
@@ -124,7 +113,7 @@ class TestApprovalGatePassThrough:
         approval = AsyncMock(return_value=ApprovalResponse(approved=True))
         factory_module._approval_handler = approval
 
-        result = await _run_approval_gate(profile, call, {}, handler)
+        result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
         assert result == "ok"
 
 
@@ -155,7 +144,7 @@ class TestApprovalGateUnconfigured:
         factory_module._approval_handler = None
 
         with caplog.at_level(logging.WARNING, logger="miragen.approval"):
-            result = await _run_approval_gate(profile, call, {}, handler)
+            result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         assert result == "deleted"
         assert "auto-approving" in caplog.text
@@ -206,7 +195,7 @@ class TestApprovalModeStrict:
         factory_module._approval_handler = None
 
         with pytest.raises(ModelRetry, match="approval_mode: strict"):
-            await _run_approval_gate(profile, call, {}, handler)
+            await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         handler.assert_not_awaited()
 
@@ -219,7 +208,7 @@ class TestApprovalModeStrict:
         factory_module._approval_handler = None
 
         try:
-            await _run_approval_gate(profile, call, {}, handler)
+            await _run_approval_gate(profile, call, call.args_as_dict(), handler)
             pytest.fail("expected ModelRetry")
         except ModelRetry:
             pass  # exactly the expected control-flow signal
@@ -233,7 +222,7 @@ class TestApprovalModeStrict:
             return ApprovalResponse(approved=True)
         factory_module._approval_handler = approval_fn
 
-        result = await _run_approval_gate(profile, call, {}, handler)
+        result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
         assert result == "ok"
 
 
@@ -253,7 +242,7 @@ class TestApprovalModeQueue:
         mock_broker.submit = MagicMock(return_value=self._resolved_future(ApprovalResponse(approved=True)))
 
         with patch("miragen.broker.get_broker", return_value=mock_broker):
-            result = await _run_approval_gate(profile, call, {}, handler)
+            result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         assert result == "deleted"
         mock_broker.submit.assert_called_once()
@@ -274,7 +263,7 @@ class TestApprovalModeQueue:
         )
 
         with patch("miragen.broker.get_broker", return_value=mock_broker):
-            result = await _run_approval_gate(profile, call, {}, handler)
+            result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         assert "go ahead" in result
         assert "deleted" in result
@@ -292,7 +281,7 @@ class TestApprovalModeQueue:
 
         with patch("miragen.broker.get_broker", return_value=mock_broker):
             with pytest.raises(ModelRetry, match="not today"):
-                await _run_approval_gate(profile, call, {}, handler)
+                await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
     async def test_queue_bypassed_by_registered_handler(self):
         profile = _profile(approval_required=["delete_*"], approval_mode="queue")
@@ -305,7 +294,7 @@ class TestApprovalModeQueue:
 
         mock_broker = MagicMock()
         with patch("miragen.broker.get_broker", return_value=mock_broker):
-            result = await _run_approval_gate(profile, call, {}, handler)
+            result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         assert result == "ok"
         mock_broker.submit.assert_not_called()
@@ -331,7 +320,7 @@ class TestApprovalModeQueue:
 
         with patch("miragen.broker.get_broker", return_value=broker):
             result, _ = await asyncio.gather(
-                _run_approval_gate(profile, call, {}, handler),
+                _run_approval_gate(profile, call, call.args_as_dict(), handler),
                 resolver(),
             )
 
@@ -350,7 +339,7 @@ class TestApprovalGateWithHandler:
         approval_fn = AsyncMock(return_value=ApprovalResponse(approved=True))
         factory_module._approval_handler = approval_fn
 
-        result = await _run_approval_gate(profile, call, {}, handler)
+        result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         assert result == "deleted"
         handler.assert_awaited_once()
@@ -368,7 +357,7 @@ class TestApprovalGateWithHandler:
 
         factory_module._approval_handler = approval_fn
 
-        await _run_approval_gate(profile, call, {}, handler)
+        await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         assert len(captured) == 1
         req = captured[0]
@@ -386,7 +375,7 @@ class TestApprovalGateWithHandler:
         factory_module._approval_handler = approval_fn
 
         with pytest.raises(ModelRetry, match="delete_file"):
-            await _run_approval_gate(profile, call, {}, handler)
+            await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         handler.assert_not_awaited()
 
@@ -401,7 +390,7 @@ class TestApprovalGateWithHandler:
         factory_module._approval_handler = approval_fn
 
         with pytest.raises(ModelRetry, match="Too risky"):
-            await _run_approval_gate(profile, call, {}, handler)
+            await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
     async def test_approved_with_prompt_wraps_result(self):
         profile = _profile(approval_required=["delete_*"])
@@ -413,7 +402,7 @@ class TestApprovalGateWithHandler:
         )
         factory_module._approval_handler = approval_fn
 
-        result = await _run_approval_gate(profile, call, {}, handler)
+        result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         assert "Verified by admin" in result
         assert "file deleted" in result
@@ -427,7 +416,7 @@ class TestApprovalGateWithHandler:
         approval_fn = AsyncMock(return_value=ApprovalResponse(approved=True))
         factory_module._approval_handler = approval_fn
 
-        result = await _run_approval_gate(profile, call, {}, handler)
+        result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         assert result == "file deleted"
         assert "Approver" not in result
@@ -444,7 +433,7 @@ class TestApprovalGateWithHandler:
 
         for _ in range(3):
             call = _mock_call("delete_file")
-            await _run_approval_gate(profile, call, {}, AsyncMock(return_value="ok"))
+            await _run_approval_gate(profile, call, call.args_as_dict(), AsyncMock(return_value="ok"))
 
         assert len(set(ids)) == 3
 
@@ -472,7 +461,7 @@ class TestApprovalGateWithWebhook:
         mock_http.__aexit__ = AsyncMock(return_value=False)
 
         with patch("miragen.approval.httpx.AsyncClient", return_value=mock_http):
-            result = await _run_approval_gate(profile, call, {}, handler)
+            result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         assert result == "deleted"
 
@@ -497,7 +486,7 @@ class TestApprovalGateWithWebhook:
 
         with patch("miragen.approval.httpx.AsyncClient", return_value=mock_http):
             with pytest.raises(ModelRetry, match="Not allowed"):
-                await _run_approval_gate(profile, call, {}, handler)
+                await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
     async def test_registered_handler_takes_precedence_over_webhook(self):
         profile = _profile(
@@ -516,7 +505,7 @@ class TestApprovalGateWithWebhook:
         factory_module._approval_handler = approval_fn
 
         with patch("miragen.approval.httpx.AsyncClient") as mock_client:
-            result = await _run_approval_gate(profile, call, {}, handler)
+            result = await _run_approval_gate(profile, call, call.args_as_dict(), handler)
 
         assert result == "ok"
         assert handler_called == [True]

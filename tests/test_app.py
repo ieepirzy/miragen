@@ -948,7 +948,7 @@ class TestApprovalsEndpoints:
             pytest.fail("no pending approval appeared")
 
         result, _ = await asyncio.gather(
-            _run_approval_gate(profile, call, {}, handler),
+            _run_approval_gate(profile, call, call.args_as_dict(), handler),
             approve_via_endpoint(),
         )
 

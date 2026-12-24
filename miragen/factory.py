@@ -9,7 +9,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 
 from miragen.agent_type import anthropic_request_extras
-from miragen.approval import build_approval_hooks
+from miragen.approval import build_approval_gate
 from miragen.load import resolve_capabilities
 from miragen.models import AgentProfile
 from miragen.telemetry import MiragenTelemetry
@@ -137,12 +137,11 @@ def build_agent(
     # run-scoped MCP bearer token). Capabilities are constructed here, so an
     # agent that needs one is built per run rather than reused from startup.
     capabilities = resolve_capabilities(
-        profile.spec.capabilities or [], secret_env=secret_env
+        profile.spec.capabilities or [], secret_env=secret_env,
+        approval_rules=profile.approval_required,
     )
 
-    approval_hooks = build_approval_hooks(profile)
-    if approval_hooks is not None:
-        capabilities.append(approval_hooks)
+    capabilities.extend(build_approval_gate(profile))
 
     if telemetry is not None:
         # pydantic-ai's own OTel instrumentation (GenAI semconv spans for the
