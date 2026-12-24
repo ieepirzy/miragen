@@ -494,7 +494,7 @@ async def test_a_kernel_without_pidfds_still_kills(monkeypatch):
 
     child = await asyncio.create_subprocess_exec("sleep", "600")
     proc = procs.spawned(child)
-    monkeypatch.setattr(os, "pidfd_open", unsupported)
+    monkeypatch.setattr(os, "pidfd_open", unsupported, raising=False)
     procs._kill((child.pid, "1"))
     await asyncio.sleep(0.1)
     assert procs.running(proc)
