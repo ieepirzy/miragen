@@ -567,6 +567,39 @@ class TestLifespanRunStore:
         assert record.status == "interrupted"
         assert record.finished_at is not None
 
+    async def test_shutdown_lets_a_run_being_stopped_end_properly(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        from miragen.harness.threads import TrackedPool
+        from miragen.runs import RunStore
+
+        started = asyncio.Event()
+
+        async def run(*_args, **_kwargs):
+            try:
+                started.set()
+                await asyncio.sleep(60)
+            finally:
+                await asyncio.sleep(0.3)
+
+        monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.05)
+        mock_agent = MagicMock()
+        mock_agent.run = run
+        with patch("miragen.app.load_profile", return_value=_make_profile()), \
+             patch("miragen.app.build_agent", return_value=(mock_agent, None)), \
+             patch("miragen.app._load_file_secrets"), \
+             patch.object(app_module, "_scheduler", AsyncIOScheduler()), \
+             patch("miragen.app.RunStore", lambda **kw: RunStore(root=tmp_path)):
+            async with app_module.lifespan(app):
+                # What lets a stopped run wait for its tools' threads.
+                assert isinstance(asyncio.get_running_loop()._default_executor, TrackedPool)
+                record = app_module._start_run(agent_name="a", trigger="http", prompt="go")
+                app_module._spawn_background(app_module.run_agent("go", record=record))
+                await started.wait()
+                assert (await app_module.abandon_run(record.run_id)).status == "running"
+        assert RunStore(root=tmp_path).get(record.run_id).status == "abandoned"
+
     async def test_run_store_instantiated_with_env_retention(self, tmp_path, monkeypatch):
         from apscheduler.schedulers.asyncio import AsyncIOScheduler
 

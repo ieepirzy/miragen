@@ -783,7 +783,7 @@ def test_shutting_down_is_bounded_and_does_not_call_the_run_stopped(tmp_path, mo
     store = RunStore(root=tmp_path / "runs")
     child = subprocess.Popen(["sleep", "600"])
     for name, value in {"_profile": _profile(), "_run_store": store, "_live_runs": {},
-                        "_shutting_down": False, "SHUTDOWN_WAIT_S": 0.3}.items():
+                        "SHUTDOWN_WAIT_S": 0.3}.items():
         monkeypatch.setattr(app_module, name, value)
     monkeypatch.setattr(procs, "CLOSE_GRACE_S", 0.1)
     monkeypatch.setattr(procs, "_kill", lambda _proc: None)

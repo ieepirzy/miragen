@@ -582,15 +582,13 @@ def _live_run(record: RunRecord | None) -> LiveRun:
     return _live_runs.setdefault(record.run_id, LiveRun(record, save))
 
 
-# Set when the process goes: a run cut but not ended by then is left
-# `running`, and the next start calls it `interrupted`.
-_shutting_down = False
 SHUTDOWN_WAIT_S = 10.0
 
 
 async def _shut_down_runs() -> None:
-    """Give the runs being stopped a last chance to end properly."""
-    global _shutting_down
+    """Give the runs being stopped a last chance to end properly. One that
+    has not by then is cancelled with everything else: its record stays
+    `running`, and the next start calls it `interrupted`."""
     ending = [asyncio.create_task(live.finished.wait())
               for live in _live_runs.values() if live.cut]
     if ending:
@@ -599,7 +597,6 @@ async def _shut_down_runs() -> None:
             task.cancel()
         if late:
             logger.warning("shutting down with %d run(s) still being stopped", len(late))
-    _shutting_down = True
 
 
 def _retire_run(run_id: str) -> None:
@@ -635,9 +632,6 @@ async def _record_cut(
     gateway = getattr(_harness, "gateway", None)
     if gateway is not None:
         await gateway.drained(record.run_id)
-    if _shutting_down:
-        # Cancelled with everything else, not ended: what it started may live.
-        return
     partial = live.turn.partial.result if live.turn is not None else None
     calls = partial.tool_calls if partial is not None else []
     output = output or (partial.output if partial is not None else None) or None
@@ -1223,8 +1217,7 @@ def _load_file_secrets() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _profile, _agent, _limits, _harness, _gateway, _inbox, _bridge_memory, _speak_guidance, _run_store, _schedule_store, \
-        _telemetry, _voice, _memory, _scheduling, _shutting_down
-    _shutting_down = False
+        _telemetry, _voice, _memory, _scheduling
 
     _load_file_secrets()
 
