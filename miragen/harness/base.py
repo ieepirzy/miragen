@@ -47,6 +47,14 @@ def parse_harness_model(model: str) -> tuple[str, str]:
     return PYDANTIC_AI, model
 
 
+@dataclass
+class TurnPartial:
+    """What a cancelled turn had done by the time it was cut. A harness whose
+    turn task is cancelled fills it, ends its child process, and re-raises."""
+
+    result: "HarnessResult | None" = None
+
+
 @dataclass(frozen=True)
 class HarnessTurn:
     """One turn, as the app tier hands it to a harness."""
@@ -72,6 +80,7 @@ class HarnessTurn:
     # configured level. Only harnesses that can change it per turn honour it
     # (Grok); the others run at their configured level.
     effort: Effort | None = None
+    partial: TurnPartial = field(default_factory=TurnPartial, repr=False, compare=False)
 
 
 @dataclass
@@ -86,6 +95,19 @@ class HarnessResult:
     # "context_overflow"), or None; lands on RunRecord.session_rotated. A
     # failed turn's exception carries it as an attribute of the same name.
     session_rotated: str | None = None
+
+
+def usage_so_far(responses: list[dict], **extra) -> RunUsage | None:
+    """The usage of a turn that never reported its total: the sum of its
+    answered model requests (RunUsage token fields each). None without any."""
+    if not responses:
+        return None
+    totals = {}
+    for key in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_tokens",
+                "cache_write_1h_tokens"):
+        known = [r[key] for r in responses if r.get(key) is not None]
+        totals[key] = sum(known) if known else None
+    return RunUsage(requests=len(responses), **totals, **extra)
 
 
 class HarnessStream(Protocol):

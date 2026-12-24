@@ -273,6 +273,7 @@ async def test_health_advertises_version_and_contract_capabilities(model_client)
     assert "reviewed-publication/v1" in body["capabilities"]
     # `effort` on turns and launches: a build without it ignores the field.
     assert "turn-effort/v1" in body["capabilities"]
+    assert "run-cancel/v1" in body["capabilities"]
     assert body["publication"] == {
         "endpoint_supported": True, "backend_configured": False, "backend_kind": None,
     }
@@ -282,7 +283,6 @@ async def test_health_advertises_version_and_contract_capabilities(model_client)
 
 @pytest.mark.parametrize("method,path", [
     ("POST", "/runs/r1/resume"),
-    ("POST", "/runs/r1/abandon"),
     ("GET", "/runs/r1/diff"),
     ("POST", "/runs/r1/publications"),
 ])

@@ -59,6 +59,7 @@ from miragen.harness.grok_lifecycle import (
     Decision, Handoff, Ledger, LifecyclePolicy, SessionStats, ThresholdPolicy,
     accepted_memory_writes, load_policy, memory_save_prompt, rotation_prompt,
 )
+from miragen.harness.procs import kill_survivors, process_tree
 from miragen.harness.served import ServedLedger
 from miragen.models import AgentProfile, RunUsage
 
@@ -681,11 +682,12 @@ class CodexHarness(MiraRunEnv):
         return "\n\n".join(parts)
 
     async def _drive(self, agent: _Agent, instance: str, method: str, params: dict,
-                     on_text: Callable[[str], None] | None = None) -> "_Outcome":
+                     on_text: Callable[[str], None] | None = None,
+                     out: "_Outcome | None" = None) -> "_Outcome":
         """Run one codex turn (``turn/start``, or ``thread/compact/start`` for a
         manual compaction) on the agent's thread until it completes. The
         caller holds the agent lock and the gateway turn."""
-        out = _Outcome()
+        out = _Outcome() if out is None else out
         queue = agent.server.subscribe(agent.thread_id)
         turn_id = None
         try:
@@ -745,12 +747,14 @@ class CodexHarness(MiraRunEnv):
         except asyncio.CancelledError:
             # The caller went away: stop the turn in codex too, so it doesn't
             # keep running (and calling tools) unattended.
+            tree = process_tree(agent.server.proc.pid if agent.server.proc else None)
             if turn_id:
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(agent.server.request("turn/interrupt", {
-                        "threadId": agent.thread_id, "turnId": turn_id}, timeout=10))
+                        "threadId": agent.thread_id, "turnId": turn_id}, timeout=5))
             with contextlib.suppress(BaseException):
                 await asyncio.shield(agent.server.close())
+            kill_survivors(tree)
             raise
         finally:
             agent.active_turn = None
@@ -786,8 +790,16 @@ class CodexHarness(MiraRunEnv):
                 agent.last_used = time.monotonic()
                 with self.gateway.turn(instance, turn.run_id,
                                        secret_env=turn.secret_env) as log:
-                    out = await self._drive(agent, instance, "turn/start", self._turn_params(
-                        agent, self._compose(turn, handoff=handoff)), on_text)
+                    out = _Outcome()
+                    try:
+                        await self._drive(agent, instance, "turn/start", self._turn_params(
+                            agent, self._compose(turn, handoff=handoff)), on_text, out)
+                    except asyncio.CancelledError:
+                        turn.partial.result = HarnessResult(
+                            output=out.text, tool_calls=list(log.calls),
+                            usage=(_usage(out.turn_usage(), requests=out.requests)
+                                   if out.requests else None))
+                        raise
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:

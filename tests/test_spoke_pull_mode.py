@@ -787,3 +787,20 @@ def test_after_a_restart_gateway_workloads_are_refreshed_at_once():
     assert tracked.model_expires_at == NOW
     restarted.refresh_model_tokens()
     assert [t["token"] for t in world.agent.model_tokens] == ["minted-1"]
+
+
+def test_a_stopped_run_is_relayed_until_the_agent_says_it_has_ended():
+    """An abandon the agent accepts can answer `running` (asked, not yet
+    stopped): the relay goes on until the record says `abandoned`."""
+    world = World()
+    intent = world.running()
+    world.deliver(intent, kind="abandon")
+    world.agent.events = [{"seq": 1, "type": "run.cancel_requested"}]
+    world.spoke.tick()
+    assert world.hub.settles[0][1]["status"] == "accepted"
+    assert world.hub.pages[-1][1]["run"]["status"] == "running" and world.spoke.runs
+    world.agent.events.append({"seq": 2, "type": "turn.cancelled"})
+    world.agent.status = "abandoned"
+    world.spoke.tick()
+    world.spoke.tick()
+    assert world.hub.pages[-1][1]["run"]["status"] == "abandoned" and world.spoke.runs == {}

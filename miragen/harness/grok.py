@@ -53,6 +53,7 @@ from grok_build_client import AcpRequestError, AcpSession
 from miragen.harness.grok_hermetic import hermetic_home_dir, write_hermetic_home
 from miragen.harness.base import (
     HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, parse_harness_model,
+    usage_so_far,
 )
 from miragen.harness.gateway import ToolGateway
 from miragen.harness.served import ServedLedger
@@ -766,7 +767,7 @@ class GrokHarness(MiraRunEnv):
                 result = await self._timed_turn(turn, on_text, timer)
                 timer.cold = bool(cold or timer.cold)
                 result.session_rotated = rotated
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             timings = self._safe_timings(timer, None, turn, failed=True)
             with contextlib.suppress(Exception):
                 exc.timings = timings  # type: ignore[attr-defined]
@@ -952,6 +953,18 @@ class GrokHarness(MiraRunEnv):
                         await self._drop(instance)
                         raise GrokHarnessError(
                             f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
+                    except asyncio.CancelledError:
+                        # Stopped on request, or the caller went away: as for
+                        # a timeout, the process must not carry on with it.
+                        turn.partial.result = HarnessResult(
+                            output="".join(chunks), tool_calls=list(log.calls),
+                            usage=usage_so_far([anthropic_usage_fields(r) for r in responses],
+                                               context_tokens=context_tokens))
+                        with contextlib.suppress(Exception):
+                            await agent.acp.cancel(agent.session_id,
+                                                   settle_s=CANCEL_SETTLE_S)
+                        await self._drop(instance)
+                        raise
                     finally:
                         # Also when the turn timed out or the agent died: the
                         # slow tool is what a failed turn's waterfall is for.

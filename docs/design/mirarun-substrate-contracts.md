@@ -10,8 +10,10 @@ still validate and hash as before but are refused at resolution and launch.
 A launched run is a model-tier run. Where this document says "executor run",
 read "run"; the executor-only parts (workspaces, diff harvest,
 interventions, suspend/resume) no longer exist. `POST /runs/{id}/resume`,
-`/abandon`, `/publications` and `GET /runs/{id}/diff` answer 400 with a
-reason, so MiraRun does not read them as a lost run.
+`/publications` and `GET /runs/{id}/diff` answer 400 with a reason, so
+MiraRun does not read them as a lost run. `POST /runs/{id}/abandon` answered
+400 too, until `run-cancel/v1` made it stop a model-tier run (["Stopping a run"](#stopping-a-run-run-cancelv1) below).
+
 **Design inputs:** [issue #33](https://github.com/ieepirzy/miragen/issues/33), mirarun `docs/architecture/implementation-plan.md`, mirarun `docs/contracts/edf/v1alpha1.schema.json`
 
 miragen is the execution substrate under the planned MiraRun control plane.
@@ -301,3 +303,66 @@ Per the issue's phasing and stop-for-review rules:
 - No product entities, pricing, or analytics in miragen; no executor
   `cancel()`; `/approvals` is not stretched into an executor intervention
   model.
+
+## Stopping a run (`run-cancel/v1`)
+
+`POST /runs/{run_id}/abandon`, no body, same `X-Miragen-Token` as the other
+run routes. `discard_workspace` is accepted and has no effect (there is no
+run workspace). An agent without the capability in `/health` answers 400.
+
+| Answer | Meaning |
+|---|---|
+| `200`, record `status: abandoned`, `exit_reason: cancelled` | It has stopped: the turn, its child process and its tool calls are over. Repeating the request gives this same record. |
+| `200`, record `status: running`, `cancel_requested_at` set | It was asked to stop and had not within 5 s. Follow `GET /runs/{id}` or the events. Repeating the request waits again; it never interrupts the winding down. |
+| `409` | It had already ended by itself (or did before the stop took hold): `detail` names the status, and the record keeps that ending. |
+| `404` | No such run here. |
+| `401`, `503` | As for every run route. |
+
+- **Exactly one ending.** A turn that completes before the stop takes hold
+  ends `succeeded`, and its record still carries `cancel_requested_at`. If
+  the agent's process dies while stopping, the restart sweep says
+  `interrupted`.
+- **What is kept:** `output` (the text so far), `tool_calls` and `usage`. Usage covers the
+  model requests that were answered, so a request cut mid-answer is missing from
+  it, and it can be `null`. `error` is `the run was stopped on request`.
+- **A tool call in progress is cut, not awaited and not undone.** It is
+  recorded with `ok: false`, `outcome: "unknown"`: it may have taken effect.
+  A call still waiting for approval has `outcome: "not_run"`, its question
+  leaves `/approvals`, and so do the run's queued async approvals. One a
+  person has already approved carries on.
+- **Events:** `run.cancel_requested` when asked; at the end one
+  `item.completed` per tool call (with `outcome` when cut), the partial reply
+  as an `agent_message` with `partial: true`, then `turn.cancelled` with
+  `usage`. No `turn.completed` or `turn.failed` follows.
+- **The conversation** (a named instance) goes on: a pydantic-ai instance
+  keeps its history from before the stopped turn; the CLI harnesses keep
+  their own session and start a new process for the next turn.
+- **Callers waiting on the run:** `POST /run` answers `409`; `/run/stream`
+  ends with `event: cancelled` and no `[DONE]`; `on_complete` does not fire.
+
+**Why `abandoned` and not a new `cancelled` status.** MiraRun's projector
+knows both as terminal, but a deployed MiraRun's chat turns
+(`BACKEND_TERMINAL`), its spoke result route (`_TURN_STATUSES`) and an older
+spoke's `STOPPED_RUN_STATUSES` know only `abandoned`. A status they don't
+know reads as still running there: a chat turn that never ends, a run
+relayed forever. No model-tier run ends `abandoned` any other way, and
+`exit_reason` says why.
+
+**How long it takes**, by harness (the bounds are the code's; not timed
+against the real CLIs):
+
+| Harness | What a stop does | Takes |
+|---|---|---|
+| pydantic-ai | Drops the model request or async tool. A synchronous tool runs in a thread nothing can interrupt: the run stays `running` until it returns. | at once; a synchronous tool: its own time |
+| Grok | `session/cancel`, up to 5 s to save the session, then its process group is killed | at most about 10 s |
+| Claude Code | Interrupt, up to 5 s for the turn's final usage; then the SDK's close (end of input, SIGTERM, SIGKILL), and whatever its commands left running is killed | at most about 25 s, for a CLI that ignores everything |
+| Codex | `turn/interrupt` (up to 5 s), end of input (3 s), then kill | at most about 8 s |
+
+A command that detached itself completely from its CLI, and work a tool
+handed to another service, are out of reach.
+
+A spoke forwards an `abandon` delivery to this route at most once and then
+relays the run until its record says it has ended. A 409 settles the delivery
+`rejected`. miragend proxies the route but doesn't advertise the
+capability: its agents may run different builds, so ask the agent's own
+`/health`.

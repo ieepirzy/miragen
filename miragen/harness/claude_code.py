@@ -75,12 +75,14 @@ from typing import Any
 
 from miragen.harness.base import (
     HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, parse_harness_model,
+    usage_so_far,
 )
 from miragen.harness.engineer import (
     SubagentDepthPolicy, WorkspaceError, git_env, harness_spec, is_engineer, provision_workspace,
     remove_workdir, workspace_cwd, write_git_files,
 )
 from miragen.harness.gateway import ToolGateway, _capability_entries
+from miragen.harness.procs import Proc, kill_survivors, process_tree
 from miragen.harness.served import ServedLedger
 from miragen.memory.claude_code import SCRUBBED_ENV, WORKER_ENV
 from miragen.models import AgentProfile, CallUsage, RunUsage, anthropic_usage_fields
@@ -151,6 +153,8 @@ MCP_RECONNECT_TIMEOUT_S = 30.0
 # _Agent.mcp_run_token when what the MCP connection carries is not known
 # (never matches a digest, so the next turn reconnects).
 _MCP_UNKNOWN = "unknown"
+# How long a cancelled turn may take to end by itself before its process goes.
+INTERRUPT_S = 5.0
 RUN_TOKEN_DIR = "run-tokens"
 # spec.harness.subagent_model: pin → every subagent runs the session's model.
 SUBAGENT_MODEL_ENV = "CLAUDE_CODE_SUBAGENT_MODEL"
@@ -227,6 +231,8 @@ class _Agent:
     last_used: float = field(default_factory=time.monotonic)
     reserved: int = 0
     dead: bool = False
+    # A cancelled turn's processes, killed if they outlive the disconnect.
+    tree: set[Proc] = field(default_factory=set)
     # sha256 of the MiraDesign run token the plugin's MCP server last
     # connected with (None: no token), or _MCP_UNKNOWN.
     mcp_run_token: str | None = _MCP_UNKNOWN
@@ -234,6 +240,12 @@ class _Agent:
     @property
     def busy(self) -> bool:
         return self.reserved > 0 or self.lock.locked()
+
+    @property
+    def pid(self) -> int | None:
+        """The CLI's pid (the SDK keeps it private)."""
+        process = getattr(getattr(self.client, "_transport", None), "_process", None)
+        return getattr(process, "pid", None)
 
 
 def _run_token_digest(token: str | None) -> str | None:
@@ -1027,9 +1039,23 @@ class ClaudeCodeHarness(MiraRunEnv):
                         # this turn would stay queued in the SDK's message stream
                         # and be read as the next turn's reply, and its tool calls
                         # would run under the next turn: stop it and respawn.
-                        with contextlib.suppress(Exception):
-                            await agent.client.interrupt()
                         agent.dead = True
+                        agent.tree = process_tree(agent.pid)
+                        with contextlib.suppress(Exception):
+                            # Bounded: the SDK waits a minute for a wedged CLI.
+                            async with asyncio.timeout(INTERRUPT_S):
+                                await agent.client.interrupt()
+                                # An interrupted turn still ends with a result,
+                                # which carries the real usage.
+                                async for message in agent.client.receive_response():
+                                    if isinstance(message, AssistantMessage):
+                                        _note_response(responses, message)
+                                    elif isinstance(message, ResultMessage):
+                                        result = message
+                        agent.tree |= process_tree(agent.pid)
+                        turn.partial.result = HarnessResult(
+                            output="".join(chunks), tool_calls=list(log.calls),
+                            usage=_partial_usage(result, responses))
                         raise
                     except ClaudeCodeHarnessError:
                         raise
@@ -1045,6 +1071,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                 async with self._spawn_lock:
                     if self._agents.get(instance) is agent:
                         await self._drop(instance)
+                kill_survivors(agent.tree)
             if ephemeral:  # nothing of a one-off run outlives it
                 path = self._session_file(agent.session_id)
                 if path is not None:
@@ -1182,6 +1209,16 @@ def _usage(raw: dict[str, Any],
     # out subagent requests); otherwise every distinct response counts.
     requests = len(calls) if calls else max(len(responses or {}), 1)
     return RunUsage(requests=requests, **fields, calls=calls)
+
+
+def _partial_usage(result: Any, responses: dict) -> RunUsage | None:
+    """A cancelled turn's usage: the interrupted turn's own result when the
+    CLI still gave one, else the answered requests (their output_tokens are
+    provisional in the stream, so unknown here; see _calls)."""
+    if result is not None and result.usage:
+        return _usage(result.usage, responses=responses)
+    return usage_so_far([{**anthropic_usage_fields(usage), "output_tokens": None}
+                         for _at, _model, usage, _parent in responses.values()])
 
 
 def _note_response(responses: dict, message: Any) -> None:

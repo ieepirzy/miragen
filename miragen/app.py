@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import uuid
-from types import SimpleNamespace
 from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
@@ -45,7 +44,7 @@ from miragen.file_secrets import load_file_secrets
 from miragen.model_token import ModelToken, ModelTokenInvalid
 from miragen.model_token import holder as model_token_holder
 from miragen.harness import (
-    PYDANTIC_AI, Effort, Harness, HarnessTurn, InstanceBusyError, PydanticAIHarness,
+    PYDANTIC_AI, Effort, Harness, HarnessTurn, InstanceBusyError, PydanticAIHarness, TaskStream,
     build_model_harness, forget_inactive_harnesses, profile_harness,
     pydantic_ai_model,
 )
@@ -73,6 +72,14 @@ from miragen.runs import (
     run_retention_from_env,
     simplify_history_messages,
     tokens_used_since,
+)
+from miragen.run_control import (
+    STOP_WAIT_S,
+    STOPPED_ERROR,
+    STOPPED_EXIT_REASON,
+    STOPPED_STATUS,
+    LiveRun,
+    RunCancelled,
 )
 from miragen.schedules import (
     BindingConflictError,
@@ -554,6 +561,94 @@ def _mirarun_refs(record: RunRecord | None) -> dict[str, str] | None:
     return refs if isinstance(refs, dict) and refs else None
 
 
+# ── Live runs: what a stop request acts on (miragen/run_control.py) ──────────
+
+_live_runs: dict[str, LiveRun] = {}
+
+
+def _start_run(**fields) -> RunRecord:
+    """Persist a new run and make it stoppable from that moment on."""
+    record = _run_store.start(**fields)
+    _live_runs[record.run_id] = LiveRun(record)
+    return record
+
+
+def _live_run(record: RunRecord | None) -> LiveRun | None:
+    if record is None:
+        return None
+    return _live_runs.setdefault(record.run_id, LiveRun(record))
+
+
+def _retire_run(run_id: str) -> None:
+    live = _live_runs.pop(run_id, None)
+    if live is not None:
+        live.finished.set()
+
+
+def _finish_run(record: RunRecord, **outcome) -> None:
+    """Write the run's one ending."""
+    _run_store.finish(record, **outcome)
+    _retire_run(record.run_id)
+
+
+async def _step(live: LiveRun | None, coro):
+    return await (live.step(coro) if live is not None else coro)
+
+
+def _cut_run(run_id: str) -> None:
+    """Stop what runs for a run outside its turn's own task."""
+    gateway = getattr(_harness, "gateway", None)
+    if gateway is not None:
+        gateway.cut_run(run_id)
+    get_broker().withdraw_run(run_id)
+
+
+async def _record_stopped(
+    record: RunRecord, turn: HarnessTurn | None = None, *, output: str | None = None,
+    timings: dict | None = None,
+) -> None:
+    """End a stopped run, keeping what it had done. Called once the turn's
+    task is over, so its child process and tool calls are too."""
+    gateway = getattr(_harness, "gateway", None)
+    if gateway is not None:
+        await gateway.drained(record.run_id)
+    partial = turn.partial.result if turn is not None else None
+    calls = partial.tool_calls if partial is not None else []
+    output = output or (partial.output if partial is not None else None) or None
+    usage = partial.usage if partial is not None else None
+    if _run_store is not None:
+        _finish_run(
+            record, status=STOPPED_STATUS, exit_reason=STOPPED_EXIT_REASON, error=STOPPED_ERROR,
+            output=output, usage=usage, tool_calls=calls, tool_call_count=len(calls),
+            tool_call_failures=sum(1 for c in calls if not c.ok),
+            timings=timings,
+        )
+        _write_model_run_events(record.run_id, tool_calls=calls, usage=usage, output=output,
+                                cancelled=True)
+        _record_audio_artifacts(record.run_id)
+    if _memory is not None:
+        await _memory.finish_turn(
+            instance=record.instance, run_id=record.run_id, trigger=record.trigger,
+            status="cancelled", summary=output, error=STOPPED_ERROR,
+        )
+    if _bridge_memory is not None:
+        await _bridge_memory.finish(instance=record.instance, run_id=record.run_id,
+                                    output=output, status="cancelled")
+
+
+async def _memory_context(
+    *, instance: str | None, run_id: str | None, trigger: str, prompt: str,
+) -> str | None:
+    """The run boundary's memory packet, if this agent has a memory."""
+    if _memory is not None:
+        packet = await _memory.prepare_context(
+            instance=instance, run_id=run_id, trigger=trigger, prompt_hint=prompt)
+        return packet.text
+    if _bridge_memory is not None:
+        return await _bridge_memory.prepare(instance=instance, run_id=run_id, prompt=prompt)
+    return None
+
+
 async def run_agent(
     prompt: str,
     use_history: bool = False,
@@ -578,6 +673,9 @@ async def run_agent(
     `mcp_secret_env` is this launch's ephemeral MCP bearer-token values, keyed
     by the declared secret's environment_variable name — never persisted.
     `repositories` is not supported by the model tier (no workspace checkout).
+
+    Raises RunCancelled when the run was stopped on request; the record then
+    holds that ending and what the run had done.
     """
     assert _model_ready(), "Agent not initialized"
 
@@ -600,18 +698,21 @@ async def run_agent(
     # it as per-run extra_instructions — transient by construction (it is
     # regenerated each run, never saved into history). Memory failures
     # degrade explicitly; they never fail the run.
-    memory_packet = None
-    if _memory is not None:
-        memory_packet = await _memory.prepare_context(
+    live = _live_run(record)
+    try:
+        memory_text = await _step(live, _memory_context(
             instance=instance,
             run_id=record.run_id if record is not None else None,
             trigger=record.trigger if record is not None else "direct",
-            prompt_hint=prompt,
-        )
-    elif _bridge_memory is not None:
-        memory_packet = SimpleNamespace(text=await _bridge_memory.prepare(
-            instance=instance, run_id=record.run_id if record is not None else None,
-            prompt=prompt))
+            prompt=prompt,
+        ))
+    except RunCancelled:
+        await _record_stopped(record)
+        raise
+    except BaseException:
+        if record is not None:
+            _retire_run(record.run_id)
+        raise
 
     history_instance = instance or DEFAULT_INSTANCE
     turn = HarnessTurn(
@@ -620,7 +721,7 @@ async def run_agent(
         use_history=use_history,
         run_id=record.run_id if record is not None else None,
         secret_env=mcp_secret_env or None,
-        extra_instructions=memory_packet.text if memory_packet is not None else None,
+        extra_instructions=memory_text,
         mirarun=_mirarun_refs(record),
         effort=effort,
     )
@@ -640,7 +741,7 @@ async def run_agent(
     instance_token = _current_instance.set(instance)
     try:
         with run_ctx as run_span:
-            result = await harness.run(turn)
+            result = await _step(live, harness.run(turn))
             if run_span is not None and result.usage is not None:
                 if result.usage.input_tokens:
                     run_span.set_attribute("gen_ai.usage.input_tokens", result.usage.input_tokens)
@@ -652,11 +753,14 @@ async def run_agent(
                 if result.usage.cache_write_tokens is not None:
                     run_span.set_attribute("gen_ai.usage.cache_creation.input_tokens",
                                            result.usage.cache_write_tokens)
+    except RunCancelled as e:
+        await _record_stopped(record, turn, timings=e.timings)
+        raise
     except Exception as e:
         if record is not None and _run_store is not None:
-            _run_store.finish(record, status="failed", error=str(e),
-                              timings=getattr(e, "timings", None),
-                              session_rotated=getattr(e, "session_rotated", None))
+            _finish_run(record, status="failed", error=str(e),
+                        timings=getattr(e, "timings", None),
+                        session_rotated=getattr(e, "session_rotated", None))
             _write_model_run_events(record.run_id, error=str(e))
             _record_audio_artifacts(record.run_id)
             if _memory is not None:
@@ -668,6 +772,10 @@ async def run_agent(
             await _bridge_memory.finish(instance=instance, run_id=record.run_id if record else None,
                                         output=None, status="failed")
         raise
+    except BaseException:
+        if record is not None:
+            _retire_run(record.run_id)  # shutting down: nothing runs any more
+        raise
     finally:
         _current_run_id.reset(run_id_token)
         _current_instance.reset(instance_token)
@@ -676,7 +784,7 @@ async def run_agent(
 
     if record is not None and _run_store is not None:
         usage, tool_calls = result.usage, result.tool_calls
-        _run_store.finish(
+        _finish_run(
             record,
             status="succeeded",
             output=output,
@@ -716,6 +824,14 @@ def _write_model_run_events(run_id: str, **kw) -> None:
         )
     except Exception:
         logger.warning("Failed to write model-tier run events", exc_info=True)
+
+
+def _append_run_event(run_id: str, event: dict) -> None:
+    """Best effort, like _write_model_run_events."""
+    try:
+        run_events.append_event(run_events.events_path(_run_store.root, run_id), event)
+    except Exception:
+        logger.warning("Failed to write a run event", exc_info=True)
 
 
 def _daily_budget_status() -> tuple[int, int] | None:
@@ -797,7 +913,7 @@ async def run_agent_scheduled(
     use_history = instance is not None
 
     record = (
-        _run_store.start(
+        _start_run(
             agent_name=_profile.name,
             trigger=trigger,
             prompt=prompt,
@@ -812,6 +928,9 @@ async def run_agent_scheduled(
     try:
         output = await run_agent(prompt, use_history=use_history, record=record, instance=instance)
         logger.info(f"[{_profile.name}] scheduled run complete")
+    except RunCancelled:
+        logger.info(f"[{_profile.name}] scheduled run stopped on request")
+        return
     except Exception as e:
         logger.error(f"[{_profile.name}] scheduled run failed: {e}", exc_info=True)
         return
@@ -1471,6 +1590,8 @@ CONTRACT_CAPABILITIES = [
     # models allow unknown keys, so a client checks for this first. Honoured
     # by the Grok harness; the others accept it and run at their own level.
     "turn-effort/v1",
+    # POST /runs/{id}/abandon stops a running run (before: always 400).
+    "run-cancel/v1",
 ]
 
 
@@ -1574,7 +1695,7 @@ async def run(request: RunRequest):
         prompt = _apply_trigger_prompt(request.prompt)
 
         record = (
-            _run_store.start(
+            _start_run(
                 agent_name=_profile.name,
                 trigger="http",
                 prompt=prompt,
@@ -1590,6 +1711,8 @@ async def run(request: RunRequest):
                 prompt, use_history=request.use_history, record=record, instance=instance
             )
             return RunResponse(output=output, run_id=record.run_id if record else None)
+        except RunCancelled as e:
+            raise _stopped_409(e) from None
         except Exception as e:
             logger.error(f"[{_profile.name if _profile else '?'}] run failed: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail=str(e))
@@ -1617,7 +1740,7 @@ async def run_async(request: RunRequest):
 
     try:
         prompt = _apply_trigger_prompt(request.prompt)
-        record = _run_store.start(
+        record = _start_run(
             agent_name=_profile.name,
             trigger="http_async",
             prompt=prompt,
@@ -1633,6 +1756,8 @@ async def run_async(request: RunRequest):
             await run_agent(
                 prompt, use_history=request.use_history, record=record, instance=instance
             )
+        except RunCancelled:
+            logger.info(f"[{_profile.name}] async run stopped on request")
         except Exception as e:
             # run_agent already wrote the failure to the record; this is just
             # so an async-run exception never propagates into a bare task error.
@@ -1684,9 +1809,53 @@ async def get_run(run_id: str):
     return record
 
 
+# ── Stopping a run ──────────────────────────────────────────────────────────
+
+def _stopped_409(stopped: RunCancelled) -> HTTPException:
+    return HTTPException(status_code=409, detail={"error": STOPPED_ERROR,
+                                                  "run_id": stopped.run_id})
+
+
+@app.post("/runs/{run_id}/abandon", response_model=RunRecord, dependencies=[_internal_auth])
+async def abandon_run(run_id: str):
+    """Stop a run (capability run-cancel/v1). 200 carries the run's record:
+
+    - status `abandoned`, exit_reason `cancelled`: it has stopped. Its child
+      process and tool calls are over; output, tool calls and usage up to
+      then are kept.
+    - status `running` with cancel_requested_at: it was asked to stop and has
+      not yet (waited STOP_WAIT_S). Follow it with GET /runs/{id}; its
+      ending can still be the natural one, if it completed first.
+
+    409 when it had already ended by itself, 404 when unknown. Asking again
+    is safe and never interrupts the winding down. A tool call in progress is
+    cut and recorded with outcome `unknown`: nothing it did is undone. The
+    `discard_workspace` parameter MiraRun sends has no effect: the model tier
+    has no run workspace."""
+    record = _get_run_record(run_id)
+    live = _live_runs.get(record.run_id)
+    if record.status == "running":
+        if live is None:
+            # Its turn is gone without having written an ending (a dropped
+            # /run/stream connection): nothing to stop, so end the record.
+            record.cancel_requested_at = datetime.now(timezone.utc)
+            await _record_stopped(record)
+        else:
+            if live.request(lambda: _cut_run(record.run_id)):
+                _run_store.save(live.record)
+                _append_run_event(record.run_id, {"type": "run.cancel_requested"})
+            with suppress(TimeoutError):
+                await asyncio.wait_for(live.finished.wait(), STOP_WAIT_S)
+        record = _get_run_record(record.run_id)
+    if record.status not in ("running", STOPPED_STATUS):
+        raise HTTPException(status_code=409, detail=(
+            f"run '{record.run_id}' already ended ({record.status}); there is nothing to stop"))
+    return record
+
+
 # ── Run control the model tier does not have (inert) ─────────────────────────
 #
-# Resume, abandon, the harvested diff and reviewed publication belonged to
+# Resume, the harvested diff and reviewed publication belonged to
 # the executor tier: a suspended run resumed on its executor thread, and a
 # succeeded run's workspace diff could be graduated to a publication backend.
 # The model tier has none of that, and on a model-tier agent these routes
@@ -1710,12 +1879,6 @@ def _no_run_control(what: str) -> HTTPException:
 async def resume_run(run_id: str):
     """Inert: no model-tier run suspends on a thread it could resume."""
     raise _no_run_control("resumable runs")
-
-
-@app.post("/runs/{run_id}/abandon", dependencies=[_internal_auth])
-async def abandon_run(run_id: str):
-    """Inert: no model-tier run is ever suspended awaiting abandonment."""
-    raise _no_run_control("suspended runs to abandon")
 
 
 @app.get("/runs/{run_id}/diff", dependencies=[_internal_auth])
@@ -2161,8 +2324,9 @@ async def _launch_run(
     # Durable acceptance point — no awaits between the idempotency lookup
     # above and this write, so a same-key race cannot slip between them
     # (the admission claim is synchronous too).
+    record = None
     try:
-        record = _run_store.start(
+        record = _start_run(
             agent_name=_profile.name,
             trigger="launch",
             prompt=request.prompt,
@@ -2178,6 +2342,8 @@ async def _launch_run(
             )
     except Exception:
         release()
+        if record is not None:
+            _retire_run(record.run_id)
         raise
 
     # Ephemeral per-launch secret values (e.g. a MiraRun-minted MCP bearer
@@ -2207,6 +2373,8 @@ async def _launch_run(
                 instance=request.instance,
                 effort=request.effort,
             )
+        except RunCancelled:
+            logger.info(f"[{_profile.name}] launched run stopped on request")
         except Exception as e:
             # run_agent already wrote the failure to the record; this is just
             # so a launch exception never propagates into a bare task error.
@@ -2620,7 +2788,7 @@ async def run_stream(request: RunRequest):
         history_instance = instance or DEFAULT_INSTANCE
 
         record = (
-            _run_store.start(
+            _start_run(
                 agent_name=_profile.name,
                 trigger="http",
                 prompt=prompt,
@@ -2631,29 +2799,33 @@ async def run_stream(request: RunRequest):
             else None
         )
 
-        memory_packet = None
-        if _memory is not None:
-            memory_packet = await _memory.prepare_context(
-                instance=instance,
-                run_id=record.run_id if record is not None else None,
-                trigger="http",
-                prompt_hint=prompt,
-            )
-        elif _bridge_memory is not None:
-            memory_packet = SimpleNamespace(text=await _bridge_memory.prepare(
+        live = _live_run(record)
+        try:
+            memory_text = await _step(live, _memory_context(
                 instance=instance, run_id=record.run_id if record is not None else None,
-                prompt=prompt))
+                trigger="http", prompt=prompt))
+        except RunCancelled as e:
+            await _record_stopped(record)
+            raise _stopped_409(e) from None
         turn = HarnessTurn(
             prompt=prompt,
             instance=history_instance,
             use_history=request.use_history,
             run_id=record.run_id if record is not None else None,
-            extra_instructions=memory_packet.text if memory_packet is not None else None,
+            extra_instructions=memory_text,
         )
         harness = _model_harness()
     except Exception:
         release()
+        if record is not None:
+            _retire_run(record.run_id)
         raise
+
+    async def _drive(push: Callable[[str], None]):
+        async with harness.stream(turn) as stream:
+            async for chunk in stream:
+                push(chunk)
+            return stream.result
 
     async def event_stream():
         chunks: list[str] = []
@@ -2672,17 +2844,26 @@ async def run_stream(request: RunRequest):
         )
         try:
           with run_ctx as run_span:
+            # The turn runs in its own task, so a stop request can end it
+            # without tearing down this response.
+            stream = TaskStream()
+            task = asyncio.create_task(_step(live, _drive(stream.push)))
+            stream.attach(task)
             try:
-                async with harness.stream(turn) as stream:
-                    async for chunk in stream:
-                        chunks.append(chunk)
-                        yield f"data: {chunk}\n\n"
-                    stream_result = stream.result
+                async for chunk in stream:
+                    chunks.append(chunk)
+                    yield f"data: {chunk}\n\n"
+                stream_result = stream.result
+            except RunCancelled as e:
+                await _record_stopped(record, turn, output="".join(chunks), timings=e.timings)
+                # No [DONE]: the reply is not complete.
+                yield "event: cancelled\ndata:\n\n"
+                return
             except Exception as e:
                 if record is not None and _run_store is not None:
-                    _run_store.finish(record, status="failed", error=str(e), output="".join(chunks) or None,
-                                      timings=getattr(e, "timings", None),
-                                      session_rotated=getattr(e, "session_rotated", None))
+                    _finish_run(record, status="failed", error=str(e), output="".join(chunks) or None,
+                                timings=getattr(e, "timings", None),
+                                session_rotated=getattr(e, "session_rotated", None))
                     _write_model_run_events(record.run_id, error=str(e))
                     if _memory is not None:
                         await _memory.finish_turn(
@@ -2690,9 +2871,16 @@ async def run_stream(request: RunRequest):
                             trigger="http", status="failed", error=str(e),
                         )
                 raise
+            finally:
+                if not task.done():  # the client went away
+                    task.cancel()
+                    with suppress(BaseException):
+                        await task
+                    if live is not None and live.requested:
+                        await _record_stopped(record, turn, output="".join(chunks))
             if record is not None and _run_store is not None:
                 usage, tool_calls = stream_result.usage, stream_result.tool_calls
-                _run_store.finish(
+                _finish_run(
                     record,
                     status="succeeded",
                     output="".join(chunks),
@@ -2721,6 +2909,8 @@ async def run_stream(request: RunRequest):
                         run_span.set_attribute("gen_ai.usage.output_tokens", usage.output_tokens)
             yield "data: [DONE]\n\n"
         finally:
+            if record is not None:
+                _retire_run(record.run_id)
             release()
 
     headers = {"X-Miragen-Run-Id": record.run_id} if record is not None else None
