@@ -225,7 +225,7 @@ async def test_cancel_before_the_turn_starts_means_the_model_is_never_asked(worl
 async def test_cancel_before_the_background_task_has_run_at_all(world):
     world.use()
     record = app_module._start_run(agent_name="a", trigger="http", prompt="go")
-    app_module._live_runs[record.run_id].request(lambda: None)
+    app_module._live_runs[record.run_id].request()
     with pytest.raises(run_control.RunCancelled):
         await app_module.run_agent("go", record=record)
     assert world.requests == 0
@@ -318,12 +318,11 @@ async def test_a_request_after_the_turns_task_ended_changes_nothing():
 
     async def turn():
         # Requested in the tick after this task ends, before step() resumes.
-        asyncio.current_task().add_done_callback(lambda _t: live.request(lambda: cut.append(1)))
+        asyncio.current_task().add_done_callback(lambda _t: live.request())
         return "result"
 
-    cut: list[int] = []
     assert await live.step(turn()) == "result"
-    assert live.requested and cut == []
+    assert live.requested and not live.cut
 
 
 async def test_a_blocking_run_answers_409_and_a_stream_ends_without_done(world):
@@ -659,35 +658,82 @@ async def test_a_stopped_runs_time_is_measured(world):
     assert timing["tool_ms"] >= 190 and timing["model_request_count"] == 1
 
 
-async def test_a_stop_after_the_ending_takes_nothing_from_the_run(world, monkeypatch):
-    """The turn failed and only its process is being ended: the run ends
-    `failed`, with its error, and the approval it queued still stands."""
-    monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.1)
-    settled, go_on = asyncio.Event(), asyncio.Event()
+@pytest.fixture
+def queued(world, monkeypatch):
+    """A harness whose turn queues a gated call for approval, and has its
+    ending; its process is being tidied up until `go_on`."""
+    profile = _profile(approval_required=["work"], approval_mode="queue",
+                       approval_delivery="async")
 
-    async def execute(_response):
-        return {"executed": True}
+    async def work() -> str:
+        """Work."""
+        world.effects.append("ran")
+        return "ok"
 
     class Harness:
         name = "fake"
+        gateway = ToolGateway(profile, runtime_tools=[work])
+        settled, go_on, error = asyncio.Event(), asyncio.Event(), None
 
         async def run(self, turn):
-            get_broker().submit_async(
-                ApprovalRequest(agent_name="a", tool_name="t", tool_args={}, request_id="q"),
-                60, execute, run_id=turn.run_id)
-            turn.partial.settled = True
-            settled.set()
-            await go_on.wait()
-            raise RuntimeError("usage limit")
+            with self.gateway.turn("chat", turn.run_id):
+                await self.gateway.call_tool("work", {}, instance="chat")
+                turn.partial.settled = True
+                self.settled.set()
+                await self.go_on.wait()
+                # A CLI that is on its way out asks once more.
+                self.late = await self.gateway.call_tool("work", {}, instance="chat")
+            if self.error:
+                raise RuntimeError(self.error)
+            return HarnessResult(output="result")
 
-    monkeypatch.setattr(app_module, "_harness", Harness())
+    monkeypatch.setattr(app_module, "_harness", harness := Harness())
+    return harness
+
+
+async def _approve_all(world) -> None:
+    for pending in get_broker().pending():
+        await world.client.post(f"/approvals/{pending.request.request_id}", json={"approved": True})
+
+
+async def test_abandoning_an_ended_run_withdraws_what_it_queued(world, queued):
+    queued.go_on.set()
     run_id = await world.launch()
-    await settled.wait()
+    assert (await world.ended(run_id))["status"] == "succeeded"
+    [first, _second] = get_broker().pending()
+    assert (await world.abandon(run_id)).status_code == 409
+    assert get_broker().pending() == []
+    late = await world.client.post(f"/approvals/{first.request.request_id}",
+                                   json={"approved": True})
+    assert late.status_code == 404 and world.effects == []
+
+
+@pytest.mark.parametrize("error", [None, "usage limit"])
+async def test_a_stop_after_the_ending_keeps_it_and_withdraws_what_it_queued(
+        world, queued, monkeypatch, error):
+    """The turn has its ending and only its process is being tidied up: the
+    run keeps that ending, but nothing may act for it any more."""
+    monkeypatch.setattr(app_module, "STOP_WAIT_S", 0.1)
+    queued.error = error
+    run_id = await world.launch()
+    await queued.settled.wait()
+    assert len(get_broker().pending()) == 1
     assert (await world.abandon(run_id)).json()["status"] == "running"
-    go_on.set()
+    assert get_broker().pending() == []
+    queued.go_on.set()
     record = await world.ended(run_id)
-    assert (record["status"], record["error"]) == ("failed", "usage limit")
-    assert [p.request.request_id for p in get_broker().pending()] == ["q"]
+    assert (record["status"], record["error"]) == (
+        ("failed", error) if error else ("succeeded", None))
+    assert queued.late.isError and get_broker().pending() == []
+    await _approve_all(world)
+    assert world.effects == []
+
+
+async def test_a_client_that_leaves_after_the_ending_withdraws_nothing():
+    live = run_control.LiveRun(None)
+    live.turn = HarnessTurn(prompt="p", instance=None)
+    live.turn.partial.settled = True
+    assert live.cut_short() is False
 
 
 async def test_a_stop_during_the_ending_after_a_disconnect_does_not_interrupt_it(
@@ -732,7 +778,7 @@ async def unkillable(monkeypatch):
     kill = procs._kill
     monkeypatch.setattr(procs, "CLOSE_GRACE_S", 0.1)
     monkeypatch.setattr(procs, "GIVE_UP_S", 0.3)
-    monkeypatch.setattr(procs, "_kill", lambda _proc: None)
+    monkeypatch.setattr(procs, "_kill", lambda _proc, _signal=None: None)
 
     class Harness:
         name = "fake"
@@ -802,7 +848,7 @@ def test_shutting_down_is_bounded_and_does_not_call_the_run_stopped(tmp_path, mo
                         "SHUTDOWN_WAIT_S": 0.3}.items():
         monkeypatch.setattr(app_module, name, value)
     monkeypatch.setattr(procs, "CLOSE_GRACE_S", 0.1)
-    monkeypatch.setattr(procs, "_kill", lambda _proc: None)
+    monkeypatch.setattr(procs, "_kill", lambda _proc, _signal=None: None)
 
     class Harness:
         name = "fake"

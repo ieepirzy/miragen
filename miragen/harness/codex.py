@@ -61,7 +61,7 @@ from miragen.harness.grok_lifecycle import (
     Decision, Handoff, Ledger, LifecyclePolicy, SessionStats, ThresholdPolicy,
     accepted_memory_writes, load_policy, memory_save_prompt, rotation_prompt,
 )
-from miragen.harness.procs import Proc, end_process, ended, spawned, uncancelled
+from miragen.harness.procs import Proc, adopting, end_process, ended, spawned, uncancelled
 from miragen.harness.served import ServedLedger
 from miragen.models import AgentProfile, RunUsage
 
@@ -528,7 +528,7 @@ class CodexHarness(MiraRunEnv):
         async def on_request(method: str, params: dict) -> dict:
             return await self._on_request(instance, method, params)
 
-        server = AppServer([binary, "app-server"], env=self._env(instance), cwd=str(workdir),
+        server = AppServer(adopting([binary, "app-server"]), env=self._env(instance), cwd=str(workdir),
                            on_request=on_request)
         try:
             await server.start()

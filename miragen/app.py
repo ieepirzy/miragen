@@ -614,7 +614,8 @@ def _finish_run(record: RunRecord, **outcome) -> None:
 
 
 def _cut_run(run_id: str) -> None:
-    """Stop what runs for a run outside its turn's own task."""
+    """Stop what acts for a run outside its turn's own task: tool calls
+    being served and approvals it queued, now and from now on."""
     gateway = getattr(_harness, "gateway", None)
     if gateway is not None:
         gateway.cut_run(run_id)
@@ -630,7 +631,6 @@ async def _record_cut(
     waited for here."""
     if record is None:
         return
-    _cut_run(record.run_id)  # an approval it queued while it was ending, too
     gateway = getattr(_harness, "gateway", None)
     if gateway is not None:
         await gateway.drained(record.run_id)
@@ -1878,22 +1878,26 @@ async def abandon_run(run_id: str):
       not yet (waited STOP_WAIT_S). Follow it with GET /runs/{id}; its
       ending can still be the natural one, if it completed first.
 
-    409 when it had already ended by itself, 404 when unknown. Asking again
+    409 when it had already ended by itself, 404 when unknown. The approvals
+    the run queued are withdrawn in every case, the 409 included. Asking again
     is safe and never interrupts the winding down. A tool call in progress is
     cut and recorded with outcome `unknown`: nothing it did is undone. The
     `discard_workspace` parameter MiraRun sends has no effect: the model tier
     has no run workspace."""
     record = _get_run_record(run_id)
+    # Whatever becomes of the run itself: nothing may act for it after this,
+    # also when it has ended, or is only being tidied up.
+    _cut_run(record.run_id)
     live = _live_runs.get(record.run_id)
     if record.status == "running":
         if live is None:
             # A live run is forgotten only once nothing of it runs. So nothing
             # does; its ending was never written (the disk was full, say).
             stale = LiveRun(record)
-            stale.request(lambda: None)
+            stale.request()
             await _record_cut(record, stale)
         else:
-            if live.request(lambda: _cut_run(record.run_id)):
+            if live.request():
                 _run_store.save(live.record)
                 _append_run_event(record.run_id, {"type": "run.cancel_requested"})
             with suppress(TimeoutError):
@@ -2972,8 +2976,8 @@ async def run_stream(request: RunRequest):
             yield "data: [DONE]\n\n"
         finally:
             # The client went away: end the turn. Its task sees it through.
-            if not task.done():
-                live.cut_short(lambda: _cut_run(record.run_id) if record is not None else None)
+            if not task.done() and live.cut_short() and record is not None:
+                _cut_run(record.run_id)
 
     headers = {"X-Miragen-Run-Id": record.run_id} if record is not None else None
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers=headers)

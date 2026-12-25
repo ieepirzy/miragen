@@ -82,7 +82,7 @@ from miragen.harness.engineer import (
     remove_workdir, workspace_cwd, write_git_files,
 )
 from miragen.harness.gateway import ToolGateway, _capability_entries
-from miragen.harness.procs import Proc, end_process, ended, spawned, uncancelled
+from miragen.harness.procs import ADOPT_ORPHANS, Proc, end_process, ended, spawned, uncancelled
 from miragen.harness.served import ServedLedger
 from miragen.memory.claude_code import SCRUBBED_ENV, WORKER_ENV
 from miragen.models import AgentProfile, CallUsage, RunUsage, anthropic_usage_fields
@@ -391,6 +391,7 @@ class ClaudeCodeHarness(MiraRunEnv):
             wrapper.chmod(0o700)  # an engineer posture left it read-only
         wrapper.write_text(
             f"#!{sys.executable}\n"
+            f"{ADOPT_ORPHANS}"
             "import os, sys\n"
             f"keep = set(os.environ.get({KEEP_ENV!r}, '').split())\n"
             "env = {k: v for k, v in os.environ.items()\n"
@@ -848,6 +849,24 @@ class ClaudeCodeHarness(MiraRunEnv):
                                             ignore_errors=True)
             raise ClaudeCodeHarnessError(f"workspace for '{instance}': {exc}") from exc
 
+    async def _connect(self, client: Any, instance: str) -> None:
+        """client.connect(), ended by us if it is cancelled: the SDK would end
+        the CLI by itself, and what it had started could not be told any more."""
+        connecting = asyncio.create_task(client.connect())
+        try:
+            await asyncio.wait({connecting})
+        except asyncio.CancelledError:
+            async def give_up() -> None:
+                connecting.cancel()
+                await asyncio.wait({connecting})
+
+            await uncancelled(end_process(_cli(client), give_up(),
+                                          self.gateway.credential(instance), graceful=False))
+            if connecting.done() and not connecting.cancelled():
+                connecting.exception()  # its process is gone: of no interest
+            raise
+        connecting.result()
+
     async def _spawn(self, instance: str, *, ephemeral: bool, cwd: Path | None = None) -> _Agent:
         workdir = self.settings.workdirs / instance
         workdir.mkdir(parents=True, exist_ok=True)
@@ -865,7 +884,7 @@ class ClaudeCodeHarness(MiraRunEnv):
             instance, cwd, resume=known, new_id=None if known else session_id, stderr=stderr,
             ephemeral=ephemeral))
         try:
-            await client.connect()
+            await self._connect(client, instance)
         except BaseException as exc:
             await self._end(client, _cli(client), instance)
             if known and isinstance(exc, Exception):

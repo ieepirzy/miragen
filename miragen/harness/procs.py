@@ -13,6 +13,7 @@ import contextvars
 import logging
 import os
 import signal
+import sys
 import time
 from collections.abc import Callable, Coroutine
 from pathlib import Path
@@ -74,6 +75,25 @@ def _pids() -> list[int]:
         return []
 
 
+# PR_SET_CHILD_SUBREAPER, which exec keeps: what a CLI's commands leave behind
+# is then handed to the CLI itself and not to init, so it stays in the CLI's
+# tree however it detached itself, for as long as the CLI lives. The CLI keeps
+# its pid, and no other child of this process is affected.
+ADOPT_ORPHANS = """
+try:
+    import ctypes
+    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
+except Exception:
+    pass  # not Linux: what detaches itself is looked for by its environment only
+"""
+
+
+def adopting(argv: list[str]) -> list[str]:
+    """`argv`, started so that it adopts its orphaned descendants."""
+    return [sys.executable, "-IS", "-c",
+            f"{ADOPT_ORPHANS}import os, sys\nos.execvp(sys.argv[1], sys.argv[1:])", *argv]
+
+
 def running(proc: Proc) -> bool:
     stat = _stat(proc[0])
     return stat is not None and stat[1] == proc[1] and stat[2] not in "ZX"
@@ -109,8 +129,8 @@ def process_tree(*procs: Proc | None) -> set[Proc]:
 
 def marked(marker: str | None) -> set[Proc]:
     """Processes started with `marker` as the value of an environment
-    variable. A command that detached itself (its parent has exited) is no
-    longer in its CLI's tree, but it still has the environment it was given."""
+    variable: how a command that detached itself is found once its CLI is
+    gone. One that was also started without that environment is not."""
     if not marker:
         return set()
     needle = f"={marker}\0".encode()
@@ -125,8 +145,8 @@ def marked(marker: str | None) -> set[Proc]:
     return found
 
 
-def _kill(proc: Proc) -> None:
-    """SIGKILL exactly this process. With pidfds, the pidfd is opened before
+def _kill(proc: Proc, sig: signal.Signals = signal.SIGKILL) -> None:
+    """Signal exactly this process. With pidfds, the pidfd is opened before
     the start time is checked, so the signal cannot reach a later owner of the
     pid. Without them (some Python builds, kernels and sandboxes) the start
     time is checked right before the signal."""
@@ -142,7 +162,7 @@ def _kill(proc: Proc) -> None:
         else:
             try:
                 if running(proc):
-                    send(fd, signal.SIGKILL)
+                    send(fd, sig)
                 return
             except (ProcessLookupError, PermissionError):  # gone, or not ours to signal
                 return
@@ -152,7 +172,7 @@ def _kill(proc: Proc) -> None:
                 os.close(fd)
     if running(proc):
         with contextlib.suppress(OSError):
-            os.kill(proc[0], signal.SIGKILL)
+            os.kill(proc[0], sig)
 
 
 def _describe(procs: set[Proc]) -> list[str]:
@@ -177,14 +197,19 @@ report_alive: contextvars.ContextVar[Callable[[list[str]], bool] | None] = conte
 shutting_down = False
 
 
-async def kill_all(procs: set[Proc], marker: str | None = None) -> None:
-    """SIGKILL `procs`, what they started and what carries `marker`; return
+async def kill_all(procs: set[Proc], marker: str | None = None,
+                   root: Proc | None = None) -> None:
+    """Freeze `root` (the CLI) and kill it last: until then it cannot start
+    anything new, and whatever is orphaned stays in its tree. SIGKILL `procs`, what they started and what carries `marker`; return
     once none of them runs. What cannot be killed (it runs as another user, or
     is stuck in the kernel) is reported; the wait for it ends after GIVE_UP_S,
     unless the run was told to stop: that one must not read as stopped. It
     does not when shutting_down cuts the wait short either: what is left has
     been reported."""
     since, told, report = time.monotonic(), None, report_alive.get()
+    if root is not None:
+        procs = procs | {root}
+        _kill(root, signal.SIGSTOP)
     while True:
         left = {p for p in procs | marked(marker) if running(p)}
         if not left:
@@ -192,9 +217,12 @@ async def kill_all(procs: set[Proc], marker: str | None = None) -> None:
                 report([])
             return
         procs = left | process_tree(*left)
-        for proc in procs:
-            _kill(proc)
         waited = time.monotonic() - since
+        for proc in procs:
+            # Not held back for long: something that cannot be killed must not
+            # keep the CLI.
+            if proc != root or procs == {root} or waited > 1:
+                _kill(proc)
         if waited > CLOSE_GRACE_S or (shutting_down and waited > 1):
             alive = _describe(left)
             if alive != told:
@@ -208,13 +236,16 @@ async def kill_all(procs: set[Proc], marker: str | None = None) -> None:
 
 
 async def end_process(root: Proc | None, close: Coroutine[Any, Any, Any],
-                      marker: str | None = None) -> None:
+                      marker: str | None = None, *, graceful: bool = True) -> None:
     """End a CLI with its client's own `close`, then kill all that is left of
     it. The CLI gets CLOSE_GRACE_S to close by itself. What it started is
     killed as soon as the CLI is gone: a descendant that holds the CLI's
-    pipes would keep the client waiting. `root` is who the CLI was when it
+    pipes would keep the client waiting. Not `graceful`: a client whose close
+    kills at once, called only after everything else has gone. `root` is who the CLI was when it
     was started (spawned())."""
     tree = process_tree(root)
+    if not graceful:
+        await kill_all(tree, marker, root)
     closing = asyncio.create_task(close)
     deadline = time.monotonic() + CLOSE_GRACE_S
     while not closing.done() and time.monotonic() < deadline:
@@ -222,7 +253,7 @@ async def end_process(root: Proc | None, close: Coroutine[Any, Any, Any],
         if root is not None and not running(root):
             break
         tree |= process_tree(root)
-    await kill_all(tree, marker)
+    await kill_all(tree, marker, root)
     if not closing.done():
         await asyncio.wait({closing}, timeout=CLOSE_GRACE_S)
     if not closing.done():

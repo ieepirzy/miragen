@@ -34,8 +34,9 @@ from tests.test_claude_code_harness import profile as claude_profile
 codex_env, codex_bin = codex.env, codex.codex_bin
 grok_env, grok_bin, home = grok.env, grok.grok_bin, grok.home
 
-# An agent CLI that takes a turn, starts two commands (one in a session of its
-# own holding its pipes, one detached altogether), and ignores every request
+# An agent CLI that takes a turn, starts three commands (one in a session of its
+# own holding its pipes, one detached altogether, one detached with an empty
+# environment), and ignores every request
 # to stop, end of input and SIGTERM included. MODE says how far it gets.
 STUBBORN_CLI = """
 import json, os, signal, subprocess, sys, time
@@ -47,7 +48,9 @@ def spawn():
     child = subprocess.Popen(["sleep", "600"], start_new_session=True)
     detached = subprocess.run(["sh", "-c", "sleep 600 >/dev/null 2>&1 & echo $!"],
                               start_new_session=True, capture_output=True, text=True).stdout
-    open(PIDS + ".new", "w").write(json.dumps([os.getpid(), child.pid, int(detached)]))
+    bare = subprocess.run(["sh", "-c", "env -i setsid sleep 600 >/dev/null 2>&1 & echo $!"],
+                          capture_output=True, text=True).stdout
+    open(PIDS + ".new", "w").write(json.dumps([os.getpid(), child.pid, int(detached), int(bare)]))
     os.replace(PIDS + ".new", PIDS)
 if MODE == "never connects":
     spawn()
@@ -236,7 +239,8 @@ needs_proc = pytest.mark.skipif(not Path("/proc").is_dir(), reason="needs /proc"
 async def test_abandoned_means_no_process_of_it_is_left(
         client, request, envs, tmp_path, pids, monkeypatch, name):
     """Not the CLI, not a command in its own session that holds the CLI's
-    pipes, not one that is detached from it altogether."""
+    pipes, not one that is detached from it altogether, not even with an
+    empty environment."""
     monkeypatch.setattr("miragen.harness.claude_code.INTERRUPT_S", 0.5)
     monkeypatch.setattr("miragen.harness.codex.INTERRUPT_S", 0.5)
     harness, works, _ = _setup(name, request, envs, tmp_path, pids.path)
@@ -440,7 +444,8 @@ async def test_a_dead_clis_pid_may_belong_to_somebody_else_by_now(
     bystander = await asyncio.create_subprocess_exec("sleep", "600")
     try:
         run_id = await _launch(client, works)
-        cli_pid, *commands = await pids.read()
+        # Without the CLI, nothing tells whose the one with no environment is.
+        cli_pid, *commands, _bare = await pids.read()
         real_stat, real_pids = procs._stat, procs._pids
 
         def reused(pid):
@@ -528,7 +533,7 @@ def test_shutting_down_with_a_codex_command_that_cannot_be_killed(tmp_path, code
     monkeypatch.setattr("miragen.harness.codex.INTERRUPT_S", 0.2)
     monkeypatch.setattr(procs, "CLOSE_GRACE_S", 0.5)
     monkeypatch.setattr(procs, "shutting_down", False)
-    monkeypatch.setattr(procs, "_kill", lambda _proc: None)
+    monkeypatch.setattr(procs, "_kill", lambda _proc, _signal=None: None)
     for name, value in {"_run_store": store, "_live_runs": {}, "_profile": codex.profile(),
                         "STOP_WAIT_S": 0.1, "SHUTDOWN_WAIT_S": 3}.items():
         monkeypatch.setattr(app_module, name, value)
@@ -556,3 +561,59 @@ def test_shutting_down_with_a_codex_command_that_cannot_be_killed(tmp_path, code
     record = store.get(left[0])
     assert record.status == "running" and record.cancel_requested_at
     assert [name for name in record.still_alive or [] if name.endswith(" sleep")]
+
+
+@needs_proc
+async def test_stopping_one_run_leaves_another_ones_commands_alone(client, codex_env, tmp_path):
+    harness = codex_env.harness()
+    client.use(harness)
+    files = {name: tmp_path / f"{name}.json" for name in ("mine", "theirs")}
+    found = {}
+    try:
+        for name, path in files.items():
+            answer = await client.post(f"/instances/{name}/turns", json={
+                "prompt": f"SPAWN {path}", "idempotency_key": name})
+            await _until(path.exists)
+            await asyncio.sleep(0.2)
+            found[name] = json.loads(path.read_text())
+            if name == "mine":
+                run_id = answer.json()["turn_id"]
+        await client.post(f"/runs/{run_id}/abandon")
+        assert (await _ended(client, run_id))["status"] == "abandoned"
+        assert [pid for pid in found["mine"] if _running(pid)] == []
+        assert all(map(_running, found["theirs"]))
+    finally:
+        for pid in sum(found.values(), []):
+            if _running(pid):
+                os.kill(pid, 9)
+        await harness.aclose()
+
+
+SPAWNER = """
+import subprocess, sys
+while True:
+    subprocess.run(["sh", "-c", "env -i setsid sleep 600 >/dev/null 2>&1 & echo $! >> " + sys.argv[1]])
+"""
+
+
+@needs_proc
+async def test_a_cli_that_keeps_starting_commands_leaves_none(tmp_path):
+    """It is frozen first and killed last, so nothing slips away between
+    looking for its commands and killing it."""
+    started = tmp_path / "started"
+    cli = await asyncio.create_subprocess_exec(
+        *procs.adopting([sys.executable, "-c", SPAWNER, str(started)]))
+    try:
+        await _until(lambda: started.exists() and len(started.read_text().split()) > 20)
+        root = procs.spawned(cli)
+        await asyncio.wait_for(
+            procs.end_process(root, asyncio.wait_for(cli.wait(), 10), graceful=False), 30)
+        assert cli.returncode == -9
+        assert [pid for pid in map(int, started.read_text().split()) if _running(pid)] == []
+    finally:
+        if cli.returncode is None:
+            cli.kill()
+            await cli.wait()
+        for pid in map(int, started.read_text().split()):
+            if _running(pid):
+                os.kill(pid, 9)

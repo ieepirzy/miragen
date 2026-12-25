@@ -52,27 +52,26 @@ class LiveRun:
         self.cut = False
         self._task: asyncio.Task | None = None
 
-    def request(self, cut: Callable[[], None]) -> bool:
-        """Ask the run to stop; False when it was asked before. `cut` stops
-        what runs outside the turn's own task (gateway tool calls)."""
+    def request(self) -> bool:
+        """Ask the run to stop; False when it was asked before."""
         if self.requested:
             return False
         self.requested = True
         if self.record is not None:
             self.record.cancel_requested_at = datetime.now(timezone.utc)
-        self.cut_short(cut)
+        self.cut_short()
         return True
 
-    def cut_short(self, also: Callable[[], None]) -> None:
-        """End the run now, if its turn has no ending yet. Once only: a second
+    def cut_short(self) -> bool:
+        """End the run now, if its turn has no ending yet (else False). Once only: a second
         cancel would interrupt the harness while it ends its child process."""
         settled = self.turn is not None and self.turn.partial.settled
         if self.cut or settled or (self._task is not None and self._task.done()):
-            return
+            return False
         self.cut = True
-        also()
         if self._task is not None:
             self._task.cancel()
+        return True
 
     def _still_alive(self, processes: list[str]) -> bool:
         """What SIGKILL did not end goes on the record. True: keep waiting,

@@ -40,6 +40,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -48,7 +49,7 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
-from grok_build_client import AcpRequestError, AcpSession
+from grok_build_client import AcpRequestError, AcpSession, resolve_grok_bin
 
 from miragen.harness.grok_hermetic import hermetic_home_dir, write_hermetic_home
 from miragen.harness.base import (
@@ -57,7 +58,7 @@ from miragen.harness.base import (
     usage_so_far,
 )
 from miragen.harness.gateway import ToolGateway
-from miragen.harness.procs import Proc, end_process, ended, spawned, uncancelled
+from miragen.harness.procs import ADOPT_ORPHANS, Proc, end_process, ended, spawned, uncancelled
 from miragen.harness.served import ServedLedger
 from miragen.harness.timing import APPROVAL, QUEUE, TOOL, TurnTimer
 from miragen.harness.grok_lifecycle import (
@@ -73,6 +74,7 @@ GATEWAY_SERVER = "gateway"
 GATEWAY_TOKEN_ENV = "MIRAGEN_GATEWAY_TOKEN"
 STATE_FILE = "miragen-instances.json"
 PROFILE_FILE = "miragen-agent-profile.md"
+WRAPPER_FILE = "miragen-grok"
 # The only environment a grok process inherits from the container.
 ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
                  "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy")
@@ -485,6 +487,18 @@ class GrokHarness(MiraRunEnv):
             "---\n"
         )
         self.settings.workdirs.mkdir(parents=True, exist_ok=True)
+        real = resolve_grok_bin(self.settings.grok_bin)
+        if real is not None:
+            wrapper = home / WRAPPER_FILE
+            wrapper.write_text(f"#!{sys.executable} -IS\n{ADOPT_ORPHANS}import os, sys\n"
+                               f"os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n")
+            wrapper.chmod(0o700)
+
+    def _grok_bin(self) -> str | None:
+        """grok, started so that it adopts its orphans (procs.ADOPT_ORPHANS);
+        when prepare() found none, whatever the client finds or misses."""
+        wrapper = self.settings.grok_home / WRAPPER_FILE
+        return str(wrapper) if wrapper.exists() else self.settings.grok_bin
 
     def _state_path(self) -> Path:
         return self.settings.grok_home / STATE_FILE
@@ -535,7 +549,7 @@ class GrokHarness(MiraRunEnv):
         workdir.mkdir(parents=True, exist_ok=True)
         effort = self.settings.effort_for(instance)
         acp = self._session_factory(
-            grok_bin=self.settings.grok_bin,
+            grok_bin=self._grok_bin(),
             grok_home=str(self.settings.grok_home),
             always_approve=False,
             model=self.model,
@@ -691,9 +705,9 @@ class GrokHarness(MiraRunEnv):
     async def _end(self, acp: AcpSession, proc: Proc | None, instance: str) -> None:
         """End a grok process and every command it or an earlier process of
         this instance started: they all carry the instance's gateway token.
-        (close() kills its process group; a command can leave that.)"""
-        await uncancelled(end_process(proc, acp.close(),
-                                      self.gateway.credential(instance)))
+        (close() kills its process group at once; a command can leave that.)"""
+        await uncancelled(end_process(proc, acp.close(), self.gateway.credential(instance),
+                                      graceful=False))
 
     async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
         """The end of a turn, for its process. The agent stays reserved until

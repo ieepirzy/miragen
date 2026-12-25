@@ -18,7 +18,8 @@ Prompt directives (one per line) script the "model":
                             second after session/cancel; a kill before then
                             leaves it empty
   SPAWN <pid file>          start a command in a session of its own and one that
-                            is detached altogether; write the pids there
+                            is detached altogether, and one detached with an
+                            empty environment; write the pids there
   HISTORY                   answer with the session's turn count and rules
   OVERFLOWIF                refuse the turn's next model request if the context is
                             now past fake-window.txt (an overflow mid-turn)
@@ -339,7 +340,11 @@ def handle_prompt(rid, params):
             child = subprocess.Popen(["sleep", "600"], start_new_session=True)
             detached = subprocess.run(["sh", "-c", "sleep 600 >/dev/null 2>&1 & echo $!"],
                                       start_new_session=True, capture_output=True, text=True).stdout
-            Path(line.split()[1]).write_text(json.dumps([os.getpid(), child.pid, int(detached)]))
+            # Detached, and with none of the environment it was given.
+            bare = subprocess.run(["sh", "-c", "env -i setsid sleep 600 >/dev/null 2>&1 & echo $!"],
+                                  capture_output=True, text=True).stdout
+            Path(line.split()[1]).write_text(
+                json.dumps([os.getpid(), child.pid, int(detached), int(bare)]))
         elif line == "HISTORY":
             chunk(sid, f"turns={len(data['turns'])} rules={data.get('rules')!r}\n")
         elif line.startswith("GROW "):

@@ -36,6 +36,7 @@ import asyncio
 import collections
 import contextlib
 import contextvars
+import functools
 import inspect
 import json
 import logging
@@ -337,15 +338,21 @@ class ToolGateway:
                 outcome="unknown" if call.running else "not_run"))
             call.task.cancel()
             self._cut.setdefault(run_id, set()).add(call.task)
+            call.task.add_done_callback(functools.partial(self._cut_ended, run_id))
         for log in [*self._active.values(), *(call.log for call in calls)]:
             if log.run_id == run_id:
                 log.stopped = True
 
     async def drained(self, run_id: str) -> None:
         """Return once every call cut_run() cancelled has really ended."""
-        tasks = self._cut.pop(run_id, None)
-        if tasks:
-            await asyncio.wait(tasks)
+        while tasks := self._cut.get(run_id):
+            await asyncio.wait(set(tasks))
+
+    def _cut_ended(self, run_id: str, task: asyncio.Task) -> None:
+        tasks = self._cut.get(run_id, set())
+        tasks.discard(task)
+        if not tasks:
+            self._cut.pop(run_id, None)
 
     # ── tool table ───────────────────────────────────────────────────────
     def _shim_for(self, tool_name: str) -> Callable[[], GatewayRunContext]:

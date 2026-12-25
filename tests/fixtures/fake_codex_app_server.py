@@ -37,7 +37,10 @@ def spawn(pid_file):
     child = subprocess.Popen(["sleep", "600"], start_new_session=True)
     detached = subprocess.run(["sh", "-c", "sleep 600 >/dev/null 2>&1 & echo $!"],
                               start_new_session=True, capture_output=True, text=True).stdout
-    Path(pid_file).write_text(json.dumps([os.getpid(), child.pid, int(detached)]))
+    # Detached, and with none of the environment it was given.
+    bare = subprocess.run(["sh", "-c", "env -i setsid sleep 600 >/dev/null 2>&1 & echo $!"],
+                          capture_output=True, text=True).stdout
+    Path(pid_file).write_text(json.dumps([os.getpid(), child.pid, int(detached), int(bare)]))
 
 
 def ask(method, params):

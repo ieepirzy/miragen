@@ -333,8 +333,7 @@ run workspace). An agent without the capability in `/health` answers 400.
 - **A tool call in progress is cut, not awaited and not undone.** It is
   recorded with `ok: false`, `outcome: "unknown"`: it may have taken effect.
   A call still waiting for approval has `outcome: "not_run"`, its question
-  leaves `/approvals`, and so do the run's queued async approvals. One a
-  person has already approved carries on.
+  leaves `/approvals`, and so do the run's queued async approvals.
 - **Events:** `run.cancel_requested` when asked; at the end one
   `item.completed` per tool call (with `outcome` when cut), the partial reply
   as an `agent_message` with `partial: true`, then `turn.cancelled` with
@@ -351,10 +350,17 @@ as one. A word they don't know could read as still running. No model-tier run
 ends `abandoned` any other way, and `exit_reason` says why.
 
 **`abandoned` is written last.** The run keeps its slot and reads `running`
-until its model request, its tool calls and every process of its CLI have
-ended: commands it started in a session of their own and detached ones
-included. A stop that arrives when the turn has its result, and only its
-process is being ended, changes nothing: the run ends as it would have.
+until its model request, its tool calls and every process miragen can
+identify as its CLI's have ended. That includes commands in a session of
+their own and detached ones: the CLI is started as a child subreaper, so what
+it leaves behind stays in its process tree for as long as it lives. A stop
+that arrives when the turn has its result, and only its process is being
+ended, leaves the run the ending it has.
+
+**A stop also withdraws what the run queued.** Every call to this route takes
+the run's waiting async approvals back, the one that answers 409 included.
+A call a person approved *before* the stop is that person's own decision: it
+carries on, possibly after the run reads `abandoned`.
 
 **How long it takes**, by harness. "At worst" is a CLI that ignores
 everything, measured with scripted CLIs, not the real ones. If the harness's own client
@@ -379,7 +385,11 @@ an ending of its own waits 15 s for it, then ends with `still_alive` set.
 When the agent shuts down, runs being stopped get 10 s; what is not over by
 then reads `interrupted` after the next start, with `cancel_requested_at`.
 
-What stays out of reach: work a tool handed to another service (a peer
+What stays out of reach, so that `abandoned` can be written while it works: a
+command that detached itself *and* cleared the environment it was given, once
+its CLI is gone (a CLI that crashed, or that did this in the last tenth of a
+second before it closed by itself; not one that is running when it is
+stopped); work a tool handed to another service (a peer
 agent's run, say), and threads or processes a custom tool manages by itself.
 Such a call is recorded as `unknown`.
 
