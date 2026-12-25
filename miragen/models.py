@@ -15,7 +15,15 @@ from miragen.profile_contract import format_api_version, parse_api_version
 # only the *_API_KEY family miragend forwards, never an arbitrary daemon
 # variable such as MIRAGEN_INTERNAL_TOKEN or CLAUDE_CODE_OAUTH_TOKEN.
 GRANTABLE_CREDENTIAL_PATTERN = r"^[A-Z][A-Z0-9_]*_API_KEY$"
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 
 # ── Approval flow ────────────────────────────────────────────────────────────
@@ -1603,11 +1611,14 @@ class AgentProfile(_ProfileModel):
         description="URL that receives ApprovalRequest POSTs and returns an ApprovalResponse.",
     )
     approval_mode: Literal["open", "strict", "queue"] = Field(
-        default="open",
+        default="strict",
         description=(
-            "What a gated tool call does when no handler/webhook is configured: "
-            "'open' auto-approves with a warning (default, today's behaviour), "
-            "'strict' denies, 'queue' parks the request for HTTP resolution via /approvals."
+            "What a tool call matched by approval_required does when no approval "
+            "handler is registered and no approval_webhook is set: 'strict' (default) "
+            "refuses it, 'queue' parks the request for HTTP resolution via /approvals, "
+            "'open' RUNS IT WITHOUT ANYONE'S APPROVAL (development only; reported by "
+            "validation and at start-up). Has no effect without approval_required, and "
+            "is then left out of serialized profiles."
         ),
     )
     approval_timeout_s: int = Field(
@@ -1856,11 +1867,15 @@ class AgentProfile(_ProfileModel):
 
     @model_validator(mode="after")
     def validate_approval_mode_needs_approval_required(self) -> AgentProfile:
-        non_default = (self.approval_mode != "open" or self.approval_timeout_s != 300
-                       or self.approval_delivery != "blocking")
-        if non_default and not self.approval_required:
+        # Only queue is dead config by itself: 'strict' is the default, and
+        # 'open' was, so profiles dumped back then spell it out with no rules.
+        # Neither does anything while nothing is gated.
+        dead = (self.approval_mode == "queue" or self.approval_timeout_s != 300
+                or self.approval_delivery != "blocking")
+        if dead and not self.approval_required:
             raise ValueError(
-                "approval_mode/approval_timeout_s are set but approval_required is empty — "
+                "approval_mode: queue/approval_timeout_s/approval_delivery are set but "
+                "approval_required is empty — "
                 "these only take effect once at least one glob is in approval_required "
                 "(dead config, likely a typo)"
             )
@@ -1870,3 +1885,17 @@ class AgentProfile(_ProfileModel):
                 "approval_delivery: async needs approval_mode: queue and no approval_webhook "
                 "(the approval is resolved over /approvals, which then runs the call)")
         return self
+
+    # No return annotation: one would replace the serialization schema with
+    # an opaque object (tests/test_profile_contract.py pins it).
+    @model_serializer(mode="wrap")
+    def _drop_an_approval_mode_that_gates_nothing(self, handler):
+        """Without approval_required the mode has no effect, so dumps leave it
+        out: a runtime from before the default changed refuses `strict` with
+        no rules, and dumped profiles are re-submitted across versions. With
+        rules it is always written, so an older runtime refuses too instead of
+        applying its own default ('open')."""
+        data = handler(self)
+        if not self.approval_required:
+            data.pop("approval_mode", None)
+        return data

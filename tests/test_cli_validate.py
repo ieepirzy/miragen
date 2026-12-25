@@ -35,6 +35,13 @@ def test_a_valid_profile_exits_zero(tmp_path, monkeypatch):
     assert "✓ 'seo-audit' is valid" in result.output
 
 
+def test_an_open_approval_gate_is_valid_but_warned_about(tmp_path, monkeypatch):
+    doc = _profile(approval_required=["delete_*"], approval_mode="open")
+    result = _validate(tmp_path, monkeypatch, _write(tmp_path, "a.yaml", doc))
+    assert result.exit_code == 0, result.output
+    assert "WARNING" in result.output and "RUN WITHOUT ANYONE'S APPROVAL" in result.output
+
+
 def test_a_missing_spec_exits_nonzero_and_names_it(tmp_path, monkeypatch):
     doc = _profile()
     del doc["spec"]

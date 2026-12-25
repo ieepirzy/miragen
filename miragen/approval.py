@@ -154,27 +154,76 @@ async def _unconfigured_gate_response(
     """
     What happens when a gated tool call has neither a registered handler nor an
     approval_webhook — governed by profile.approval_mode:
-      - 'open' (default): auto-approve with a warning — unconfigured gates
-        should not silently break agents during development.
-      - 'strict': deny immediately.
+      - 'strict' (default): deny immediately, saying why.
       - 'queue': park the request in the ApprovalBroker for HTTP resolution via
         GET/POST /approvals; denies after approval_timeout_s if unresolved.
+      - 'open': auto-approve with a warning. Only when the profile says so.
     """
-    if profile.approval_mode == "strict":
-        raise ApprovalDenied(
-            f"Tool call '{tool_name}' denied: approval gate is unconfigured (approval_mode: strict)."
-        )
-
     if profile.approval_mode == "queue":
         from miragen.broker import get_broker
 
         return await get_broker().submit(request, profile.approval_timeout_s)
 
+    if profile.approval_mode == "open":
+        logger.warning(
+            f"[{profile.name}] Tool '{tool_name}' matches approval_required but no "
+            f"handler or webhook is configured — auto-approving (fail open, "
+            f"approval_mode: open)."
+        )
+        return ApprovalResponse(approved=True)
+
     logger.warning(
         f"[{profile.name}] Tool '{tool_name}' matches approval_required but no "
-        f"handler or webhook is configured — auto-approving (fail open)."
+        f"handler or webhook is configured — refused (approval_mode: strict). {_HOW_TO_ANSWER}"
     )
-    return ApprovalResponse(approved=True)
+    raise ApprovalDenied(
+        f"Tool call '{tool_name}' was not run: it needs a person's approval, and this "
+        "agent has no way to ask for one (approval_mode: strict). Calling it again will "
+        "not help; carry on without it and say that it was not done. "
+        f"{_HOW_TO_ANSWER}"
+    )
+
+
+_HOW_TO_ANSWER = (
+    "For the operator: register an approval handler, set approval_webhook, or set "
+    "approval_mode: queue and answer over /approvals."
+)
+
+
+def approval_warnings(profile: AgentProfile, *, handler_registered: bool | None) -> list[str]:
+    """What an operator must know about this profile's gate before a call
+    reaches it; empty when gated calls have somewhere to go.
+
+    `handler_registered`: None where the agent's own code is not loaded
+    (miragend's validation), so a handler there cannot be ruled out."""
+    if not profile.approval_required or profile.approval_webhook is not None or handler_registered:
+        return []
+    rules = ", ".join(profile.approval_required)
+    unless = (
+        "no approval_webhook is set and no approval handler is registered, so"
+        if handler_registered is False
+        else "no approval_webhook is set; unless the agent's own code registers an "
+             "approval handler,"
+    )
+    if profile.approval_mode == "open":
+        return [
+            f"approval_mode: open — {unless} tool calls matching approval_required "
+            f"({rules}) RUN WITHOUT ANYONE'S APPROVAL. Remove approval_mode: open to have "
+            "them refused instead."
+        ]
+    if profile.approval_mode == "strict":
+        warning = (
+            f"approval_mode: strict — {unless} a tool call matching approval_required "
+            f"({rules}) that reaches the approval gate is refused. {_HOW_TO_ANSWER}"
+        )
+        if "approval_mode" not in profile.model_fields_set:
+            warning += (
+                " approval_mode is not written in this profile: a runtime from before "
+                "'strict' became the default approves these calls instead. Write "
+                "approval_mode: strict to have every version refuse them."
+            )
+        return [warning]
+    return []
 
 
 def build_approval_hooks(profile: AgentProfile) -> Hooks | None:

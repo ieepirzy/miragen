@@ -750,6 +750,8 @@ Capabilities are printed by name only (`MCP(github)`), never with their interpol
 
 When an agent tries to call a tool whose name matches a glob in `approval_required`, execution suspends until a human approves or denies it. miragen does not hardcode any notification channel — you wire in your own.
 
+The gate covers tool calls that pass through miragen. Tools that a harness or a model provider runs itself do not pass through it (see [harnesses](docs/design/harnesses.md)).
+
 ### How globs work
 
 ```yaml
@@ -775,7 +777,7 @@ async def _(request: ApprovalRequest) -> ApprovalResponse:
     return ApprovalResponse(approved=approved)
 ```
 
-The handler must be `async`. It is a single slot — only one handler per container. If no handler is registered and no webhook is configured, what happens next is governed by `approval_mode` (below) — by default, miragen logs a warning and **auto-approves** (fail open). This is intentional: unconfigured approval gates should not silently break agents during development.
+The handler must be `async`. It is a single slot — only one handler per container. If no handler is registered and no webhook is configured, what happens next is governed by `approval_mode` (below) — by default the call is **refused** (fail closed), and the model is told why.
 
 ### approval_webhook
 
@@ -804,7 +806,7 @@ If `prompt` is set in the response, it is folded back into the agent's context b
 ### approval_mode: what happens with no handler or webhook
 
 ```yaml
-approval_mode: open        # open | strict | queue   (default: open)
+approval_mode: strict      # strict | queue | open   (default: strict)
 approval_timeout_s: 300    # queue mode only — how long a request may wait
 ```
 
@@ -812,11 +814,15 @@ Precedence is always: registered handler > `approval_webhook` > `approval_mode`.
 
 | Mode | Behaviour |
 |---|---|
-| `open` (default) | Auto-approve with a warning — today's behaviour, unchanged. |
-| `strict` | Deny immediately with an explanatory message. The denial is a `ModelRetry` (the model gets a chance to try something else), not a crash. |
+| `strict` (default) | Deny immediately with an explanatory message. The denial is a `ModelRetry` (the model gets a chance to try something else), not a crash. |
 | `queue` | Park the request; a caller resolves it over HTTP (below). Denied after `approval_timeout_s` if nobody responds. |
+| `open` | **Run the call without anyone's approval**, logging a warning. For development only. |
 
-`miragen validate` rejects `approval_mode`/`approval_timeout_s` set without `approval_required` — that combination is dead config, almost always a typo.
+`open` applies only when the profile says so. While no webhook is set and no handler is known, `miragen validate`, miragend's `POST /validate` (`profile.warnings`) and the log at start-up all warn about it, and about `strict` rules nobody can answer. `miragen validate` still exits 0: a warning is not an invalid profile.
+
+**Upgrading.** `open` used to be the default. A profile with `approval_required`, no `approval_mode`, no webhook and no handler had its gated calls approved automatically; they are now refused. Give it a way to ask (`approval_mode: queue`, a webhook or a handler), or write `approval_mode: open` to keep the old behaviour knowingly. A runtime from before this change still applies `open` to a profile that does not say, so write `approval_mode: strict` in profiles that older runtimes may load.
+
+`miragen validate` rejects `approval_mode: queue`, `approval_timeout_s` and `approval_delivery: async` set without `approval_required` — that combination is dead config, almost always a typo. `strict` and `open` are accepted there and do nothing: profiles dumped by earlier versions spell out the default of their time. Dumps now leave `approval_mode` out when there are no rules, so older runtimes can load them, and always write it when there are.
 
 ### Queue mode: resolving over HTTP
 

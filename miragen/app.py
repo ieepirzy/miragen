@@ -31,6 +31,7 @@ from pydantic_ai.usage import UsageLimits
 
 from miragen import access_log
 from miragen import events as run_events
+from miragen.approval import approval_warnings
 from miragen.broker import PendingApproval, get_broker
 from miragen.edf import (
     EDFValidationError,
@@ -39,7 +40,12 @@ from miragen.edf import (
     build_run_snapshot,
     resolve_edf,
 )
-from miragen.factory import build_agent, registered_handlers, registered_tools
+from miragen.factory import (
+    build_agent,
+    get_approval_handler,
+    registered_handlers,
+    registered_tools,
+)
 from miragen.file_secrets import load_file_secrets
 from miragen.model_token import ModelToken, ModelTokenInvalid
 from miragen.model_token import holder as model_token_holder
@@ -1231,6 +1237,10 @@ async def lifespan(app: FastAPI):
     logger.info(f"Loading agent profile: {profile_path}")
 
     _profile = load_profile(profile_path)
+    # At start-up, not only when a gated call arrives.
+    for warning in approval_warnings(
+            _profile, handler_registered=get_approval_handler() is not None):
+        logger.warning(f"[{_profile.name}] {warning}")
 
     _telemetry = telemetry_from_env(_profile)
     if _telemetry is not None:
