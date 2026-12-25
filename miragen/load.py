@@ -16,6 +16,7 @@ from pydantic_ai.capabilities import (
     ImageGeneration,
     MCP,
 )
+from pydantic_ai.mcp import MCPToolset
 
 from miragen.agent_type import (
     allowed_hosts_from_env,
@@ -63,6 +64,27 @@ _MCP_CONFIG_KEYS = frozenset(
 _GATEWAY_ONLY_MCP_KEYS = frozenset({"oauth", "bridge_session", "optional"})
 
 
+def _mcp_credential(value: str | None) -> tuple[str | None, str | None]:
+    """An MCP server's credential as (what a provider takes, the Authorization
+    header miragen sends itself). A provider takes the bare token and adds
+    ``Bearer``. The value may be written either way; one with another scheme
+    ("Basic …") is passed on unchanged. Errors never quote the value."""
+    value = (value or "").strip()
+    if not value:
+        return None, None
+    if not re.fullmatch(r"[\x20-\x7e]+", value) or value.lower() == "bearer":
+        raise ValueError(
+            "An MCP credential (bearer_token_env) is not a usable Authorization value: it "
+            "has no token, or contains a line break, control or non-ASCII character"
+        )
+    scheme, _, rest = value.partition(" ")
+    if not rest:
+        return value, f"Bearer {value}"
+    if scheme.lower() == "bearer":
+        return rest.strip(), f"Bearer {rest.strip()}"
+    return value, value
+
+
 def _build_mcp(cfg: dict) -> Any:
     """Build the MCP capability, passing through per-agent tool scoping.
 
@@ -105,11 +127,19 @@ def _build_mcp(cfg: dict) -> Any:
     if not isinstance(defer, bool):
         raise ValueError(f"MCP 'defer_loading' must be true or false, got: {defer!r}")
 
+    token, header = _mcp_credential(cfg.get("authorization_token"))
+    # PydanticAI opens its own connection to the server on every run, also when
+    # the provider makes the calls, and would send the bare token there.
+    local = MCPToolset(
+        cfg["url"], headers={"Authorization": header}, include_instructions=True,
+    ) if header else None
+
     return MCP(
         url=cfg["url"],
         id=cfg.get("name"),
         native=True,
-        authorization_token=cfg.get("authorization_token"),
+        local=local,
+        authorization_token=token,
         allowed_tools=allowed,
         defer_loading=defer,
     )
