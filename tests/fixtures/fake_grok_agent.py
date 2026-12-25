@@ -13,6 +13,7 @@ Prompt directives (one per line) script the "model":
   SILENTCALL <tool> <json>  call gateway <tool> with no update on the ACP stream
   BUILTIN                   ask permission for run_terminal_cmd
   SLEEP                     block until session/cancel
+  QUIT                      exit on session/cancel
   SLOWSAVE                  with SLEEP: the session file is mid-write (empty)
                             until the turn has ended, which takes half a
                             second after session/cancel; a kill before then
@@ -330,6 +331,9 @@ def handle_prompt(rid, params):
             if cancelled:
                 stop = "cancelled"
                 break
+        elif line == "QUIT":
+            _cancelled.setdefault(sid, threading.Event()).wait(600)
+            os._exit(0)
         elif line == "SLOWSAVE":
             pass
         elif line == "ROUND":  # one more model request mid-turn (e.g. before a tool call)

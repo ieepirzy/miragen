@@ -40,7 +40,6 @@ import logging
 import os
 import re
 import shutil
-import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -58,7 +57,9 @@ from miragen.harness.base import (
     usage_so_far,
 )
 from miragen.harness.gateway import ToolGateway
-from miragen.harness.procs import ADOPT_ORPHANS, Proc, end_process, ended, spawned, uncancelled
+from miragen.harness.procs import (
+    Proc, adopting_script, end_process, ended, spawned, uncancelled, watching,
+)
 from miragen.harness.served import ServedLedger
 from miragen.harness.timing import APPROVAL, QUEUE, TOOL, TurnTimer
 from miragen.harness.grok_lifecycle import (
@@ -291,6 +292,7 @@ class _Agent:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_used: float = field(default_factory=time.monotonic)
     proc: Proc | None = None  # grok, as it was started
+    seen: set[Proc] = field(default_factory=set)  # what it had started when it was cut
     dead: bool = False  # a turn in it was cut: its process is ended with the turn
     # Turns that hold this agent (reserved under the spawn lock, before the
     # turn takes `lock`): eviction and the reaper never touch a reserved agent.
@@ -487,18 +489,21 @@ class GrokHarness(MiraRunEnv):
             "---\n"
         )
         self.settings.workdirs.mkdir(parents=True, exist_ok=True)
-        real = resolve_grok_bin(self.settings.grok_bin)
-        if real is not None:
-            wrapper = home / WRAPPER_FILE
-            wrapper.write_text(f"#!{sys.executable} -IS\n{ADOPT_ORPHANS}import os, sys\n"
-                               f"os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n")
-            wrapper.chmod(0o700)
 
     def _grok_bin(self) -> str | None:
-        """grok, started so that it adopts its orphans (procs.ADOPT_ORPHANS);
-        when prepare() found none, whatever the client finds or misses."""
-        wrapper = self.settings.grok_home / WRAPPER_FILE
-        return str(wrapper) if wrapper.exists() else self.settings.grok_bin
+        """grok, started so that it adopts its orphans (procs.ADOPT_ORPHANS).
+        Looked for at each start, as the client does; when there is none to
+        run, the client gets to say so."""
+        real = resolve_grok_bin(self.settings.grok_bin)
+        if real is None or not os.access(real, os.X_OK):
+            return self.settings.grok_bin
+        wrapper, script = self.settings.grok_home / WRAPPER_FILE, adopting_script(real)
+        if not wrapper.is_file() or wrapper.read_text() != script:
+            fresh = wrapper.with_suffix(".new")  # never write to one that is being run
+            fresh.write_text(script)
+            fresh.chmod(0o700)
+            os.replace(fresh, wrapper)
+        return str(wrapper)
 
     def _state_path(self) -> Path:
         return self.settings.grok_home / STATE_FILE
@@ -702,12 +707,13 @@ class GrokHarness(MiraRunEnv):
             with contextlib.suppress(Exception):
                 await uncancelled(agent.acp.close())
 
-    async def _end(self, acp: AcpSession, proc: Proc | None, instance: str) -> None:
+    async def _end(self, acp: AcpSession, proc: Proc | None, instance: str,
+                   seen: set[Proc] = frozenset()) -> None:
         """End a grok process and every command it or an earlier process of
         this instance started: they all carry the instance's gateway token.
         (close() kills its process group at once; a command can leave that.)"""
         await uncancelled(end_process(proc, acp.close(), self.gateway.credential(instance),
-                                      graceful=False))
+                                      seen=seen, graceful=False))
 
     async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
         """The end of a turn, for its process. The agent stays reserved until
@@ -716,7 +722,7 @@ class GrokHarness(MiraRunEnv):
             if ephemeral or agent.dead:
                 if self._agents.get(agent.instance) is agent:
                     del self._agents[agent.instance]
-                await self._end(agent.acp, agent.proc, agent.instance)
+                await self._end(agent.acp, agent.proc, agent.instance, agent.seen)
         finally:
             agent.reserved -= 1
 
@@ -727,10 +733,13 @@ class GrokHarness(MiraRunEnv):
         catch it writing the session file, and the next turn's session/load
         gets a session it cannot read."""
         agent.dead = True
-        with contextlib.suppress(Exception):
+
+        async def cancel() -> None:
             # Around the sending too: a grok that reads nothing blocks it.
             async with asyncio.timeout(CANCEL_SETTLE_S):
                 await agent.acp.cancel(agent.session_id, settle_s=CANCEL_SETTLE_S)
+
+        agent.seen = await watching(agent.proc, cancel())
 
     def _ensure_reaper(self) -> None:
         if self._reaper is None or self._reaper.done():

@@ -61,7 +61,7 @@ from miragen.harness.grok_lifecycle import (
     Decision, Handoff, Ledger, LifecyclePolicy, SessionStats, ThresholdPolicy,
     accepted_memory_writes, load_policy, memory_save_prompt, rotation_prompt,
 )
-from miragen.harness.procs import Proc, adopting, end_process, ended, spawned, uncancelled
+from miragen.harness.procs import Proc, adopting, end_process, ended, spawned, uncancelled, watching
 from miragen.harness.served import ServedLedger
 from miragen.models import AgentProfile, RunUsage
 
@@ -438,10 +438,11 @@ class CodexHarness(MiraRunEnv):
         """What tells this instance's processes apart, detached ones too."""
         return self._marks.setdefault(instance, uuid.uuid4().hex)
 
-    async def _end(self, server: AppServer, instance: str) -> None:
+    async def _end(self, server: AppServer, instance: str,
+                   seen: set[Proc] = frozenset()) -> None:
         """End an app-server and everything it started."""
         await uncancelled(end_process(server.started_as, server.close(),
-                                      self._mark(instance)))
+                                      self._mark(instance), seen=seen))
 
     # ── server requests: gateway tool calls run, everything else is denied ──
     async def _on_request(self, instance: str, method: str, params: dict) -> dict:
@@ -703,13 +704,16 @@ class CodexHarness(MiraRunEnv):
         parts.append(turn.prompt)
         return "\n\n".join(parts)
 
-    @staticmethod
-    async def _interrupt(agent: _Agent, turn_id: str) -> None:
-        with contextlib.suppress(Exception):
+    async def _cut(self, agent: _Agent, turn_id: str | None) -> None:
+        """End a turn before its time, and codex with it."""
+        async def interrupt() -> None:
             # Around the sending too: a codex that reads nothing blocks it.
             async with asyncio.timeout(INTERRUPT_S):
                 await agent.server.request("turn/interrupt", {
                     "threadId": agent.thread_id, "turnId": turn_id})
+
+        seen = await watching(agent.server.started_as, interrupt()) if turn_id else set()
+        await self._end(agent.server, agent.instance, seen)
 
     async def _drive(self, agent: _Agent, instance: str, method: str, params: dict,
                      on_text: Callable[[str], None] | None = None,
@@ -770,17 +774,13 @@ class CodexHarness(MiraRunEnv):
                             partial.settled = True
                         break
         except TimeoutError:
-            if turn_id:
-                await self._interrupt(agent, turn_id)
-            await self._end(agent.server, instance)
+            await self._cut(agent, turn_id)
             raise CodexHarnessError(
                 f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
         except asyncio.CancelledError:
             # The caller went away: stop the turn in codex too, so it doesn't
             # keep running (and calling tools) unattended.
-            if turn_id:
-                await self._interrupt(agent, turn_id)
-            await self._end(agent.server, instance)
+            await self._cut(agent, turn_id)
             raise
         finally:
             agent.active_turn = None

@@ -74,6 +74,10 @@ for line in sys.stdin:
                   "is_error": False, "num_turns": 1, "session_id": "s", "result": "ok",
                   "usage": {"input_tokens": 7, "cache_read_input_tokens": 100,
                             "output_tokens": 30}})
+        if MODE == "quits":
+            for line in sys.stdin:
+                if json.loads(line).get("request", {}).get("subtype") == "interrupt":
+                    os._exit(0)
         while True: time.sleep(1)
 """
 
@@ -608,10 +612,10 @@ def test_the_wrapper_imports_nothing_from_the_home_it_lies_in(tmp_path, name):
     else:
         prof = grok.profile()
         home.mkdir()
-        grok_harness.GrokHarness(prof, ToolGateway(prof), grok_harness.GrokSettings(
+        harness = grok_harness.GrokHarness(prof, ToolGateway(prof), grok_harness.GrokSettings(
             grok_home=home, workdirs=tmp_path / "work", gateway_url="http://127.0.0.1:9/",
             grok_bin=str(cli)))
-        wrapper = home / grok_harness.WRAPPER_FILE
+        wrapper = Path(harness._grok_bin())
     (home / "ctypes.py").write_text(f"open({str(planted)!r}, 'w')\n")
     ran = subprocess.run([str(wrapper)], capture_output=True, text=True, timeout=60)
     assert ran.stdout == "started\n", ran.stderr
@@ -654,3 +658,84 @@ async def test_a_cli_that_keeps_starting_commands_leaves_none(tmp_path, who):
         for pid in map(int, started.read_text().split()):
             if _running(pid):
                 os.kill(pid, 9)
+
+
+@needs_proc
+@HARNESSES
+async def test_a_cli_that_exits_on_the_interrupt_takes_its_commands_along(
+        client, envs, tmp_path, pids, name):
+    """Its commands are looked for before it is asked to stop: afterwards it
+    may be gone, and they are nobody's."""
+    if name == "claude-code":
+        harness, prompt = _claude(tmp_path, "quits"), "go"
+    elif name == "codex":
+        harness, prompt = envs["codex"].harness(), f"SPAWN {pids.path} QUIT"
+    else:
+        harness, prompt = envs["grok"].harness(), f"SPAWN {pids.path}\nQUIT"
+    client.use(harness)
+    try:
+        run_id = await _launch(client, prompt)
+        found = await pids.read()
+        await asyncio.sleep(0.5)
+        record = (await client.post(f"/runs/{run_id}/abandon")).json()
+        assert record["status"] == "abandoned"
+        assert [pid for pid in found if _running(pid)] == []
+    finally:
+        await harness.aclose()
+
+
+@needs_proc
+async def test_dead_children_do_not_hold_up_the_end():
+    """A frozen CLI cannot reap the children that were just killed."""
+    cli = await asyncio.create_subprocess_exec(
+        "sh", "-c", "sleep 600 & sleep 600 & echo up; wait", stdout=asyncio.subprocess.PIPE)
+    await cli.stdout.readline()
+    began = asyncio.get_running_loop().time()
+    await procs.kill_all(procs.process_tree(procs.spawned(cli)), root=procs.spawned(cli))
+    assert asyncio.get_running_loop().time() - began < 0.7
+    await cli.wait()
+
+
+# ── starting a CLI is as it was ─────────────────────────────────────────────
+
+PROBE = """#!/bin/sh
+{ tr '\\0' '\\n' < /proc/$$/environ | sort; echo "cwd $(pwd)"; echo "args $0 $*"
+  grep -E '^Sig(Ign|Blk)' /proc/self/status; umask; } > "$0.probe"
+"""
+
+
+@needs_proc
+async def test_the_launcher_changes_nothing_a_cli_can_see(tmp_path):
+    cli, folder = tmp_path / "cli", tmp_path / "folder"
+    folder.mkdir()
+    cli.write_text(PROBE)
+    cli.chmod(0o755)
+    seen = []
+    for argv in ([str(cli), "a", "b c"], procs.adopting([str(cli), "a", "b c"])):
+        # No locale: Python would add LC_CTYPE to the environment it passes on.
+        child = await asyncio.create_subprocess_exec(
+            *argv, cwd=folder, env={"PATH": os.environ["PATH"], "ODD": "a=b\nc"})
+        assert await child.wait() == 0
+        seen.append((tmp_path / "cli.probe").read_text())
+    assert seen[0] == seen[1]
+
+
+async def test_a_missing_codex_says_so_as_before(codex_env):
+    codex_env.codex_bin = str(codex_env.tmp_path / "nowhere" / "codex")
+    with pytest.raises(FileNotFoundError, match="nowhere/codex"):
+        await codex_env.harness().run(codex.turn("hello"))
+
+
+async def test_a_grok_removed_or_replaced_later_is_noticed(grok_env, monkeypatch):
+    harness = grok_env.harness()
+    monkeypatch.delenv("GROK_BIN", raising=False)
+    binary, aside = Path(grok_env.grok_bin), Path(grok_env.grok_bin + ".old")
+    binary.rename(aside)
+    with pytest.raises(FileNotFoundError, match="grok CLI not found"):
+        await harness.run(grok.turn("hello"))
+    aside.rename(binary)
+    binary.chmod(0o644)
+    with pytest.raises(PermissionError):
+        await harness.run(grok.turn("hello"))
+    binary.chmod(0o755)
+    assert (await harness.run(grok.turn("hello"))).output == "echo: hello\n"

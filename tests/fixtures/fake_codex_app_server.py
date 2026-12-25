@@ -120,6 +120,10 @@ def run_turn(tid, turn, text):
         spawn(prompt.split()[1])
         if prompt.endswith(" DONE"):
             message(tid, turn, "all done")
+        elif prompt.endswith(" QUIT"):  # exits when it is interrupted
+            for line in sys.stdin:
+                if json.loads(line).get("method") == "turn/interrupt":
+                    os._exit(0)
         else:
             time.sleep(600)
     elif prompt == "DIE":

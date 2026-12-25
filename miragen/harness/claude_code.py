@@ -82,7 +82,9 @@ from miragen.harness.engineer import (
     remove_workdir, workspace_cwd, write_git_files,
 )
 from miragen.harness.gateway import ToolGateway, _capability_entries
-from miragen.harness.procs import ADOPT_ORPHANS, Proc, end_process, ended, spawned, uncancelled
+from miragen.harness.procs import (
+    ADOPT_ORPHANS, Proc, end_process, ended, spawned, uncancelled, watching,
+)
 from miragen.harness.served import ServedLedger
 from miragen.memory.claude_code import SCRUBBED_ENV, WORKER_ENV
 from miragen.models import AgentProfile, CallUsage, RunUsage, anthropic_usage_fields
@@ -227,6 +229,7 @@ class _Agent:
     session_id: str
     ephemeral: bool
     proc: Proc | None = None  # the CLI, as it was started
+    seen: set[Proc] = field(default_factory=set)  # what it had started when it was cut
     stderr: deque = field(default_factory=lambda: deque(maxlen=40))
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_used: float = field(default_factory=time.monotonic)
@@ -961,11 +964,12 @@ class ClaudeCodeHarness(MiraRunEnv):
             with contextlib.suppress(Exception):
                 await uncancelled(agent.client.disconnect())
 
-    async def _end(self, client: Any, proc: Proc | None, instance: str) -> None:
+    async def _end(self, client: Any, proc: Proc | None, instance: str,
+                   seen: set[Proc] = frozenset()) -> None:
         """End a CLI and every command it or an earlier process of this
         instance started: they all carry the instance's gateway token."""
         await uncancelled(end_process(proc, client.disconnect(),
-                                      self.gateway.credential(instance)))
+                                      self.gateway.credential(instance), seen=seen))
 
     async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
         """The end of a turn, for its process. The agent stays reserved until
@@ -974,7 +978,7 @@ class ClaudeCodeHarness(MiraRunEnv):
             if ephemeral or agent.dead:
                 if self._agents.get(agent.instance) is agent:
                     del self._agents[agent.instance]
-                await self._end(agent.client, agent.proc, agent.instance)
+                await self._end(agent.client, agent.proc, agent.instance, agent.seen)
         finally:
             agent.reserved -= 1
         if ephemeral:  # nothing of a one-off run outlives it
@@ -1087,9 +1091,8 @@ class ClaudeCodeHarness(MiraRunEnv):
                                     turn.partial.settled = True
                     except TimeoutError:
                         agent.dead = True
-                        with contextlib.suppress(Exception):
-                            async with asyncio.timeout(INTERRUPT_S):
-                                await agent.client.interrupt()
+                        agent.seen = await watching(agent.proc, asyncio.wait_for(
+                            agent.client.interrupt(), INTERRUPT_S))
                         raise ClaudeCodeHarnessError(
                             f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
                     except asyncio.CancelledError:
@@ -1098,7 +1101,9 @@ class ClaudeCodeHarness(MiraRunEnv):
                         # and be read as the next turn's reply, and its tool calls
                         # would run under the next turn: stop it and respawn.
                         agent.dead = True
-                        with contextlib.suppress(Exception):
+
+                        async def interrupt() -> None:
+                            nonlocal result
                             # Bounded: the SDK waits a minute for a wedged CLI.
                             async with asyncio.timeout(INTERRUPT_S):
                                 await agent.client.interrupt()
@@ -1112,6 +1117,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                                                        if isinstance(b, TextBlock)]
                                     elif isinstance(message, ResultMessage):
                                         result = message
+                        agent.seen = await watching(agent.proc, interrupt())
                         turn.partial.result = HarnessResult(
                             output="".join(chunks), tool_calls=list(log.calls),
                             usage=_partial_usage(result, responses))

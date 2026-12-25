@@ -12,6 +12,7 @@ import contextlib
 import contextvars
 import logging
 import os
+import shutil
 import signal
 import sys
 import time
@@ -88,10 +89,42 @@ except Exception:
 """
 
 
+# The rest of such a launcher: `start` turns it into the CLI, which must not
+# notice it. Python has set these signals to be ignored, which exec would keep,
+# and may have added LC_CTYPE to the environment.
+_START = """
+import os, signal, sys
+
+def start(path, argv):
+    for name in ("SIGPIPE", "SIGXFSZ"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_DFL)
+    try:
+        with open("/proc/self/environ", "rb") as given:
+            env = dict(e.split(b"=", 1) for e in given.read().split(b"\\0") if b"=" in e)
+    except OSError:
+        env = os.environ
+    try:
+        os.execve(path, argv, env)
+    except OSError as exc:
+        sys.exit(f"{path}: {exc.strerror}")
+"""
+
+
 def adopting(argv: list[str]) -> list[str]:
-    """`argv`, started so that it adopts its orphaned descendants."""
+    """`argv`, started so that it adopts its orphaned descendants. What cannot
+    be started is left as it is, to fail as it would have."""
+    path = shutil.which(argv[0])
+    if path is None:
+        return argv
     return [sys.executable, "-IS", "-c",
-            f"{ADOPT_ORPHANS}import os, sys\nos.execvp(sys.argv[1], sys.argv[1:])", *argv]
+            f"{ADOPT_ORPHANS}{_START}start(sys.argv[1], sys.argv[2:])", path, *argv]
+
+
+def adopting_script(path: str) -> str:
+    """The same as an executable file, for a client that takes only a path."""
+    return (f"#!{sys.executable} -IS\n{ADOPT_ORPHANS}{_START}"
+            f"start({path!r}, [{path!r}, *sys.argv[1:]])\n")
 
 
 def running(proc: Proc) -> bool:
@@ -110,11 +143,12 @@ def spawned(process: Any) -> Proc | None:
 
 
 def process_tree(*procs: Proc | None) -> set[Proc]:
-    """The processes and their descendants."""
+    """The processes and their descendants, without the dead ones: a frozen
+    CLI does not reap its children."""
     children: dict[int, list[int]] = {}
     starts: dict[int, str] = {}
     for pid in _pids():
-        if (stat := _stat(pid)) is not None:
+        if (stat := _stat(pid)) is not None and stat[2] not in "ZX":
             children.setdefault(stat[0], []).append(pid)
             starts[pid] = stat[1]
     found: set[Proc] = set()
@@ -235,15 +269,35 @@ async def kill_all(procs: set[Proc], marker: str | None = None,
         await asyncio.sleep(0.02 if waited < 1 else 0.5)
 
 
+async def watching(root: Proc | None, coro: Coroutine[Any, Any, Any]) -> set[Proc]:
+    """Run `coro`, which asks a CLI to stop, and return every process seen in
+    its tree from before until after: one that exits when asked leaves nobody
+    to find its commands by. Whether `coro` works out is not of interest."""
+    seen = process_tree(root)
+    asking = asyncio.create_task(coro)
+    try:
+        while not asking.done():
+            await asyncio.wait({asking}, timeout=_POLL_S)
+            seen |= process_tree(root)
+    finally:
+        if not asking.done():
+            asking.cancel()
+    if not asking.cancelled() and asking.exception() is not None:
+        logger.info("asking process %s to stop: %r", root, asking.exception())
+    return seen
+
+
 async def end_process(root: Proc | None, close: Coroutine[Any, Any, Any],
-                      marker: str | None = None, *, graceful: bool = True) -> None:
+                      marker: str | None = None, *, seen: set[Proc] = frozenset(),
+                      graceful: bool = True) -> None:
     """End a CLI with its client's own `close`, then kill all that is left of
     it. The CLI gets CLOSE_GRACE_S to close by itself. What it started is
     killed as soon as the CLI is gone: a descendant that holds the CLI's
     pipes would keep the client waiting. Not `graceful`: a client whose close
-    kills at once, called only after everything else has gone. `root` is who the CLI was when it
-    was started (spawned())."""
-    tree = process_tree(root)
+    kills at once, called only after everything else has gone. `root` is who
+    the CLI was when it was started (spawned()), `seen` what else is known to
+    be its (watching())."""
+    tree = process_tree(root) | seen
     if not graceful:
         await kill_all(tree, marker, root)
     closing = asyncio.create_task(close)
