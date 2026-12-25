@@ -49,6 +49,11 @@ class ToolCallRecord(BaseModel):
     # The result's own "status" field when it is a JSON object that has one
     # (e.g. a memory write's "accepted"); never the result's content.
     result_status: str | None = None
+    # Set only on a call a stopped run left without a result (run-cancel/v1).
+    # `unknown`: it was running when the run was stopped, so it may or may
+    # not have taken effect; nothing was undone. `not_run`: it was still
+    # waiting for approval and never ran.
+    outcome: Literal["unknown", "not_run"] | None = None
 
 
 # Instance names share the agent-name grammar: they key filesystem paths
@@ -427,8 +432,8 @@ def anthropic_usage_fields(raw: Any) -> dict[str, Optional[int]]:
 
 RunStatus = Literal[
     "running", "succeeded", "failed", "interrupted",
-    # Executor-tier states: suspended/failed executor runs are RESUMABLE
-    # (workspace + thread survive); abandoned is the only human-terminal state.
+    # suspended: executor tier only (retired). abandoned: a person stopped the
+    # run; on the model tier with exit_reason "cancelled" (run_control.py).
     "suspended", "abandoned",
 ]
 
@@ -599,6 +604,12 @@ class RunRecord(BaseModel):
     error: Optional[str] = None
     started_at: datetime
     finished_at: Optional[datetime] = None
+    # When someone asked for the run to be stopped. With status `running`: it
+    # has been asked to and has not stopped yet.
+    cancel_requested_at: Optional[datetime] = None
+    # Processes of this run that could not be ended ("pid name"), as last
+    # seen. A run told to stop reads `running` while there are any.
+    still_alive: Optional[list[str]] = None
     duration_s: Optional[float] = None
     usage: Optional[RunUsage] = None
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)

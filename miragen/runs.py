@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from miragen.models import (
@@ -147,6 +148,10 @@ class RunStore:
         self._write(updated)
         self._prune()
         return updated
+
+    def save(self, record: RunRecord) -> None:
+        """Persist a running record changed in place."""
+        self._write(record)
 
     def annotate(self, record: RunRecord, **updates) -> RunRecord:
         """Write advisory fields onto an already-finished record (e.g. the
@@ -458,6 +463,39 @@ def extract_run_details(result: Any) -> tuple[RunUsage, list[ToolCallRecord]]:
     ]
 
     return usage, tool_calls
+
+
+def extract_partial_details(
+    messages: Sequence[Any], not_run: set[str],
+) -> tuple[str, RunUsage | None, list[ToolCallRecord]]:
+    """(text, usage, tool calls) of a PydanticAI run that was stopped, from
+    the messages it had exchanged. Usage covers the model requests that were
+    answered: one cut mid-answer reports nothing. `not_run` holds the ids of
+    calls that were still waiting for approval."""
+    from pydantic_ai.usage import RunUsage as PaiUsage
+
+    total = PaiUsage()
+    texts: list[str] = []
+    called: list[str] = []
+    returned: set[str] = set()
+    for message in messages:
+        if getattr(message, "kind", None) == "response":
+            total.requests += 1
+            total.incr(message.usage)
+        for part in message.parts:
+            if part.part_kind == "text" and part.content:
+                texts.append(part.content)
+            elif part.part_kind == "tool-call" and part.tool_call_id not in called:
+                called.append(part.tool_call_id)
+            elif part.part_kind in ("tool-return", "retry-prompt"):
+                returned.add(part.tool_call_id)
+    usage, calls = extract_run_details(SimpleNamespace(
+        usage=total, all_messages=lambda: messages, new_messages=lambda: messages))
+    for call_id, call in zip(called, calls, strict=True):  # both in first-seen order
+        if call_id not in returned:
+            call.ok = False
+            call.outcome = "not_run" if call_id in not_run else "unknown"
+    return "\n\n".join(texts), usage if total.requests else None, calls
 
 
 def run_retention_from_env() -> int:

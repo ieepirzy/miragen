@@ -13,10 +13,14 @@ Prompt directives (one per line) script the "model":
   SILENTCALL <tool> <json>  call gateway <tool> with no update on the ACP stream
   BUILTIN                   ask permission for run_terminal_cmd
   SLEEP                     block until session/cancel
+  QUIT                      exit on session/cancel
   SLOWSAVE                  with SLEEP: the session file is mid-write (empty)
                             until the turn has ended, which takes half a
                             second after session/cancel; a kill before then
                             leaves it empty
+  SPAWN <pid file>          start a command in a session of its own and one that
+                            is detached altogether, and one detached with an
+                            empty environment; write the pids there
   HISTORY                   answer with the session's turn count and rules
   OVERFLOWIF                refuse the turn's next model request if the context is
                             now past fake-window.txt (an overflow mid-turn)
@@ -51,6 +55,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -326,12 +331,24 @@ def handle_prompt(rid, params):
             if cancelled:
                 stop = "cancelled"
                 break
+        elif line == "QUIT":
+            _cancelled.setdefault(sid, threading.Event()).wait(600)
+            os._exit(0)
         elif line == "SLOWSAVE":
             pass
         elif line == "ROUND":  # one more model request mid-turn (e.g. before a tool call)
             update(sid, {"sessionUpdate": "response_completed", "usage": {
                 "input_tokens": data["context"] - 100, "output_tokens": 5,
                 "cache_read_input_tokens": 100, "cache_creation_input_tokens": 0}})
+        elif line.startswith("SPAWN "):
+            child = subprocess.Popen(["sleep", "600"], start_new_session=True)
+            detached = subprocess.run(["sh", "-c", "sleep 600 >/dev/null 2>&1 & echo $!"],
+                                      start_new_session=True, capture_output=True, text=True).stdout
+            # Detached, and with none of the environment it was given.
+            bare = subprocess.run(["sh", "-c", "env -i setsid sleep 600 >/dev/null 2>&1 & echo $!"],
+                                  capture_output=True, text=True).stdout
+            Path(line.split()[1]).write_text(
+                json.dumps([os.getpid(), child.pid, int(detached), int(bare)]))
         elif line == "HISTORY":
             chunk(sid, f"turns={len(data['turns'])} rules={data.get('rules')!r}\n")
         elif line.startswith("GROW "):

@@ -46,19 +46,22 @@ import os
 import re
 import shutil
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from miragen.harness.base import (
-    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, parse_harness_model,
+    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, TurnPartial,
+    cuttable, parse_harness_model,
 )
 from miragen.harness.gateway import ToolGateway, _capability_entries
 from miragen.harness.grok_lifecycle import (
     Decision, Handoff, Ledger, LifecyclePolicy, SessionStats, ThresholdPolicy,
     accepted_memory_writes, load_policy, memory_save_prompt, rotation_prompt,
 )
+from miragen.harness.procs import Proc, adopting, end_process, ended, spawned, uncancelled, watching
 from miragen.harness.served import ServedLedger
 from miragen.models import AgentProfile, RunUsage
 
@@ -66,6 +69,7 @@ logger = logging.getLogger("miragen.harness.codex")
 
 NAME = "codex"
 STATE_FILE = "miragen-instances.json"
+PROCESS_MARK_ENV = "MIRAGEN_PROCESS_MARK"
 ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
                  "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy")
 # Everything of Codex's coding-agent kit that a feature flag can switch off.
@@ -78,6 +82,8 @@ FEATURES_OFF = (
     "goals", "skill_search", "skill_mcp_dependency_install", "tool_suggest", "sleep_tool", "hooks",
 )
 _CARRY_MAX_ITEMS = 200
+# How long codex may take to answer an interrupt before its process goes.
+INTERRUPT_S = 5.0
 # Stays enabled whatever the config says (codex 0.159), but has no tool of its
 # own once shell_tool is off (verified live: no shell in any probe).
 _FORCED_ON = frozenset({"unified_exec"})
@@ -160,6 +166,7 @@ class AppServer:
                  on_request: Callable[[str, dict], Awaitable[dict]]):
         self.argv, self.env, self.cwd, self._on_request = argv, env, cwd, on_request
         self.proc: asyncio.subprocess.Process | None = None
+        self.started_as: Proc | None = None
         self._next = 0
         self._pending: dict[int, asyncio.Future] = {}
         # threadId -> queue of notifications for that thread
@@ -176,6 +183,7 @@ class AppServer:
         self.proc = await asyncio.create_subprocess_exec(
             *self.argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=self.env, cwd=self.cwd, limit=2 ** 24)
+        self.started_as = spawned(self.proc)
         self._tasks = [asyncio.create_task(self._read()), asyncio.create_task(self._drain_stderr())]
         # experimentalApi: dynamic tools (the gateway's tools) are experimental.
         await self.request("initialize", {"clientInfo": {"name": "miragen", "version": "1"},
@@ -256,12 +264,16 @@ class AppServer:
         if self.proc is not None and self.proc.returncode is None:
             with contextlib.suppress(Exception):
                 self.proc.stdin.close()
-            try:
-                await asyncio.wait_for(self.proc.wait(), 3)
-            except TimeoutError:
+            # returncode, not wait(): wait() also waits for the pipes, which a
+            # process codex started can hold open.
+            deadline = time.monotonic() + 3
+            while self.proc.returncode is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            if self.proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     self.proc.kill()
-                await self.proc.wait()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.proc.wait(), 3)
         for task in self._tasks:
             task.cancel()
 
@@ -347,6 +359,7 @@ class CodexHarness(MiraRunEnv):
                            self.tool_timeout_s + 60)
             settings.turn_timeout_s = self.tool_timeout_s + 60
         self._agents: dict[str, _Agent] = {}
+        self._marks: dict[str, str] = {}
         self._aliases: dict[str, str] = {}  # dynamic tool name -> gateway tool name
         self._maintenance: dict[str, asyncio.Task] = {}
         self.ledger = Ledger(settings.codex_home / "lifecycle")
@@ -416,9 +429,20 @@ class CodexHarness(MiraRunEnv):
     def _env(self, instance: str) -> dict[str, str]:
         env = {k: os.environ[k] for k in ENV_ALLOWLIST if k in os.environ}
         env.update({"CODEX_HOME": str(self.settings.codex_home),
-                    "HOME": str(self.settings.codex_home / "home")})
+                    "HOME": str(self.settings.codex_home / "home"),
+                    PROCESS_MARK_ENV: self._mark(instance)})
         env.update(self._mirarun_env(instance))
         return env
+
+    def _mark(self, instance: str) -> str:
+        """What tells this instance's processes apart, detached ones too."""
+        return self._marks.setdefault(instance, uuid.uuid4().hex)
+
+    async def _end(self, server: AppServer, instance: str,
+                   seen: set[Proc] = frozenset()) -> None:
+        """End an app-server and everything it started."""
+        await uncancelled(end_process(server.started_as, server.close(),
+                                      self._mark(instance), seen=seen))
 
     # ── server requests: gateway tool calls run, everything else is denied ──
     async def _on_request(self, instance: str, method: str, params: dict) -> dict:
@@ -505,14 +529,14 @@ class CodexHarness(MiraRunEnv):
         async def on_request(method: str, params: dict) -> dict:
             return await self._on_request(instance, method, params)
 
-        server = AppServer([binary, "app-server"], env=self._env(instance), cwd=str(workdir),
+        server = AppServer(adopting([binary, "app-server"]), env=self._env(instance), cwd=str(workdir),
                            on_request=on_request)
         try:
             await server.start()
             await self._verify_features(server)
             thread_id = await self._open_thread(server, instance, workdir, ephemeral=ephemeral)
         except BaseException:
-            await server.close()
+            await self._end(server, instance)
             if ephemeral:
                 shutil.rmtree(workdir, ignore_errors=True)
             raise
@@ -647,7 +671,7 @@ class CodexHarness(MiraRunEnv):
     async def _drop(self, instance: str) -> None:
         agent = self._agents.pop(instance, None)
         if agent is not None:
-            await agent.server.close()
+            await uncancelled(agent.server.close())
 
     def _ensure_reaper(self) -> None:
         if self._reaper is None or self._reaper.done():
@@ -680,12 +704,25 @@ class CodexHarness(MiraRunEnv):
         parts.append(turn.prompt)
         return "\n\n".join(parts)
 
+    async def _cut(self, agent: _Agent, turn_id: str | None) -> None:
+        """End a turn before its time, and codex with it."""
+        async def interrupt() -> None:
+            # Around the sending too: a codex that reads nothing blocks it.
+            async with asyncio.timeout(INTERRUPT_S):
+                await agent.server.request("turn/interrupt", {
+                    "threadId": agent.thread_id, "turnId": turn_id})
+
+        seen = await watching(agent.server.started_as, interrupt()) if turn_id else set()
+        await self._end(agent.server, agent.instance, seen)
+
     async def _drive(self, agent: _Agent, instance: str, method: str, params: dict,
-                     on_text: Callable[[str], None] | None = None) -> "_Outcome":
+                     on_text: Callable[[str], None] | None = None,
+                     out: "_Outcome | None" = None,
+                     partial: TurnPartial | None = None) -> "_Outcome":
         """Run one codex turn (``turn/start``, or ``thread/compact/start`` for a
         manual compaction) on the agent's thread until it completes. The
         caller holds the agent lock and the gateway turn."""
-        out = _Outcome()
+        out = _Outcome() if out is None else out
         queue = agent.server.subscribe(agent.thread_id)
         turn_id = None
         try:
@@ -733,29 +770,39 @@ class CodexHarness(MiraRunEnv):
                         out.status = t.get("status")
                         if t.get("error"):
                             out.error = json.dumps(t["error"])[:500]
+                        if partial is not None:
+                            partial.settled = True
                         break
         except TimeoutError:
-            if turn_id:
-                with contextlib.suppress(Exception):
-                    await agent.server.request("turn/interrupt", {
-                        "threadId": agent.thread_id, "turnId": turn_id}, timeout=10)
-            await agent.server.close()
+            await self._cut(agent, turn_id)
             raise CodexHarnessError(
                 f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
         except asyncio.CancelledError:
             # The caller went away: stop the turn in codex too, so it doesn't
             # keep running (and calling tools) unattended.
-            if turn_id:
-                with contextlib.suppress(BaseException):
-                    await asyncio.shield(agent.server.request("turn/interrupt", {
-                        "threadId": agent.thread_id, "turnId": turn_id}, timeout=10))
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(agent.server.close())
+            await self._cut(agent, turn_id)
             raise
         finally:
             agent.active_turn = None
             agent.server.unsubscribe(agent.thread_id)
         return out
+
+    async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
+        """The end of a turn, for its process. The agent stays reserved until
+        its process is gone, so nothing else drops it and calls it done."""
+        try:
+            if ephemeral or not agent.server.alive:
+                if self._agents.get(agent.instance) is agent:
+                    del self._agents[agent.instance]
+                await self._end(agent.server, agent.instance)
+        finally:
+            agent.reserved -= 1
+        if ephemeral:
+            self._marks.pop(agent.instance, None)
+            path = self._rollout(agent.thread_id)
+            if path is not None:
+                path.unlink(missing_ok=True)
+            shutil.rmtree(self.settings.workdirs / agent.instance, ignore_errors=True)
 
     def _turn_params(self, agent: _Agent, text: str) -> dict:
         params: dict[str, Any] = {"threadId": agent.thread_id,
@@ -786,21 +833,21 @@ class CodexHarness(MiraRunEnv):
                 agent.last_used = time.monotonic()
                 with self.gateway.turn(instance, turn.run_id,
                                        secret_env=turn.secret_env) as log:
-                    out = await self._drive(agent, instance, "turn/start", self._turn_params(
-                        agent, self._compose(turn, handoff=handoff)), on_text)
+                    out = _Outcome()
+                    try:
+                        await self._drive(agent, instance, "turn/start", self._turn_params(
+                            agent, self._compose(turn, handoff=handoff)), on_text, out,
+                            turn.partial)
+                    except asyncio.CancelledError:
+                        turn.partial.result = HarnessResult(
+                            output=out.text, tool_calls=list(log.calls),
+                            usage=(_usage(out.turn_usage(), requests=out.requests)
+                                   if out.requests else None))
+                        raise
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
-            agent.reserved -= 1
-            if ephemeral or not agent.server.alive:
-                async with self._spawn_lock:
-                    if self._agents.get(instance) is agent:
-                        await self._drop(instance)
-            if ephemeral:
-                path = self._rollout(agent.thread_id)
-                if path is not None:
-                    path.unlink(missing_ok=True)
-                shutil.rmtree(self.settings.workdirs / instance, ignore_errors=True)
+            await uncancelled(self._finish(agent, ephemeral=ephemeral))
         if not ephemeral and out.status == "completed":
             if out.compacted and self.on_lifecycle is not None:
                 with contextlib.suppress(Exception):
@@ -981,20 +1028,19 @@ class CodexHarness(MiraRunEnv):
                           handoff_truncated=handoff.truncated, handoff_error=handoff.handoff_error)
 
     async def run(self, turn: HarnessTurn) -> HarnessResult:
-        return await self._turn(turn, None)
+        return await cuttable(turn, self._turn(turn, None))
 
     @contextlib.asynccontextmanager
     async def stream(self, turn: HarnessTurn) -> AsyncIterator[TaskStream]:
         stream = TaskStream()
-        task = asyncio.create_task(self._turn(turn, stream.push))
+        task = asyncio.create_task(cuttable(turn, self._turn(turn, stream.push)))
         stream.attach(task)
         try:
             yield stream
         finally:
             if not task.done():
                 task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
+                await ended(task)
 
     # ── sessions ─────────────────────────────────────────────────────────
     def session_info(self, instance: str) -> dict | None:
@@ -1081,6 +1127,8 @@ class CodexHarness(MiraRunEnv):
                 await asyncio.wait_for(asyncio.shield(task), timeout=5)
         if self._reaper is not None:
             self._reaper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reaper  # it may be ending a process right now
         for instance in list(self._agents):
             await self._drop(instance)
 

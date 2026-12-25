@@ -32,9 +32,11 @@ recorded or forwarded anywhere else.
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import contextlib
 import contextvars
+import functools
 import inspect
 import json
 import logging
@@ -55,6 +57,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
 from miragen.approval import ApprovalDenied, approval_gated, decide_approval, with_approver_note
+from miragen.harness.threads import tracked_threads
 from miragen.models import AgentProfile, ToolCallRecord
 
 logger = logging.getLogger("miragen.gateway")
@@ -113,6 +116,17 @@ class _LocalTool:
     runtime: bool
 
 
+@dataclass(eq=False)
+class _InFlight:
+    """A tool call being served: running, or still waiting for approval."""
+
+    log: "TurnLog"
+    name: str
+    arguments: dict
+    running: bool = False
+    task: "asyncio.Task | None" = None
+
+
 @dataclass
 class TurnLog:
     run_id: str | None
@@ -127,6 +141,7 @@ class TurnLog:
     # This turn's run-scoped upstream credentials, by environment variable
     # name. In memory only, never in repr, cleared when the turn ends.
     secret_env: dict[str, str] | None = field(default=None, repr=False)
+    stopped: bool = False  # the run was stopped: no call may start
 
 
 def _capability_entries(profile: AgentProfile) -> list[tuple[str, dict]]:
@@ -206,6 +221,8 @@ class ToolGateway:
         self._credentials: dict[str, str] = {}   # token -> instance
         self._by_instance: dict[str, str] = {}   # instance -> token
         self._active: dict[str, TurnLog] = {}    # instance -> the turn in progress
+        self._in_flight: set[_InFlight] = set()  # whichever turn they are of, ended ones too
+        self._cut: dict[str, set[asyncio.Task]] = {}   # run_id -> calls a stop cancelled
         self._upstreams: dict[str, _Upstream] = {}
         self._local: dict[str, _LocalTool] = {}
         self._tz = ZoneInfo(profile.timezone) if profile.timezone else None
@@ -304,6 +321,38 @@ class ToolGateway:
             if log.secret_env:
                 log.secret_env.clear()
             log.secret_env = None
+
+    # ── stopping a run ───────────────────────────────────────────────────
+    def cut_run(self, run_id: str) -> None:
+        """Stop the tool calls of a run that is being stopped, and refuse new
+        ones. Harness processes call in over HTTP, so a call is not part of
+        the turn's task and would otherwise carry on after it. Each is
+        recorded without a result: miragen cannot tell whether one that was
+        running took effect, and undoes nothing."""
+        calls = [call for call in self._in_flight if call.log.run_id == run_id]
+        for call in calls:
+            if call.log.stopped or call.task is None:
+                continue
+            call.log.calls.append(ToolCallRecord(
+                tool_name=call.name, args=_args_json(call.arguments), ok=False,
+                outcome="unknown" if call.running else "not_run"))
+            call.task.cancel()
+            self._cut.setdefault(run_id, set()).add(call.task)
+            call.task.add_done_callback(functools.partial(self._cut_ended, run_id))
+        for log in [*self._active.values(), *(call.log for call in calls)]:
+            if log.run_id == run_id:
+                log.stopped = True
+
+    async def drained(self, run_id: str) -> None:
+        """Return once every call cut_run() cancelled has really ended."""
+        while tasks := self._cut.get(run_id):
+            await asyncio.wait(set(tasks))
+
+    def _cut_ended(self, run_id: str, task: asyncio.Task) -> None:
+        tasks = self._cut.get(run_id, set())
+        tasks.discard(task)
+        if not tasks:
+            self._cut.pop(run_id, None)
 
     # ── tool table ───────────────────────────────────────────────────────
     def _shim_for(self, tool_name: str) -> Callable[[], GatewayRunContext]:
@@ -451,6 +500,25 @@ class ToolGateway:
         if log is None:
             # Fail closed: a tool call outside a turn has no run to answer to.
             return _error(f"no turn in progress for instance '{instance}'")
+        if log.stopped:
+            return _error(f"this run was stopped; '{name}' was not run")
+        # Its own task, so that stopping the run can end the call without
+        # touching the MCP request (or codex reader) that carries it.
+        call = _InFlight(log, name, arguments)
+        call.task = asyncio.create_task(self._serve_call(log, call, instance))
+        self._in_flight.add(call)
+        try:
+            return await call.task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if log.stopped and not (current is not None and current.cancelling()):
+                return _error(f"this run was stopped while '{name}' was in progress")
+            raise
+        finally:
+            self._in_flight.discard(call)
+
+    async def _serve_call(self, log: TurnLog, call: _InFlight, instance: str) -> types.CallToolResult:
+        name, arguments = call.name, call.arguments
         try:
             kind, target, raw = self._resolve(name)
         except KeyError:
@@ -474,12 +542,18 @@ class ToolGateway:
                 logger.warning("gateway: %s approved after its turn ended; not executed", name)
                 return self._record(log, name, arguments, ok=False, result=_error(
                     f"'{name}' was approved only after this turn had ended; it was not run"))
+        call.running = True
         timing: dict = {"tool": name, "upstream": target.name if kind == "upstream" else None,
                         "start": time.monotonic()}
         log.timings.append(timing)
         try:
-            result = await self._execute(kind, target, raw, arguments, log.run_id, instance,
-                                         timing=timing)
+            with tracked_threads() as threads:
+                try:
+                    result = await self._execute(kind, target, raw, arguments, log.run_id,
+                                                 instance, timing=timing)
+                except asyncio.CancelledError:
+                    await threads.idle()  # a thread it started works on until it is done
+                    raise
         except Exception as exc:
             logger.warning("gateway tool %s failed: %s", name, exc)
             timing.update(end=time.monotonic(), ok=False)
@@ -553,7 +627,8 @@ class ToolGateway:
                     "instance": instance, "approver_note": response.prompt,
                     "result_text": text[:_OUTCOME_MAX], "truncated": len(text) > _OUTCOME_MAX}
 
-        get_broker().submit_async(request, self.profile.approval_timeout_s, execute)
+        get_broker().submit_async(request, self.profile.approval_timeout_s, execute,
+                                  run_id=run_id)
         logger.info("gateway: %s waits for approval %s (async)", name, code)
         return self._record(log, name, arguments, ok=True, result=_text_result({
             "status": "approval_pending", "code": code,
@@ -598,9 +673,10 @@ class ToolGateway:
 
     def _record(self, log: TurnLog, name: str, arguments: dict, *, ok: bool,
                 result: types.CallToolResult) -> types.CallToolResult:
-        log.calls.append(ToolCallRecord(
-            tool_name=name, args=json.dumps(arguments, default=str)[:_ARGS_MAX], ok=ok,
-            result_status=_result_status(result)))
+        if not log.stopped:  # else cut_run has recorded it
+            log.calls.append(ToolCallRecord(
+                tool_name=name, args=_args_json(arguments), ok=ok,
+                result_status=_result_status(result)))
         if self._tz is not None:
             result = with_local_time(result, datetime.now(self._tz))
         return result
@@ -624,6 +700,10 @@ class ToolGateway:
                 await send({"type": "http.response.body", "body": body})
                 return
         await self._manager.handle_request(scope, receive, send)
+
+
+def _args_json(arguments: dict) -> str:
+    return json.dumps(arguments, default=str)[:_ARGS_MAX]
 
 
 def approval_code(request_id: str) -> str:

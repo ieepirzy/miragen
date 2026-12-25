@@ -4,7 +4,9 @@ was started with and asked for to $CODEX_HOME/fake.log.jsonl."""
 
 import json
 import os
+import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -29,6 +31,16 @@ def send(obj):
 
 def rollout(tid: str) -> Path:
     return HOME / "sessions" / "2026" / f"rollout-x-{tid}.jsonl"
+
+
+def spawn(pid_file):
+    child = subprocess.Popen(["sleep", "600"], start_new_session=True)
+    detached = subprocess.run(["sh", "-c", "sleep 600 >/dev/null 2>&1 & echo $!"],
+                              start_new_session=True, capture_output=True, text=True).stdout
+    # Detached, and with none of the environment it was given.
+    bare = subprocess.run(["sh", "-c", "env -i setsid sleep 600 >/dev/null 2>&1 & echo $!"],
+                          capture_output=True, text=True).stdout
+    Path(pid_file).write_text(json.dumps([os.getpid(), child.pid, int(detached), int(bare)]))
 
 
 def ask(method, params):
@@ -101,6 +113,21 @@ def run_turn(tid, turn, text):
                                      "namespace": None, "tool": "speak", "arguments": {"text": "late"}})
         log({"late_call": out})
         message(tid, turn, "late done")
+    elif prompt.startswith("SPAWN "):
+        # SPAWN <pid file> [DONE]: start a command that outlives this process
+        # in a session of its own, holding its pipes, and one that is detached
+        # altogether. Then finish the turn, or never answer again.
+        spawn(prompt.split()[1])
+        if prompt.endswith(" DONE"):
+            message(tid, turn, "all done")
+        elif prompt.endswith(" QUIT"):  # exits when it is interrupted
+            for line in sys.stdin:
+                if json.loads(line).get("method") == "turn/interrupt":
+                    os._exit(0)
+        else:
+            time.sleep(600)
+    elif prompt == "DIE":
+        os._exit(3)
     elif prompt == "HISTORY":
         message(tid, turn, f"turns={len(threads[tid])} carried={carried.get(tid, 0)}")
     elif prompt == "FAIL":

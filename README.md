@@ -650,7 +650,8 @@ Every agent container exposes:
 | `/runs` | POST | Idempotent, provenance-carrying run launch from a resolved EDF (durable before ack) |
 | `/runs/{run_id}/snapshot` | GET | Immutable resolved-EDF snapshot persisted at launch |
 | `/runs/{run_id}/events` | GET | Run event stream: tail read, or cursor replay with `?after=&limit=` |
-| `/runs/{run_id}/resume`, `/abandon`, `/publications` (POST), `/diff` (GET) | | Run control of the retired executor tier. Kept so MiraRun's calls get a reasoned `400` (a model-tier run has no workspace, diff or intervention) rather than a `404`, which MiraRun reads as "the backend lost the run" |
+| `/runs/{run_id}/abandon` | POST | Stop a running run ([contract](docs/design/mirarun-substrate-contracts.md#stopping-a-run-run-cancelv1)). `200` with the record: `abandoned` once it has stopped, or still `running` with `cancel_requested_at` if it could not stop within 5 s; `409` if it had already ended |
+| `/runs/{run_id}/resume`, `/publications` (POST), `/diff` (GET) | | Run control of the retired executor tier. Kept so MiraRun's calls get a reasoned `400` (a model-tier run has no workspace, diff or intervention) rather than a `404`, which MiraRun reads as "the backend lost the run" |
 | `/schedules` | GET | List managed schedule bindings with versions and next fire times |
 | `/schedules/{name}` | PUT | Create/update a managed binding (compare-and-swap via `expected_version`) |
 | `/schedules/{name}` | DELETE | Remove a binding and unregister its job (optional `?expected_version=`) |

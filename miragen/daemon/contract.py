@@ -21,6 +21,7 @@ advertised: a capability string is a promise, not a hope.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -343,10 +344,14 @@ def register_contract_routes(
                     "code": "run_not_found",
                 },
             )
-        return _forward(
+        # Off the loop: an abandon answers only once the run has stopped, or
+        # after a few seconds.
+        body = await request.body()
+        return await asyncio.to_thread(
+            _forward,
             "POST",
             name,
             f"/runs/{run_id}/{subpath}",
-            await request.body(),
+            body,
             dict(request.query_params),
         )

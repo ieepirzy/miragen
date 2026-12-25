@@ -99,7 +99,7 @@
    "user": null,
    "verbatim_prompts": true
   },
-  "wrapper": "#!<python>\nimport os, sys\nkeep = set(os.environ.get('MIRAGEN_ENV_KEEP', '').split())\nenv = {k: v for k, v in os.environ.items()\n       if k in keep or k.startswith('CLAUDE_AGENT_SDK_')}\nos.execve('/usr/bin/env', ['/usr/bin/env', *sys.argv[1:]], env)\n"
+  "wrapper": "#!<python> -IS\n\ntry:\n    import ctypes\n    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)\nexcept Exception:\n    pass  # not Linux: what detaches itself is looked for by its environment only\nimport os, sys\nkeep = set(os.environ.get('MIRAGEN_ENV_KEEP', '').split())\nenv = {k: v for k, v in os.environ.items()\n       if k in keep or k.startswith('CLAUDE_AGENT_SDK_')}\nos.execve('/usr/bin/env', ['/usr/bin/env', *sys.argv[1:]], env)\n"
  },
  "web_and_gated": {
   "env": {
@@ -206,6 +206,6 @@
    "user": null,
    "verbatim_prompts": true
   },
-  "wrapper": "#!<python>\nimport os, sys\nkeep = set(os.environ.get('MIRAGEN_ENV_KEEP', '').split())\nenv = {k: v for k, v in os.environ.items()\n       if k in keep or k.startswith('CLAUDE_AGENT_SDK_')}\nos.execve('/usr/bin/env', ['/usr/bin/env', *sys.argv[1:]], env)\n"
+  "wrapper": "#!<python> -IS\n\ntry:\n    import ctypes\n    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)\nexcept Exception:\n    pass  # not Linux: what detaches itself is looked for by its environment only\nimport os, sys\nkeep = set(os.environ.get('MIRAGEN_ENV_KEEP', '').split())\nenv = {k: v for k, v in os.environ.items()\n       if k in keep or k.startswith('CLAUDE_AGENT_SDK_')}\nos.execve('/usr/bin/env', ['/usr/bin/env', *sys.argv[1:]], env)\n"
  }
 }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import fnmatch
 import logging
 import uuid
@@ -56,6 +57,12 @@ def approval_gated(profile: AgentProfile, *tool_names: str, args: dict | None = 
         if hit != negated:
             return True
     return False
+
+
+# Ids of the PydanticAI tool calls waiting on the gate, when a harness wants
+# to know them: a call a stopped run left waiting never ran.
+awaiting_approval: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+    "miragen_awaiting_approval", default=None)
 
 
 async def decide_approval(
@@ -125,9 +132,15 @@ async def _run_approval_gate(
     from miragen.harness.timing import current_timer
 
     timer = current_timer.get()
+    waiting = awaiting_approval.get()
+    call_id = getattr(call, "tool_call_id", None)
+    if waiting is not None and call_id:
+        waiting.add(call_id)
     try:
         with timer.span("approval_wait", tool=tool_name) if timer is not None else nullcontext():
             response = await decide_approval(profile, tool_name, call_args)
+        if waiting is not None:
+            waiting.discard(call_id)
     except ApprovalDenied as exc:
         raise ModelRetry(str(exc)) from exc
     return with_approver_note(response, await handler(args))

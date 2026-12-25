@@ -192,9 +192,12 @@ def write_model_turn_events(
     usage: RunUsage | None = None,
     output: str | None = None,
     error: str | None = None,
+    cancelled: bool = False,
 ) -> None:
     """Write one model-tier turn into the run's event stream. `error` set
-    means the turn failed (turn.failed instead of turn.completed)."""
+    means the turn failed (turn.failed instead of turn.completed);
+    `cancelled`, that it was stopped on request (turn.cancelled), and
+    tool_calls, usage and output are what it had by then."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with EventWriter(path) as sink:
         for call in tool_calls:
@@ -205,14 +208,22 @@ def write_model_turn_events(
                     "name": call.tool_name,
                     "args": call.args,
                     "status": "completed" if call.ok else "failed",
+                    # A call a stop left without a result (ToolCallRecord.outcome).
+                    **({"outcome": call.outcome} if call.outcome else {}),
                 },
             })
         if output is not None:
             sink.write({
                 "type": "item.completed",
-                "item": {"type": "agent_message", "text": output},
+                "item": {"type": "agent_message", "text": output,
+                         **({"partial": True} if cancelled else {})},
             })
-        if error is not None:
+        if cancelled:
+            sink.write({
+                "type": "turn.cancelled",
+                "usage": usage.model_dump(mode="json", exclude={"requests"}) if usage else None,
+            })
+        elif error is not None:
             sink.write({"type": "turn.failed", "error": {"message": error}})
         else:
             sink.write({

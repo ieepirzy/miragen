@@ -19,10 +19,10 @@ harvest and resumable threads, never went through here.)
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from miragen.models import RunUsage, ToolCallRecord, mirarun_env
 
@@ -45,6 +45,17 @@ def parse_harness_model(model: str) -> tuple[str, str]:
         if model.startswith(prefix):
             return name, model[len(prefix):]
     return PYDANTIC_AI, model
+
+
+@dataclass
+class TurnPartial:
+    """What a cancelled turn had done by the time it was cut. A harness whose
+    turn task is cancelled fills it, ends its child process, and re-raises."""
+
+    result: "HarnessResult | None" = None
+    # The turn has its ending; only tidying up is left. A cancellation from
+    # here on neither interrupts the tidying nor loses the result.
+    settled: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,6 +83,7 @@ class HarnessTurn:
     # configured level. Only harnesses that can change it per turn honour it
     # (Grok); the others run at their configured level.
     effort: Effort | None = None
+    partial: TurnPartial = field(default_factory=TurnPartial, repr=False, compare=False)
 
 
 @dataclass
@@ -86,6 +98,19 @@ class HarnessResult:
     # "context_overflow"), or None; lands on RunRecord.session_rotated. A
     # failed turn's exception carries it as an attribute of the same name.
     session_rotated: str | None = None
+
+
+def usage_so_far(responses: list[dict], **extra) -> RunUsage | None:
+    """The usage of a turn that never reported its total: the sum of its
+    answered model requests (RunUsage token fields each). None without any."""
+    if not responses:
+        return None
+    totals = {}
+    for key in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_tokens",
+                "cache_write_1h_tokens"):
+        known = [r[key] for r in responses if r.get(key) is not None]
+        totals[key] = sum(known) if known else None
+    return RunUsage(requests=len(responses), **totals, **extra)
 
 
 class HarnessStream(Protocol):
@@ -126,6 +151,27 @@ class TaskStream:
         if self._result is None:
             raise RuntimeError("stream not finished")
         return self._result
+
+
+async def cuttable(turn: HarnessTurn, coro: Coroutine[Any, Any, "HarnessResult"]) -> "HarnessResult":
+    """Run a turn so that cancelling it is safe at any moment: the turn is cut
+    at most once (a second cancellation would interrupt the ending of its
+    process), not at all once it has settled, and this returns only when the
+    turn has really ended."""
+    task = asyncio.create_task(coro)
+    cancelled = 0
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            if not cancelled and not turn.partial.settled:
+                task.cancel()
+            cancelled += 1
+    result = task.result()  # raises what ended the turn, a cut included
+    if (current := asyncio.current_task()) is not None:
+        for _ in range(cancelled):
+            current.uncancel()
+    return result
 
 
 class InstanceBusyError(RuntimeError):
