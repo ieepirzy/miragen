@@ -388,9 +388,9 @@ then reads `interrupted` after the next start, with `cancel_requested_at`.
 What stays out of reach, so that `abandoned` can be written while it works: a
 command that detached itself *and* cleared the environment it was given, once
 its CLI is gone (a CLI that crashed, or that did this in the last tenth of a
-second before it closed by itself; not one that is running when it is
-stopped); work a tool handed to another service (a peer
-agent's run, say), and threads or processes a custom tool manages by itself.
+second before it ended, by itself or because it was asked to stop); work a
+tool handed to another service (a peer agent's run, say), and threads or
+processes a custom tool manages by itself.
 Such a call is recorded as `unknown`.
 
 **A `/run/stream` client that goes away** ends its run too: `interrupted`,
