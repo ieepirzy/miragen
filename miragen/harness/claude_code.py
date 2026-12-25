@@ -390,7 +390,9 @@ class ClaudeCodeHarness(MiraRunEnv):
         with contextlib.suppress(FileNotFoundError):
             wrapper.chmod(0o700)  # an engineer posture left it read-only
         wrapper.write_text(
-            f"#!{sys.executable}\n"
+            # Isolated: this runs before the environment is filtered, so it must
+            # not import a module a session left beside it.
+            f"#!{sys.executable} -IS\n"
             f"{ADOPT_ORPHANS}"
             "import os, sys\n"
             f"keep = set(os.environ.get({KEEP_ENV!r}, '').split())\n"

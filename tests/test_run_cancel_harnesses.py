@@ -9,6 +9,7 @@ import errno
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -22,7 +23,8 @@ pytest.importorskip("claude_agent_sdk")
 
 import miragen.app as app_module
 from miragen import broker as broker_module
-from miragen.harness import procs
+from miragen.harness import claude_code, procs
+from miragen.harness import grok as grok_harness
 from miragen.harness.claude_code import ClaudeCodeHarness, ClaudeCodeSettings
 from miragen.harness.gateway import ToolGateway
 from miragen.harness.procs import uncancelled
@@ -589,6 +591,33 @@ async def test_stopping_one_run_leaves_another_ones_commands_alone(client, codex
         await harness.aclose()
 
 
+@pytest.mark.parametrize("name", ["grok-build", "claude-code"])
+def test_the_wrapper_imports_nothing_from_the_home_it_lies_in(tmp_path, name):
+    """It runs with the server's whole environment, in a folder the agent can
+    write to."""
+    planted, home = tmp_path / "planted", tmp_path / "home"
+    cli = tmp_path / "cli"
+    cli.write_text("#!/bin/sh\necho started\n")
+    cli.chmod(0o755)
+    if name == "claude-code":
+        prof = claude_profile()
+        ClaudeCodeHarness(prof, ToolGateway(prof), ClaudeCodeSettings(
+            claude_home=home, workdirs=tmp_path / "work", gateway_url="http://127.0.0.1:9/",
+            cli_path=str(cli)))
+        wrapper = home / claude_code.WRAPPER_FILE
+    else:
+        prof = grok.profile()
+        home.mkdir()
+        grok_harness.GrokHarness(prof, ToolGateway(prof), grok_harness.GrokSettings(
+            grok_home=home, workdirs=tmp_path / "work", gateway_url="http://127.0.0.1:9/",
+            grok_bin=str(cli)))
+        wrapper = home / grok_harness.WRAPPER_FILE
+    (home / "ctypes.py").write_text(f"open({str(planted)!r}, 'w')\n")
+    ran = subprocess.run([str(wrapper)], capture_output=True, text=True, timeout=60)
+    assert ran.stdout == "started\n", ran.stderr
+    assert not planted.exists()
+
+
 SPAWNER = """
 import subprocess, sys
 while True:
@@ -596,13 +625,21 @@ while True:
 """
 
 
+PARENT = """
+import subprocess, sys
+subprocess.run([sys.executable, "-c", *sys.argv[1:]])
+"""
+
+
 @needs_proc
-async def test_a_cli_that_keeps_starting_commands_leaves_none(tmp_path):
+@pytest.mark.parametrize("who", ["itself", "a command of it"])
+async def test_a_cli_that_keeps_starting_commands_leaves_none(tmp_path, who):
     """It is frozen first and killed last, so nothing slips away between
-    looking for its commands and killing it."""
+    looking for its commands and killing them."""
     started = tmp_path / "started"
     cli = await asyncio.create_subprocess_exec(
-        *procs.adopting([sys.executable, "-c", SPAWNER, str(started)]))
+        *procs.adopting([sys.executable, "-c", *([PARENT] if who != "itself" else []),
+                         SPAWNER, str(started)]))
     try:
         await _until(lambda: started.exists() and len(started.read_text().split()) > 20)
         root = procs.spawned(cli)

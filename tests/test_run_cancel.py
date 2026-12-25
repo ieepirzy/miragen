@@ -729,6 +729,26 @@ async def test_a_stop_after_the_ending_keeps_it_and_withdraws_what_it_queued(
     assert world.effects == []
 
 
+async def test_a_client_that_leaves_mid_turn_takes_its_queued_approvals_along(
+        world, queued, monkeypatch):
+    @asynccontextmanager
+    async def stream(turn):
+        with queued.gateway.turn("chat", turn.run_id):
+            await queued.gateway.call_tool("work", {}, instance="chat")
+            queued.settled.set()
+            await asyncio.sleep(60)
+        yield
+
+    monkeypatch.setattr(queued, "stream", stream, raising=False)
+    client = Stream()
+    await queued.settled.wait()
+    [run_id] = app_module._live_runs
+    assert len(get_broker().pending()) == 1
+    await client.disconnect()
+    assert (await world.ended(run_id))["status"] == "interrupted"
+    assert get_broker().pending() == []
+
+
 async def test_a_client_that_leaves_after_the_ending_withdraws_nothing():
     live = run_control.LiveRun(None)
     live.turn = HarnessTurn(prompt="p", instance=None)
