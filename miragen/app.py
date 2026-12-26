@@ -294,7 +294,7 @@ def _save_history_messages(instance: str, messages: list, run_id: str | None) ->
     path = _history_file(instance)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(ModelMessagesTypeAdapter.dump_json(messages))
-    _append_history_sidecar(instance, run_id, len(messages))
+    _append_history_sidecar(instance, run_id, messages)
 
 
 def _guidance_kwargs() -> dict:
@@ -536,14 +536,18 @@ def _runtime_extra_tools() -> list[Callable] | None:
 
 # ── Agent runner ──────────────────────────────────────────────────────────────────
 
-def _append_history_sidecar(instance: str, run_id: str | None, message_count: int) -> None:
+def _append_history_sidecar(instance: str, run_id: str | None, messages: list) -> None:
     """Correlate a history save with the run that produced it (best effort —
     a failed sidecar write logs a warning, never fails the run)."""
     try:
         line = json.dumps({
             "run_id": run_id,
             "saved_at": datetime.now(timezone.utc).isoformat(),
-            "message_count": message_count,
+            "message_count": len(messages),
+            # The run_id PydanticAI put on this turn's messages; the last one
+            # is always the turn's own. Counts move when old messages are
+            # dropped, this does not.
+            "messages_run_id": messages[-1].run_id if messages else None,
         })
         sidecar = _history_sidecar(instance)
         sidecar.parent.mkdir(parents=True, exist_ok=True)

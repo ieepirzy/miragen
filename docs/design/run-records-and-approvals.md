@@ -136,8 +136,15 @@ without touching the `history.json` format now: every time history is saved
 `/agent/history.runs.jsonl`:
 
 ```json
-{"run_id": "...", "saved_at": "...", "message_count": N}
+{"run_id": "...", "saved_at": "...", "message_count": N, "messages_run_id": "..."}
 ```
+
+`messages_run_id` is the `run_id` that PydanticAI gave to the messages of this
+turn, an id of its own. It says which stored messages the run produced, also after
+`history_max_messages` has dropped older ones. When PydanticAI loads a history it
+joins two requests in a row into one without a `run_id` (a streamed turn can end
+with a request); such a request holds the input of the run whose answer follows it.
+Lines written before this field existed do not have it.
 
 Append-only JSONL, written in the same code path that writes `history.json`,
 subject to the same best-effort error handling (a failed sidecar write logs a
