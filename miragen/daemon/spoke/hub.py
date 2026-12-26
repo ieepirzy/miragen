@@ -63,8 +63,11 @@ TURN_RESULT_ROUTE = API_PREFIX + "/deliveries/{delivery_id}/result"
 OPEN_RUNS_ROUTE = API_PREFIX + "/runs/open"
 MODEL_TOKEN_ROUTE = API_PREFIX + "/workloads/{organization_id}/{intent_id}/token"
 # What the spoke says about itself (MiraRun ADR-050 Decision 3). A hub from
-# before that route answers 404, and the spoke stops sending it.
+# before that route answers 404; the spoke then asks only now and then.
 HEARTBEAT_ROUTE = API_PREFIX + "/heartbeat"
+# Far below the client's own timeout, which covers a claim's long poll: a hub
+# that hangs on the heartbeat must not hold up the claims behind it.
+HEARTBEAT_TIMEOUT_SECONDS = 10.0
 
 
 class HubUnavailable(Exception):
@@ -246,9 +249,11 @@ class HubClient:
     def close(self) -> None:
         self._client.close()
 
-    def _post(self, path: str, body: dict[str, Any], *, lease: bool = False) -> httpx.Response:
+    def _post(self, path: str, body: dict[str, Any], *, lease: bool = False,
+              timeout: float | None = None) -> httpx.Response:
         try:
-            response = self._client.post(path, json=body)
+            response = self._client.post(
+                path, json=body, **({} if timeout is None else {"timeout": timeout}))
         except httpx.HTTPError as exc:
             raise HubUnavailable(type(exc).__name__) from exc
         self._seen(response)
@@ -338,7 +343,7 @@ class HubClient:
         """Version, address, served namespaces, capabilities and start time.
         The answer is read tolerantly: whatever it says beyond what the
         spoke understands is ignored."""
-        return _json(self._post(HEARTBEAT_ROUTE, body))
+        return _json(self._post(HEARTBEAT_ROUTE, body, timeout=HEARTBEAT_TIMEOUT_SECONDS))
 
     def open_runs(self) -> list[OpenRun]:
         body = _json(self._get(OPEN_RUNS_ROUTE))

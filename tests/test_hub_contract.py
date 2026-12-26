@@ -336,22 +336,49 @@ def test_the_spokes_resolve_outcome_is_what_the_hub_reads():
     if reader is None:
         pytest.skip("this hub predates spoke-resolved EDFs")
     from miragen.daemon.spoke.config import EdfPolicy
-    from miragen.daemon.spoke.resolve import resolve_allowed
+    from miragen.daemon.spoke.resolve import (
+        MAX_JSON_BYTES,
+        EdfRefused,
+        resolution_result,
+        resolve_allowed,
+        source_sha256,
+    )
+
+    environments = pytest.importorskip("mirarun.application.environments")
+    revisions = pytest.importorskip("mirarun.domain.environments")
+    assert MAX_JSON_BYTES == wd.MAX_PAYLOAD_BYTES
 
     edf = {"apiVersion": "mirarun.io/v1alpha1", "kind": "Environment",
            "metadata": {"name": "analyst"},
-           "spec": {"executor": {"kind": "codex"}, "workspace": {"repositories": []}}}
+           "spec": {"executor": {"kind": "model", "model": "claude-code:sonnet"},
+                    "workspace": {"repositories": []}}}
+    # The hub's own hash of the document it stores, which the spoke checks.
+    source = environments.source_document_sha256(edf)
+    assert source_sha256(edf) == source
     resolved = resolve_allowed(edf, EdfPolicy())
-    body = resolved.model_dump(mode="json")
-    body["source_sha256"] = "f" * 64
+    result = resolution_result(resolved, source)
     revision_id = uuid4()
     delivery = wd.Delivery(
         organization_id=uuid4(), id=uuid4(), intent_id=uuid4(), spoke_organization_id=uuid4(),
         spoke_id=uuid4(), kind="resolve", idempotency_key="resolve:x", created_at=NOW,
-        payload={"revision_id": str(revision_id), "source_sha256": "f" * 64})
-    update = reader(delivery, "accepted", {"resolution": "resolved", "resolved": body}, None)
+        payload={"revision_id": str(revision_id), "source_sha256": source})
+    update = reader(delivery, "accepted", result, None)
     assert update.status == "resolved" and update.revision_id == revision_id
     assert update.resolved_sha256 == resolved.sha256
     invalid = reader(delivery, "accepted",
                      {"resolution": "invalid", "errors": [{"loc": "", "message": "no"}]}, None)
     assert invalid.status == "invalid"
+    # An allowlist refusal may be resolved again once the allowlist is wider;
+    # the resolver's own verdict is final.
+    for policy, document, again in ((None, edf, True),
+                                    (EdfPolicy(), {**edf, "apiVersion": "v0"}, False)):
+        with pytest.raises(EdfRefused) as refused:
+            resolve_allowed(document, policy)
+        update = reader(delivery, "accepted",
+                        {"resolution": "invalid", "errors": refused.value.errors}, None)
+        revision = revisions.EnvironmentRevision(
+            id=revision_id, environment_id=uuid4(), revision=1, edf_api_version="v",
+            edf_document=document, source_sha256=source, resolution_status=update.status,
+            resolved_sha256=None, resolution_result=None, created_by=uuid4(), created_at=NOW,
+            validation_errors=update.validation_errors)
+        assert revision.refused_unjudged is again

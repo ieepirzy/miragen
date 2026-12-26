@@ -21,7 +21,8 @@ One tick:
      `edf` allowlist and resolved here (`spoke/resolve.py`), and the
      outcome (`resolved` with the canonical result and hash, or `invalid`
      with the errors) goes up with the settle. A `launch` that carries the
-     EDF and its hash is re-resolved first and refused if either changed;
+     EDF and its hash is re-resolved first, and refused if either changed or
+     the agent's own profile names another model;
    - `resume`, `abandon` are forwarded at most once. If the outcome is
      unknown, they are settled `uncertain` and never sent again. If nothing
      was sent (the connection never opened), they are settled `rejected`.
@@ -85,7 +86,6 @@ from miragen.daemon.spoke.agents import (
     AgentUnreachable,
 )
 from miragen.daemon.spoke.config import SpokeConfig
-from miragen.daemon.spoke.resolve import EdfRefused, resolve_allowed
 from miragen.daemon.spoke.credentials import ModelCredentialSource, NoModelCredentials
 from miragen.daemon.spoke.hub import (
     ClaimedDelivery,
@@ -97,6 +97,13 @@ from miragen.daemon.spoke.hub import (
     LeaseLost,
     Observation,
     OpenRun,
+)
+from miragen.daemon.spoke.resolve import (
+    EdfRefused,
+    profile_model,
+    resolution_result,
+    resolve_allowed,
+    source_sha256,
 )
 
 logger = logging.getLogger(__name__)
@@ -130,6 +137,10 @@ _ITEM_REFUSALS = frozenset({404, 409, 422})
 _MODEL_REFRESH_MARGIN = timedelta(minutes=5)
 _MODEL_MINT_INTERVAL = timedelta(seconds=60)
 _MODEL_PUSH_RETRY = timedelta(seconds=15)
+# How often a hub that answered 404 to the heartbeat is asked again. Not
+# never: a hub upgraded after the spoke started, or a 404 from a proxy during
+# a rollout, would otherwise cost the `resolve` capability until a restart.
+_HEARTBEAT_RECHECK_SECONDS = 300.0
 _ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopped", "deleted"})
 
 
@@ -236,7 +247,7 @@ class Spoke:
     _next_resync: float = 0.0
     _open_runs_supported: bool = True
     # The heartbeat (MiraRun ADR-050 Decision 3): at start, then every
-    # `heartbeat.interval_seconds`. Off for good once the hub answers 404.
+    # `heartbeat.interval_seconds`, or rarely while the hub answers 404.
     _next_heartbeat: float = 0.0
     _heartbeat_supported: bool = True
     # What the heartbeat reports beyond the base contract.
@@ -304,11 +315,10 @@ class Spoke:
 
     def send_heartbeat(self) -> None:
         """Say what this spoke is. Never stops the loop: a hub without the
-        route (404) is not asked again, and any other failure is retried at
-        the next interval. Claims stamp the hub's last-seen clock anyway."""
+        route (404) is asked again only now and then, and any other failure
+        is retried at the next interval. Claims stamp the hub's last-seen
+        clock anyway."""
         self._next_heartbeat = self.monotonic() + self.config.heartbeat_seconds
-        if not self._heartbeat_supported:
-            return
         assert self.started_at is not None
         body = {
             "version": self.version[:255],
@@ -319,10 +329,15 @@ class Spoke:
         }
         try:
             self.hub.heartbeat(body)
+            self._heartbeat_supported = True
         except HubRefused as exc:
             if exc.status_code == 404:
+                recheck = max(self.config.heartbeat_seconds, _HEARTBEAT_RECHECK_SECONDS)
+                self._next_heartbeat = self.monotonic() + recheck
+                if self._heartbeat_supported:
+                    logger.warning("the hub has no heartbeat route; asking again every %.0fs",
+                                   recheck)
                 self._heartbeat_supported = False
-                logger.warning("the hub has no heartbeat route; not sending heartbeats")
             elif exc.status_code == 401:
                 raise
             else:
@@ -364,8 +379,10 @@ class Spoke:
         self.watch()
         self.retry_settles()
         deliveries = self.hub.claim_deliveries(self.config.claim_limit, wait_seconds=wait)
-        # At-most-once ones first: their leases are the ones that must not run out.
-        for delivery in sorted(deliveries, key=lambda d: not d.at_most_once):
+        # At-most-once ones first: their leases are the ones that must not run
+        # out. Resolves last: no EDF holds up an agent's launch or turn.
+        for delivery in sorted(deliveries, key=lambda d: (not d.at_most_once,
+                                                          d.kind == "resolve")):
             busy = True
             self._contained("delivery", delivery.delivery_id, self.handle_delivery, delivery)
         self.pump_events()
@@ -695,6 +712,17 @@ class Spoke:
                 self._settle(delivery, "rejected", "the agent is not running; not forwarded")
             # Otherwise leave it: the hub offers it again once the lease ends.
             return
+        policy = self.config.namespaces.get(tracked.namespace)
+        if policy is not None and policy.runtime_class is not None:
+            # A unit applied before the namespace was pinned keeps the pod
+            # template it had: it gets no work until it is applied again.
+            actual = self.driver.runtime_class(tracked.namespace, tracked.name,
+                                               tracked.workload_class)
+            if actual != policy.runtime_class and delivery.kind in (*_TURN_KINDS, "resume"):
+                self._settle(delivery, "rejected",
+                             "refused: the agent does not run under RuntimeClass"
+                             f" '{policy.runtime_class}', which its namespace requires")
+                return
         try:
             forwarded = self._forward(delivery, tracked, endpoint, token)
         except AgentOutcomeUnknown as exc:
@@ -744,30 +772,38 @@ class Spoke:
                          "the namespace is not served by this spoke for this tenant")
             return
         document = payload.get("edf")
-        source_sha256 = payload.get("source_sha256")
+        expected = payload.get("source_sha256")
         instructions = payload.get("instructions")
-        if not isinstance(document, dict) or not isinstance(source_sha256, str):
+        if not isinstance(document, dict) or not isinstance(expected, str):
             self._settle(delivery, "rejected", "payload.edf or payload.source_sha256 is missing")
             return
+        if source_sha256(document) != expected:
+            # Echoing the hub's hash is the spoke's word that it resolved this
+            # very document (the change reviewer's credential rests on it).
+            self._settle(delivery, "rejected", "the EDF does not match its source_sha256")
+            return
         try:
-            resolved = resolve_allowed(
-                document, policy.edf,
-                instructions=instructions if isinstance(instructions, str) else None)
+            result = resolution_result(
+                resolve_allowed(
+                    document, policy.edf,
+                    instructions=instructions if isinstance(instructions, str) else None),
+                expected)
         except EdfRefused as exc:
             self._settle(delivery, "accepted", f"invalid: {exc}"[:1024],
                          {"resolution": "invalid", "errors": exc.errors})
             return
-        body = resolved.model_dump(mode="json")
-        body["source_sha256"] = source_sha256
-        self._settle(delivery, "accepted", f"resolved {resolved.sha256[:12]}",
-                     {"resolution": "resolved", "resolved": body})
+        self._settle(delivery, "accepted", f"resolved {result['resolved']['sha256'][:12]}",
+                     result)
 
     def _check_environment(self, delivery: ClaimedDelivery, tracked: TrackedWorkload) -> str | None:
         """A launch's `environment` (ADR-050 D4): re-resolve its EDF under the
         workload's namespace allowlist as it is now, and refuse the launch if
-        it is no longer allowed or resolves to another hash. The resolved hash
-        goes back as the launch's snapshot. A hub from before this sends
-        none, and nothing is checked."""
+        it is no longer allowed or resolves to another hash. The agent runs
+        its own profile, not the EDF's, so the launch is also refused when the
+        two name different models, as the daemon's run-launch route does
+        (`contract._compatibility`). The resolved hash goes back as the
+        launch's snapshot. A hub from before this sends none, and nothing is
+        checked."""
         environment = delivery.payload.get("environment")
         if environment is None:
             return None
@@ -783,6 +819,9 @@ class Spoke:
             raise _Invalid(f"refused: the EDF is no longer allowed here: {exc}") from exc
         if resolved.sha256 != expected:
             raise _Invalid("refused: the EDF resolves to a different hash than the hub expects")
+        model = profile_model(self.driver.profile_yaml(tracked.namespace, tracked.name))
+        if model != resolved.resolved_profile["spec"]["model"]:
+            raise _Invalid("refused: the agent's own profile does not name the EDF's model")
         return resolved.sha256
 
     def _remember(self, delivery: ClaimedDelivery, status: str, detail: str | None) -> None:

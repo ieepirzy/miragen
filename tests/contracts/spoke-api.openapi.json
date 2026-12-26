@@ -783,78 +783,30 @@
           "content": {
             "application/json": {
               "schema": {
-                "description": "What the spoke says about itself, at start and every\nHEARTBEAT_SECONDS (ADR-050 Decision 3). Every field is optional: a spoke\nthat knows less still counts as seen. The address is shown, never\ndialled.",
+                "description": "What the spoke says about itself, at start and every\nHEARTBEAT_SECONDS (ADR-050 Decision 3). Every field is optional: a spoke\nthat knows less still counts as seen. The address is shown, never\ndialled.\n\nRead element by element: a namespace, capability or start time this hub\ncannot read is dropped (and logged), never the whole heartbeat, so one\nodd entry from a newer spoke cannot hide its capabilities.",
                 "properties": {
                   "address": {
-                    "anyOf": [
-                      {
-                        "maxLength": 255,
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
+                    "description": "string, at most 255 characters",
                     "title": "Address"
                   },
                   "capabilities": {
-                    "items": {
-                      "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
-                      "type": "string"
-                    },
-                    "maxItems": 32,
+                    "description": "at most 32, each ^[a-z][a-z0-9_.-]{0,63}$",
+                    "items": {},
                     "title": "Capabilities",
                     "type": "array"
                   },
                   "namespaces": {
-                    "items": {
-                      "properties": {
-                        "classes": {
-                          "items": {
-                            "type": "string"
-                          },
-                          "maxItems": 8,
-                          "title": "Classes",
-                          "type": "array"
-                        },
-                        "namespace": {
-                          "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
-                          "title": "Namespace",
-                          "type": "string"
-                        }
-                      },
-                      "required": [
-                        "namespace"
-                      ],
-                      "title": "ReportedNamespaceBody",
-                      "type": "object"
-                    },
-                    "maxItems": 64,
+                    "description": "at most 64 of {namespace, classes}",
+                    "items": {},
                     "title": "Namespaces",
                     "type": "array"
                   },
                   "started_at": {
-                    "anyOf": [
-                      {
-                        "format": "date-time",
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
+                    "description": "timestamp with a time zone",
                     "title": "Started At"
                   },
                   "version": {
-                    "anyOf": [
-                      {
-                        "maxLength": 255,
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
+                    "description": "string, at most 255 characters",
                     "title": "Version"
                   }
                 },

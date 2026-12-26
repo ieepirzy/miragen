@@ -27,8 +27,10 @@ listed in §6, which the spoke's own driver does not have.
    its host name), the namespaces it serves with their classes, the
    capabilities it has beyond the base contract, and when it started. The
    hub shows the address and never connects to it. A hub without the route
-   answers 404 and is not asked again; any other failure is retried at the
-   next interval and never stops the tick.
+   answers 404 and is asked again every five minutes, so one upgraded later
+   learns the capabilities without a spoke restart; any other failure is
+   retried at the next interval. Neither stops the tick, and a heartbeat
+   waits at most ten seconds.
 1. **Intents.** `POST /api/spoke/v1/intents/claim` returns intents under a
    lease. For each one:
    - **Check it against the local allowlist.** That covers the namespace
@@ -115,23 +117,56 @@ Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
   namespace may name: `presets`, `tool_servers` (an MCP server URL, exact,
   or a prefix when the entry ends with `/`) and `targets`. A namespace
   without it resolves no EDF. An EDF names no image; the class template's
-  image is what runs.
+  image is what runs. What follows a prefix must be plain path segments: no
+  `..`, escape or query.
+- **`namespaces.<name>.runtime_class`** (optional): the RuntimeClass every
+  pod there must run under. A config whose class template names another (or
+  none) stops the spoke at start, an intent is refused, and an agent started
+  before the pin gets no launch, turn, answer or resume until it is applied
+  again. There is no fallback to the default runtime.
+
+An unknown key in a namespace or its `edf` stops the spoke at start: a
+misspelt pin must not read as none. Ship the image that knows a key before
+the config that uses it.
 
 ### EDF resolution in the cluster
 
-A `resolve` delivery carries a source EDF. The spoke validates it, checks
-it against the namespace's `edf` allowlist, and only then resolves it with
-miragen's own resolver, so the canonical document and its SHA-256 are the
-same as anywhere else. It settles the delivery `accepted` with
-`{resolution: resolved, resolved: <the resolver's output>}` or
-`{resolution: invalid, errors: [...]}`; `rejected` only when the delivery
-itself is unusable (a namespace it does not serve for that tenant). No
-agent needs to run. A `launch` whose payload carries `environment: {edf,
-resolved_sha256}` is re-resolved under the allowlist as it is now and
-refused if the EDF is no longer allowed or the hash differs; the resolved
-hash goes back as the launch's `snapshot_sha256`. The heartbeat advertises
-the `resolve` capability, and the hub offers `resolve` only to a spoke that
-does.
+A `resolve` delivery carries a source EDF and the hub's hash of it. The
+spoke checks the hash, validates the EDF, checks it against the namespace's
+`edf` allowlist, and only then resolves it with miragen's own resolver, so
+the canonical document and its SHA-256 are the same as anywhere else. No
+agent needs to run. It settles the delivery:
+
+- `accepted` with `{resolution: resolved, resolved: <the resolver's
+  output, with source_sha256>}`;
+- `accepted` with `{resolution: invalid, errors: [...]}`. An error from the
+  allowlist has the code `spoke_refused`, under which the hub resolves the
+  same document again on request, once the allowlist is wider. The
+  resolver's own verdict has no code and is final;
+- `rejected` when the delivery itself is unusable: a namespace the spoke
+  does not serve for that tenant, or an EDF that is not the one hashed.
+
+Resolving is a pure function of the document. Nothing it names is run,
+fetched or read, and it needs no credential. An EDF, and its resolved form,
+may be at most 256 KiB, the hub's own limit; whatever else goes wrong with
+one is an `invalid`, never an exception in the loop. Errors are cut to 50 of
+300 characters and scrubbed of what looks like a credential. Resolves are
+handled after the other deliveries of a claim.
+
+A `launch` whose payload carries `environment: {edf, resolved_sha256}` is
+re-resolved under the allowlist as it is now, and refused if the EDF is no
+longer allowed, the hash differs, or the agent's own profile names another
+model. The resolved hash goes back as the launch's `snapshot_sha256`.
+
+**What the hash does not say.** The pod runs the profile pinned on the
+workload intent, not the profile the EDF resolves to. The spoke compares the
+two on the model only, as run-launch does; the profile's tools are bounded by
+the pod's network policy and by what the hub checks before it mints a
+credential, not by the `edf` allowlist. A launch without `environment` (an
+older hub), and a `turn`, are not checked against an EDF at all.
+
+The heartbeat advertises the `resolve` capability, and the hub offers
+`resolve` only to a spoke that does.
 
 The file is mounted by the cluster's GitOps. Nothing in it comes from the
 hub.

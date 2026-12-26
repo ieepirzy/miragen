@@ -1,8 +1,7 @@
 """Strict fakes for the spoke's tests: a hub that validates every request
 body and every response it sends against MiraRun's published spoke contract
 (tests/contracts/spoke-api.openapi.json, copied from mirarun
-docs/contracts/spoke-api/openapi.json at feat/spoke-heartbeat
-bbd7ee6, mirarun#308), and enforces the hub's leases, write-once turn results and event
+docs/contracts/spoke-api/openapi.json at d6060588), and enforces the hub's leases, write-once turn results and event
 cursors; plus a fake agent. tests/test_hub_contract.py runs the same client
 against the real router."""
 
@@ -71,6 +70,11 @@ def _refuse(status: int, detail: str) -> httpx.Response:
     return httpx.Response(status, json={"detail": detail})
 
 
+# The published hub's limits on a settle: its result's JSON, and the body.
+MAX_SETTLE_RESULT_BYTES = 256 * 1024
+MAX_SETTLE_BODY_BYTES = 1024 * 1024
+
+
 class StrictHub:
     def __init__(self, timeline: Timeline) -> None:
         self.timeline = timeline
@@ -124,6 +128,8 @@ class StrictHub:
         body = json.loads(request.content) if request.content else None
         if kind == "heartbeat" and not self.heartbeat_route:
             return _refuse(404, "Not Found")
+        if kind == "settle" and len(request.content) > MAX_SETTLE_BODY_BYTES:
+            return _refuse(413, "body exceeds the size limit")
         try:
             validate_request(request.method, full, body)
         except ContractViolation as exc:
@@ -184,6 +190,8 @@ class StrictHub:
         if claimed["kind"] == "resolve" and status == "accepted" and not (
                 result and result.get("resolution") in ("resolved", "invalid")):
             return _refuse(422, "an accepted resolve needs its result.resolution")
+        if len(json.dumps(result, separators=(",", ":"))) > MAX_SETTLE_RESULT_BYTES:
+            return _refuse(422, f"payload is larger than {MAX_SETTLE_RESULT_BYTES} bytes")
         if claimed["kind"] == "launch" and status == "accepted" and not (
                 result and result.get("run_id")):
             return _refuse(422, "an accepted launch needs its result.run_id")

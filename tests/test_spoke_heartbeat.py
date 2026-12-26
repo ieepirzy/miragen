@@ -1,11 +1,12 @@
 """The spoke's heartbeat (MiraRun ADR-050 Decision 3): what the spoke says
 about itself, at start and every `heartbeat.interval_seconds`, validated
 against the hub's published contract by the strict fake hub. A hub from
-before the route (404) is not asked again, and nothing about the heartbeat
+before the route (404) is asked again only rarely, and nothing about the heartbeat
 ever stops the pull loop."""
 
 from __future__ import annotations
 
+import httpx
 import pytest
 
 from miragen.daemon.spoke.config import SpokeConfigInvalid
@@ -48,7 +49,7 @@ def test_it_repeats_every_interval_and_not_more_often():
     assert len(world.hub.heartbeats) == 2
 
 
-def test_a_hub_without_the_route_is_not_asked_again_and_the_loop_goes_on():
+def test_a_hub_without_the_route_is_asked_rarely_and_heard_once_it_has_it():
     world = World()
     world.hub.heartbeat_route = False
     now = {"t": 0.0}
@@ -60,6 +61,28 @@ def test_a_hub_without_the_route_is_not_asked_again_and_the_loop_goes_on():
     heartbeats = [what for who, what in world.timeline if who == "hub" and what == "heartbeat"]
     assert heartbeats == ["heartbeat"]
     assert world.hub.acks and world.hub.acks[0][0].endswith(f"{intent['intent_id']}/ack")
+    # The hub is upgraded while the spoke runs: `resolve` must not wait for
+    # the spoke's next restart.
+    world.hub.heartbeat_route = True
+    now["t"] = 300.0
+    world.spoke.tick()
+    now["t"] = 330.0
+    world.spoke.tick()
+    assert len(world.hub.heartbeats) == 2
+
+
+def test_a_hub_that_hangs_on_the_heartbeat_holds_the_claims_up_only_briefly():
+    world = World()
+    seen = {}
+    original = world.hub.handler
+
+    def handler(request):
+        seen[request.url.path.rsplit("/", 2)[-1]] = request.extensions["timeout"]["read"]
+        return original(request)
+
+    world.spoke.hub._client._transport = httpx.MockTransport(handler)
+    world.spoke.tick()
+    assert seen["heartbeat"] == 10.0 and seen["claim"] == 70.0
 
 
 @pytest.mark.parametrize("status", [422, 500, 503])

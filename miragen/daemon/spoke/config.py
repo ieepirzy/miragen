@@ -52,6 +52,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import yaml
@@ -61,6 +62,14 @@ from miragen.model_token import gateway_url_allowed
 
 _DNS1123 = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _LABEL_KEY = re.compile(r"^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
+
+
+# What may follow a prefix entry in a tool server URL: plain path segments. No
+# `.` or `..` segment, escape, query or backslash, which a client or a server
+# could read as a path outside the prefix.
+_PLAIN_PATH = re.compile(r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+)*/?")
+_NAMESPACE_KEYS = frozenset({"classes", "organizations", "edf", "runtime_class"})
+_EDF_KEYS = ("presets", "tool_servers", "targets")
 
 
 class SpokeConfigInvalid(Exception):
@@ -80,7 +89,9 @@ class EdfPolicy:
 
     def allows_tool_server(self, url: str) -> bool:
         return any(
-            url == entry or (entry.endswith("/") and url.startswith(entry))
+            url == entry
+            or (entry.endswith("/") and url.startswith(entry)
+                and _PLAIN_PATH.fullmatch(url[len(entry):]) is not None)
             for entry in self.tool_servers
         )
 
@@ -208,6 +219,13 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
     for name, body in _mapping(raw, "namespaces").items():
         if not _DNS1123.fullmatch(name):
             raise SpokeConfigInvalid(f"namespaces.{name}: not a Kubernetes name")
+        if not isinstance(body, dict):
+            raise SpokeConfigInvalid(f"namespaces.{name} must be a mapping")
+        unknown = set(body) - _NAMESPACE_KEYS
+        if unknown:
+            # A misspelt `runtime_class` must not read as "not pinned".
+            raise SpokeConfigInvalid(
+                f"namespaces.{name}: unknown keys {sorted(str(k) for k in unknown)}")
         allowed = frozenset(body.get("classes") or ())
         if not allowed or not allowed <= set(WORKLOAD_CLASSES):
             raise SpokeConfigInvalid(f"namespaces.{name}.classes must name workload classes")
@@ -274,16 +292,28 @@ def _edf_policy(namespace: str, raw: Any) -> EdfPolicy | None:
         return None
     if not isinstance(raw, dict):
         raise SpokeConfigInvalid(f"namespaces.{namespace}.edf must be a mapping")
+    unknown = set(raw) - set(_EDF_KEYS)
+    if unknown:
+        raise SpokeConfigInvalid(
+            f"namespaces.{namespace}.edf: unknown keys {sorted(str(k) for k in unknown)}")
     lists: dict[str, list[str]] = {}
-    for key in ("presets", "tool_servers", "targets"):
+    for key in _EDF_KEYS:
         value = raw.get(key) or []
         if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
             raise SpokeConfigInvalid(f"namespaces.{namespace}.edf.{key} must be a list of strings")
         lists[key] = value
     for url in lists["tool_servers"]:
-        if not url.startswith(("https://", "http://")):
+        # A host is required: "https://" alone would be a prefix of every URL.
+        try:
+            parsed = urlsplit(url)
+            usable = (url.startswith(("https://", "http://")) and bool(parsed.hostname)
+                      and "@" not in parsed.netloc)
+        except ValueError:
+            usable = False
+        if not usable:
             raise SpokeConfigInvalid(
-                f"namespaces.{namespace}.edf.tool_servers: '{url}' is not an http(s) URL")
+                f"namespaces.{namespace}.edf.tool_servers: every entry must be an http(s) URL"
+                " with a host and no user info")
     return EdfPolicy(
         presets=frozenset(lists["presets"]),
         tool_servers=tuple(lists["tool_servers"]),
