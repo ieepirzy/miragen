@@ -166,7 +166,7 @@ class LiveSources:
                     "id": f"local:{name}", "source": "local", "name": name,
                     "status": agent.get("status") or "unknown", "mode": agent.get("mode") or "",
                     "model": agent.get("model") or "", "started_at": agent.get("started_at"),
-                    "can_act": True,
+                    "can_act": True, "busy": False,
                 })
         if isinstance(remotes, dict):
             sources.append({"id": "remote", "label": "Remote agents",
@@ -177,7 +177,7 @@ class LiveSources:
                 rows.append({
                     "id": f"remote:{remote['name']}", "source": "remote", "name": remote["name"],
                     "status": remote.get("status") or "unknown", "agent": remote.get("agent"),
-                    "mode": "", "model": "", "can_act": False,
+                    "mode": "", "model": "", "can_act": False, "busy": False,
                 })
         elif isinstance(remotes, SourceError) and remotes.status == 404:
             sources.append({"id": "remote", "label": "Remote agents", "status": "off",
@@ -194,8 +194,10 @@ class LiveSources:
         elif isinstance(sessions, SourceError) and sessions.status == 404:
             sources.append({"id": "sessions", "label": "External sessions", "status": "off",
                             "detail": "not served by this miragend"})
-        approvals = await self._approvals([r for r in rows if r["source"] == "local"
-                                           and r["status"] == "running"])
+        running = [r for r in rows if r["source"] == "local" and r["status"] == "running"]
+        approvals, busy = await asyncio.gather(self._approvals(running), self._busy(running))
+        for row, is_busy in zip(running, busy):
+            row["busy"] = is_busy
         return {"mode": self.mode, "sources": sources, "agents": rows,
                 "sessions": session_rows, "approvals": approvals}
 
@@ -221,6 +223,18 @@ class LiveSources:
             return out
         results = await asyncio.gather(*(one(a) for a in agents))
         return [a for batch in results for a in batch]
+
+    async def _busy(self, agents: list[dict]) -> list[bool]:
+        """Mid-turn: the agent's newest run is still running."""
+        async def one(agent: dict) -> bool:
+            try:
+                client, base = self._local_base(agent["name"])
+                data = await self._get(client, f"{base}/runs", limit=1)
+            except SourceError:
+                return False
+            runs = (data or {}).get("runs") if isinstance(data, dict) else None
+            return bool(runs) and isinstance(runs[0], dict) and runs[0].get("status") == "running"
+        return list(await asyncio.gather(*(one(a) for a in agents)))
 
     @staticmethod
     async def _safe(call: Any) -> Any:

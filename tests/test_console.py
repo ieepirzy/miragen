@@ -173,7 +173,7 @@ def _miragend(seen):
                 "request_id": "r1", "tool_name": "merge", "tool_args": {}, "agent_name": "triage"},
                 "created_at": "t", "expires_at": "t"}]})
         if path == "/agents/triage/runs":
-            return httpx.Response(200, json={"count": 1, "runs": [{"run_id": "run1"}]})
+            return httpx.Response(200, json={"count": 1, "runs": [{"run_id": "run1", "status": "running"}]})
         if path == "/agents/triage/runs/run1/events":
             return httpx.Response(200, json={"events": [{"seq": 1, "type": "turn.completed"}], "has_more": False})
         if path == "/agents/triage/approvals/r1" and request.method == "POST":
@@ -188,6 +188,7 @@ async def test_local_agents_are_read_and_answered_through_miragend():
     sources = _live(_miragend(seen))
     data = await sources.overview()
     assert [a["id"] for a in data["agents"]] == ["local:triage", "local:idle"]
+    assert [a["busy"] for a in data["agents"]] == [True, False]
     assert data["approvals"][0]["request_id"] == "r1"
     assert (await sources.runs("local", "triage", 5))["runs"][0]["run_id"] == "run1"
     assert [e["seq"] for e in await sources.events("local", "triage", "run1", 0)] == [1]

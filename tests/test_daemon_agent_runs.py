@@ -7,7 +7,6 @@ from fastapi.testclient import TestClient
 
 from miragen.daemon.agent_runs import AGENT_RUNS_CAPABILITY
 from miragen.daemon.api import create_app
-from miragen.daemon.core import derive_agent_token
 from tests.test_daemon_api import _make_core
 from tests.test_daemon_core import VALID_YAML
 
@@ -106,9 +105,12 @@ def test_advertised_on_health(tmp_path):
     assert AGENT_RUNS_CAPABILITY in client.get("/health").json()["capabilities"]
 
 
-def test_isolated_daemons_use_each_agents_own_token_and_take_no_answers(tmp_path):
-    transport = Agents(expect_token=lambda host: derive_agent_token(INTERNAL, "scribe"))
-    client, _core = _client(tmp_path, transport, isolated=True)
-    assert client.get("/agents/scribe/runs", headers=BEARER).status_code == 200
+def test_an_isolated_daemon_serves_none_of_it(tmp_path):
+    """It shares no network with its agents: a read could only ever be a 502."""
+    transport = Agents()
+    client, _ = _client(tmp_path, transport, isolated=True)
+    assert client.get("/agents/scribe/runs", headers=BEARER).status_code == 404
     assert client.post("/agents/scribe/approvals/a1", json={"approved": True},
                        headers=BEARER).status_code in (404, 405)
+    assert AGENT_RUNS_CAPABILITY not in client.get("/health").json()["capabilities"]
+    assert transport.calls == []

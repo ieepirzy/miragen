@@ -35,8 +35,8 @@ miragend already knows each local agent's internal address and holds its
 (agent-runs/v1, `miragen/daemon/agent_runs.py`). That also works on Compose, where the
 agents' addresses are container names the host cannot resolve. Each answer is written
 to miragend's audit log as `agent.approval.answer`. A daemon run with isolated agents
-serves the reads but takes no answers: the control plane that drives those agents owns
-their decisions.
+serves none of this: it shares no network with them, and the control plane that drives
+them owns their decisions.
 
 Against a miragend from before agent-runs/v1, the console asks each agent directly at
 the `endpoint` miragend advertises. `--agent-url` (`MIRAGEN_CONSOLE_AGENT_URL`, `{name}`

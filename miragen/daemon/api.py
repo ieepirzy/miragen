@@ -32,7 +32,6 @@ from miragen.daemon.core import (
     AGENT_NAME_PATTERN,
     DaemonError,
     LifecycleCore,
-    derive_agent_token,
     validate_profile_text,
 )
 from miragen.daemon.remotes import Remote, load_remotes, register_remotes
@@ -207,9 +206,10 @@ def create_app(
         if remotes:
             capabilities.append("remote-agents/v1")
         if isolated:
-            # Neither schedules nor the run-control contract are served on an
+            # Neither schedules, the run-control contract nor agent-runs are served on an
             # isolated daemon (core.py ISOLATED_AGENTS_ENV).
-            capabilities = [c for c in capabilities if c != "schedules/v1"]
+            capabilities = [c for c in capabilities
+                            if c not in ("schedules/v1", AGENT_RUNS_CAPABILITY)]
         if core is not None and internal_token and not isolated:
             # The run-control contract is served only when the shared agent
             # token exists to authenticate it (and to forward downstream), so
@@ -287,14 +287,10 @@ def create_app(
         return core.get_agent(name)
 
     # -- runs and approvals, read through the daemon (agent_runs.py) ---------
-
-    def agent_token(name: str) -> str:
-        if not internal_token:
-            return ""
-        return derive_agent_token(internal_token, name) if isolated else internal_token
-
-    register_agent_runs(app, core, guarded, agent_token=agent_token,
-                        transport=contract_transport, isolated=isolated)
+    # Not on an isolated daemon: it shares no network with its agents.
+    if not isolated:
+        register_agent_runs(app, core, guarded, agent_token=lambda _name: internal_token,
+                            transport=contract_transport)
 
     # -- lifecycle ----------------------------------------------------------
 
