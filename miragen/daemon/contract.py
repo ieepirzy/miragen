@@ -5,7 +5,7 @@ capability missing at once — the daemon and the agent apps serve disjoint
 contracts, and the operator was expected to know which address was which.
 Rather than treating that as operator error forever, the daemon now serves
 the contract itself: `/profiles/resolve` natively (resolve_edf is a pure
-function in this same package), `/executor-runs` routed to the agent the
+function in this same package), `/runs` routed to the agent the
 EDF's `metadata.name` selects, and run-scoped reads proxied to the agent
 that owns the run. One control plane, one address, N agents.
 
@@ -21,6 +21,7 @@ advertised: a capability string is a promise, not a hope.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -39,7 +40,7 @@ logger = logging.getLogger(__name__)
 # Advertised on /health only when MIRAGEN_INTERNAL_TOKEN is configured.
 CONTRACT_CAPABILITIES = (
     "edf-resolve/mirarun.io-v1alpha1",
-    "executor-launch/v1",
+    "run-launch/v1",
     "events-cursor/v1",
     "run-snapshot/v1",
     "reviewed-publication/v1",
@@ -67,28 +68,18 @@ def _compatibility(resolved: Any, profile: AgentProfile | None, name: str) -> di
         }
     issues: list[str] = []
     wants_model_tier = resolved.resolved_profile.get("spec") is not None
-    if wants_model_tier:
-        if profile.spec is None:
-            issues.append(
-                "EDF resolves to the model tier but this agent is executor-tier"
-            )
-        else:
-            want_model = resolved.resolved_profile["spec"]["model"]
-            if want_model != profile.spec.model:
-                issues.append(
-                    f"EDF resolves to model '{want_model}' but this agent is "
-                    f"configured for '{profile.spec.model}'"
-                )
-    elif profile.executor is None:
+    if not wants_model_tier:
         issues.append(
-            "EDF resolves to an executor tier but this agent is model-tier"
+            "EDF does not resolve to a model-tier `spec` (the executor tier is retired)"
         )
+    elif profile.spec is None:
+        issues.append("this agent has no model-tier `spec`")
     else:
-        want = resolved.resolved_profile["executor"]
-        if want["executor"] != profile.executor.executor:
+        want_model = resolved.resolved_profile["spec"]["model"]
+        if want_model != profile.spec.model:
             issues.append(
-                f"EDF resolves to executor '{want['executor']}' but this agent "
-                f"runs '{profile.executor.executor}'"
+                f"EDF resolves to model '{want_model}' but this agent is "
+                f"configured for '{profile.spec.model}'"
             )
     return {"compatible": not issues, "issues": issues}
 
@@ -235,8 +226,8 @@ def register_contract_routes(
         )
         return JSONResponse(content=payload)
 
-    @app.post("/executor-runs")
-    async def launch_executor_run(request: Request):
+    @app.post("/runs")
+    async def launch_run(request: Request):
         denied = _authorized(request)
         if denied is not None:
             return denied
@@ -285,7 +276,23 @@ def register_contract_routes(
                     "code": "agent_not_running",
                 },
             )
-        response = _forward("POST", name, "/executor-runs", raw, {})
+        response = _forward("POST", name, "/runs", raw, {})
+        if response.status_code in (404, 405):
+            # TRANSITIONAL (ieepirzy/mirarun#460): an agent still on a
+            # pre-rename image (it advertises executor-launch/v1) has no
+            # POST /runs; it answers 405, as GET /runs exists, without
+            # touching the request. Retrying at its old path is therefore one
+            # launch, not two, and the body carries a required
+            # idempotency_key besides. The daemon itself still neither serves
+            # nor advertises the old name. Remove once no managed agent
+            # advertises executor-launch/v1.
+            legacy = _forward("POST", name, "/executor-runs", raw, {})
+            if legacy.status_code not in (404, 405):
+                logger.info(
+                    "agent '%s' predates run-launch/v1; launched through "
+                    "/executor-runs", name,
+                )
+                response = legacy
         if response.status_code in (200, 202):
             try:
                 run_id = json.loads(bytes(response.body)).get("run_id")
@@ -337,10 +344,14 @@ def register_contract_routes(
                     "code": "run_not_found",
                 },
             )
-        return _forward(
+        # Off the loop: an abandon answers only once the run has stopped, or
+        # after a few seconds.
+        body = await request.body()
+        return await asyncio.to_thread(
+            _forward,
             "POST",
             name,
             f"/runs/{run_id}/{subpath}",
-            await request.body(),
+            body,
             dict(request.query_params),
         )

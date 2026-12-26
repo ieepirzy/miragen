@@ -19,9 +19,7 @@ app_module = sys.modules["miragen.app"]
 from miragen.memory.harness_hooks import (
     build_sdk_hook_callables,
     event_idempotency_key,
-    executor_hook_support,
     handle_hook_event,
-    install_codex_hooks,
     normalize_hook_payload,
 )
 from miragen.memory.lifecycle import MemoryPacket
@@ -244,63 +242,11 @@ class TestSdkCallables:
 # ── Codex hooks.json installation ────────────────────────────────────────────
 
 
-class TestCodexInstall:
-    def test_installs_all_events_with_bounded_timeouts(self, tmp_path):
-        path = tmp_path / "hooks.json"
-        install_codex_hooks(path)
-        hooks = json.loads(path.read_text())["hooks"]
-        assert set(hooks) == {"SessionStart", "UserPromptSubmit", "PreCompact",
-                              "PostCompact", "Stop", "SubagentStop", "SessionEnd"}
-        session_end = hooks["SessionEnd"][0]["hooks"][0]
-        assert session_end["command"] == "miragen memory-hook codex"
-        assert session_end["timeout"] == 3  # the documented SessionEnd cap
-        assert hooks["Stop"][0]["hooks"][0]["timeout"] == 10
-
-    def test_reinstall_is_idempotent_and_preserves_user_hooks(self, tmp_path):
-        path = tmp_path / "hooks.json"
-        path.write_text(json.dumps({
-            "hooks": {"Stop": [
-                {"hooks": [{"type": "command", "command": "/usr/local/bin/my-hook"}]},
-            ]},
-            "unrelated_key": {"kept": True},
-        }))
-        install_codex_hooks(path)
-        install_codex_hooks(path)
-        data = json.loads(path.read_text())
-        assert data["unrelated_key"] == {"kept": True}
-        stop_groups = data["hooks"]["Stop"]
-        user = [g for g in stop_groups if "my-hook" in json.dumps(g)]
-        owned = [g for g in stop_groups if "miragen memory-hook" in json.dumps(g)]
-        assert len(user) == 1 and len(owned) == 1
-
-    def test_unparsable_hooks_json_is_refused_not_clobbered(self, tmp_path):
-        path = tmp_path / "hooks.json"
-        path.write_text("{not json")
-        with pytest.raises(RuntimeError, match="not valid JSON"):
-            install_codex_hooks(path)
-        assert path.read_text() == "{not json"
 
 
 # ── support detection (the honesty gate's input) ─────────────────────────────
 
 
-class TestSupportDetection:
-    def test_codex_is_supported_via_bridge(self):
-        assert executor_hook_support("codex")["native_hooks"] is True
-
-    def test_claude_code_reflects_installed_sdk(self, monkeypatch):
-        # Without claude-agent-sdk the report must say so rather than assume
-        # from documentation (§18.7). (CI installs the SDK for the Claude Code
-        # harness tests, so its absence is simulated.)
-        monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
-        support = executor_hook_support("claude-code")
-        assert support["native_hooks"] is False
-        assert "not installed" in support["detail"]
-
-    def test_unverified_kinds_say_unverified_not_unsupported(self):
-        support = executor_hook_support("kimi-code")
-        assert support["native_hooks"] is False
-        assert "unverified" in support["detail"]
 
 
 # ── the CLI bridge ───────────────────────────────────────────────────────────
@@ -394,54 +340,7 @@ triggers:
 # ── adapter integration ──────────────────────────────────────────────────────
 
 
-class TestAdapterIntegration:
-    def _codex(self, tmp_path, with_memory):
-        from miragen.executor.codex import CodexExecutor
-        from miragen.models import AgentProfile
 
-        profile = AgentProfile.model_validate({
-            "name": "worker", "mode": "interactive", "triggers": [{"type": "http"}],
-            "executor": {"executor": "codex", "instructions": "work",
-                         "codex_home": str(tmp_path / "codex-home"),
-                         "workspace_root": str(tmp_path / "ws")},
-        })
-        executor = CodexExecutor(profile, runs_root=tmp_path / "runs")
-        if with_memory:
-            executor.set_memory(_fake_lifecycle())
-        return executor
-
-    def test_codex_prepare_installs_hooks_when_memory_set(self, tmp_path):
-        executor = self._codex(tmp_path, with_memory=True)
-        executor.prepare()
-        hooks = json.loads((tmp_path / "codex-home" / "hooks.json").read_text())
-        assert "SessionStart" in hooks["hooks"]
-        report = executor.memory_hook_capabilities()
-        assert report["native_hooks"] is True
-        assert report["memory_enabled"] is True
-
-    def test_codex_prepare_without_memory_installs_nothing(self, tmp_path):
-        executor = self._codex(tmp_path, with_memory=False)
-        executor.prepare()
-        assert not (tmp_path / "codex-home" / "hooks.json").exists()
-        assert executor.memory_hook_capabilities()["memory_enabled"] is False
-
-    def test_claude_code_options_omit_hooks_without_sdk(self, tmp_path, monkeypatch):
-        """No claude-agent-sdk: the adapter must not fabricate a hooks option
-        it cannot honor."""
-        monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
-        from miragen.executor.claude_code import ClaudeCodeExecutor
-        from miragen.models import AgentProfile
-
-        profile = AgentProfile.model_validate({
-            "name": "worker", "mode": "interactive", "triggers": [{"type": "http"}],
-            "executor": {"executor": "claude-code", "instructions": "work",
-                         "workspace_root": str(tmp_path / "ws")},
-        })
-        executor = ClaudeCodeExecutor(profile, runs_root=tmp_path / "runs")
-        executor.set_memory(_fake_lifecycle())
-        options = executor._options(tmp_path / "ws", None)
-        assert "hooks" not in options
-        assert executor.memory_hook_capabilities()["native_hooks"] is False
 
 
 class TestRepeatedEventsInOnePrompt:

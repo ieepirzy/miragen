@@ -3,7 +3,6 @@ from pydantic import ValidationError
 
 from miragen.models import (
     AgentProfile,
-    AgentSpec,
     CronTrigger,
     HttpTrigger,
     IntervalTrigger,
@@ -267,6 +266,25 @@ class TestAgentProfile:
     def test_approval_required(self):
         p = AgentProfile.model_validate(_profile(approval_required=["delete_*", "execute_*"]))
         assert "delete_*" in p.approval_required
+
+
+class TestRetiredExecutorTier:
+    def test_a_dump_from_before_the_retirement_still_validates(self):
+        """Dumps written while both tiers existed carry `executor: null`;
+        control planes re-submit them."""
+        p = AgentProfile.model_validate(_profile(executor=None))
+        assert p.spec is not None
+        assert "executor" not in p.model_dump()
+
+    def test_an_executor_block_is_refused_with_the_reason(self):
+        with pytest.raises(ValidationError, match="executor tier is retired"):
+            AgentProfile.model_validate(
+                {**_profile(), "spec": None, "executor": {"executor": "codex"}}
+            )
+
+    def test_a_profile_needs_a_spec(self):
+        with pytest.raises(ValidationError, match="spec"):
+            AgentProfile.model_validate({**_profile(), "spec": None})
 
 
 class TestStrictSchema:

@@ -16,6 +16,7 @@ from pydantic_ai.capabilities import (
     ImageGeneration,
     MCP,
 )
+from pydantic_ai.mcp import MCPToolset
 
 from miragen.agent_type import (
     allowed_hosts_from_env,
@@ -63,6 +64,27 @@ _MCP_CONFIG_KEYS = frozenset(
 _GATEWAY_ONLY_MCP_KEYS = frozenset({"oauth", "bridge_session", "optional"})
 
 
+def _mcp_credential(value: str | None) -> tuple[str | None, str | None]:
+    """An MCP server's credential as (what a provider takes, the Authorization
+    header miragen sends itself). A provider takes the bare token and adds
+    ``Bearer``. The value may be written either way; one with another scheme
+    ("Basic …") is passed on unchanged. Errors never quote the value."""
+    value = (value or "").strip()
+    if not value:
+        return None, None
+    if not re.fullmatch(r"[\x20-\x7e]+", value) or value.lower() == "bearer":
+        raise ValueError(
+            "An MCP credential (bearer_token_env) is not a usable Authorization value: it "
+            "has no token, or contains a line break, control or non-ASCII character"
+        )
+    scheme, _, rest = value.partition(" ")
+    if not rest:
+        return value, f"Bearer {value}"
+    if scheme.lower() == "bearer":
+        return rest.strip(), f"Bearer {rest.strip()}"
+    return value, value
+
+
 def _build_mcp(cfg: dict) -> Any:
     """Build the MCP capability, passing through per-agent tool scoping.
 
@@ -105,11 +127,19 @@ def _build_mcp(cfg: dict) -> Any:
     if not isinstance(defer, bool):
         raise ValueError(f"MCP 'defer_loading' must be true or false, got: {defer!r}")
 
+    token, header = _mcp_credential(cfg.get("authorization_token"))
+    # PydanticAI opens its own connection to the server on every run, also when
+    # the provider makes the calls, and would send the bare token there.
+    local = MCPToolset(
+        cfg["url"], headers={"Authorization": header}, include_instructions=True,
+    ) if header else None
+
     return MCP(
         url=cfg["url"],
         id=cfg.get("name"),
         native=True,
-        authorization_token=cfg.get("authorization_token"),
+        local=local,
+        authorization_token=token,
         allowed_tools=allowed,
         defer_loading=defer,
     )
@@ -289,7 +319,15 @@ def load_profile(
 
     # Kept as written: an interpolated model is only visible before expansion.
     uninterpolated = copy.deepcopy(raw)
+    # Pinned skill text is never interpolated: ${VAR} in a skill must not pull
+    # this process's environment (credentials) into a prompt.
+    spec_raw = raw.get("spec")
+    pinned_skills = (
+        spec_raw.pop("skills") if isinstance(spec_raw, dict) and "skills" in spec_raw else None
+    )
     raw = interpolate_env(raw, environ=environ)
+    if pinned_skills is not None:
+        raw["spec"]["skills"] = pinned_skills
     _resolve_instructions_file(raw, path)
 
     # Validate + coerce via Pydantic
@@ -305,6 +343,12 @@ def load_profile(
     if profile.spec is not None and profile.spec.capabilities \
             and profile_harness(profile) == PYDANTIC_AI:
         resolve_capabilities(profile.spec.capabilities)
+
+    if profile.spec is not None and profile.spec.skills \
+            and profile_harness(profile) not in (PYDANTIC_AI, "claude-code"):
+        raise ValueError(
+            "spec.skills is delivered on the pydantic-ai and claude-code harnesses only; "
+            f"{profile_harness(profile)} would run without them")
 
     if profile.approval_delivery == "async" and (
             profile.spec is None or profile_harness(profile) == PYDANTIC_AI):

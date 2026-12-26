@@ -10,9 +10,9 @@ meant to be the only harness. A self-contained agent CLI such as Grok Build
 (on its subscription) is a harness the same way Claude Code is, even when it
 drives a single model family. Later candidates include Hermes.
 
-The executor tier is a different thing. It runs one-off worker jobs: a
-workspace, diff harvest, resumable threads, interventions. It is not the
-home for a persistent conversational agent.
+The executor tier, which ran one-off worker jobs (a workspace, diff
+harvest, resumable threads, interventions), was a different thing. It was
+retired in 2026-12; harnesses are now the only way to run a coding CLI.
 
 ## Decisions
 
@@ -105,6 +105,7 @@ voice:
   - A changed hash forks the session (`x.ai/session/fork` with the new `rules`).
 - **Ephemeral runs.** A run without `use_history`/instance gets a fresh session in a process that exits after the turn.
 - **Reasoning effort.** `MIRAGEN_GROK_EFFORT` (`low`, `medium`, `high`, `xhigh`) sets each process's `--reasoning-effort`; `MIRAGEN_GROK_INSTANCE_EFFORT=mira-heartbeat=low,…` overrides it per instance. Unset means grok's default for the model (grok-4.6: high). grok accepts an unknown level without complaint, so miragen refuses one at startup. A spawn's effort shows on the `spawn` span of the run's timings. Ephemeral runs (`/run` without history) are keyed `run-<id>`, so a per-instance level never matches them: they take `MIRAGEN_GROK_EFFORT`.
+- **Per-turn effort.** A turn (`POST /instances/{name}/turns`) or a launch (`POST /runs`) may carry `effort` (`low`, `medium`, `high`, `xhigh`; anything else is a 422) for a cheaper or a deeper turn without restarting the process. `/health` advertises `turn-effort/v1`; a build without it ignores the field, so a client checks for the capability first. The harness changes the live session with ACP `session/set_config_option` (`reasoning_effort`) right before the prompt, only when the session is at another level, and only if the session lists that option (and level) in its `configOptions`. The value goes as a bare id, as ACP's schema has it; a grok that answers invalid params (-32602) gets it once more as `{"value": <id>}`, the shape grok's user guide example shows, and the shape it took is used from then on. Effort is session state, so a turn without one, and every maintenance prompt (memory save, compaction, handoff note), first goes back to the configured level, or, with none configured, to the instance's baseline: grok's default, the level a session started with no `--reasoning-effort` was at. It is kept in the instance's state (`effort_baseline`), written at every `session/new` (first session, rotation) started with no level configured, so a restarted process that loads a session a turn left at another level still goes back. A session started under a configured level records no baseline: its level is the setting's, not grok's default. So an instance that has only run under a configured level has none once the setting is removed, until its next `session/new` (a rotation) records the default; until then it stays at the level its session is at. With no configured level and no known baseline, a turn's effort is refused (`skipped`, `no_baseline`), because nothing could undo it, and a turn without one makes no call. The level a session is at is read from what grok lists for it, never assumed from the spawn flag: a loaded session can carry an earlier process's level. A change that is not offered, fails, is not taken or is not answered within 10 s never fails the turn: the turn runs at the level the session is at, the reason is logged once per instance, and the `effort` span of the turn's timings says what happened (`action`: `set`, `unchanged`, `skipped`, `failed`, `ignored`; `level`: the level the prompt ran at, left out when it is not known). A change that timed out may still be applied late, so the level is then treated as unknown and the next prompt sets it again. The Claude Code and Codex harnesses ignore `effort`.
 - **Prewarm.** `MIRAGEN_GROK_PREWARM=conv_*,…` (glob patterns) starts the most recently used matching instances' processes in the background when miragen starts, at most `MIRAGEN_GROK_PREWARM_MAX` (default 1) and never past the process cap. The first turn after a restart then finds its process running (grok start + `session/load` is ~15 s on the homelab). No model call is made.
 - **Eviction.** `MIRAGEN_GROK_MAX_PROCESSES` (default 3) caps idle processes (least recently used goes first), and `MIRAGEN_GROK_IDLE_S` (default 900) stops idle ones; `MIRAGEN_GROK_INSTANCE_IDLE_S=mira-heartbeat=120,…` sets it per instance, so background lanes can stop right after their turn while a chat stays warm for days. Either way the conversation resumes on the next turn.
 - **Timeouts.** `MIRAGEN_GROK_TURN_TIMEOUT_S` (default 600) sends `session/cancel` and drops the process.
@@ -169,6 +170,32 @@ a policy what to do (`miragen/harness/grok_lifecycle.py`):
   with facts about the previous session: its turns, its compactions, its
   context size at the end, why it rotated, and how many memory writes the
   plane accepted and when.
+- **A session past the model's window** fails every turn before sampling,
+  so the policy (which runs after a turn that succeeded) never gets to act.
+  grok answers such a turn with a JSON-RPC `Internal error` (-32603) and puts
+  the reason on stderr only, as an `ERROR error=Internal error: {` block whose
+  `"message"` reads `Failed to start sampling: [input_too_large] ... (N tokens
+  > M tokens)`. The harness treats a turn as an overflow only when both hold,
+  and only for stderr lines read since that turn began. It then rotates the
+  instance as maintenance (reason `context_overflow`), with no memory-save turn
+  and no note, since the old session can take no turn; the handoff says so and
+  gives grok's sizes (a note the overflowing turn was carrying from the
+  session before is carried over). The turn is tried once more in the new
+  session only if the refused try had done nothing yet (no model response,
+  text, tool call, or gateway call); otherwise it fails rather than act twice,
+  and the next turn finds the new session. Either way the result, or the
+  failed run, carries `session_rotated: "context_overflow"`
+  (`RunRecord.session_rotated`). When the prompt alone is past the window
+  (grok's count minus the session's size before the turn), a new session
+  would refuse it too: the session is kept, the turn fails with
+  `GrokPromptTooLargeError`, and the ledger records `prompt_too_large`. Any
+  -32603 whose stderr is not that block is logged and ledgered
+  (`internal_error`), so a reworded report shows up.
+- **Stored handoffs stay readable after a rollback.** A miragen from before a
+  `Handoff` field builds `Handoff(**stored)` and fails on a key it doesn't
+  know, so fields added later (`LATER_FIELDS`: grok's overflow sizes) are
+  stored beside the handoff (`handoff_extra` in the instance's state), and
+  `Handoff.from_json` drops keys it doesn't know.
 - **Grok's own auto-compaction** stays on as a safety net at 90% of the window
   (`MIRAGEN_GROK_NATIVE_COMPACT_PERCENT`). It emits the same
   `auto_compact_completed` notification, so it is counted and logged, but no
@@ -197,9 +224,9 @@ a policy what to do (`miragen/harness/grok_lifecycle.py`):
 
 ### Turns in a conversation instance
 
-`POST /instances/{name}/turns {prompt, idempotency_key, provenance?}` → 202
+`POST /instances/{name}/turns {prompt, idempotency_key, provenance?, effort?}` → 202
 `{turn_id}` starts a turn with the instance's history. It is the base tier's
-name for an instance launch through `/executor-runs`, which stays for
+name for an instance launch through `/runs`, which stays for
 executor jobs, and it has the same durable, idempotent acceptance: a retried
 key returns the same turn (200, `duplicate: true`).
 
@@ -218,7 +245,7 @@ rate limited → Claude, and back) by changing `spec.model` and redeploying,
 without any change on the client side.
 
 **Runtime shape** (`miragen/harness/claude_code.py`, through claude-agent-sdk):
-- **Processes.** There is one long-lived `claude` process per instance, run as the SDK's CLI binary (bundled with claude-agent-sdk; `CLAUDE_BIN` overrides it). Eviction and timeouts work as for Grok (`MIRAGEN_CLAUDE_MAX_PROCESSES`, `MIRAGEN_CLAUDE_IDLE_S`, `MIRAGEN_CLAUDE_TURN_TIMEOUT_S`); `MIRAGEN_CLAUDE_EFFORT` sets the effort level.
+- **Processes.** There is one long-lived `claude` process per instance, run as the SDK's CLI binary (bundled with claude-agent-sdk; `CLAUDE_BIN` overrides it). Eviction and timeouts work as for Grok (`MIRAGEN_CLAUDE_MAX_PROCESSES`, `MIRAGEN_CLAUDE_IDLE_S`, `MIRAGEN_CLAUDE_TURN_TIMEOUT_S`, which `spec.harness.turn_timeout_s` overrides for one agent, profile contract v8); `MIRAGEN_CLAUDE_EFFORT` sets the effort level.
 - **Hermetic.**
   - `CLAUDE_CONFIG_DIR=<MIRAGEN_CLAUDE_HOME>` (default `/agent/claude-home`) with no settings sources, no skills, no plugins and no CLAUDE.md.
   - The built-in tools are removed (`tools=[]`); the profile's `WebSearch`/`WebFetch` capabilities map to Claude Code's own.
@@ -290,9 +317,6 @@ precedence over the child environment is untested.
 
 Profiles that actually run live in the deployment repo, not in this public
 repository. The example here only illustrates the setting.
-
-The executor tier (`executor: {executor: claude-code, model: claude-opus-4-8}`) pins
-separately: `ExecutorSpec.model` goes to the SDK's `model` option the same way.
 
 ### Engineer posture
 
@@ -371,7 +395,8 @@ bridge's URL and token). The exec wrapper's allowlist strips everything else.
   for any host), `GH_*`, `SSL_*`, `LD_*`, `*_KEY`, `*_TOKEN`, `*_SECRET`,
   `*_PASSWORD`, `*_CREDENTIALS`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`,
   `BASH_ENV`/`ENV`, `PYTHONPATH`/`PYTHONSTARTUP`, `PATH`, `HOME`,
-  `MIRADESIGN_AGENT` and the proxies (including `ALL_PROXY`).
+  `MIRADESIGN_AGENT`, `MIRADESIGN_RUN_FILE` and the proxies (including
+  `ALL_PROXY`).
 - **At spawn,** a passthrough never overrides a variable the harness set.
 
 The posture is subscription-only like the locked one (`CLAUDE_CODE_OAUTH_TOKEN`
@@ -477,8 +502,61 @@ change. So lane instance
 in every session it runs, which is the name MiraRun's lane supervisor maps
 instances by. The session key stays `claude-code:<session id>`.
 
+**MiraDesign run token (engineer posture).** An agent MiraRun runs
+authenticates to MiraDesign with an audience-bound run token
+(`mirarun-run-token://miradesign`, at most 900 s), delivered in each turn's
+`secret_env` as `MIRADESIGN_TOKEN`. The harness writes it to
+`<claude_home>/run-tokens/<sha256 of the instance>.miradesign` (0600, in a
+0700 directory, written atomically) when the turn starts, before it spawns or
+reuses the instance's `claude` process, and removes the file when the turn
+ends, whether it succeeded, failed or was cancelled. A turn without a token
+has no file. Turns of one instance hold a per-instance slot from the write to
+the removal, so a queued turn never overwrites or removes a running turn's
+file. The process gets `MIRADESIGN_RUN_FILE` (the path, never the value) at
+spawn. A missing or empty file falls through to the plugin's static token.
+Files that a killed process left behind are removed when the harness starts.
+A symlinked `run-tokens` directory is refused there and at every turn (the
+turn fails with a harness error, and nothing is written through the link).
+
+When the MiraDesign plugin reads the file (the plugin release that carries
+ieepirzy/miradesign#156 under this variable name; until it ships, the file is
+written and removed unused and the static token applies):
+- **Hooks** read it on every hook call.
+- **The MCP `headersHelper`** runs only when Claude Code connects the
+  plugin's server: at process start, on a reconnect, and after a tool call
+  answered 401 or 403 (code.claude.com/docs/en/mcp, "Use dynamic headers for
+  custom authentication"). In between, the process keeps sending the headers
+  it got. Checked on CLI 2.1.316: after the file changed, the next tool call
+  still carried the old token, and a reconnect carried the new one. So the
+  file is written before the process is spawned, and a reused process whose
+  turn brings a different token (or none) first reconnects
+  `plugin:miradesign:miradesign` (the SDK's `reconnect_mcp_server`), which
+  re-runs the helper. A failed reconnect is logged, does not fail the turn,
+  and is retried on the next turn.
+- **The variable's name** must not look like a credential. Claude Code
+  strips names containing `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `AUTH`
+  (either case) from a plugin `headersHelper`'s environment ("Which
+  variables a helper can read" on the same page). Checked on CLI 2.1.316:
+  `MIRADESIGN_RUN_FILE` reaches the helper and `MIRADESIGN_TOKEN_FILE` does
+  not. Hooks see both.
+
+Limits:
+- Nothing re-mints the token during a turn. A turn longer than the token's
+  lifetime loses MiraDesign access for the rest of that turn.
+- Work that runs after the turn ends, such as a background subagent, finds
+  no file. Its hooks fall back to the static token. Its MCP calls keep the
+  last turn's token until that token is refused, and then also fall back.
+- The file is not a boundary against the agent: the session runs as the same
+  uid and can read it. The token is the agent's own credential.
+- The file is not a boundary between instances either. Every instance in
+  the container runs as the same uid, so another instance's session can read
+  a running turn's file.
+
+The locked posture loads no plugins, so it neither writes the file nor sets
+the variable.
+
 **MiraRun execution refs (execution-refs/v1).** A launch
-(`POST /executor-runs`) or a turn (`POST /instances/{name}/turns`) may carry a
+(`POST /runs`) or a turn (`POST /instances/{name}/turns`) may carry a
 `mirarun` object: `run_id`, `agent_session_id`, `lane_id`, `lane_role`,
 `lane_slot`. Only those keys are read, each a short id
 (`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`). A malformed value never costs the
@@ -499,9 +577,6 @@ never has to look its ids up.
 - **A live process keeps the environment it started with.** Refs that change
   on a later turn are stored for the instance's next process; the running one
   is not restarted. Rotate the instance to apply them at once.
-- **Executor tier:** the claude-code and grok-build executors set them per
-  query, and so does `spawn`. The codex and kimi executors do not yet: they
-  have no per-turn child environment.
 - **Only the harness sets them.** `MIRARUN_*` is a never-passthrough prefix,
   so a profile cannot forward a host value that would make one run look like
   another. They are pointers for analysis, not authentication: like
@@ -559,8 +634,8 @@ returns the first answer without posting. A new session (rotation, restart)
 may ask it again. Remaining retry risk: if the reply to a successful post is
 lost and the tool's process then restarts, the question is asked twice.
 
-The executor tier's `ask_human` (`/mcp/ask-human`, the intervention sentinel)
-is a different tool on a different mount.
+The retired executor tier had a different `ask_human` (`/mcp/ask-human`,
+the intervention sentinel). That mount is gone.
 
 **Isolation between instances: the container is the only boundary.** All
 instances of a lane run as one uid in one container, so an instance can

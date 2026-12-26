@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "miragen"
-version = "0.2.0"
+version = "0.3.0"
 description = "YAML-defined agent orchestration framework powered by PydanticAI"
 readme = "README.md"
 license = { text = "MIT" }
@@ -41,7 +41,7 @@ dependencies = [
     # package: `pydantic-ai` unconditionally pulls in a fixed 19-extra
     # bundle (including "fastmcp", which nothing in miragen imports) that
     # requires fastmcp>=3.3.0, conflicting with kimi-cli's fastmcp==2.12.5
-    # pin (the kimi-code executor backend). pydantic-ai-slim gives us only
+    # pin (the retired kimi-code executor backend). pydantic-ai-slim gives us only
     # the extras we actually use. `anthropic` is the provider for
     # `anthropic:*` model strings; without it such a profile fails at load
     # with an ImportError.
@@ -51,12 +51,16 @@ dependencies = [
     # pydantic-ai supports the 1.x SDK.
     "anthropic>=0.105.0,<1",
     # mcp 2.x (PyPI since 2026-07-28) renamed FastMCP to MCPServer and
-    # changed other APIs; miragen/intervention_mcp.py imports the v1
-    # `mcp.server.fastmcp.FastMCP` directly. pydantic-ai-slim's `mcp` extra
+    # changed other APIs; miragen/voice_mcp.py (and memory_mcp.py) import
+    # the v1 `mcp.server.fastmcp.FastMCP` directly. pydantic-ai-slim's `mcp` extra
     # does not itself upper-bound this, so an unconstrained resolver can
     # silently pick an incompatible mcp and break at import time instead of
     # at install time.
     "mcp<2",
+    # The bridge MCP's run-token verifier (miragen/daemon/sessions/run_tokens.py,
+    # ES256). mcp already requires the same; declared because it is imported
+    # directly.
+    "pyjwt[crypto]>=2.10.1",
     # OTLP span export (miragen/telemetry.py). Same floor as mira-sdk's
     # telemetry module — the two must speak the same wire format and
     # attribute vocabulary (mira.* resource attributes, OTLP/HTTP).
@@ -73,8 +77,9 @@ dev = [
     # leaves a real gap in the series.
     "pytest-cov>=5.0",
     # The bridge MCP's OAuth guard is exercised by tests/test_hosted_bridge.py;
-    # CI installs `.[dev]` only.
-    "origo>=0.3.0",
+    # CI installs `.[dev]` only. 0.5.2 is the first origo with the upstream
+    # IdentityProvider's scopes, recheck_on_refresh and token_key_files.
+    "origo>=0.5.2",
     # tests/test_observability.py sends a real event through the SDK; without
     # it there the leak test would have nothing to exercise.
     "sentry-sdk[fastapi]==2.66.1",
@@ -97,16 +102,10 @@ claude-code = [
     # golden only if the change leaves the posture's meaning intact.
     "claude-agent-sdk==0.2.176",
 ]
-# Kimi Code executor backend (kimi-agent-sdk wraps the Kimi Code / kimi-cli
-# runtime; subscription OAuth lives under KIMI_CODE_HOME — see
-# docs/design/subscription-homes.md).
-kimi-code = [
-    "kimi-agent-sdk>=0.0.5",
-]
 # Grok Build client (MIT, in-repo). Install from monorepo path; also baked into
 # the published Docker image. Optional if you only use other backends.
 grok-build = [
-    "grok-build-client>=0.1.0",
+    "grok-build-client>=0.2.0",
 ]
 # miragend — the swarm lifecycle daemon (miragen/daemon/). The only process
 # that holds the Docker socket; miragen-mcp and mirarun are HTTP clients of
@@ -117,13 +116,14 @@ daemon = [
     "sqlalchemy>=2.0",
     # The bridge MCP mount's OAuth credential class (claude.ai custom
     # connectors); the same drop-in provider Loimi/miradeploy/mirarun use.
-    "origo>=0.3.0",
+    # >=0.5.2: upstream OIDC sign-in (MCP_IDP_*) with scopes and re-check.
+    "origo>=0.5.2",
 ]
 # The session plane alone (docs/external-sessions.md): a hosted or local
 # miragend that serves Claude Code/Codex sessions and the bridge MCP without
 # Docker. `daemon` is a superset.
 bridge = [
-    "origo>=0.3.0",
+    "origo>=0.5.2",
 ]
 # Optional error reporting for miragend and the memory worker
 # (miragen/observability.py). Inert without SENTRY_DSN. Pinned exactly: an SDK
@@ -146,6 +146,8 @@ miragend-spoke = "miragen.daemon.spoke.main:main"
 # The stdlib-only harness adapter (miragen_hook/): what Claude Code / Codex
 # hook entries invoke. Imports nothing from `miragen` on purpose.
 miragen-hook = "miragen_hook.client:main"
+# The local console (docs/console.md): its own loopback process, never miragend.
+miragen-console = "miragen.console.server:main"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

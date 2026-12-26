@@ -79,13 +79,6 @@ class TestVoiceSpec:
         )
         assert profile.on_complete.speak is True
 
-    def test_executor_profile_may_have_voice(self):
-        profile = AgentProfile.model_validate({
-            "name": "a", "mode": "interactive", "triggers": [{"type": "http"}],
-            "voice": {"url": "http://tts.lan/speak"},
-            "executor": {"executor": "codex", "instructions": "work"},
-        })
-        assert profile.voice is not None
 
 
 # ── Backends ─────────────────────────────────────────────────────────────────

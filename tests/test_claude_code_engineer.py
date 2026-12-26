@@ -21,6 +21,7 @@ import pytest
 sdk = pytest.importorskip("claude_agent_sdk")
 
 import httpx  # noqa: E402
+from pydantic import ValidationError
 
 from miragen.harness import build_model_harness  # noqa: E402
 from miragen.harness.claude_code import (  # noqa: E402
@@ -86,6 +87,7 @@ class Env:
         self.tmp_path = tmp_path
         self.home = tmp_path / "claude-home"
         self.harnesses: list[ClaudeCodeHarness] = []
+        self.script = _echo  # what the fake CLI answers; a test may replace it
         FakeClient.instances = []
 
     def harness(self, prof) -> ClaudeCodeHarness:
@@ -94,7 +96,7 @@ class Env:
                                       cli_path="/usr/bin/env")
         h = ClaudeCodeHarness(prof, ToolGateway(
             prof, native_capabilities=ClaudeCodeHarness.native_capabilities), settings,
-            client_factory=lambda o: FakeClient(o, self.home, lambda c, p: _echo(c, p)))
+            client_factory=lambda o: FakeClient(o, self.home, lambda c, p: self.script(c, p)))
         self.harnesses.append(h)
         return h
 
@@ -162,8 +164,15 @@ def test_the_harness_block_implies_contract_4_and_is_not_dumped_when_absent():
     ({"posture": "engineer", "env_passthrough": ["ANTHROPIC_API_KEY"]}, None, {}, "may not"),
     ({"posture": "engineer", "env_passthrough": ["GH_ENTERPRISE_TOKEN"]}, None, {}, "may not"),
     ({"posture": "engineer", "subagent_depth": -1}, None, {}, "greater than"),
-    ({"posture": "engineer", "ask_human": {"url": "https://md", "project": "p"}}, None, {},
-     "exactly one"),
+    ({"posture": "engineer", "ask_human": {"url": "https://md", "project": "p",
+                                           "to": ["owner"]}}, None, {}, "exactly one"),
+    # No default recipient: a question must name who it is for.
+    ({"posture": "engineer", "ask_human": {"url": "https://md", "project": "p",
+                                           "token_file": "/run/secrets/t"}}, None, {},
+     r"ask_human\.to\n\s+Field required"),
+    ({"posture": "engineer", "ask_human": {"url": "https://md", "project": "p",
+                                           "token_file": "/run/secrets/t", "to": []}}, None, {},
+     r"ask_human\.to\n\s+List should have at least 1 item"),
     ({"posture": "engineer"}, None, {"agent_type": "external"}, None),
 ])
 def test_invalid_harness_blocks_are_refused(harness, model, extra, message):
@@ -184,7 +193,7 @@ def test_invalid_harness_blocks_are_refused(harness, model, extra, message):
     "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "HOME", "PATH", "GITHUB_TOKEN",
     "SOME_SECRET", "HTTPS_PROXY", "AWS_SECRET_ACCESS_KEY", "SIGNING_KEY", "DB_PASSWORD",
     "GOOGLE_APPLICATION_CREDENTIALS", "ALL_PROXY", "all_proxy", "NODE_EXTRA_CA_CERTS",
-    "BASH_ENV", "MIRADESIGN_AGENT",
+    "BASH_ENV", "MIRADESIGN_AGENT", "MIRADESIGN_RUN_FILE",
 ])
 def test_passthrough_refuses_secrets_and_harness_configuration(name):
     assert passthrough_refused(name)
@@ -222,7 +231,8 @@ def test_an_explicit_name_rescues_an_unusable_url_tail():
     {"posture": "engineer", "subagent_depth": 2, "plugin_dirs": ["/p"],
      "env_passthrough": ["MIRADESIGN_URL"], "repositories": [{"url": "https://b/o/r.git"}],
      "git_broker": {"host": "b", "credential_file": "/run/secrets/c"},
-     "ask_human": {"url": "https://md", "project": "p", "token_file": "/run/secrets/t"}},
+     "ask_human": {"url": "https://md", "project": "p", "token_file": "/run/secrets/t",
+                   "to": ["owner"]}},
 ])
 @pytest.mark.parametrize("mode", ["python", "json"])
 def test_profiles_survive_a_serialization_round_trip(harness, mode):
@@ -622,7 +632,7 @@ class FakeMiraDesignMCP:
     MiraDesign mounts it) with MiraDesign's `post` signature, served in
     process through httpx's ASGI transport."""
 
-    def __init__(self, *, reply="ok: question 0a1b2c3d in thread 9f8e7d6c, directed at @ilari. "
+    def __init__(self, *, reply="ok: question 0a1b2c3d in thread 9f8e7d6c, directed at @owner. "
                                  "It is also in their attention queue (MiraRun), where they "
                                  "decide it. Do not wait or poll: carry on."):
         from mcp.server.fastmcp import FastMCP
@@ -669,6 +679,7 @@ class FakeMiraDesignMCP:
 
 
 def _ask(fake, *, token_env="MD_TOKEN", environ=None, current=None, sessions=None, **spec):
+    spec.setdefault("to", ["owner"])
     md = AskHumanMiraDesignSpec(url="https://design.example", project="lane",
                                 token_env=token_env, **spec)
     sessions = {"inst-a": "sess-a"} if sessions is None else sessions
@@ -678,13 +689,23 @@ def _ask(fake, *, token_env="MD_TOKEN", environ=None, current=None, sessions=Non
                                 httpx_client_factory=fake.factory)
 
 
+@pytest.mark.parametrize("to, error", [(None, "missing"), ([], "too_short")])
+def test_ask_human_has_no_default_recipient(to, error):
+    fields = {"url": "https://design.example", "project": "lane", "token_env": "T"}
+    if to is not None:
+        fields["to"] = to
+    with pytest.raises(ValidationError) as exc:
+        AskHumanMiraDesignSpec(**fields)
+    assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [(("to",), error)]
+
+
 async def test_ask_human_posts_as_the_calling_session_through_miradesign_mcp():
     async with FakeMiraDesignMCP().running() as fake:
         out = await _ask(fake)("Merge the schema change now or wait for review?",
                                work_item="#12")
     assert fake.calls == [{"session": "claude-code:sess-a", "kind": "question",
                            "body": "Merge the schema change now or wait for review?",
-                           "to": ["ilari"], "project": "lane", "work_item": "lane#12"}]
+                           "to": ["owner"], "project": "lane", "work_item": "lane#12"}]
     posts = [h for h in fake.headers if h.get("authorization")]
     assert posts and {h["authorization"] for h in posts} == {"Bearer md-secret"}
     assert {h["x-harness-session"] for h in posts} == {"claude-code:sess-a"}
@@ -693,10 +714,10 @@ async def test_ask_human_posts_as_the_calling_session_through_miradesign_mcp():
 
 async def test_ask_human_without_a_work_item_opens_a_thread_with_a_subject():
     async with FakeMiraDesignMCP().running() as fake:
-        await _ask(fake, to=["ilari", "eemeli"])("Which region?\nDetails…")
+        await _ask(fake, to=["owner", "reviewer"])("Which region?\nDetails…")
     (call,) = fake.calls
     assert call["subject"] == "Which region?" and "work_item" not in call
-    assert call["to"] == ["ilari", "eemeli"]
+    assert call["to"] == ["owner", "reviewer"]
 
 
 @pytest.mark.parametrize("ref, expected", [
@@ -752,7 +773,8 @@ async def test_a_refused_bearer_is_reported_as_http_401_not_unreachable():
             lambda r: httpx.Response(401, json={"error": "unknown token"})),
             headers=headers, timeout=timeout, auth=auth)
 
-    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="T")
+    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="T",
+                                to=["owner"])
     tool = build_ask_human_tool(md, "eng", lambda: (None, "inst-a"), {"inst-a": "s"}.get,
                                 environ={"T": "x"}, httpx_client_factory=refusing, timeout_s=5)
     with pytest.raises(AskHumanFailed, match=r"HTTP 401 \(check ask_human's MiraDesign MCP bearer\)"):
@@ -794,7 +816,7 @@ async def test_a_miradesign_refusal_is_a_tool_error():
 
 
 async def test_an_ok_without_guidance_gets_the_dont_wait_note():
-    async with FakeMiraDesignMCP(reply="ok: question 1 in thread 2, directed at @ilari.").running() as fake:
+    async with FakeMiraDesignMCP(reply="ok: question 1 in thread 2, directed at @owner.").running() as fake:
         out = await _ask(fake)("Q?")
     assert out.startswith("ok: question 1") and "Do not wait" in out
 
@@ -816,7 +838,8 @@ async def test_ask_human_failures_are_tool_errors():
         return httpx.AsyncClient(transport=httpx.MockTransport(refuse_connection),
                                  headers=headers, timeout=timeout, auth=auth)
 
-    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="T")
+    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="T",
+                                to=["owner"])
     tool = build_ask_human_tool(md, "eng", lambda: (None, "inst-a"), {"inst-a": "s"}.get,
                                 environ={"T": "x"}, httpx_client_factory=unreachable,
                                 timeout_s=5)
@@ -827,7 +850,8 @@ async def test_ask_human_failures_are_tool_errors():
 async def test_ask_human_through_the_gateway_uses_the_calling_instances_session():
     from miragen.harness.gateway import current_call
 
-    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="MD")
+    md = AskHumanMiraDesignSpec(url="https://design.example", project="lane", token_env="MD",
+                                to=["owner"])
     async with FakeMiraDesignMCP().running() as fake:
         tool = build_ask_human_tool(md, "eng", current_call,
                                     {"inst-a": "sess-a", "inst-b": "sess-b"}.get,
@@ -853,7 +877,8 @@ async def test_ask_human_reaches_the_gateway_only_for_engineers(tmp_path, monkey
     from miragen.harness.gateway import _CURRENT
 
     monkeypatch.setenv("MIRAGEN_CLAUDE_HOME", str(tmp_path / "claude-home"))
-    ask = {"url": "https://design.example", "project": "lane", "token_env": "MD_TOKEN"}
+    ask = {"url": "https://design.example", "project": "lane", "token_env": "MD_TOKEN",
+           "to": ["owner"]}
     harness, gw = build_model_harness(engineer_profile(ask_human=ask), runs_root=tmp_path)
     assert "ask_human" in gw._local
     # The tool's session resolver is bound to the harness built after it.
@@ -890,3 +915,284 @@ async def test_the_engineer_posture_carries_refs_too(env):
     assert {k: child[k] for k in MIRARUN_ENV} == MIRARUN_ENV
     assert child["MIRADESIGN_AGENT"] == "lane-a-engineer-1"
     assert set(MIRARUN_ENV) <= set(child["MIRAGEN_ENV_KEEP"].split())
+
+
+def _token_file_state(path: Path) -> tuple[str, int] | None:
+    if not path.exists():
+        return None
+    return path.read_text(), path.stat().st_mode & 0o777
+
+
+async def test_the_miradesign_run_token_is_in_its_file_for_exactly_the_turn(env):
+    """An agent MiraRun runs gets its MiraDesign run token (at most 900 s) in
+    each turn's secret_env. The plugin's hooks and headersHelper read it from
+    the file MIRADESIGN_RUN_FILE names, so the harness writes it there for the
+    turn (0600 in a 0700 directory, never in the child's environment or argv)
+    and removes it at turn end. A turn without a token has no file: the plugin falls through to
+    its static token."""
+    seen: list[tuple[str, int] | None] = []
+
+    def script(client, prompt):
+        seen.append(_token_file_state(Path(client.options.env["MIRADESIGN_RUN_FILE"])))
+        yield from _echo(client, prompt)
+
+    env.script = script
+    h = env.harness(engineer_profile())
+    await h.run(turn("one", instance="lane-a-engineer-1",
+                     secret_env={"MIRADESIGN_TOKEN": "rt-secret-1"}))
+    client_env = FakeClient.instances[0].options.env
+    path = Path(client_env["MIRADESIGN_RUN_FILE"])
+    assert not path.exists()  # gone between turns
+    await h.run(turn("two", instance="lane-a-engineer-1", run_id="r2",
+                     secret_env={"MIRADESIGN_TOKEN": "rt-secret-2", "OTHER": "x"}))
+    await h.run(turn("three", instance="lane-a-engineer-1", run_id="r3"))
+    assert seen == [("rt-secret-1", 0o600), ("rt-secret-2", 0o600), None]
+    assert len(FakeClient.instances) == 1  # one long-lived process, re-read per turn
+    assert not path.exists()
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert path.parent == env.home / "run-tokens"
+    assert "lane-a-engineer-1" not in path.name  # a digest, never the instance name
+    assert list(path.parent.iterdir()) == []  # no temp file left behind
+    assert "MIRADESIGN_RUN_FILE" in client_env["MIRAGEN_ENV_KEEP"].split()
+    assert "MIRADESIGN_TOKEN" not in client_env
+    assert "rt-secret" not in repr(FakeClient.instances[0].options)
+
+
+async def test_each_instance_and_one_off_run_has_its_own_token_file(env):
+    seen: dict[str, tuple[str, int] | None] = {}
+
+    def script(client, prompt):
+        seen[prompt] = _token_file_state(Path(client.options.env["MIRADESIGN_RUN_FILE"]))
+        yield from _echo(client, prompt)
+
+    env.script = script
+    h = env.harness(engineer_profile())
+    await h.run(turn("a", instance="lane-a-engineer-1", secret_env={"MIRADESIGN_TOKEN": "t-a"}))
+    await h.run(turn("b", instance="lane-a-engineer-2", secret_env={"MIRADESIGN_TOKEN": "t-b"}))
+    await h.run(turn("c", instance=None, use_history=False, run_id="once",
+                     secret_env={"MIRADESIGN_TOKEN": "t-c"}))
+    assert seen == {"a": ("t-a", 0o600), "b": ("t-b", 0o600), "c": ("t-c", 0o600)}
+    paths = {c.options.env["MIRADESIGN_RUN_FILE"] for c in FakeClient.instances}
+    assert len(paths) == 3
+    assert not any(Path(p).exists() for p in paths)
+
+
+async def test_a_failed_turn_still_removes_the_run_token(env):
+    def script(client, prompt):
+        raise RuntimeError("the CLI died")
+        yield  # pragma: no cover
+
+    env.script = script
+    h = env.harness(engineer_profile())
+    with pytest.raises(ClaudeCodeHarnessError):
+        await h.run(turn("one", instance="lane-a-engineer-1",
+                         secret_env={"MIRADESIGN_TOKEN": "rt-secret-1"}))
+    path = Path(FakeClient.instances[0].options.env["MIRADESIGN_RUN_FILE"])
+    assert not path.exists()
+
+
+async def test_a_token_left_by_a_killed_process_is_removed_at_startup(env):
+    stale = env.home / "run-tokens" / "0123.miradesign"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("rt-secret-old")
+    env.harness(engineer_profile())
+    assert not stale.exists()
+
+
+async def test_the_locked_posture_never_writes_a_run_token(env):
+    """The locked posture loads no plugins: nothing reads the file there, so
+    the token never touches disk and the child's environment is unchanged."""
+    seen: list[str] = []
+
+    def script(client, prompt):
+        seen.append(prompt)
+        yield from _echo(client, prompt)
+
+    env.script = script
+    h = env.harness(snap.profile({}))
+    await h.run(turn("one", secret_env={"MIRADESIGN_TOKEN": "rt-secret-1"}))
+    assert seen == ["one"]
+    assert "MIRADESIGN_RUN_FILE" not in FakeClient.instances[0].options.env
+    assert not (env.home / "run-tokens").exists()
+
+
+async def test_the_run_token_is_on_disk_before_the_process_connects(env, monkeypatch):
+    """Claude Code runs a plugin's headersHelper when it connects the plugin's
+    MCP servers, at process start: the file must already hold the turn's
+    token then, for an instance's first turn and for a one-off run alike."""
+    at_connect: list[tuple[str, int] | None] = []
+    connect = FakeClient.connect
+
+    async def recording_connect(self):
+        at_connect.append(_token_file_state(Path(self.options.env["MIRADESIGN_RUN_FILE"])))
+        await connect(self)
+
+    monkeypatch.setattr(FakeClient, "connect", recording_connect)
+    h = env.harness(engineer_profile())
+    await h.run(turn("one", instance="lane-a-engineer-1",
+                     secret_env={"MIRADESIGN_TOKEN": "rt-secret-1"}))
+    await h.run(turn("once", instance=None, use_history=False, run_id="r-once",
+                     secret_env={"MIRADESIGN_TOKEN": "rt-secret-2"}))
+    assert at_connect == [("rt-secret-1", 0o600), ("rt-secret-2", 0o600)]
+    assert not any(Path(c.options.env["MIRADESIGN_RUN_FILE"]).exists()
+                   for c in FakeClient.instances)
+
+
+async def test_a_reused_process_reconnects_miradesign_when_the_token_changes(env, monkeypatch):
+    """A running process keeps the headers its headersHelper returned at
+    connect (CLI 2.1.316: a later tool call still sent the old token after the
+    file changed); reconnecting the server re-runs the helper. So a turn whose
+    token differs from the one the connection carries reconnects the plugin's
+    server first, and one with the same token does not."""
+    monkeypatch.setattr(FakeClient, "mcp_servers", [
+        {"name": "gw", "status": "connected"},
+        {"name": "plugin:miradesign:miradesign", "status": "connected"}])
+    at_query: list[tuple[list[str], tuple[str, int] | None]] = []
+
+    def script(client, prompt):
+        at_query.append((list(client.reconnects),
+                         _token_file_state(Path(client.options.env["MIRADESIGN_RUN_FILE"]))))
+        yield from _echo(client, prompt)
+
+    env.script = script
+    h = env.harness(engineer_profile())
+    for n, token in enumerate(["t-1", "t-2", "t-2", None, None, "t-3"]):
+        await h.run(turn(f"p{n}", instance="lane-a-engineer-1", run_id=f"r{n}",
+                         secret_env={"MIRADESIGN_TOKEN": token} if token else None))
+    assert len(FakeClient.instances) == 1
+    server = "plugin:miradesign:miradesign"
+    assert [r for r, _ in at_query] == [[], [server], [server], [server, server],
+                                        [server, server], [server, server, server]]
+    assert [f for _, f in at_query] == [("t-1", 0o600), ("t-2", 0o600), ("t-2", 0o600),
+                                        None, None, ("t-3", 0o600)]
+
+
+async def test_no_reconnect_without_the_miradesign_server(env, monkeypatch):
+    monkeypatch.setattr(FakeClient, "mcp_servers", [
+        {"name": "gw", "status": "connected"},
+        {"name": "plugin:miradesign:miradesign", "status": "disabled"}])
+    h = env.harness(engineer_profile())
+    for n in range(2):
+        await h.run(turn(f"p{n}", instance="lane-a-engineer-1", run_id=f"r{n}",
+                         secret_env={"MIRADESIGN_TOKEN": f"t-{n}"}))
+    assert FakeClient.instances[0].reconnects == []
+
+
+async def test_a_failed_reconnect_does_not_fail_the_turn_and_is_retried(env, monkeypatch, caplog):
+    monkeypatch.setattr(FakeClient, "mcp_servers", [
+        {"name": "plugin:miradesign:miradesign", "status": "connected"}])
+    calls: list[str] = []
+
+    async def failing_reconnect(self, name):
+        calls.append(name)
+        if len(calls) == 1:
+            raise RuntimeError("rt-secret-2 rejected")
+
+    monkeypatch.setattr(FakeClient, "reconnect_mcp_server", failing_reconnect)
+    h = env.harness(engineer_profile())
+    for n, token in enumerate(["t-1", "t-2", "t-2"]):
+        result = await h.run(turn(f"p{n}", instance="lane-a-engineer-1", run_id=f"r{n}",
+                                  secret_env={"MIRADESIGN_TOKEN": token}))
+        assert result.output == "ok"
+    # Turn 2's reconnect failed; turn 3 (same token) tries again.
+    assert calls == ["plugin:miradesign:miradesign"] * 2
+    assert "could not reconnect" in caplog.text
+    assert "rt-secret" not in caplog.text
+
+
+async def test_a_turn_cancelled_mid_reconnect_leaves_the_connection_unknown(env, monkeypatch):
+    """A turn cancelled while reconnecting may have left the new token on the
+    connection: the next turn reconnects even if its token matches the one
+    recorded before the cancelled turn."""
+    monkeypatch.setattr(FakeClient, "mcp_servers", [
+        {"name": "plugin:miradesign:miradesign", "status": "connected"}])
+    calls: list[str] = []
+    started = asyncio.Event()
+
+    async def hanging_reconnect(self, name):
+        calls.append(name)
+        if len(calls) == 1:
+            started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(FakeClient, "reconnect_mcp_server", hanging_reconnect)
+    h = env.harness(engineer_profile())
+    # Spawned without a token: the connection carries none.
+    assert (await h.run(turn("p0", instance="lane-a-engineer-1", run_id="r0"))).output == "ok"
+    cancelled = asyncio.create_task(h.run(turn("p1", instance="lane-a-engineer-1", run_id="r1",
+                                               secret_env={"MIRADESIGN_TOKEN": "t-1"})))
+    await started.wait()
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    # No token again, as before the cancelled turn: still reconnects.
+    assert (await h.run(turn("p2", instance="lane-a-engineer-1", run_id="r2"))).output == "ok"
+    assert calls == ["plugin:miradesign:miradesign"] * 2
+
+
+async def test_concurrent_turns_never_touch_each_others_token_file(env):
+    """A second turn of the same instance waits for the first to finish
+    before it writes its token: the first turn's file is never overwritten or
+    removed under it."""
+    release = asyncio.Event()
+    seen: dict[str, list] = {}
+
+    async def script(client, prompt):
+        path = Path(client.options.env["MIRADESIGN_RUN_FILE"])
+        seen.setdefault(prompt, []).append(_token_file_state(path))
+        if prompt == "first":
+            await release.wait()
+            seen[prompt].append(_token_file_state(path))
+        for message in _echo(client, prompt):
+            yield message
+
+    env.script = script
+    h = env.harness(engineer_profile())
+    first = asyncio.create_task(h.run(turn("first", instance="lane-a-engineer-1", run_id="r1",
+                                           secret_env={"MIRADESIGN_TOKEN": "t-first"})))
+    while "first" not in seen:
+        await asyncio.sleep(0)
+    second = asyncio.create_task(h.run(turn("second", instance="lane-a-engineer-1", run_id="r2",
+                                            secret_env={"MIRADESIGN_TOKEN": "t-second"})))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    path = Path(FakeClient.instances[0].options.env["MIRADESIGN_RUN_FILE"])
+    assert _token_file_state(path) == ("t-first", 0o600)
+    release.set()
+    await asyncio.gather(first, second)
+    assert seen == {"first": [("t-first", 0o600), ("t-first", 0o600)],
+                    "second": [("t-second", 0o600)]}
+    assert not path.exists()
+    assert h._turn_slots == {}
+
+
+async def test_a_symlinked_run_token_directory_is_refused(env, tmp_path):
+    """The startup sweep never follows a symlinked run-tokens directory, and
+    neither does a turn: it fails with a harness error (not a raw OSError)
+    and writes nothing through the link."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o755)
+    (elsewhere / "keep.miradesign").write_text("not ours")
+    env.home.mkdir(parents=True, exist_ok=True)
+    (env.home / "run-tokens").symlink_to(elsewhere)
+    h = env.harness(engineer_profile())
+    assert (elsewhere / "keep.miradesign").exists()  # the sweep left it alone
+    with pytest.raises(ClaudeCodeHarnessError, match="MiraDesign run file"):
+        await h.run(turn("one", instance="lane-a-engineer-1",
+                         secret_env={"MIRADESIGN_TOKEN": "rt-secret-1"}))
+    assert sorted(p.name for p in elsewhere.iterdir()) == ["keep.miradesign"]
+    assert elsewhere.stat().st_mode & 0o777 == 0o755
+    assert FakeClient.instances == []  # refused before any process started
+
+
+async def test_a_token_write_failure_is_a_harness_error(env, monkeypatch):
+    h = env.harness(engineer_profile())
+
+    def fail(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("miragen.harness.claude_code.tempfile.mkstemp", fail)
+    with pytest.raises(ClaudeCodeHarnessError, match="OSError"):
+        await h.run(turn("one", instance="lane-a-engineer-1",
+                         secret_env={"MIRADESIGN_TOKEN": "rt-secret-1"}))
+    assert FakeClient.instances == []

@@ -7,22 +7,22 @@ import os
 from pathlib import Path
 
 from miragen.harness.base import (
-    PYDANTIC_AI, Harness, HarnessResult, HarnessStream, HarnessTurn, InstanceBusyError,
-    parse_harness_model,
+    PYDANTIC_AI, Effort, Harness, HarnessResult, HarnessStream, HarnessTurn, InstanceBusyError,
+    TaskStream, parse_harness_model,
 )
 from miragen.harness.pydantic_ai import PydanticAIHarness
 from miragen.models import AgentProfile
 
 __all__ = [
-    "PYDANTIC_AI", "Harness", "HarnessResult", "HarnessStream", "HarnessTurn",
-    "InstanceBusyError", "PydanticAIHarness", "build_model_harness", "forget_inactive_harnesses",
+    "PYDANTIC_AI", "Effort", "Harness", "HarnessResult", "HarnessStream", "HarnessTurn",
+    "InstanceBusyError", "PydanticAIHarness", "TaskStream", "build_model_harness", "forget_inactive_harnesses",
     "parse_harness_model", "profile_harness", "pydantic_ai_model",
 ]
 
 
 def profile_harness(profile: AgentProfile) -> str:
-    """Which harness runs this profile's base-tier turns ('pydantic-ai' for
-    executor-tier profiles too — they have no base-tier turns)."""
+    """Which harness runs this profile's base-tier turns ('pydantic-ai'
+    when the profile has no spec)."""
     if profile.spec is None:
         return PYDANTIC_AI
     return parse_harness_model(profile.spec.model)[0]

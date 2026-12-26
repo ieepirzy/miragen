@@ -31,6 +31,7 @@ _OUTCOMES_KEPT = 200
 class _AsyncEntry:
     execute: AsyncExecute
     handle: asyncio.TimerHandle
+    run_id: str | None = None
 
 
 class ApprovalBroker:
@@ -98,12 +99,21 @@ class ApprovalBroker:
             )
 
         handle = loop.call_later(timeout_s, _expire)
-        future.add_done_callback(lambda _: handle.cancel())
+
+        def _done(done: asyncio.Future[ApprovalResponse]) -> None:
+            handle.cancel()
+            if done.cancelled():
+                # The turn that waited was stopped: nobody is left to answer.
+                self._futures.pop(request.request_id, None)
+                if self._pending.pop(request.request_id, None) is not None:
+                    self._bump()
+
+        future.add_done_callback(_done)
         self._bump()
         return future
 
     def submit_async(self, request: ApprovalRequest, timeout_s: int,
-                     execute: AsyncExecute) -> PendingApproval:
+                     execute: AsyncExecute, *, run_id: str | None = None) -> PendingApproval:
         """Park an async request: nothing waits on it. Approving it through
         resolve_async runs `execute`; denial or expiry never does."""
         now = datetime.now(timezone.utc)
@@ -119,9 +129,25 @@ class ApprovalBroker:
                 self._bump()
 
         handle = asyncio.get_event_loop().call_later(timeout_s, _expire)
-        self._async[request.request_id] = _AsyncEntry(execute=execute, handle=handle)
+        self._async[request.request_id] = _AsyncEntry(execute=execute, handle=handle,
+                                                        run_id=run_id)
         self._bump()
         return pending
+
+    def withdraw_run(self, run_id: str) -> int:
+        """Drop the async requests a stopped run left behind: approving one
+        later must not act for a run a person stopped. One already approved
+        is a person's own decision and keeps running."""
+        withdrawn = [key for key, entry in self._async.items() if entry.run_id == run_id]
+        for request_id in withdrawn:
+            self._async.pop(request_id).handle.cancel()
+            pending = self._pending.pop(request_id, None)
+            if pending is not None:
+                self._store(pending.request, {"executed": False, "approved": False,
+                                              "withdrawn": True, "reason": "the run was stopped"})
+        if withdrawn:
+            self._bump()
+        return len(withdrawn)
 
     def is_async(self, request_id: str) -> bool:
         return request_id in self._async

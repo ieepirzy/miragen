@@ -216,7 +216,7 @@ class TestBuildAgent:
             build_agent(profile)
             mock_resolve.assert_called_once_with(["WebSearch"], secret_env=None)
             kw = MockAgent.call_args.kwargs
-            assert kw["capabilities"] == [fake_cap]
+            assert kw["capabilities"][0] is fake_cap
 
     def test_unknown_tool_raises_value_error(self):
         profile = _profile(tools=["ghost_tool"])

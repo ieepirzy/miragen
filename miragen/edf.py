@@ -523,7 +523,7 @@ _SANDBOX_MODES = {
 # model-tier document on its own (fail-closed). Clients feature-detect the
 # capability string, not the schema version.
 _MODEL_KIND = "model"
-_RESOLVABLE_KINDS = {"codex", "claude-code", _MODEL_KIND}
+_RESOLVABLE_KINDS = {_MODEL_KIND}  # executor tier retired; only the model tier resolves
 
 _MCP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
@@ -551,16 +551,17 @@ def _resolve_model_tier_spec(
         )
 
     if spec.workspace.repositories:
-        # Workspace checkout is executor-tier machinery the model tier does
-        # not have yet — not something about the tier that forbids it.
-        # Refused rather than accepted-and-ignored because a checkout plan
-        # nothing acts on yields a run that looks successful while the agent
-        # never saw the code.
+        # The model tier has no workspace checkout yet (the retired executor
+        # tier was the only one that had it) — not something about the tier
+        # that forbids it. Refused rather than accepted-and-ignored because a
+        # checkout plan nothing acts on yields a run that looks successful
+        # while the agent never saw the code.
         raise _error(
             "spec.workspace.repositories",
             "the model tier does not prepare a workspace checkout yet, so "
-            "declared repositories would never be materialised. Use an "
-            "executor-tier kind for runs that need a repository tree",
+            "declared repositories would never be materialised. Leave "
+            "spec.workspace.repositories empty; no kind that resolves today "
+            "checks out a repository tree for the run",
         )
 
     capabilities: list[Any] = []
@@ -639,8 +640,8 @@ def resolve_edf(
     if kind not in _RESOLVABLE_KINDS:
         raise _error(
             "spec.executor.kind",
-            f"unsupported executor kind '{kind}'; resolvable kinds: {sorted(_RESOLVABLE_KINDS)} "
-            "(spawn is not expressible in EDF v1alpha1 — it requires an argv template)",
+            f"unsupported kind '{kind}'; resolvable kinds: {sorted(_RESOLVABLE_KINDS)} "
+            "(the executor tier is retired — only the model tier resolves)",
         )
 
     mcp_servers: list[dict[str, Any]] = []
@@ -674,23 +675,7 @@ def resolve_edf(
         "mode": "interactive",
         "triggers": [{"type": "http"}],
     }
-    if kind == _MODEL_KIND:
-        profile_doc["spec"] = _resolve_model_tier_spec(spec, context, mcp_servers, warnings)
-    else:
-        executor_spec: dict[str, Any] = {
-            "executor": kind,
-            "instructions": context.instructions or DEFAULT_INSTRUCTIONS,
-            "model": spec.executor.model,
-            "sandbox_mode": _SANDBOX_MODES[spec.executor.sandbox.mode],
-            "approval_policy": "never" if spec.executor.approvals.unattended else "on-request",
-            "network_access": spec.network.outbound == "allowlist",
-            "web_search": spec.tools.web_search,
-            "reasoning_effort": spec.executor.reasoning_effort,
-            "turn_timeout_s": parse_duration(spec.executor.timeout),
-        }
-        if mcp_servers:
-            executor_spec["mcp_servers"] = mcp_servers
-        profile_doc["executor"] = executor_spec
+    profile_doc["spec"] = _resolve_model_tier_spec(spec, context, mcp_servers, warnings)
     if spec.executor.budget is not None:
         profile_doc["limits"] = {"tokens_per_run": spec.executor.budget.tokens_per_run}
 

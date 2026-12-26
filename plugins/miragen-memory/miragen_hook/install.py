@@ -80,12 +80,6 @@ EVENTS_BY_HARNESS = {
     "codex": CODEX_EVENTS,
     "grok-build": GROK_BUILD_EVENTS,
 }
-# The in-container bridge (`miragen memory-hook codex`, executor tier) does
-# the Loimi write inside the hook process, bounded at 8 s — its entries get
-# room for that. The forwarding adapter only hands off to the daemon.
-CODEX_BRIDGE_EVENTS = tuple(
-    (event, 3 if event == "SessionEnd" else 10) for event, _ in CODEX_EVENTS
-)
 
 
 def default_settings_path(harness: str) -> Path:
@@ -249,9 +243,3 @@ def install_hooks(
 
 def uninstall_hooks(harness: str, *, settings_path: Path | None = None) -> Path:
     return remove_hook_entries(settings_path or default_settings_path(harness))
-
-
-def install_codex_hooks(hooks_path: Path, command: str = "miragen memory-hook codex") -> None:
-    """The in-container Codex path (executor tier): entries point at the
-    in-process bridge by default. Kept for the codex executor adapter."""
-    install_hook_entries(hooks_path, command, CODEX_BRIDGE_EVENTS)

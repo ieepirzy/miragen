@@ -53,11 +53,11 @@ async def _wait(c, run_id):
 async def test_launch_into_instance_with_history(client):
     c, agent = client
     body = {"prompt": "p", "idempotency_key": "k1", "instance": "tg-111", "use_history": True}
-    r = await c.post("/executor-runs", json=body)
+    r = await c.post("/runs", json=body)
     assert r.status_code == 202, r.text
     rec = await _wait(c, r.json()["run_id"])
     assert rec["status"] == "succeeded" and rec["instance"] == "tg-111" and rec["use_history"] is True
-    dup = await c.post("/executor-runs", json=body)
+    dup = await c.post("/runs", json=body)
     assert dup.status_code == 200 and dup.json()["duplicate"] is True
     assert agent.run.await_count == 1
 
@@ -65,14 +65,14 @@ async def test_launch_into_instance_with_history(client):
 async def test_busy_instance_answers_429(client):
     c, _ = client
     app_module._busy_instances.add("tg-111")
-    r = await c.post("/executor-runs", json={"prompt": "p", "idempotency_key": "k2",
+    r = await c.post("/runs", json={"prompt": "p", "idempotency_key": "k2",
                                              "instance": "tg-111", "use_history": True})
     assert r.status_code == 429
 
 
 async def test_bad_instance_name_is_rejected(client):
     c, _ = client
-    r = await c.post("/executor-runs", json={"prompt": "p", "idempotency_key": "k3",
+    r = await c.post("/runs", json={"prompt": "p", "idempotency_key": "k3",
                                              "instance": "Not Valid!"})
     assert r.status_code == 422
 
@@ -162,17 +162,17 @@ async def test_a_turn_carries_its_refs_into_the_run_record(client):
 
 async def test_a_launch_carries_its_run_id_and_a_bad_ref_never_costs_it(client):
     c, _agent = client
-    r = await c.post("/executor-runs", json={"prompt": "p", "idempotency_key": "k1",
+    r = await c.post("/runs", json={"prompt": "p", "idempotency_key": "k1",
                                              "mirarun": {"run_id": "4f0c2a7e"}})
     assert r.status_code == 202, r.text
     rec = await _wait(c, r.json()["run_id"])
     assert rec["provenance"]["mirarun"] == {"run_id": "4f0c2a7e"}
     # A malformed pointer never costs the launch: that key is dropped.
-    bad = await c.post("/executor-runs", json={"prompt": "p", "idempotency_key": "k2",
+    bad = await c.post("/runs", json={"prompt": "p", "idempotency_key": "k2",
                                                "mirarun": {"run_id": "no spaces"}})
     assert bad.status_code == 202, bad.text
     rec = await _wait(c, bad.json()["run_id"])
     assert rec["status"] == "succeeded" and "mirarun" not in (rec["provenance"] or {})
-    none = await c.post("/executor-runs", json={"prompt": "p", "idempotency_key": "k3"})
+    none = await c.post("/runs", json={"prompt": "p", "idempotency_key": "k3"})
     rec = await _wait(c, none.json()["run_id"])
     assert "mirarun" not in (rec["provenance"] or {})

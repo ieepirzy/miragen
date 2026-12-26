@@ -4,6 +4,10 @@
 miragen would do against a contract proposed on the mirarun side
 (ieepirzy/mirarun#86, not merged when this was written).
 
+**Superseded in part, 2026-12:** the executor tier was retired (2026-12); its structured interventions, workspaces and diffs no longer exist. Section 2's
+"executor runs" no longer exist, so the intervention-based flow below
+has nothing to carry until the model tier has a durable equivalent.
+
 ## 1. The direction
 
 Attention is pushed, not pulled (Ilari, 2026-09-30, written into
@@ -29,9 +33,8 @@ a `POST` to the source's configured answer URL, with the decision id as
 
 - **Executor runs** raise a structured intervention (`ask_human`, or the
   `.miragen/intervention.json` file). The run suspends; the answer arrives
-  as `POST /runs/{id}/resume` with the intervention id.
-  `docs/design/structured-interventions.md`. A control plane learns of the
-  question by polling the run.
+  as `POST /runs/{id}/resume` with the intervention id. A control plane
+  learns of the question by polling the run.
 - **Model-tier agents** gate tools through `/approvals`, held in memory
   and lost on restart (`docs/design/run-records-and-approvals.md`).
 - **A stopped agent** gets nothing. The daemon answers a launch with 409

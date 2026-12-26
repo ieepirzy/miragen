@@ -380,11 +380,8 @@ def validate_profile_text(source: str, *, environ: Mapping[str, str] | None = No
             if name
         ],
     }
-    if profile.is_executor:
-        summary["executor"] = profile.executor.executor
-    else:
-        summary["model"] = profile.spec.model
-        summary["capabilities"] = list(profile.spec.capabilities or [])
+    summary["model"] = profile.spec.model
+    summary["capabilities"] = list(profile.spec.capabilities or [])
     # The contract level a runtime must support to execute this profile —
     # what miragend checks the spawn image against (#75).
     summary["profile_contract"] = profile.required_contract()
@@ -1049,8 +1046,8 @@ class LifecycleCore:
 
     def _load_profile_text(self, name: str, text: str) -> AgentProfile:
         """`text` as the agent's container will load it: through the loader
-        (`executor: ${KIND:-claude-code}` and `model: ${MODEL:-claude-code:x}`
-        are valid profiles, and only interpolation reveals what they say),
+        (`model: ${MODEL:-claude-code:x}` is a valid profile, and only
+        interpolation reveals what it says),
         against the container's view of the environment (_container_view),
         anchored at the agent's own path so a relative instructions_file
         resolves. Raises when it does not load."""
@@ -1061,15 +1058,6 @@ class LifecycleCore:
             allowed_hosts=allowed_hosts_from_env(self._environ),
             environ=self._container_view(),
         )
-
-    def _profile_kind(self, name: str, text: str) -> str:
-        """Executor kind `text` declares; "" for model tier or a profile that
-        does not load."""
-        try:
-            profile = self._load_profile_text(name, text)
-        except Exception:
-            return ""
-        return profile.executor.executor if profile.executor is not None else ""
 
     def _credentials_for(self, name: str, text: str | None) -> CredentialPlan:
         """What the profile `text` entitles the agent to
@@ -1095,7 +1083,7 @@ class LifecycleCore:
     # so the agent can rewrite its agent.yaml at will; this copy lives outside
     # every mount and is written only after a create, import or update has
     # booted. A rollback restores it, and the update path reads the agent's
-    # previous executor kind from it, never from the agent-writable file.
+    # previous profile from it, never from the agent-writable file.
     # -- agent-workspace file access (miragen/daemon/safe_fs.py) -------------
     # The workspace is the agent's own, read-write: never follow a link in
     # it, never write through one, never trust a file that is not regular.
@@ -1273,8 +1261,8 @@ class LifecycleCore:
             if self._environ.get(key):
                 env[key] = self._environ[key]
         # Runtime-scoped auto-forward: the subscription token goes to agents
-        # that run Claude Code — `executor: claude-code` or a `claude-code:`
-        # spec.model — with no passthrough entry needed, and to no other.
+        # whose spec.model is `claude-code:` (they run Claude Code), with no
+        # passthrough entry needed, and to no other.
         for cred in sorted(plan.env_tokens):
             if self._environ.get(cred):
                 env.setdefault(cred, self._environ[cred])
@@ -1526,26 +1514,16 @@ class LifecycleCore:
         original = self._agent_read_or_none(name, "agent.yaml") or ""
         last_good = self._last_good(name)
         previous = last_good if last_good is not None else original
-        old_kind = self._profile_kind(name, previous)
-        # Both kinds as the container resolves them (_container_view).
-        new_kind = self._profile_kind(name, yaml_source)
-        will_recreate = new_kind != old_kind
 
-        # Same boundary as create, against the RIGHT image — which depends
-        # on what this update will actually do. A kind change recreates the
-        # container from the base image (validate and pin that, exactly like
-        # create); anything else keeps the image pinned in the service, so
-        # THAT is what must satisfy the contract. Checking the base tag on
-        # the keep-image path would both reject updates the running image
-        # supports and admit updates that crash it (Codex review, PR #76).
-        # Falls back to the base image for agents created before service
-        # pinning existed.
+        # Same boundary as create, against the RIGHT image: an update keeps
+        # the image pinned in the service, so THAT is what must satisfy the
+        # contract. Checking the base tag instead would both reject updates
+        # the running image supports and admit updates that crash it (Codex
+        # review, PR #76). Falls back to the base image for agents created
+        # before service pinning existed.
         running_ref = self._service_image(name)
-        if will_recreate:
-            apply_ref = self._validated_spawn_ref(summary["profile_contract"])
-        else:
-            apply_ref = running_ref or self._base_image
-            self._validated_image(apply_ref, summary["profile_contract"])
+        apply_ref = running_ref or self._base_image
+        self._validated_image(apply_ref, summary["profile_contract"])
 
         try:
             old_data = yaml.safe_load(previous)
@@ -1564,18 +1542,18 @@ class LifecycleCore:
         # a restart preserves them. So the unit this profile entitles the
         # agent to is compared with the one it ACTUALLY has (the spawn
         # driver's stored definition, outside the agent's reach), and any
-        # difference recreates it: a kind change, a gained claude-code:
-        # model, a dropped grant or provider, and also an unchanged profile
+        # difference recreates it: a gained claude-code: model, a dropped
+        # grant or provider, and also an unchanged profile
         # re-submitted after a daemon upgrade narrowed what it forwards.
         # Comparing two plans recomputed from profile text would miss that
         # last case and leave revoked keys in the running container. The
         # new unit is planned from the submitted text, never re-read from
-        # the agent-writable file. A recreate that keeps the kind keeps the
-        # image the running container validated against (apply_ref), so the
-        # digest pin survives.
+        # the agent-writable file. A recreate keeps the image the running
+        # container validated against (apply_ref), so the digest pin
+        # survives.
         previous_spec = self._current_spec(name)
         new_spec = self._build_service_spec(name, apply_ref, profile_text=yaml_source)
-        recreate = will_recreate or self._delivered(previous_spec) != self._delivered(new_spec)
+        recreate = self._delivered(previous_spec) != self._delivered(new_spec)
 
         self._agent_write(name, "agent.yaml", yaml_source)
         try:

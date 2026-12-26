@@ -1,15 +1,10 @@
-"""The MCP `speak` tool — the executor tier's door to the voice backend
-(docs/design/voice.md), mirroring intervention_mcp's serving pattern.
+"""The MCP `speak` tool — the voice backend as an MCP server
+(docs/design/voice.md), for an MCP client running beside the agent.
 
 miragen's own FastAPI app mounts this server (streamable HTTP, stateless)
-at `/mcp/voice`, behind the same MIRAGEN_INTERNAL_TOKEN guard. Executor
-profiles opt in by pointing an `executor.mcp_servers` entry at it:
-
-    executor:
-      mcp_servers:
-        - name: miragen-voice
-          url: http://localhost:8000/mcp/voice
-          bearer_token_env: MIRAGEN_INTERNAL_TOKEN   # when the app is token-guarded
+at `/mcp/voice`, behind the MIRAGEN_INTERNAL_TOKEN guard. Model-tier agents
+have the in-process `speak` tool instead; this mount served the retired
+executor tier's `executor.mcp_servers` entries.
 
 Synthesized audio (a provider that returns bytes rather than playing them)
 is stored against the calling run: the app supplies a store callable that
@@ -47,8 +42,11 @@ def build_voice_mcp(get_state) -> FastMCP:
         stateless_http=True,
         json_response=True,
         streamable_http_path="/",
-        # Same-deployment endpoint guarded by MIRAGEN_INTERNAL_TOKEN; see
-        # intervention_mcp for why Host-header checking is disabled.
+        # The SDK's DNS-rebinding protection admits only localhost Hosts,
+        # which 421s a client reaching miragen through a Docker service
+        # name. This endpoint is same-deployment by design and guarded by
+        # MIRAGEN_INTERNAL_TOKEN (the app-level ASGI guard); Host-header
+        # checking adds nothing a browser isn't involved in.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
 

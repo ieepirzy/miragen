@@ -17,7 +17,10 @@ swap between them (``spec.model``) when one is rate limited:
   them), no settings, plugins, skills or CLAUDE.md are loaded, the gateway
   is the only MCP server (``--strict-mcp-config``), and ``can_use_tool``
   refuses anything but a gateway tool or an enabled web tool. The gateway
-  enforces approvals and fails closed on its own.
+  enforces approvals and fails closed on its own. The one exception is a
+  profile's pinned ``spec.skills`` (miragen/skills.py): they load from one
+  read-only local plugin, with only the ``Skill`` tool added and admitted
+  for those skills alone; still no settings source.
 * **Subscription only.** The child's environment is an allowlist enforced by
   an exec wrapper (the SDK merges the parent's environment otherwise): the
   subscription token (``CLAUDE_CODE_OAUTH_TOKEN``) or a login in
@@ -54,11 +57,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import shutil
 import sys
+import tempfile
 import time
 import uuid
 from collections import deque
@@ -69,16 +74,22 @@ from pathlib import Path
 from typing import Any
 
 from miragen.harness.base import (
-    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, parse_harness_model,
+    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, cuttable,
+    parse_harness_model, usage_so_far,
 )
 from miragen.harness.engineer import (
     SubagentDepthPolicy, WorkspaceError, git_env, harness_spec, is_engineer, provision_workspace,
     remove_workdir, workspace_cwd, write_git_files,
 )
 from miragen.harness.gateway import ToolGateway, _capability_entries
+from miragen.harness.procs import (
+    ADOPT_ORPHANS, Proc, end_process, ended, spawned, uncancelled, watching,
+)
 from miragen.harness.served import ServedLedger
 from miragen.memory.claude_code import SCRUBBED_ENV, WORKER_ENV
 from miragen.models import AgentProfile, CallUsage, RunUsage, anthropic_usage_fields
+from miragen.skills import qualified as qualified_skill
+from miragen.skills import write_plugin as write_skill_plugin
 
 logger = logging.getLogger("miragen.harness.claude_code")
 
@@ -104,6 +115,8 @@ def check_miradesign_actor_name(profile: AgentProfile, instance: str) -> None:
 
 
 NAME = "claude-code"
+# Claude Code's built-in that reads a skill; added only for a profile with skills.
+SKILL_TOOL = "Skill"
 # Short on purpose: Claude Code names MCP tools mcp__<server>__<tool>, and
 # tool names are capped at 64 characters.
 GATEWAY_SERVER = "gw"
@@ -112,6 +125,39 @@ STATE_FILE = "miragen-instances.json"
 WRAPPER_FILE = "miragen-claude"
 KEEP_ENV = "MIRAGEN_ENV_KEEP"
 MIRADESIGN_AGENT_ENV = "MIRADESIGN_AGENT"
+# An agent MiraRun runs authenticates to MiraDesign with an audience-bound
+# run token (`mirarun-run-token://miradesign`, at most 900 s), handed over in
+# the turn's `secret_env` under this name. The MiraDesign plugin's hooks and
+# its MCP headersHelper read it from the file MIRADESIGN_RUN_FILE names
+# (from the plugin release with ieepirzy/miradesign#156, renamed to this
+# variable); a missing or empty file falls through to the
+# plugin's static token. Engineer posture only (the locked one loads no
+# plugins): the file exists only during a turn that carries a token, and the
+# value is never in the child's environment.
+#
+# The variable's name must not look like a credential: Claude Code strips
+# names containing TOKEN, SECRET, PASSWORD, KEY or AUTH (either case) from a
+# plugin headersHelper's environment (code.claude.com/docs/en/mcp, "Which
+# variables a helper can read"; checked on CLI 2.1.316: MIRADESIGN_RUN_FILE
+# reaches the helper, MIRADESIGN_TOKEN_FILE does not). Hooks see either.
+#
+# Hooks read the file on every call, but Claude Code runs a headersHelper
+# only when it connects the server (process start, a reconnect) or after a
+# tool call answered 401/403, and keeps sending those headers otherwise. So
+# the file is written before the process is spawned, and a reused process
+# whose turn brings a different token reconnects the plugin's server.
+MIRADESIGN_RUN_TOKEN_VAR = "MIRADESIGN_TOKEN"
+MIRADESIGN_RUN_FILE_ENV = "MIRADESIGN_RUN_FILE"
+# Claude Code's scoped name for the plugin's HTTP MCP server
+# (plugin:<plugin>:<server key in its .mcp.json>).
+MIRADESIGN_MCP_SERVER = "plugin:miradesign:miradesign"
+MCP_RECONNECT_TIMEOUT_S = 30.0
+# _Agent.mcp_run_token when what the MCP connection carries is not known
+# (never matches a digest, so the next turn reconnects).
+_MCP_UNKNOWN = "unknown"
+# How long a cancelled turn may take to end by itself before its process goes.
+INTERRUPT_S = 5.0
+RUN_TOKEN_DIR = "run-tokens"
 # spec.harness.subagent_model: pin → every subagent runs the session's model.
 SUBAGENT_MODEL_ENV = "CLAUDE_CODE_SUBAGENT_MODEL"
 # Without it an Agent call's own `model` still wins over the variable above
@@ -182,15 +228,29 @@ class _Agent:
     client: Any  # ClaudeSDKClient
     session_id: str
     ephemeral: bool
+    proc: Proc | None = None  # the CLI, as it was started
+    seen: set[Proc] = field(default_factory=set)  # what it had started when it was cut
     stderr: deque = field(default_factory=lambda: deque(maxlen=40))
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_used: float = field(default_factory=time.monotonic)
     reserved: int = 0
     dead: bool = False
+    # sha256 of the MiraDesign run token the plugin's MCP server last
+    # connected with (None: no token), or _MCP_UNKNOWN.
+    mcp_run_token: str | None = _MCP_UNKNOWN
 
     @property
     def busy(self) -> bool:
         return self.reserved > 0 or self.lock.locked()
+
+
+def _cli(client: Any) -> Proc | None:
+    """The CLI's process (the SDK keeps it private)."""
+    return spawned(getattr(getattr(client, "_transport", None), "_process", None))
+
+
+def _run_token_digest(token: str | None) -> str | None:
+    return hashlib.sha256(token.encode()).hexdigest() if token else None
 
 
 def bundled_cli() -> str | None:
@@ -268,6 +328,11 @@ class ClaudeCodeHarness(MiraRunEnv):
         self.model = parse_harness_model(profile.spec.model)[1] or None
         caps = {name for name, _ in _capability_entries(profile)}
         self.builtins = frozenset(NATIVE_CAPABILITIES[c] for c in caps if c in NATIVE_CAPABILITIES)
+        # Catalog skills pinned into the profile (miragen/skills.py): one
+        # read-only local plugin, written by prepare().
+        self.skills = list(profile.spec.skills or [])
+        self.skill_names = [qualified_skill(s.name) for s in self.skills]
+        self.skill_plugin: Path | None = None
         from miragen.voice import with_voice_guidance
 
         self.instructions = with_voice_guidance(profile.spec.instructions or "", system_guidance)
@@ -275,6 +340,9 @@ class ClaudeCodeHarness(MiraRunEnv):
         self.served = served
         self.engineer = is_engineer(profile)
         self._repo_locks: dict[str, asyncio.Lock] = {}
+        harness = profile.spec.harness
+        if harness is not None and harness.turn_timeout_s is not None:
+            settings.turn_timeout_s = float(harness.turn_timeout_s)
         # Clock order, as in the Grok harness: approval wait < Claude Code's
         # MCP tool timeout < this harness's turn timeout.
         self.tool_timeout_s: int | None = (
@@ -285,6 +353,11 @@ class ClaudeCodeHarness(MiraRunEnv):
                            self.tool_timeout_s + 60)
             settings.turn_timeout_s = self.tool_timeout_s + 60
         self._agents: dict[str, _Agent] = {}
+        # engineer: one turn per instance from before its token file is
+        # written until it is removed, spawn and connect included, so
+        # concurrent turns never overwrite or remove each other's file.
+        # [lock, holders + waiters]; dropped when the count reaches 0.
+        self._turn_slots: dict[str, list] = {}
         self._spawn_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
         self._reaper: asyncio.Task | None = None
@@ -297,8 +370,19 @@ class ClaudeCodeHarness(MiraRunEnv):
         home = self.settings.claude_home
         home.mkdir(parents=True, exist_ok=True)
         (home / "home").mkdir(exist_ok=True)
+        if self.skills:
+            root = home / "skill-plugins"
+            root.mkdir(exist_ok=True)
+            self.skill_plugin = write_skill_plugin(self.skills, root)
         self.settings.workdirs.mkdir(parents=True, exist_ok=True)
         real = self.settings.cli_path or bundled_cli() or shutil.which("claude")
+        if self.skills and not self.engineer and (bundled_cli() is None or real != bundled_cli()):
+            # The locked posture's skill safety leans on the bundled CLI
+            # honouring disableSkillShellExecution (2.1.316 with the pinned
+            # claude-agent-sdk); a custom CLI (CLAUDE_BIN, PATH) is unverified.
+            raise ClaudeCodeHarnessError(
+                "spec.skills on the locked posture runs only on the CLI bundled with "
+                "claude-agent-sdk; unset CLAUDE_BIN (a custom CLI is refused)")
         if not real:
             logger.warning("claude-code harness: no claude CLI (bundled with claude-agent-sdk, "
                            "CLAUDE_BIN or PATH); turns will fail")
@@ -309,13 +393,17 @@ class ClaudeCodeHarness(MiraRunEnv):
         with contextlib.suppress(FileNotFoundError):
             wrapper.chmod(0o700)  # an engineer posture left it read-only
         wrapper.write_text(
-            f"#!{sys.executable}\n"
+            # Isolated: this runs before the environment is filtered, so it must
+            # not import a module a session left beside it.
+            f"#!{sys.executable} -IS\n"
+            f"{ADOPT_ORPHANS}"
             "import os, sys\n"
             f"keep = set(os.environ.get({KEEP_ENV!r}, '').split())\n"
             "env = {k: v for k, v in os.environ.items()\n"
             "       if k in keep or k.startswith('CLAUDE_AGENT_SDK_')}\n"
             f"os.execve({real!r}, [{real!r}, *sys.argv[1:]], env)\n")
         wrapper.chmod(0o700)
+        self._clear_run_tokens()
         if self.engineer:
             write_git_files(home, self.profile)
             # Read-only against accidental rewrites by a session (not a
@@ -436,6 +524,127 @@ class ClaudeCodeHarness(MiraRunEnv):
         env[KEEP_ENV] = " ".join(keep)
         return env
 
+    def _run_token_file(self, instance: str) -> Path:
+        """Where this instance's MiraDesign run token lives during a turn: one
+        0600 file per instance under a 0700 directory, named by a digest so no
+        instance name ever becomes a path."""
+        digest = hashlib.sha256(instance.encode()).hexdigest()[:32]
+        return self.settings.claude_home / RUN_TOKEN_DIR / f"{digest}.miradesign"
+
+    def _run_token_dir(self) -> Path:
+        """The 0700 directory of the run-token files, made if missing. A
+        symlink there is refused (here and in the startup sweep): the files
+        are never written or removed through one."""
+        root = self.settings.claude_home / RUN_TOKEN_DIR
+        if root.is_symlink():
+            raise OSError(f"{root} is a symlink")
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # O_NOFOLLOW: a symlink swapped in after the check is refused too.
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+        finally:
+            os.close(fd)
+        return root
+
+    @contextlib.asynccontextmanager
+    async def _turn_slot(self, instance: str):
+        slot = self._turn_slots.setdefault(instance, [asyncio.Lock(), 0])
+        slot[1] += 1
+        try:
+            async with slot[0]:
+                yield
+        finally:
+            slot[1] -= 1
+            if slot[1] == 0 and self._turn_slots.get(instance) is slot:
+                del self._turn_slots[instance]
+
+    @contextlib.contextmanager
+    def _run_token(self, instance: str, token: str | None):
+        """The turn's run token in its file for exactly the turn, removed at
+        turn end whatever happened. A turn without one removes any file, so
+        a token never outlives its turn for a later process to send. The
+        caller holds the instance's turn slot."""
+        try:
+            self._put_run_token(instance, token)
+        except OSError as exc:
+            # The exception type only, as on removal below.
+            raise ClaudeCodeHarnessError(
+                f"could not write the MiraDesign run file of '{instance}': "
+                f"{type(exc).__name__}") from exc
+        try:
+            yield
+        finally:
+            try:
+                self._put_run_token(instance, None)
+            except OSError as exc:
+                logger.warning("claude-code harness: could not remove the MiraDesign file of %s: %s",
+                               instance, type(exc).__name__)
+
+    def _put_run_token(self, instance: str, token: str | None) -> None:
+        """Write ``token`` to the instance's file atomically (0600, a fresh
+        O_EXCL temp name, so no planted name is followed), or remove the file
+        when there is none."""
+        root = self.settings.claude_home / RUN_TOKEN_DIR
+        if not token:
+            if root.is_symlink():
+                raise OSError(f"{root} is a symlink")
+            self._run_token_file(instance).unlink(missing_ok=True)
+            return
+        root = self._run_token_dir()
+        path = root / self._run_token_file(instance).name
+        fd, tmp = tempfile.mkstemp(dir=root, prefix=".tok-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(token)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    async def _sync_mcp_run_token(self, agent: _Agent, token: str | None) -> None:
+        """Make the MiraDesign MCP connection carry this turn's token. A
+        process this turn spawned connected (and ran the headersHelper) after
+        the file was written; a reused one keeps the headers it connected
+        with, so a different token (or none) reconnects the plugin's server,
+        which re-runs the helper. A failure is logged and retried next turn:
+        MiraDesign being unreachable must not fail the turn."""
+        digest = _run_token_digest(token)
+        if agent.mcp_run_token == digest:
+            return
+        # Unknown until the reconnect completes: a turn cancelled mid-reconnect
+        # (CancelledError is not an Exception) must not leave the old digest.
+        agent.mcp_run_token = _MCP_UNKNOWN
+        try:
+            async with asyncio.timeout(MCP_RECONNECT_TIMEOUT_S):
+                status = await agent.client.get_mcp_status()
+                names = {s.get("name"): s.get("status")
+                         for s in (status or {}).get("mcpServers") or []}
+                if names.get(MIRADESIGN_MCP_SERVER) not in (None, "disabled"):
+                    await agent.client.reconnect_mcp_server(MIRADESIGN_MCP_SERVER)
+        except Exception as exc:  # noqa: BLE001 — never the turn's failure
+            agent.mcp_run_token = _MCP_UNKNOWN
+            logger.warning("claude-code harness: could not reconnect %s for %s's new run "
+                           "token: %s", MIRADESIGN_MCP_SERVER, agent.instance,
+                           type(exc).__name__)
+            return
+        agent.mcp_run_token = digest
+
+    def _clear_run_tokens(self) -> None:
+        """Remove run tokens a killed process left mid-turn. The harness is
+        built once per process, before any turn, so none of them is live."""
+        root = self.settings.claude_home / RUN_TOKEN_DIR
+        if root.is_symlink():
+            logger.warning("claude-code harness: %s is a symlink; not following it", root)
+            return
+        if not root.is_dir():
+            return
+        for entry in root.iterdir():
+            with contextlib.suppress(OSError):
+                entry.unlink()
+
     def _check_scrubbed(self, keep: list[str]) -> None:
         allowed = _GATEWAY_ALLOWED if self._gateway_mode() else frozenset()
         leaked = (set(keep) & set(SCRUBBED_ENV)) - allowed
@@ -471,6 +680,9 @@ class ClaudeCodeHarness(MiraRunEnv):
             # actor_key), the name MiraRun's lane supervisor maps instances by.
             # A one-off run keeps the plugin's default per-session actor.
             env[MIRADESIGN_AGENT_ENV] = instance
+        # Where the plugin finds the turn's run token (_run_token); a path,
+        # never the token itself.
+        env[MIRADESIGN_RUN_FILE_ENV] = str(self._run_token_file(instance))
         if spec.subagent_model == "pin" and self.model:
             # Every subagent runs the session's model, whatever an agent
             # definition or an Agent call's `model` asks for. "inherit" sets
@@ -495,6 +707,10 @@ class ClaudeCodeHarness(MiraRunEnv):
 
         if (tool_name.startswith(_GATEWAY_PREFIX) and len(tool_name) > len(_GATEWAY_PREFIX)) \
                 or tool_name in self.builtins:
+            return PermissionResultAllow()
+        if tool_name == SKILL_TOOL and _input.get("skill") in self.skill_names:
+            # Only the profile's pinned skills: reading one is instructions,
+            # never a tool or a setting.
             return PermissionResultAllow()
         logger.warning("claude-code harness: refused a non-gateway tool (%s)", tool_name)
         return PermissionResultDeny(message="Only miragen gateway tools are available.")
@@ -524,8 +740,9 @@ class ClaudeCodeHarness(MiraRunEnv):
             return self._engineer_options(instance, workdir, resume=resume, new_id=new_id,
                                           stderr=stderr, pre_compact=pre_compact,
                                           ephemeral=ephemeral)
+        skill_tools = {SKILL_TOOL} if self.skills else set()
         return ClaudeAgentOptions(
-            tools=sorted(self.builtins),
+            tools=sorted(self.builtins | skill_tools),
             system_prompt=self.instructions,
             mcp_servers={GATEWAY_SERVER: {
                 "type": "http", "url": self.settings.gateway_url,
@@ -534,7 +751,11 @@ class ClaudeCodeHarness(MiraRunEnv):
                 "headers": {"Authorization": f"Bearer ${{{GATEWAY_TOKEN_ENV}}}"}}},
             strict_mcp_config=True,
             setting_sources=[],
-            skills=[],
+            # The profile's pinned skills only (a context filter: every other
+            # skill stays hidden and the Skill tool refuses it), from the one
+            # local plugin prepare() wrote. No settings source is opened.
+            skills=list(self.skill_names),
+            plugins=self._skill_plugins(),
             permission_mode="default",
             can_use_tool=self._permission,
             model=self.model,
@@ -547,8 +768,19 @@ class ClaudeCodeHarness(MiraRunEnv):
             verbatim_prompts=True,
             hooks={"PreCompact": [HookMatcher(hooks=[pre_compact])]},
             stderr=stderr.append,
-            settings=self._gateway_settings(),
+            # Defence in depth: the pinned skills are already refused if they
+            # hold shell syntax; the CLI also never runs any (bundled CLI
+            # 2.1.316, claude-agent-sdk==0.2.176 pinned in pyproject).
+            settings=self._gateway_settings({"disableSkillShellExecution": True}),
         )
+
+    def _skill_plugins(self) -> list[dict[str, str]]:
+        if not self.skills:
+            return []
+        # Re-checked at every launch: an edited copy is replaced, never served.
+        self.skill_plugin = write_skill_plugin(
+            self.skills, self.settings.claude_home / "skill-plugins")
+        return [{"type": "local", "path": str(self.skill_plugin)}]
 
     def _engineer_options(self, instance: str, workdir: Path, *, resume: str | None,
                           new_id: str | None, stderr: deque, pre_compact,
@@ -583,7 +815,8 @@ class ClaudeCodeHarness(MiraRunEnv):
             # if a session rewrites settings.json.
             settings=self._gateway_settings({"disableAllHooks": False}),
             skills="all",
-            plugins=[{"type": "local", "path": p} for p in spec.plugin_dirs],
+            plugins=[{"type": "local", "path": p} for p in spec.plugin_dirs]
+            + self._skill_plugins(),
             # The container is the boundary. can_use_tool would never be
             # consulted under bypassPermissions; the depth limit is a hook.
             permission_mode="bypassPermissions",
@@ -605,15 +838,39 @@ class ClaudeCodeHarness(MiraRunEnv):
         if not self.engineer:
             return None
         try:
-            return await provision_workspace(self.settings.claude_home,
-                                             self.settings.workdirs / instance, self.profile,
-                                             self._repo_locks)
+            # Not cut short: git runs in a thread, and would go on there.
+            return await uncancelled(provision_workspace(
+                self.settings.claude_home, self.settings.workdirs / instance, self.profile,
+                self._repo_locks))
+        except asyncio.CancelledError:
+            if ephemeral:
+                with contextlib.suppress(Exception):
+                    remove_workdir(self.settings.workdirs / instance, ignore_errors=True)
+            raise
         except WorkspaceError as exc:
             if ephemeral:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(remove_workdir, self.settings.workdirs / instance,
                                             ignore_errors=True)
             raise ClaudeCodeHarnessError(f"workspace for '{instance}': {exc}") from exc
+
+    async def _connect(self, client: Any, instance: str) -> None:
+        """client.connect(), ended by us if it is cancelled: the SDK would end
+        the CLI by itself, and what it had started could not be told any more."""
+        connecting = asyncio.create_task(client.connect())
+        try:
+            await asyncio.wait({connecting})
+        except asyncio.CancelledError:
+            async def give_up() -> None:
+                connecting.cancel()
+                await asyncio.wait({connecting})
+
+            await uncancelled(end_process(_cli(client), give_up(),
+                                          self.gateway.credential(instance), graceful=False))
+            if connecting.done() and not connecting.cancelled():
+                connecting.exception()  # its process is gone: of no interest
+            raise
+        connecting.result()
 
     async def _spawn(self, instance: str, *, ephemeral: bool, cwd: Path | None = None) -> _Agent:
         workdir = self.settings.workdirs / instance
@@ -632,10 +889,9 @@ class ClaudeCodeHarness(MiraRunEnv):
             instance, cwd, resume=known, new_id=None if known else session_id, stderr=stderr,
             ephemeral=ephemeral))
         try:
-            await client.connect()
+            await self._connect(client, instance)
         except BaseException as exc:
-            with contextlib.suppress(Exception):
-                await client.disconnect()
+            await self._end(client, _cli(client), instance)
             if known and isinstance(exc, Exception):
                 # A session file that exists but won't resume (corrupt,
                 # incompatible): don't fail every turn on it — start over.
@@ -647,13 +903,19 @@ class ClaudeCodeHarness(MiraRunEnv):
                 with contextlib.suppress(Exception):
                     remove_workdir(workdir, ignore_errors=True)
             raise
+        proc = _cli(client)
         if not ephemeral and not known:
             entry = self._load_state().get(instance) or {}
             sessions = [*(entry.get("sessions") or []), session_id]
-            await self._update_instance(instance, session_id=session_id, sessions=sessions,
-                                        seq=int(entry.get("seq") or 0) or self._first_seq(instance),
-                                        session_started_at=time.time())
-        return _Agent(instance=instance, client=client, session_id=session_id,
+            try:
+                await self._update_instance(
+                    instance, session_id=session_id, sessions=sessions,
+                    seq=int(entry.get("seq") or 0) or self._first_seq(instance),
+                    session_started_at=time.time())
+            except BaseException:
+                await self._end(client, proc, instance)  # nobody else knows of it yet
+                raise
+        return _Agent(instance=instance, client=client, proc=proc, session_id=session_id,
                       ephemeral=ephemeral, stderr=stderr)
 
     def _seq(self, instance: str, entry: dict) -> int:
@@ -667,7 +929,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         prev = self.served.get(instance) if self.served is not None else None
         return int(prev.get("seq") or 0) + 1 if prev else 1
 
-    async def _agent_for(self, instance: str, *, ephemeral: bool) -> _Agent:
+    async def _agent_for(self, instance: str, *, ephemeral: bool,
+                         run_token: str | None = None) -> _Agent:
         if self.engineer and not ephemeral:
             check_miradesign_actor_name(self.profile, instance)
         cwd = None
@@ -682,6 +945,9 @@ class ClaudeCodeHarness(MiraRunEnv):
                 await self._drop(instance)
             await self._evict_for_capacity()
             agent = await self._spawn(instance, ephemeral=ephemeral, cwd=cwd)
+            # engineer: its plugin MCP servers connected with the run file as
+            # the turn wrote it (_turn, before this call).
+            agent.mcp_run_token = _run_token_digest(run_token)
             agent.reserved += 1
             self._agents[instance] = agent
             self._ensure_reaper()
@@ -696,7 +962,34 @@ class ClaudeCodeHarness(MiraRunEnv):
         agent = self._agents.pop(instance, None)
         if agent is not None:
             with contextlib.suppress(Exception):
-                await agent.client.disconnect()
+                await uncancelled(agent.client.disconnect())
+
+    async def _end(self, client: Any, proc: Proc | None, instance: str,
+                   seen: set[Proc] = frozenset()) -> None:
+        """End a CLI and every command it or an earlier process of this
+        instance started: they all carry the instance's gateway token."""
+        await uncancelled(end_process(proc, client.disconnect(),
+                                      self.gateway.credential(instance), seen=seen))
+
+    async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
+        """The end of a turn, for its process. The agent stays reserved until
+        its process is gone, so nothing else drops it and calls it done."""
+        try:
+            if ephemeral or agent.dead:
+                if self._agents.get(agent.instance) is agent:
+                    del self._agents[agent.instance]
+                await self._end(agent.client, agent.proc, agent.instance, agent.seen)
+        finally:
+            agent.reserved -= 1
+        if ephemeral:  # nothing of a one-off run outlives it
+            path = self._session_file(agent.session_id)
+            if path is not None:
+                path.unlink()
+                shutil.rmtree(path.with_suffix(""), ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    path.parent.rmdir()
+            with contextlib.suppress(Exception):
+                remove_workdir(self.settings.workdirs / agent.instance, ignore_errors=True)
 
     def _ensure_reaper(self) -> None:
         if self._reaper is None or self._reaper.done():
@@ -729,15 +1022,28 @@ class ClaudeCodeHarness(MiraRunEnv):
         return turn.prompt
 
     async def _turn(self, turn: HarnessTurn, on_text: Callable[[str], None] | None) -> HarnessResult:
+        instance, ephemeral = self._key(turn)
+        if not self.engineer:
+            return await self._turn_in(turn, instance, ephemeral, None, on_text)
+        # engineer: the run token is in its file before the process can be
+        # spawned and connect its plugin MCP servers (the headersHelper runs
+        # then), and stays the turn's own until it ends.
+        token = (turn.secret_env or {}).get(MIRADESIGN_RUN_TOKEN_VAR) or None
+        async with self._turn_slot(instance):
+            with self._run_token(instance, token):
+                return await self._turn_in(turn, instance, ephemeral, token, on_text)
+
+    async def _turn_in(self, turn: HarnessTurn, instance: str, ephemeral: bool,
+                       token: str | None,
+                       on_text: Callable[[str], None] | None) -> HarnessResult:
         from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
 
-        instance, ephemeral = self._key(turn)
         await self._remember_mirarun(instance, ephemeral, turn.mirarun)
         # A `lost` the client could see before this turn is now consumed; one
         # raised while starting this turn must survive it (next turn: fresh).
         lost_before = bool((self._load_state().get(instance) or {}).get("lost"))
         try:
-            agent = await self._agent_for(instance, ephemeral=ephemeral)
+            agent = await self._agent_for(instance, ephemeral=ephemeral, run_token=token)
         finally:
             self._forget_mirarun(instance)
         chunks: list[str] = []
@@ -750,6 +1056,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         try:
             async with agent.lock:
                 agent.last_used = time.monotonic()
+                if self.engineer:
+                    await self._sync_mcp_run_token(agent, token)
                 with self.gateway.turn(instance, turn.run_id,
                                        secret_env=turn.secret_env) as log:
                     try:
@@ -780,10 +1088,11 @@ class ClaudeCodeHarness(MiraRunEnv):
                                                 on_text(text)
                                 elif isinstance(message, ResultMessage):
                                     result = message
+                                    turn.partial.settled = True
                     except TimeoutError:
-                        with contextlib.suppress(Exception):
-                            await agent.client.interrupt()
                         agent.dead = True
+                        agent.seen = await watching(agent.proc, asyncio.wait_for(
+                            agent.client.interrupt(), INTERRUPT_S))
                         raise ClaudeCodeHarnessError(
                             f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
                     except asyncio.CancelledError:
@@ -791,9 +1100,27 @@ class ClaudeCodeHarness(MiraRunEnv):
                         # this turn would stay queued in the SDK's message stream
                         # and be read as the next turn's reply, and its tool calls
                         # would run under the next turn: stop it and respawn.
-                        with contextlib.suppress(Exception):
-                            await agent.client.interrupt()
                         agent.dead = True
+
+                        async def interrupt() -> None:
+                            nonlocal result
+                            # Bounded: the SDK waits a minute for a wedged CLI.
+                            async with asyncio.timeout(INTERRUPT_S):
+                                await agent.client.interrupt()
+                                # An interrupted turn still ends with a result,
+                                # which carries the real usage.
+                                async for message in agent.client.receive_response():
+                                    if isinstance(message, AssistantMessage):
+                                        _note_response(responses, message)
+                                        if not message.parent_tool_use_id:
+                                            chunks += [b.text for b in message.content
+                                                       if isinstance(b, TextBlock)]
+                                    elif isinstance(message, ResultMessage):
+                                        result = message
+                        agent.seen = await watching(agent.proc, interrupt())
+                        turn.partial.result = HarnessResult(
+                            output="".join(chunks), tool_calls=list(log.calls),
+                            usage=_partial_usage(result, responses))
                         raise
                     except ClaudeCodeHarnessError:
                         raise
@@ -804,20 +1131,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
-            agent.reserved -= 1
-            if ephemeral or agent.dead:
-                async with self._spawn_lock:
-                    if self._agents.get(instance) is agent:
-                        await self._drop(instance)
-            if ephemeral:  # nothing of a one-off run outlives it
-                path = self._session_file(agent.session_id)
-                if path is not None:
-                    path.unlink()
-                    shutil.rmtree(path.with_suffix(""), ignore_errors=True)
-                    with contextlib.suppress(OSError):
-                        path.parent.rmdir()
-                with contextlib.suppress(Exception):
-                    remove_workdir(self.settings.workdirs / instance, ignore_errors=True)
+            await uncancelled(self._finish(agent, ephemeral=ephemeral))
         if result is None:
             raise ClaudeCodeHarnessError("claude ended the turn without a result")
         if not ephemeral:
@@ -844,20 +1158,19 @@ class ClaudeCodeHarness(MiraRunEnv):
             self.served.mark(instance, NAME, seq)
 
     async def run(self, turn: HarnessTurn) -> HarnessResult:
-        return await self._turn(turn, None)
+        return await cuttable(turn, self._turn(turn, None))
 
     @contextlib.asynccontextmanager
     async def stream(self, turn: HarnessTurn) -> AsyncIterator[TaskStream]:
         stream = TaskStream()
-        task = asyncio.create_task(self._turn(turn, stream.push))
+        task = asyncio.create_task(cuttable(turn, self._turn(turn, stream.push)))
         stream.attach(task)
         try:
             yield stream
         finally:
             if not task.done():
                 task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
+                await ended(task)
 
     # ── sessions ─────────────────────────────────────────────────────────
     def session_info(self, instance: str) -> dict | None:
@@ -923,6 +1236,8 @@ class ClaudeCodeHarness(MiraRunEnv):
     async def aclose(self) -> None:
         if self._reaper is not None:
             self._reaper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reaper  # it may be ending a process right now
         for instance in list(self._agents):
             await self._drop(instance)
 
@@ -946,6 +1261,16 @@ def _usage(raw: dict[str, Any],
     # out subagent requests); otherwise every distinct response counts.
     requests = len(calls) if calls else max(len(responses or {}), 1)
     return RunUsage(requests=requests, **fields, calls=calls)
+
+
+def _partial_usage(result: Any, responses: dict) -> RunUsage | None:
+    """A cancelled turn's usage: the interrupted turn's own result when the
+    CLI still gave one, else the answered requests (their output_tokens are
+    provisional in the stream, so unknown here; see _calls)."""
+    if result is not None and result.usage:
+        return _usage(result.usage, responses=responses)
+    return usage_so_far([{**anthropic_usage_fields(usage), "output_tokens": None}
+                         for _at, _model, usage, _parent in responses.values()])
 
 
 def _note_response(responses: dict, message: Any) -> None:

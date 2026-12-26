@@ -27,9 +27,7 @@ explainable before anyone debugs it.
 Spans are queued through a `BatchSpanProcessor` (background export thread)
 — never a `SimpleSpanProcessor`. A telemetry backend being down must never
 fail or stall a run; that guarantee lives in this module, not in call-site
-discipline. Executor-turn translation additionally runs *after* the turn,
-from the durable event stream, so a translation bug can lose telemetry but
-can never affect execution. Export failures are counted
+discipline. Export failures are counted
 (`MiragenTelemetry.export_stats`) and logged, and `lifespan` flushes with a
 bounded timeout on shutdown.
 
@@ -45,9 +43,11 @@ knowing anything about miragen:
   `mira.agent.id` (profile name), `mira.agent.mode`,
   `deployment.environment`
 - every span in a run: `mira.run.id`, `mira.run.trigger`,
-  `mira.agent.tier` (`model` | `executor`)
+  `mira.agent.tier` (always `model` now; the attribute stays so existing
+  queries and dashboards keep working after the executor tier's
+  retirement)
 
-## Both tiers, one trace model
+## The trace model
 
 **Model tier** — pydantic-ai's own OTel instrumentation is wired to
 miragen's provider through the `Instrumentation` capability
@@ -56,22 +56,11 @@ execution become GenAI-semconv spans, nested under the `agent run` root
 span the app tier opens. (`POST /run/stream` runs are recorded in the run
 store and event log but not wrapped in a run span yet.)
 
-**Executor tier** — the self-harnessed loop can't be instrumented from
-here, but its event stream can be translated span-for-span after each
-turn, with the events' own timestamps: one `executor turn` root span
-(status, exit reason, `gen_ai.usage.*` totals) with children for workspace
-setup, repository preparation, tool items (`miragen.tool.*`, ERROR on
-non-zero exit), diff harvest, and interventions. The
-`interventions/answered/superseded` lifecycle is traced with
-`miragen.intervention.*` attributes including `approval_ref`.
-
 Span attributes carry **mechanical facts only** — no message payloads, no
-diffs, no file contents. On the model tier that means pydantic-ai's
-instrumentation runs with `include_content=False` (its default captures
-prompts, responses and tool arguments); on the executor tier, agent
-messages and intervention question text are excluded from the span
-translation. Large content stays in the run record, the event stream, and
-the artifact sink; a span references it, it doesn't embed it.
+diffs, no file contents. That means pydantic-ai's instrumentation runs
+with `include_content=False` (its default captures prompts, responses and
+tool arguments). Large content stays in the run record and the event
+stream; a span references it, it doesn't embed it.
 Spans themselves never carry model judgements (no grader output, no
 model-authored classifications): they state what happened, not what a
 model thinks about it. Model grading lives in the eval store, separately

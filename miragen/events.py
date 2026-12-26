@@ -28,7 +28,17 @@ from typing import Any, Iterator
 
 from miragen.models import RunUsage, ToolCallRecord
 
-EVENT_SCHEMA = "miragen/executor-event/v1"
+EVENT_SCHEMA = "miragen/run-event/v1"
+
+# Schema names earlier writers stamped into events.jsonl, mapped to the
+# current name. The writer stamps `schema` at write time and the file is
+# append-only, so a run created before the rename keeps the old name on disk
+# forever, and a run resumed across the upgrade holds both. The envelope and
+# payload did not change with the rename, so the read path serves every line
+# under the current name: a consumer sees one schema per stream.
+LEGACY_EVENT_SCHEMAS = {
+    "miragen/executor-event/v1": EVENT_SCHEMA,
+}
 
 EVENTS_SUFFIX = ".events.jsonl"
 
@@ -118,7 +128,9 @@ class EventPage:
 def parsed_events(path: Path) -> list[dict[str, Any]]:
     """All parseable events with an effective `seq` stamped — explicit for
     envelope-era lines, line-number-derived for legacy pre-envelope files,
-    so replay/dedup by (run_id, seq) works across both."""
+    so replay/dedup by (run_id, seq) works across both. A legacy schema name
+    is served as its current name (see LEGACY_EVENT_SCHEMAS); the file on
+    disk is never rewritten."""
     if not path.exists():
         return []
     events = []
@@ -126,6 +138,9 @@ def parsed_events(path: Path) -> list[dict[str, Any]]:
         if event is None:
             continue
         event.setdefault("seq", effective_seq(line_no, event))
+        schema = event.get("schema")
+        if isinstance(schema, str) and schema in LEGACY_EVENT_SCHEMAS:
+            event["schema"] = LEGACY_EVENT_SCHEMAS[schema]
         events.append(event)
     return events
 
@@ -177,9 +192,12 @@ def write_model_turn_events(
     usage: RunUsage | None = None,
     output: str | None = None,
     error: str | None = None,
+    cancelled: bool = False,
 ) -> None:
     """Write one model-tier turn into the run's event stream. `error` set
-    means the turn failed (turn.failed instead of turn.completed)."""
+    means the turn failed (turn.failed instead of turn.completed);
+    `cancelled`, that it was stopped on request (turn.cancelled), and
+    tool_calls, usage and output are what it had by then."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with EventWriter(path) as sink:
         for call in tool_calls:
@@ -190,14 +208,22 @@ def write_model_turn_events(
                     "name": call.tool_name,
                     "args": call.args,
                     "status": "completed" if call.ok else "failed",
+                    # A call a stop left without a result (ToolCallRecord.outcome).
+                    **({"outcome": call.outcome} if call.outcome else {}),
                 },
             })
         if output is not None:
             sink.write({
                 "type": "item.completed",
-                "item": {"type": "agent_message", "text": output},
+                "item": {"type": "agent_message", "text": output,
+                         **({"partial": True} if cancelled else {})},
             })
-        if error is not None:
+        if cancelled:
+            sink.write({
+                "type": "turn.cancelled",
+                "usage": usage.model_dump(mode="json", exclude={"requests"}) if usage else None,
+            })
+        elif error is not None:
             sink.write({"type": "turn.failed", "error": {"message": error}})
         else:
             sink.write({

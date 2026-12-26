@@ -100,7 +100,7 @@ class FakeDocker:
         self.networks_created: list[str] = []
         self.image_map: dict[str, FakeImage] = {
             DEFAULT_IMAGE: FakeImage(
-                labels={"io.miragen.profile-contracts": "1 2"},
+                labels={"io.miragen.profile-contracts": "1 2 3"},
                 repo_digests=[DEFAULT_DIGEST],
             )
         }
@@ -284,20 +284,37 @@ def test_create_agent_rejects_too_many_labels(core):
         core.create_agent("alpha", _yaml("alpha"), labels=labels)
 
 
-def test_labels_persist_across_a_kind_change_recreate(core, tmp_path):
-    core.create_agent("alpha", _yaml("alpha"), labels={"team": "platform"})
+def test_labels_persist_across_a_credential_change_recreate(core, docker_client, tmp_path):
+    """An update that changes what the agent may hold recreates the unit
+    (a restart would keep the old environment). The new unit must still carry
+    the access labels the agent was created with: they are what the
+    orchestrator's access policy matches on."""
+    # A recreate keeps the digest the agent runs: the daemon must see it.
+    docker_client.image_map[DEFAULT_DIGEST] = docker_client.image_map[DEFAULT_IMAGE]
+    labels = {"access.mirarun.io/hel1": "granted", "team": "platform"}
+    core.create_agent("alpha", _yaml("alpha"), labels=labels)
+    container = docker_client.container_map["alpha"]
+    ups = [c for c in core._spawn_driver._run.calls if c[:3] == ["docker", "compose", "up"]]
+
+    # A ${...} reference implies the daemon's Anthropic key: the credential
+    # plan grows, so the update must recreate rather than restart.
     core.update_agent_config(
         "alpha",
-        _yaml("alpha").replace(
-            'spec:\n  model: "test:whatever"\n  instructions: "be helpful"\n',
-            'executor:\n  executor: claude-code\n  instructions: "be helpful"\n',
-        ),
+        _yaml("alpha") + "on_complete:\n  post_to: 'https://example.com/${ANTHROPIC_API_KEY:-x}'\n",
     )
 
     import yaml as pyyaml
 
-    compose = pyyaml.safe_load((tmp_path / "compose.yml").read_text())
-    assert compose["services"]["alpha"]["labels"]["team"] == "platform"
+    service = pyyaml.safe_load((tmp_path / "compose.yml").read_text())["services"]["alpha"]
+    assert service["environment"]["ANTHROPIC_API_KEY_FILE"] == "/run/secrets/anthropic_key"
+    recreated = [c for c in core._spawn_driver._run.calls if c[:3] == ["docker", "compose", "up"]]
+    assert len(recreated) == len(ups) + 1  # recreated…
+    assert container.restarted == 0  # …not merely restarted
+    for key, value in labels.items():
+        assert service["labels"][key] == value
+    assert service["labels"]["io.miragen.agent"] == "true"
+
+
 
 
 def test_env_passthrough_forwards_named_variables_only(tmp_path):
@@ -641,13 +658,13 @@ def test_validate_profile_text_reads_the_given_environ(monkeypatch):
         validate_profile_text(text, environ={"MIRAGEN_EXTERNAL_ALLOWED_PROVIDERS": "anthropic"})
 
 
-EXECUTOR_CLAUDE_YAML = """\
+CLAUDE_HARNESS_YAML = """\
 name: {name}
 mode: interactive
 triggers:
   - type: http
-executor:
-  executor: claude-code
+spec:
+  model: claude-code:sonnet
   instructions: "operate on the workspace"
 """
 
@@ -675,15 +692,6 @@ def _service_env(tmp_path, name):
     ]
 
 
-def test_subscription_token_auto_forwarded_to_claude_code_executor(tmp_path):
-    """A set CLAUDE_CODE_OAUTH_TOKEN reaches an `executor: claude-code`
-    agent with NO passthrough entry — the profile names the consuming
-    runtime, so the operator surface is just setting the variable."""
-    core = _executor_kind_core(
-        tmp_path, {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-auto"}
-    )
-    core.create_agent("worker", EXECUTOR_CLAUDE_YAML.format(name="worker"))
-    assert _service_env(tmp_path, "worker")["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-auto"
 
 
 def test_subscription_token_not_forwarded_to_other_kinds(tmp_path):
@@ -693,40 +701,13 @@ def test_subscription_token_not_forwarded_to_other_kinds(tmp_path):
     core = _executor_kind_core(
         tmp_path, {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-auto"}
     )
+    core._docker.image_map[DEFAULT_DIGEST] = FakeImage(
+        labels={"io.miragen.profile-contracts": "1 2 3"}, repo_digests=[DEFAULT_DIGEST]
+    )
     core.create_agent("alpha", _yaml("alpha"))
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service_env(tmp_path, "alpha")
 
 
-@pytest.mark.parametrize("forwarded", [True, False])
-def test_subscription_token_resolved_through_profile_interpolation(
-    tmp_path, monkeypatch, forwarded
-):
-    """The kind is read through the loader, not the raw file: a profile
-    naming its executor via ${VAR:-default} interpolates before validation,
-    so the credential lookup must see the resolved kind, not the literal.
-
-    And it must resolve as the CONTAINER will: against what the daemon
-    forwards, not the daemon's whole environment. EXECUTOR_KIND forwarded
-    (passthrough) -> claude-code there, so the token goes; held by the
-    daemon but not forwarded -> the container takes the default (codex), so
-    it does not. The injected environ is what is read: os.environ carries a
-    decoy that would flip both answers."""
-    monkeypatch.setenv("EXECUTOR_KIND", "codex" if forwarded else "claude-code")
-    environ = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-auto", "EXECUTOR_KIND": "claude-code"}
-    if forwarded:
-        environ["MIRAGEND_AGENT_ENV_PASSTHROUGH"] = "EXECUTOR_KIND"
-    core = _executor_kind_core(tmp_path, environ)
-    interpolated = EXECUTOR_CLAUDE_YAML.format(name="worker").replace(
-        "executor: claude-code", "executor: ${EXECUTOR_KIND:-codex}"
-    )
-    core.create_agent("worker", interpolated)
-    env = _service_env(tmp_path, "worker")
-    if forwarded:
-        assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-auto"
-        assert env["EXECUTOR_KIND"] == "claude-code"
-    else:
-        assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
-        assert "EXECUTOR_KIND" not in env
 
 
 def test_update_config_to_claude_code_recreates_with_token(tmp_path):
@@ -736,10 +717,13 @@ def test_update_config_to_claude_code_recreates_with_token(tmp_path):
     core = _executor_kind_core(
         tmp_path, {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-auto"}
     )
+    core._docker.image_map[DEFAULT_DIGEST] = FakeImage(
+        labels={"io.miragen.profile-contracts": "1 2 3"}, repo_digests=[DEFAULT_DIGEST]
+    )
     core.create_agent("alpha", _yaml("alpha"))
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service_env(tmp_path, "alpha")
 
-    core.update_agent_config("alpha", EXECUTOR_CLAUDE_YAML.format(name="alpha"))
+    core.update_agent_config("alpha", CLAUDE_HARNESS_YAML.format(name="alpha"))
     assert _service_env(tmp_path, "alpha")["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-auto"
 
 
@@ -749,7 +733,10 @@ def test_update_config_away_from_claude_code_drops_token(tmp_path):
     core = _executor_kind_core(
         tmp_path, {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-auto"}
     )
-    core.create_agent("worker", EXECUTOR_CLAUDE_YAML.format(name="worker"))
+    core._docker.image_map[DEFAULT_DIGEST] = FakeImage(
+        labels={"io.miragen.profile-contracts": "1 2 3"}, repo_digests=[DEFAULT_DIGEST]
+    )
+    core.create_agent("worker", CLAUDE_HARNESS_YAML.format(name="worker"))
     assert _service_env(tmp_path, "worker")["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat-auto"
 
     core.update_agent_config("worker", _yaml("worker"))
@@ -760,7 +747,7 @@ def test_subscription_token_absent_forwards_nothing(tmp_path):
     """An unset or empty token forwards nothing to a claude-code agent —
     never an empty string."""
     core = _executor_kind_core(tmp_path, {"CLAUDE_CODE_OAUTH_TOKEN": ""})
-    core.create_agent("worker", EXECUTOR_CLAUDE_YAML.format(name="worker"))
+    core.create_agent("worker", CLAUDE_HARNESS_YAML.format(name="worker"))
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in _service_env(tmp_path, "worker")
 
 
@@ -1336,13 +1323,14 @@ class TestCreateAgentRequiresSatisfiableTools:
 # ── profile↔runtime contract (#75) ───────────────────────────────────────────
 
 
-EXECUTOR_YAML = """\
+CONTRACT3_YAML = """\
 name: {name}
 mode: interactive
 triggers:
   - type: http
-executor:
-  executor: claude-code
+agent_type: internal
+spec:
+  model: anthropic:claude-sonnet-4-6
   instructions: "review things"
 """
 
@@ -1360,8 +1348,8 @@ def test_create_refused_when_image_lacks_required_contract(
     from miragen.daemon.core import ImageContractUnsupported
 
     with pytest.raises(ImageContractUnsupported) as exc:
-        core.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
-    assert "requires contract 2" in str(exc.value)
+        core.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
+    assert "requires contract 3" in str(exc.value)
     assert DEFAULT_IMAGE in str(exc.value)
     # Nothing half-created: no workspace, no compose service, no container.
     assert not (tmp_path / "agents" / "alpha").exists()
@@ -1405,7 +1393,7 @@ def test_unlabeled_image_reads_as_contract_1_only(core, docker_client):
 
     core.create_agent("modeltier", _yaml("modeltier"))  # contract 1: fine
     with pytest.raises(ImageContractUnsupported):
-        core.create_agent("exectier", EXECUTOR_YAML.format(name="exectier"))
+        core.create_agent("exectier", CONTRACT3_YAML.format(name="exectier"))
 
 
 def test_absent_image_is_pulled_before_judgement(core, docker_client):
@@ -1417,7 +1405,7 @@ def test_absent_image_is_pulled_before_judgement(core, docker_client):
         docker_client.image_map[ref] = image
 
     docker_client.images.pull = pull
-    core.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
+    core.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
     assert "alpha" in docker_client.container_map
 
 
@@ -1481,15 +1469,15 @@ def test_update_refused_when_new_profile_exceeds_image_contract(
 
     container = docker_client.container_map["alpha"]
     with pytest.raises(ImageContractUnsupported):
-        core.update_agent_config("alpha", EXECUTOR_YAML.format(name="alpha"))
+        core.update_agent_config("alpha", CONTRACT3_YAML.format(name="alpha"))
     assert container.restarted == 0  # the running agent was never touched
 
 
 def test_validate_summary_reports_the_required_contract():
     assert validate_profile_text(_yaml("alpha"))["profile_contract"] == 1
     assert (
-        validate_profile_text(EXECUTOR_YAML.format(name="alpha"))["profile_contract"]
-        == 2
+        validate_profile_text(CONTRACT3_YAML.format(name="alpha"))["profile_contract"]
+        == 3
     )
 
 
@@ -1505,13 +1493,13 @@ def test_stale_cached_tag_is_refreshed_before_refusing(core, docker_client):
     def pull(ref):
         docker_client.pulled.append(ref)
         docker_client.image_map[ref] = FakeImage(
-            labels={"io.miragen.profile-contracts": "1 2"},
+            labels={"io.miragen.profile-contracts": "1 2 3"},
             repo_digests=[DEFAULT_DIGEST],
         )
 
     docker_client.images.pull = pull
 
-    core.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
+    core.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
     assert docker_client.pulled == [DEFAULT_IMAGE]
     assert "alpha" in docker_client.container_map
 
@@ -1529,7 +1517,7 @@ def test_refusal_survives_the_refresh_when_the_registry_agrees(
     from miragen.daemon.core import ImageContractUnsupported
 
     with pytest.raises(ImageContractUnsupported) as exc:
-        core.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
+        core.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
     assert docker_client.pulled == [DEFAULT_IMAGE]  # tried exactly once
     assert "registry's current answer" in str(exc.value)
     assert not (tmp_path / "agents" / "alpha").exists()
@@ -1554,7 +1542,7 @@ def test_digest_pinned_base_image_is_never_re_pulled(tmp_path, docker_client, ru
     from miragen.daemon.core import ImageContractUnsupported
 
     with pytest.raises(ImageContractUnsupported):
-        pinned.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
+        pinned.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
     assert docker_client.pulled == []
 
 
@@ -1573,7 +1561,7 @@ def test_import_is_gated_by_the_contract_too(core, docker_client, tmp_path):
     # An import is a create by another door. Before this, import validated
     # the profile, discarded the contract result, and started the container
     # anyway — landing exactly the crash loop the gate exists to prevent.
-    archive = _export_of(core, "exectier", EXECUTOR_YAML.format(name="exectier"))
+    archive = _export_of(core, "exectier", CONTRACT3_YAML.format(name="exectier"))
     docker_client.image_map[DEFAULT_IMAGE] = FakeImage(
         labels={"io.miragen.profile-contracts": "1"}
     )
@@ -1646,7 +1634,7 @@ def test_update_validates_the_image_the_agent_actually_runs(core, docker_client)
         labels={"io.miragen.profile-contracts": "1"}
     )
     docker_client.image_map[DEFAULT_IMAGE] = FakeImage(
-        labels={"io.miragen.profile-contracts": "1 2"},
+        labels={"io.miragen.profile-contracts": "1 2 3"},
         repo_digests=[DEFAULT_DIGEST],
     )
     from miragen.daemon.core import ImageContractUnsupported
@@ -1662,31 +1650,19 @@ def test_update_accepted_when_the_pinned_image_supports_it(core, docker_client):
     # The mirror case: the base tag now points at something incapable, but
     # the image this agent actually runs supports the profile. Refusing that
     # update would be a lie about what would happen.
-    core.create_agent("alpha", EXECUTOR_YAML.format(name="alpha"))
+    core.create_agent("alpha", CONTRACT3_YAML.format(name="alpha"))
     docker_client.image_map[DEFAULT_DIGEST] = FakeImage(
-        labels={"io.miragen.profile-contracts": "1 2"}
+        labels={"io.miragen.profile-contracts": "1 2 3"}
     )
     docker_client.image_map[DEFAULT_IMAGE] = FakeImage(
         labels={"io.miragen.profile-contracts": "1"}
     )
     docker_client.images.pull = lambda ref: None
 
-    revised = EXECUTOR_YAML.format(name="alpha").replace(
+    revised = CONTRACT3_YAML.format(name="alpha").replace(
         "review things", "review things carefully"
     )
     core.update_agent_config("alpha", revised)
     assert docker_client.container_map["alpha"].restarted == 1
 
 
-def test_kind_change_recreates_on_a_validated_pin(core, docker_client, tmp_path):
-    # An executor-kind change regenerates the compose service (the recreate
-    # path). Regenerating without the validated reference would rewrite the
-    # mutable tag and quietly discard the digest pin the contract check
-    # established — so the recreate carries it forward.
-    import yaml as _yaml_mod
-
-    core.create_agent("alpha", _yaml("alpha"))  # model tier
-    core.update_agent_config("alpha", EXECUTOR_YAML.format(name="alpha"))
-
-    data = _yaml_mod.safe_load((tmp_path / "compose.yml").read_text())
-    assert data["services"]["alpha"]["image"] == DEFAULT_DIGEST

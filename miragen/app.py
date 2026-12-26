@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import uuid
-from types import SimpleNamespace
 from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
@@ -25,7 +24,7 @@ from apscheduler.triggers.interval import IntervalTrigger as APIntervalTrigger
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.usage import UsageLimits
@@ -40,16 +39,17 @@ from miragen.edf import (
     build_run_snapshot,
     resolve_edf,
 )
-from miragen.executor import ExecutorBackend, ExecutorResult, RepositoryCheckout, build_executor
 from miragen.factory import build_agent, registered_handlers, registered_tools
 from miragen.file_secrets import load_file_secrets
 from miragen.model_token import ModelToken, ModelTokenInvalid
 from miragen.model_token import holder as model_token_holder
 from miragen.harness import (
-    PYDANTIC_AI, Harness, HarnessTurn, InstanceBusyError, PydanticAIHarness, build_model_harness,
-    forget_inactive_harnesses, profile_harness,
+    PYDANTIC_AI, Effort, Harness, HarnessTurn, InstanceBusyError, PydanticAIHarness, TaskStream,
+    build_model_harness, forget_inactive_harnesses, profile_harness,
     pydantic_ai_model,
 )
+from miragen.harness import procs
+from miragen.harness.threads import TrackedPool
 from miragen.load import load_profile
 from miragen.profile_contract import SUPPORTED_PROFILE_CONTRACTS
 from miragen.models import (
@@ -58,30 +58,15 @@ from miragen.models import (
     AgentProfile,
     ApprovalResponse,
     CronTrigger as ProfileCronTrigger,
-    InterventionAnswer,
-    InterventionRequest,
     IntervalTrigger as ProfileIntervalTrigger,
     MiraRunRefs,
-    RepositoryRevision,
     RunProvenance,
     RunRecord,
     RunSummary,
     StartupTrigger as ProfileStartupTrigger,
     budget_model,
-    mirarun_env,
-    sum_usage,
 )
 from miragen import model_rates
-from miragen.publication import (
-    PublicationConfigError,
-    PublicationError,
-    PublicationRequest,
-    PublicationResponse,
-    PublicationStore,
-    PublicationUnavailableError,
-    build_publication_backend,
-    publish_reviewed_run,
-)
 from miragen.runs import (
     AmbiguousRunIdError,
     RunStore,
@@ -90,13 +75,20 @@ from miragen.runs import (
     simplify_history_messages,
     tokens_used_since,
 )
+from miragen.run_control import (
+    STOP_WAIT_S,
+    STOPPED_ERROR,
+    STOPPED_EXIT_REASON,
+    STOPPED_STATUS,
+    LiveRun,
+    RunCancelled,
+)
 from miragen.schedules import (
     BindingConflictError,
     ScheduleBinding,
     ScheduleSpec,
     ScheduleStore,
 )
-from miragen.intervention_mcp import build_ask_human_mcp
 from miragen.telemetry import MiragenTelemetry, telemetry_from_env
 from miragen.memory import MemoryClient, MemoryLifecycle
 from miragen.runtime_tools.scheduling import (
@@ -135,11 +127,7 @@ _inbox = None
 _speak_guidance: str | None = None
 _scheduler: AsyncIOScheduler = AsyncIOScheduler()
 _run_store: RunStore | None = None
-_executor: "ExecutorBackend | None" = None
 _schedule_store: ScheduleStore | None = None
-_publication_store: PublicationStore | None = None
-# Test seam: inject a PublicationBackend (or factory) without hitting the network.
-_publication_backend_override: object | None = None
 _telemetry: MiragenTelemetry | None = None
 _voice: "VoiceBackend | None" = None
 _memory: "MemoryLifecycle | None" = None
@@ -492,18 +480,6 @@ def _build_memory_lifecycle(profile: AgentProfile) -> "MemoryLifecycle | None":
     to start."""
     if profile.memory is None or profile.memory.backend == "bridge":
         return None  # the bridge backend is BridgeMemory, not a local lifecycle
-    if profile.memory.hooks.mode == "native_required" and profile.is_executor:
-        from miragen.memory.harness_hooks import executor_hook_support
-
-        support = executor_hook_support(profile.executor.executor)
-        if not support.get("native_hooks"):
-            raise ValueError(
-                f"Agent '{profile.name}' sets memory.hooks.mode: "
-                f"native_required, but executor '{profile.executor.executor}' "
-                f"has no verified native hook integration "
-                f"({support.get('detail', 'unsupported')}) — use "
-                "hooks.mode: boundary_only, or run a hook-capable executor."
-            )
     selector = None
     if profile.memory.recall.enabled:
         selector_model = (
@@ -538,7 +514,7 @@ def _build_memory_lifecycle(profile: AgentProfile) -> "MemoryLifecycle | None":
         profile.memory,
         profile.name,
         client,
-        tools_available=not profile.is_executor or bool(profile.executor.mcp_servers),
+        tools_available=True,
         selector=selector,
     )
 
@@ -587,13 +563,131 @@ def _mirarun_refs(record: RunRecord | None) -> dict[str, str] | None:
     return refs if isinstance(refs, dict) and refs else None
 
 
+# ── Live runs: what a stop request acts on (miragen/run_control.py) ──────────
+
+_live_runs: dict[str, LiveRun] = {}
+
+
+def _start_run(**fields) -> RunRecord:
+    """Persist a new run and make it stoppable from that moment on."""
+    record = _run_store.start(**fields)
+    _live_runs[record.run_id] = LiveRun(record, _run_store.save)
+    return record
+
+
+def _live_run(record: RunRecord | None) -> LiveRun:
+    """The run's handle; a run without a record has one nobody can reach."""
+    if record is None:
+        return LiveRun(None)
+    save = _run_store.save if _run_store is not None else lambda _record: None
+    return _live_runs.setdefault(record.run_id, LiveRun(record, save))
+
+
+SHUTDOWN_WAIT_S = 10.0
+
+
+async def _shut_down_runs() -> None:
+    """Give the runs being stopped a last chance to end properly. One that
+    has not by then is cancelled with everything else: its record stays
+    `running`, and the next start calls it `interrupted`."""
+    ending = [asyncio.create_task(live.finished.wait())
+              for live in _live_runs.values() if live.cut]
+    if ending:
+        _, late = await asyncio.wait(ending, timeout=SHUTDOWN_WAIT_S)
+        for task in late:
+            task.cancel()
+        if late:
+            logger.warning("shutting down with %d run(s) still being stopped", len(late))
+    procs.shutting_down = True
+
+
+def _retire_run(run_id: str) -> None:
+    live = _live_runs.pop(run_id, None)
+    if live is not None:
+        live.finished.set()
+
+
+def _finish_run(record: RunRecord, **outcome) -> None:
+    """Write the run's one ending."""
+    _run_store.finish(record, **outcome)
+    _retire_run(record.run_id)
+
+
+def _cut_run(run_id: str) -> None:
+    """Stop what acts for a run outside its turn's own task: tool calls
+    being served and approvals it queued, now and from now on."""
+    gateway = getattr(_harness, "gateway", None)
+    if gateway is not None:
+        gateway.cut_run(run_id)
+    get_broker().withdraw_run(run_id)
+
+
+async def _record_cut(
+    record: RunRecord | None, live: LiveRun, *, output: str | None = None,
+    timings: dict | None = None,
+) -> None:
+    """End a run that was cut short, keeping what it had done. Called once
+    the turn's task is over, so its child process is too; its tool calls are
+    waited for here."""
+    if record is None:
+        return
+    gateway = getattr(_harness, "gateway", None)
+    if gateway is not None:
+        await gateway.drained(record.run_id)
+    if record.still_alive:
+        # Only when shutting down cut the wait short: it has not stopped.
+        return
+    partial = live.turn.partial.result if live.turn is not None else None
+    calls = partial.tool_calls if partial is not None else []
+    output = output or (partial.output if partial is not None else None) or None
+    usage = partial.usage if partial is not None else None
+    if live.requested:
+        ending = {"status": STOPPED_STATUS, "exit_reason": STOPPED_EXIT_REASON,
+                  "error": STOPPED_ERROR}
+    else:
+        ending = {"status": "interrupted", "exit_reason": "client_disconnected",
+                  "error": "the client this run was streaming to went away"}
+    if _run_store is not None:
+        _finish_run(
+            record, **ending, output=output, usage=usage, tool_calls=calls,
+            tool_call_count=len(calls), tool_call_failures=sum(1 for c in calls if not c.ok),
+            timings=timings,
+        )
+        _write_model_run_events(record.run_id, tool_calls=calls, usage=usage, output=output,
+                                error=ending["error"], cancelled=live.requested)
+        _record_audio_artifacts(record.run_id)
+    status = "cancelled" if live.requested else "interrupted"
+    if _memory is not None:
+        await _memory.finish_turn(
+            instance=record.instance, run_id=record.run_id, trigger=record.trigger,
+            status=status, summary=output, error=ending["error"],
+        )
+    if _bridge_memory is not None:
+        await _bridge_memory.finish(instance=record.instance, run_id=record.run_id,
+                                    output=output, status=status)
+
+
+async def _memory_context(
+    *, instance: str | None, run_id: str | None, trigger: str, prompt: str,
+) -> str | None:
+    """The run boundary's memory packet, if this agent has a memory."""
+    if _memory is not None:
+        packet = await _memory.prepare_context(
+            instance=instance, run_id=run_id, trigger=trigger, prompt_hint=prompt)
+        return packet.text
+    if _bridge_memory is not None:
+        return await _bridge_memory.prepare(instance=instance, run_id=run_id, prompt=prompt)
+    return None
+
+
 async def run_agent(
     prompt: str,
     use_history: bool = False,
     record: RunRecord | None = None,
-    repositories: list[RepositoryCheckout] | None = None,
+    repositories: list | None = None,
     mcp_secret_env: dict[str, str] | None = None,
     instance: str | None = None,
+    effort: Effort | None = None,
 ) -> str:
     """
     Core agent execution. Called by cron/interval/startup and HTTP triggers.
@@ -607,25 +701,13 @@ async def run_agent(
     `default`. Admission (the per-instance mutex, the container cap) is the
     CALLER's job — this function assumes its slot is already held.
 
-    Executor-tier profiles dispatch to the executor backend instead of the
-    pydantic-ai agent; `use_history` does not apply there (the executor thread
-    is the history). `repositories` (executor tier only) is the launch-time
-    checkout plan carrying ephemeral bindings. `mcp_secret_env` (executor tier
-    only) is this launch's ephemeral MCP bearer-token values, keyed by the
-    declared secret's environment_variable name — never persisted.
-    """
-    if _executor is not None:
-        if use_history:
-            # Loud rejection, not a silent no-op: the executor thread is the
-            # history, and a caller who set the flag believed otherwise.
-            raise ValueError(
-                "executor-tier runs do not support use_history — the executor "
-                "thread is the conversation state; resume the run instead"
-            )
-        return await _run_executor_turn(
-            prompt, record, repositories=repositories, mcp_secret_env=mcp_secret_env
-        )
+    `mcp_secret_env` is this launch's ephemeral MCP bearer-token values, keyed
+    by the declared secret's environment_variable name — never persisted.
+    `repositories` is not supported by the model tier (no workspace checkout).
 
+    Raises RunCancelled when the run was stopped on request; the record then
+    holds that ending and what the run had done.
+    """
     assert _model_ready(), "Agent not initialized"
 
     # Same rule as use_history above, in the other direction. Workspace
@@ -634,9 +716,8 @@ async def run_agent(
     # successful while the agent never saw the code.
     if repositories:
         raise ValueError(
-            "model-tier runs do not support repositories yet — miragen owns "
-            "the loop and prepares no workspace checkout; use an "
-            "executor-tier profile for runs that need a repository tree"
+            "model-tier runs do not support repositories — miragen owns "
+            "the loop and prepares no workspace checkout"
         )
 
     # Per-run MCP credentials, on the other hand, ARE carried: capabilities
@@ -648,18 +729,39 @@ async def run_agent(
     # it as per-run extra_instructions — transient by construction (it is
     # regenerated each run, never saved into history). Memory failures
     # degrade explicitly; they never fail the run.
-    memory_packet = None
-    if _memory is not None:
-        memory_packet = await _memory.prepare_context(
+    live = _live_run(record)
+    try:
+        return await _run_live(
+            live, prompt, use_history=use_history, record=record,
+            mcp_secret_env=mcp_secret_env, instance=instance, effort=effort)
+    finally:
+        # However it ended (its own ending is written by then, unless the
+        # process is shutting down), nothing of it runs any more.
+        if record is not None:
+            _retire_run(record.run_id)
+
+
+async def _run_live(
+    live: LiveRun,
+    prompt: str,
+    *,
+    use_history: bool,
+    record: RunRecord | None,
+    mcp_secret_env: dict[str, str] | None,
+    instance: str | None,
+    effort: Effort | None,
+) -> str:
+    """run_agent's turn, stoppable at every step."""
+    try:
+        memory_text = await live.step(_memory_context(
             instance=instance,
             run_id=record.run_id if record is not None else None,
             trigger=record.trigger if record is not None else "direct",
-            prompt_hint=prompt,
-        )
-    elif _bridge_memory is not None:
-        memory_packet = SimpleNamespace(text=await _bridge_memory.prepare(
-            instance=instance, run_id=record.run_id if record is not None else None,
-            prompt=prompt))
+            prompt=prompt,
+        ))
+    except RunCancelled:
+        await _record_cut(record, live)
+        raise
 
     history_instance = instance or DEFAULT_INSTANCE
     turn = HarnessTurn(
@@ -668,9 +770,11 @@ async def run_agent(
         use_history=use_history,
         run_id=record.run_id if record is not None else None,
         secret_env=mcp_secret_env or None,
-        extra_instructions=memory_packet.text if memory_packet is not None else None,
+        extra_instructions=memory_text,
         mirarun=_mirarun_refs(record),
+        effort=effort,
     )
+    live.turn = turn
     harness = _model_harness()
 
     run_ctx = (
@@ -687,7 +791,7 @@ async def run_agent(
     instance_token = _current_instance.set(instance)
     try:
         with run_ctx as run_span:
-            result = await harness.run(turn)
+            result = await live.step(harness.run(turn))
             if run_span is not None and result.usage is not None:
                 if result.usage.input_tokens:
                     run_span.set_attribute("gen_ai.usage.input_tokens", result.usage.input_tokens)
@@ -699,10 +803,14 @@ async def run_agent(
                 if result.usage.cache_write_tokens is not None:
                     run_span.set_attribute("gen_ai.usage.cache_creation.input_tokens",
                                            result.usage.cache_write_tokens)
+    except RunCancelled as e:
+        await _record_cut(record, live, timings=e.timings)
+        raise
     except Exception as e:
         if record is not None and _run_store is not None:
-            _run_store.finish(record, status="failed", error=str(e),
-                              timings=getattr(e, "timings", None))
+            _finish_run(record, status="failed", error=str(e),
+                        timings=getattr(e, "timings", None),
+                        session_rotated=getattr(e, "session_rotated", None))
             _write_model_run_events(record.run_id, error=str(e))
             _record_audio_artifacts(record.run_id)
             if _memory is not None:
@@ -722,7 +830,7 @@ async def run_agent(
 
     if record is not None and _run_store is not None:
         usage, tool_calls = result.usage, result.tool_calls
-        _run_store.finish(
+        _finish_run(
             record,
             status="succeeded",
             output=output,
@@ -734,6 +842,7 @@ async def run_agent(
             tool_call_count=len(tool_calls),
             tool_call_failures=sum(1 for c in tool_calls if not c.ok),
             timings=getattr(result, "timings", None),
+            session_rotated=getattr(result, "session_rotated", None),
         )
         _write_model_run_events(record.run_id, tool_calls=tool_calls, usage=usage, output=output)
         _record_audio_artifacts(record.run_id)
@@ -763,200 +872,12 @@ def _write_model_run_events(run_id: str, **kw) -> None:
         logger.warning("Failed to write model-tier run events", exc_info=True)
 
 
-async def _run_executor_turn(
-    prompt: str,
-    record: RunRecord | None,
-    *,
-    resume: bool = False,
-    repositories: list[RepositoryCheckout] | None = None,
-    mcp_secret_env: dict[str, str] | None = None,
-) -> str:
-    """One executor turn bound to an agent-run. Terminal-state bookkeeping:
-    succeeded harvests the diff; suspended (budget) and failed (crash) keep
-    thread + workspace as resume state; failed raises so callers see the
-    same error contract as model-tier runs."""
-    assert _executor is not None
-    run_id = record.run_id if record is not None else uuid.uuid4().hex
-
-    if repositories is None and record is not None and record.repositories:
-        # Resume (or a retried turn) of a multi-repo run: bindings are
-        # ephemeral and gone, but the workspace is already prepared —
-        # binding-less checkouts let preparation re-read recorded state and
-        # keep the multi-repo harvest semantics.
-        repositories = [
-            RepositoryCheckout(
-                name=r.name,
-                ref=r.ref,
-                mount_path=r.mount_path or r.name,
-                writable=r.writable,
-            )
-            for r in record.repositories
-        ]
-
-    # Memory boundary (§17.3), executor tier: boundary injection — the
-    # packet rides the turn prompt (the executor thread persists it; that
-    # is the capability honestly reported as boundary_injection, not
-    # transient context replacement).
-    memory_packet = None
-    if _memory is not None:
-        memory_packet = await _memory.prepare_context(
-            instance=record.instance if record is not None else None,
-            run_id=run_id,
-            trigger=record.trigger if record is not None else "direct",
-            prompt_hint=prompt,
-        )
-        prompt = f"{memory_packet.text}\n\n{prompt}"
-
-    # Cursor + wall clock captured before the turn so its slice of the event
-    # stream (and its true span interval) can be exported afterwards.
-    turn_started = datetime.now(timezone.utc)
-    events_before = _executor.last_seq(run_id) if _telemetry is not None else 0
-
-    turn = _executor.run_job(
-        prompt,
-        run_id,
-        thread_id=record.thread_id if record is not None else None,
-        workspace=record.workspace if record is not None else None,
-        first_turn=not resume,
-        prior_usage=record.usage if record is not None else None,
-        repositories=repositories,
-        mcp_secret_env=mcp_secret_env,
-        execution_env=mirarun_env(_mirarun_refs(record)) or None,
-    )
-    timeout_s = _executor.spec.turn_timeout_s
+def _append_run_event(run_id: str, event: dict) -> None:
+    """Best effort, like _write_model_run_events."""
     try:
-        result = await (asyncio.wait_for(turn, timeout=timeout_s) if timeout_s else turn)
-    except asyncio.TimeoutError:
-        # Wall-clock cap, enforced here so it holds regardless of the
-        # backend's cooperation. Suspended, not terminal: workspace and (if
-        # the stream got far enough to record one) thread survive as resume
-        # state — a wedged executor is exactly the case where resume-or-
-        # abandon is the right human decision.
-        result = ExecutorResult(
-            status="suspended",
-            exit_reason="timeout",
-            thread_id=_executor.latest_thread_id(run_id)
-            or (record.thread_id if record is not None else None),
-            error=f"turn exceeded turn_timeout_s={timeout_s}s and was cancelled",
-        )
-
-    if record is not None and _run_store is not None:
-        usage = sum_usage(record.usage, result.usage)
-        prepared_revisions = (
-            [RepositoryRevision(**entry) for entry in result.repositories]
-            if result.repositories
-            else None
-        )
-
-        def _accumulate(prior, this_turn):
-            # None + None stays None (metric not reportable); any reported
-            # value starts/extends the accumulated total.
-            if this_turn is None:
-                return prior
-            return (prior or 0) + this_turn
-
-        record = _run_store.finish(
-            record,
-            status=result.status,
-            output=result.output,
-            error=result.error,
-            usage=usage,
-            thread_id=result.thread_id,
-            workspace=str(Path(_executor.spec.workspace_root) / run_id)
-            if record.workspace is None else record.workspace,
-            exit_reason=result.exit_reason,
-            diff_path=result.diff_path,
-            repositories=prepared_revisions,
-            affected_repositories=result.affected_repositories,
-            change_categories=result.change_categories,
-            setup_s=_accumulate(record.setup_s, result.setup_s),
-            tool_call_count=_accumulate(record.tool_call_count, result.tool_call_count),
-            tool_call_failures=_accumulate(record.tool_call_failures, result.tool_call_failures),
-            pending_intervention=InterventionRequest.model_validate(result.intervention)
-            if result.intervention is not None else None,
-        )
-        if prepared_revisions:
-            _record_snapshot_commits(record.run_id, prepared_revisions)
-        # Speak calls made through /mcp/voice during this turn land in the
-        # run's audio/ directory; fold them onto the finished record.
-        _record_audio_artifacts(record.run_id)
-        if _memory is not None:
-            await _memory.finish_turn(
-                instance=record.instance, run_id=record.run_id,
-                trigger=record.trigger, status=result.status,
-                summary=result.output, error=result.error,
-                turn=record.resume_count,
-            )
-
-    if _telemetry is not None:
-        # Post-hoc, from the turn's slice of the durable event stream — the
-        # self-harnessed loop can't be instrumented from here, but its events
-        # can be translated span-for-span with their own timestamps.
-        # Paginated on the cursor watermark (§18.2): no silent 10k
-        # truncation. The page cap is a guardrail against a pathological
-        # stream; hitting it reports exported vs remaining explicitly.
-        turn_events: list = []
-        cursor = events_before
-        for _page_index in range(20):  # ≤200k events per turn export
-            page = _executor.read_events_page(run_id, after=cursor, limit=10_000)
-            turn_events.extend(page.events)
-            cursor = page.next_after
-            if not page.has_more:
-                break
-        else:
-            logger.warning(
-                f"[{_profile.name if _profile else '?'}] run {run_id}: turn "
-                f"exceeded the 200k-event export guardrail; exported "
-                f"{len(turn_events)} events, remainder stays in the durable "
-                "stream (not silently dropped — re-exportable by cursor)"
-            )
-        _telemetry.emit_executor_turn(
-            turn_events,
-            run_id=run_id,
-            trigger=record.trigger if record is not None else None,
-            executor=_executor.spec.executor,
-            status=result.status,
-            exit_reason=result.exit_reason,
-            usage=result.usage,
-            started_at=turn_started,
-            finished_at=datetime.now(timezone.utc),
-            resume_count=record.resume_count if record is not None else 0,
-        )
-
-    # Reviewed publication only: do NOT auto-push to the publication backend
-    # on success. Orchestrators call POST /runs/{id}/publications after human
-    # review (capability reviewed-publication/v1). The harvested diff on disk
-    # remains the authoritative local artifact until then.
-
-    if result.status == "failed":
-        raise RuntimeError(result.error or "executor turn failed")
-    if result.status == "suspended":
-        return (
-            f"[suspended: {result.exit_reason}] turn completed but the run is suspended; "
-            f"resume via POST /runs/{run_id}/resume"
-        )
-    return result.output or ""
-
-
-def _record_snapshot_commits(run_id: str, revisions: list[RepositoryRevision]) -> None:
-    """Fill the concrete commit SHAs into the run snapshot's repository plan
-    once workspace preparation has resolved the refs — this is the 'concrete
-    revisions used by one run' half of the snapshot contract. Best effort:
-    the run record already carries the same revisions authoritatively."""
-    if _run_store is None:
-        return
-    snapshot = _run_store.read_snapshot(run_id)
-    if snapshot is None:
-        return
-    commits = {r.name: r.commit for r in revisions}
-    changed = False
-    for entry in snapshot.get("repository_plan", []):
-        commit = commits.get(entry.get("name"))
-        if commit and entry.get("commit") != commit:
-            entry["commit"] = commit
-            changed = True
-    if changed:
-        _run_store.write_snapshot(run_id, snapshot)
+        run_events.append_event(run_events.events_path(_run_store.root, run_id), event)
+    except Exception:
+        logger.warning("Failed to write a run event", exc_info=True)
 
 
 def _daily_budget_status() -> tuple[int, int] | None:
@@ -1035,10 +956,10 @@ async def run_agent_scheduled(
     # A named instance's fires are a conversation on the model tier; the
     # executor tier has no history mechanism (the thread is the state), so
     # there the name only scopes serialization and run records.
-    use_history = instance is not None and _executor is None
+    use_history = instance is not None
 
     record = (
-        _run_store.start(
+        _start_run(
             agent_name=_profile.name,
             trigger=trigger,
             prompt=prompt,
@@ -1053,6 +974,9 @@ async def run_agent_scheduled(
     try:
         output = await run_agent(prompt, use_history=use_history, record=record, instance=instance)
         logger.info(f"[{_profile.name}] scheduled run complete")
+    except RunCancelled:
+        logger.info(f"[{_profile.name}] scheduled run stopped on request")
+        return
     except Exception as e:
         logger.error(f"[{_profile.name}] scheduled run failed: {e}", exc_info=True)
         return
@@ -1297,8 +1221,9 @@ def _load_file_secrets() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _profile, _agent, _limits, _harness, _gateway, _inbox, _bridge_memory, _speak_guidance, _run_store, _executor, _schedule_store, \
-        _publication_store, _telemetry, _voice, _memory, _scheduling
+    global _profile, _agent, _limits, _harness, _gateway, _inbox, _bridge_memory, _speak_guidance, _run_store, _schedule_store, \
+        _telemetry, _voice, _memory, _scheduling
+    procs.shutting_down = False
 
     _load_file_secrets()
 
@@ -1311,10 +1236,12 @@ async def lifespan(app: FastAPI):
     if _telemetry is not None:
         logger.info("OTLP telemetry enabled")
 
+    # asyncio.to_thread in a tool: a stopped run waits for it (harness/threads.py).
+    asyncio.get_running_loop().set_default_executor(TrackedPool(thread_name_prefix="miragen"))
+
     _migrate_legacy_history()
 
     _run_store = RunStore(retention=run_retention_from_env())
-    _publication_store = PublicationStore(_run_store.root / "publications")
     interrupted = _run_store.sweep_interrupted()
     if interrupted:
         logger.warning(f"Marked {interrupted} stale 'running' record(s) as interrupted")
@@ -1369,14 +1296,7 @@ async def lifespan(app: FastAPI):
     if _voice is not None:
         logger.info(f"Voice enabled (provider: {_profile.voice.provider})")
 
-    if _profile.is_executor:
-        _executor = build_executor(_profile, runs_root=_run_store.root)
-        # Before prepare(): config installation (e.g. Codex hooks.json)
-        # must see whether memory is wired (§18.7).
-        _executor.set_memory(_memory)
-        _executor.prepare()
-        logger.info(f"Agent '{_profile.name}' built in {_profile.mode} mode (executor tier: {_profile.executor.executor})")
-    elif profile_harness(_profile) != PYDANTIC_AI:
+    if profile_harness(_profile) != PYDANTIC_AI:
         _harness, _gateway = build_model_harness(
             _profile,
             runs_root=_run_store.root,
@@ -1457,13 +1377,11 @@ async def lifespan(app: FastAPI):
     if managed:
         logger.info(f"Registered {managed} managed schedule binding(s)")
 
-    # The mounted ask_human MCP sub-app doesn't get its own lifespan from
-    # FastAPI; its session manager must be running for the endpoint to serve —
-    # and it's once-per-instance, so each lifespan builds a fresh server.
-    # Entered BEFORE the scheduler starts: its startup awaits must not open a
-    # window in which an immediate startup trigger fires ahead of `yield`.
-    ask_human_mcp = build_ask_human_mcp(lambda: (_run_store, _executor))
-    _ask_human_guard.inner = ask_human_mcp.streamable_http_app()
+    # The mounted MCP sub-apps don't get their own lifespan from FastAPI;
+    # each session manager must be running for its endpoint to serve — and
+    # it's once-per-instance, so each lifespan builds fresh servers.
+    # Entered BEFORE the scheduler starts: their startup awaits must not open
+    # a window in which an immediate startup trigger fires ahead of `yield`.
     voice_mcp = build_voice_mcp(lambda: (_voice, _resolve_and_store_audio))
     _voice_mcp_guard.inner = voice_mcp.streamable_http_app()
     memory_mcp = build_memory_mcp(lambda: (_memory, _run_store))
@@ -1472,7 +1390,6 @@ async def lifespan(app: FastAPI):
     _schedule_mcp_guard.inner = schedule_mcp.streamable_http_app()
     try:
         async with (
-            ask_human_mcp.session_manager.run(),
             voice_mcp.session_manager.run(),
             memory_mcp.session_manager.run(),
             schedule_mcp.session_manager.run(),
@@ -1491,6 +1408,7 @@ async def lifespan(app: FastAPI):
             try:
                 yield
             finally:
+                await _shut_down_runs()
                 if prewarm_task is not None and not prewarm_task.done():
                     prewarm_task.cancel()
                     with suppress(BaseException):
@@ -1502,7 +1420,6 @@ async def lifespan(app: FastAPI):
     finally:
         # The workload's model token ends with the process (ADR-045 §5).
         model_token_holder().clear()
-        _ask_human_guard.inner = _mcp_not_ready
         _voice_mcp_guard.inner = _mcp_not_ready
         _memory_mcp_guard.inner = _mcp_not_ready
         _schedule_mcp_guard.inner = _mcp_not_ready
@@ -1535,11 +1452,7 @@ app = FastAPI(lifespan=lifespan)
 access_log.install()
 
 
-# ── ask_human MCP mount ──────────────────────────────────────────────────────
-#
-# The MCP-tool variant of structured interventions (design doc §5): writes the
-# same workspace sentinel the file mechanism uses. Executor profiles opt in by
-# pointing an executor.mcp_servers entry at /mcp/ask-human on this app.
+# ── MCP mounts (/mcp/voice, /mcp/memory, /mcp/schedule, /mcp/gateway) ─────
 
 
 def _internal_token_required() -> bool:
@@ -1552,7 +1465,7 @@ class _TokenGuardASGI:
     """Route-level `_internal_auth` doesn't reach a mounted sub-app, so the
     same MIRAGEN_INTERNAL_TOKEN contract is enforced here: unset means no
     enforcement (single-container zero-config), set means the header (or a
-    bearer token, which is how ExecutorMCPServer.bearer_token_env arrives)
+    bearer token, which is how an MCP client's bearer_token_env arrives)
     must match."""
 
     def __init__(self, inner):
@@ -1602,17 +1515,14 @@ async def _mcp_not_ready(scope, receive, send):
     })
     await send({
         "type": "http.response.body",
-        "body": b'{"error": "ask_human MCP not started (app lifespan not running)"}',
+        "body": b'{"error": "MCP mount not started (app lifespan not running)"}',
     })
 
 
 # The guard's inner app is swapped in by the lifespan: the MCP session manager
 # is once-per-instance, so each lifespan run (restarts, tests) builds a fresh
 # FastMCP rather than re-running a module-level one.
-_ask_human_guard = _TokenGuardASGI(_mcp_not_ready)
-app.mount("/mcp/ask-human", _ask_human_guard)
-
-# Voice front door (docs/design/voice.md) — same guard/lifespan pattern.
+# Voice front door (docs/design/voice.md).
 _voice_mcp_guard = _TokenGuardASGI(_mcp_not_ready)
 app.mount("/mcp/voice", _voice_mcp_guard)
 
@@ -1707,25 +1617,32 @@ _internal_auth = Depends(_require_internal_token)
 # (miragen-mcp / MiraRun): each entry is a versioned surface a caller may
 # rely on. Additions are backwards-compatible; removals/renames are breaking.
 #
-# reviewed-publication/v1 means the HTTP endpoint exists in this build.
-# A successful publish still requires executor.artifact_sink on the profile
-# (otherwise POST returns 400). See health["publication"] for config readiness.
+# reviewed-publication/v1 means the HTTP endpoint exists in this build. With
+# the executor tier retired no profile configures a publication backend, so
+# the endpoint answers 400 (as it always did for a model-tier agent) and
+# health["publication"] reports backend_configured: false. It stays
+# advertised because MiraRun requires it among its MiraGen control
+# capabilities (readiness); see publish_run.
 CONTRACT_CAPABILITIES = [
     "edf-resolve/mirarun.io-v1alpha1",   # POST /profiles/resolve
-    "executor-launch/v1",                # POST /executor-runs (idempotency + provenance)
+    "run-launch/v1",                     # POST /runs (idempotent, provenance-carrying run launch)
     "run-snapshot/v1",                   # GET /runs/{id}/snapshot
     "events-cursor/v1",                  # GET /runs/{id}/events?after=
     "run-events-unified/v1",             # /runs/{id}/events serves BOTH tiers
     "managed-schedules/v1",              # GET/PUT/DELETE /schedules (CAS reconciliation)
     "managed-schedules-external-fire/v1",  # bindings with externally_fired: recorded, never fired here
-    "interventions/v1",                  # structured question suspension + answered resume
-    "ask-human-mcp/v1",                  # /mcp/ask-human MCP tool (writes the sentinel)
-    "reviewed-publication/v1",           # POST /runs/{id}/publications (endpoint; backend config required)
-    "model-tier-launch/v1",              # /executor-runs accepts model-tier EDFs (spec.executor.kind: model)
+    "reviewed-publication/v1",           # POST /runs/{id}/publications (endpoint; no backend on the model tier)
     "instances/v1",                      # named instances: per-instance history + admission control
     "voice/v1",                          # speak tool + /mcp/voice mount + on_complete.speak
     "memory/v1",                         # memory lifecycle: boundary injection + tools + /mcp/memory
     "runtime-tools/v1",                  # default tool library: scheduling (+ /mcp/schedule)
+    # `effort` (low|medium|high|xhigh, else 422) on POST /instances/{name}/turns
+    # and POST /runs. A build without it ignores the field, since the request
+    # models allow unknown keys, so a client checks for this first. Honoured
+    # by the Grok harness; the others accept it and run at their own level.
+    "turn-effort/v1",
+    # POST /runs/{id}/abandon stops a running run (before: always 400).
+    "run-cancel/v1",
 ]
 
 
@@ -1736,26 +1653,6 @@ def _installed_version() -> str | None:
         return version("miragen")
     except Exception:
         return None
-
-
-def _publication_health() -> dict:
-    """Honest readiness for reviewed publication (capability ≠ configured)."""
-    configured = bool(
-        _executor is not None
-        and _executor.spec is not None
-        and _executor.spec.artifact_sink is not None
-    )
-    return {
-        # Endpoint is always present when this capability string is advertised.
-        "endpoint_supported": True,
-        # Backend profile config required for a non-4xx publish.
-        "backend_configured": configured,
-        "backend_kind": (
-            _executor.spec.artifact_sink.kind
-            if configured and _executor is not None and _executor.spec.artifact_sink is not None
-            else None
-        ),
-    }
 
 
 @app.get("/health")
@@ -1808,7 +1705,6 @@ async def health():
             # native seam. Executor tier: the adapter's honest report.
             "native_hooks": (
                 None if _memory is None
-                else _executor.memory_hook_capabilities() if _executor is not None
                 else {"native_hooks": True, "mechanism": "model_tier_boundary"}
             ),
             "degraded_count": _memory.degraded_count if _memory else 0,
@@ -1822,20 +1718,6 @@ async def health():
             "busy_instances": sorted(_busy_instances),
         },
     }
-
-
-def _reject_executor_use_history(request: "RunRequest") -> None:
-    """use_history on an executor-backed agent was silently ignored once —
-    a caller who sets it believes a history mechanism exists. 400, loudly."""
-    if _executor is not None and request.use_history:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "use_history does not apply to executor-backed agents — the "
-                "executor thread is the conversation state; resume the run "
-                "(POST /runs/{run_id}/resume) to continue it"
-            ),
-        )
 
 
 def _raise_if_daily_budget_exceeded() -> None:
@@ -1854,9 +1736,8 @@ async def run(request: RunRequest):
     HTTP trigger endpoint. Available for interactive and hybrid agents,
     and for manually triggering autonomous agents outside their cron schedule.
     """
-    if not _model_ready() and _executor is None:
+    if not _model_ready():
         raise HTTPException(status_code=503, detail="Agent not ready")
-    _reject_executor_use_history(request)
     _raise_if_daily_budget_exceeded()
 
     instance = request.effective_instance()
@@ -1865,7 +1746,7 @@ async def run(request: RunRequest):
         prompt = _apply_trigger_prompt(request.prompt)
 
         record = (
-            _run_store.start(
+            _start_run(
                 agent_name=_profile.name,
                 trigger="http",
                 prompt=prompt,
@@ -1881,6 +1762,8 @@ async def run(request: RunRequest):
                 prompt, use_history=request.use_history, record=record, instance=instance
             )
             return RunResponse(output=output, run_id=record.run_id if record else None)
+        except RunCancelled as e:
+            raise _stopped_409(e) from None
         except Exception as e:
             logger.error(f"[{_profile.name if _profile else '?'}] run failed: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail=str(e))
@@ -1894,11 +1777,10 @@ async def run_async(request: RunRequest):
     Non-blocking variant of /run: starts the run in the background and returns
     immediately with a run_id. Poll GET /runs/{run_id} for the outcome.
     """
-    if not _model_ready() and _executor is None:
+    if not _model_ready():
         raise HTTPException(status_code=503, detail="Agent not ready")
     if _run_store is None or _profile is None:
         raise HTTPException(status_code=503, detail="Run store not ready")
-    _reject_executor_use_history(request)
     _raise_if_daily_budget_exceeded()
 
     # The slot is claimed HERE, not in the background task: 429 must be the
@@ -1909,7 +1791,7 @@ async def run_async(request: RunRequest):
 
     try:
         prompt = _apply_trigger_prompt(request.prompt)
-        record = _run_store.start(
+        record = _start_run(
             agent_name=_profile.name,
             trigger="http_async",
             prompt=prompt,
@@ -1925,6 +1807,8 @@ async def run_async(request: RunRequest):
             await run_agent(
                 prompt, use_history=request.use_history, record=record, instance=instance
             )
+        except RunCancelled:
+            logger.info(f"[{_profile.name}] async run stopped on request")
         except Exception as e:
             # run_agent already wrote the failure to the record; this is just
             # so an async-run exception never propagates into a bare task error.
@@ -1976,46 +1860,107 @@ async def get_run(run_id: str):
     return record
 
 
-# ── Executor-tier routes ─────────────────────────────────────────────────────
-#
-# Resume/abandon drive the executor state machine; diff/events expose the
-# workspace-in / diff-and-events-out contract to the layers above.
+# ── Stopping a run ──────────────────────────────────────────────────────────
 
-class ResumeRequest(BaseModel):
-    prompt: Optional[str] = Field(default=None, min_length=1)
-    answer: Optional[InterventionAnswer] = Field(
-        default=None,
-        description="Structured answer to the run's pending intervention; bound by "
-        "intervention_id. May accompany or replace `prompt`.",
+def _stopped_409(stopped: RunCancelled) -> HTTPException:
+    return HTTPException(status_code=409, detail={"error": STOPPED_ERROR,
+                                                  "run_id": stopped.run_id})
+
+
+@app.post("/runs/{run_id}/abandon", response_model=RunRecord, dependencies=[_internal_auth])
+async def abandon_run(run_id: str):
+    """Stop a run (capability run-cancel/v1). 200 carries the run's record:
+
+    - status `abandoned`, exit_reason `cancelled`: it has stopped. Its child
+      process and tool calls are over; output, tool calls and usage up to
+      then are kept.
+    - status `running` with cancel_requested_at: it was asked to stop and has
+      not yet (waited STOP_WAIT_S). Follow it with GET /runs/{id}; its
+      ending can still be the natural one, if it completed first.
+
+    409 when it had already ended by itself, 404 when unknown. The approvals
+    the run queued are withdrawn in every case, the 409 included. Asking again
+    is safe and never interrupts the winding down. A tool call in progress is
+    cut and recorded with outcome `unknown`: nothing it did is undone. The
+    `discard_workspace` parameter MiraRun sends has no effect: the model tier
+    has no run workspace."""
+    record = _get_run_record(run_id)
+    # Whatever becomes of the run itself: nothing may act for it after this,
+    # also when it has ended, or is only being tidied up.
+    _cut_run(record.run_id)
+    live = _live_runs.get(record.run_id)
+    if record.status == "running":
+        if live is None:
+            # A live run is forgotten only once nothing of it runs. So nothing
+            # does; its ending was never written (the disk was full, say).
+            stale = LiveRun(record)
+            stale.request()
+            await _record_cut(record, stale)
+        else:
+            if live.request():
+                _run_store.save(live.record)
+                _append_run_event(record.run_id, {"type": "run.cancel_requested"})
+            with suppress(TimeoutError):
+                await asyncio.wait_for(live.finished.wait(), STOP_WAIT_S)
+        record = _get_run_record(record.run_id)
+    if record.status not in ("running", STOPPED_STATUS):
+        raise HTTPException(status_code=409, detail=(
+            f"run '{record.run_id}' already ended ({record.status}); there is nothing to stop"))
+    return record
+
+
+# ── Run control the model tier does not have (inert) ─────────────────────────
+#
+# Resume, the harvested diff and reviewed publication belonged to
+# the executor tier: a suspended run resumed on its executor thread, and a
+# succeeded run's workspace diff could be graduated to a publication backend.
+# The model tier has none of that, and on a model-tier agent these routes
+# have always answered 400. MiraRun still calls them (its MiraGen client,
+# adapters/miragen/client.py) and maps a 400 to a rejected control, whereas a
+# 404 would read as "the backend no longer has the run"; it also requires
+# reviewed-publication/v1 among its MiraGen control capabilities. So the
+# routes stay, inert, with that same answer until the capabilities are
+# ported to the model tier or MiraRun stops calling them.
+
+
+def _no_run_control(what: str) -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail=f"this agent runs on the model tier, which has no {what} "
+        "(the executor tier that had it is retired)",
     )
 
-    @model_validator(mode="after")
-    def validate_has_input(self) -> "ResumeRequest":
-        if self.prompt is None and self.answer is None:
-            raise ValueError("resume requires `prompt`, `answer`, or both")
-        return self
+
+@app.post("/runs/{run_id}/resume", dependencies=[_internal_auth])
+async def resume_run(run_id: str):
+    """Inert: no model-tier run suspends on a thread it could resume."""
+    raise _no_run_control("resumable runs")
 
 
-def _render_intervention_answer(pending: InterventionRequest, answer: InterventionAnswer) -> str:
-    """Deterministic rendering of a structured answer into the resume prompt
-    when the caller supplies no prompt of their own. Mechanical, not
-    templated — real prompt rendering stays in the control plane."""
-    lines = [f"Your question (intervention {answer.intervention_id}) has been answered."]
-    if answer.decision is not None:
-        label = next(
-            (opt.label for opt in pending.options if opt.id == answer.decision and opt.label),
-            None,
-        )
-        lines.append(f"Decision: {answer.decision}" + (f" ({label})" if label else ""))
-    if answer.text is not None:
-        lines.append(answer.text)
-    lines.append("Continue the task accordingly.")
-    return "\n".join(lines)
+@app.get("/runs/{run_id}/diff", dependencies=[_internal_auth])
+async def get_run_diff(run_id: str):
+    """Inert: the model tier prepares no workspace, so it harvests no diff."""
+    raise _no_run_control("harvested diffs")
 
 
-def _get_executor_record(run_id: str) -> RunRecord:
-    if _executor is None:
-        raise HTTPException(status_code=400, detail="this agent is not executor-backed")
+@app.post("/runs/{run_id}/publications", dependencies=[_internal_auth])
+async def publish_run(run_id: str):
+    """Reviewed publication (capability reviewed-publication/v1), inert: the
+    endpoint exists, but no profile can configure a publication backend, so
+    every request answers 400, exactly like an executor agent without an
+    artifact_sink did. health["publication"] says so."""
+    if _run_store is None:
+        raise HTTPException(status_code=503, detail="Run store not ready")
+    raise _no_run_control("reviewed-publication backend")
+
+
+def _publication_health() -> dict:
+    """Capability is not configuration: the endpoint is served, no backend
+    ever is (see publish_run)."""
+    return {"endpoint_supported": True, "backend_configured": False, "backend_kind": None}
+
+
+def _get_run_record(run_id: str) -> RunRecord:
     if _run_store is None:
         raise HTTPException(status_code=503, detail="Run store not ready")
     try:
@@ -2028,218 +1973,6 @@ def _get_executor_record(run_id: str) -> RunRecord:
     if record is None:
         raise HTTPException(status_code=404, detail={"error": f"unknown run_id '{run_id}'"})
     return record
-
-
-@app.post("/runs/{run_id}/resume", response_model=RunRecord, dependencies=[_internal_auth])
-async def resume_run(run_id: str, request: ResumeRequest):
-    """Re-open the executor thread bound to a suspended/failed run and give it
-    another turn. The workspace (with any partial diff) is the resume state.
-
-    Structured interventions (issue #33 Phase G): a run suspended with
-    exit_reason 'intervention' carries `pending_intervention`; answering it
-    means passing `answer` bound to that intervention_id — recorded as an
-    `intervention.answered` event (with any approval_ref) before the turn
-    runs, so authorization evidence is durable API state, never prompt text.
-    A plain-prompt resume of such a run records `intervention.superseded`.
-    """
-    record = _get_executor_record(run_id)
-    if record.status not in ("suspended", "failed"):
-        raise HTTPException(
-            status_code=409,
-            detail=f"run is '{record.status}'; only suspended/failed runs are resumable",
-        )
-    if record.thread_id is None:
-        raise HTTPException(
-            status_code=409,
-            detail="run has no executor thread handle; it cannot be resumed",
-        )
-    _raise_if_daily_budget_exceeded()
-
-    pending = record.pending_intervention
-    if request.answer is not None:
-        if pending is None:
-            raise HTTPException(
-                status_code=409,
-                detail="run has no pending intervention to answer; resume with `prompt` instead",
-            )
-        if request.answer.intervention_id != pending.intervention_id:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error": f"answer targets intervention '{request.answer.intervention_id}' "
-                    f"but the pending intervention is '{pending.intervention_id}'",
-                    "pending_intervention_id": pending.intervention_id,
-                },
-            )
-        _executor.append_event(record.run_id, {
-            "type": "intervention.answered",
-            "intervention_id": pending.intervention_id,
-            "answer": request.answer.model_dump(mode="json", exclude_none=True),
-        })
-        prompt = request.prompt or _render_intervention_answer(pending, request.answer)
-    else:
-        prompt = request.prompt
-        if pending is not None:
-            _executor.append_event(record.run_id, {
-                "type": "intervention.superseded",
-                "intervention_id": pending.intervention_id,
-            })
-
-    # A resumed turn is a turn: it takes a slot, and serializes on the run's
-    # instance when it has one. Claimed before reopen() so an over-capacity
-    # resume answers 429 without ever flipping the record back to running.
-    release = _admit_or_429(record.instance)
-    try:
-        record = _run_store.reopen(record)
-        try:
-            await _run_executor_turn(prompt, record, resume=True)
-        except RuntimeError:
-            pass  # outcome (failed:crash) is already on the record; return it
-        return _run_store.get(record.run_id)
-    finally:
-        release()
-
-
-@app.post("/runs/{run_id}/abandon", response_model=RunRecord, dependencies=[_internal_auth])
-async def abandon_run(run_id: str, discard_workspace: bool = False):
-    """Human gives up on a suspended/failed run — the only human-terminal
-    state, and the only place keep-for-forensics vs discard is decided."""
-    record = _get_executor_record(run_id)
-    if record.status not in ("suspended", "failed"):
-        raise HTTPException(
-            status_code=409,
-            detail=f"run is '{record.status}'; only suspended/failed runs can be abandoned",
-        )
-    updated = _run_store.finish(
-        record,
-        status="abandoned",
-        output=record.output,
-        usage=record.usage,
-        exit_reason="abandoned",
-    )
-    if discard_workspace and record.workspace:
-        shutil.rmtree(record.workspace, ignore_errors=True)
-        logger.info(f"[{_profile.name}] workspace discarded: {record.workspace}")
-    return updated
-
-
-@app.get("/runs/{run_id}/diff", dependencies=[_internal_auth])
-async def get_run_diff(run_id: str, repository: Optional[str] = None):
-    """The harvested diff — set exactly once, on terminal success.
-
-    Multi-repo runs: without `repository`, the bundle (all writable repos with
-    section markers); with `?repository=<name>`, that repository's own
-    apply-able patch from .miragen/diffs/<name>.patch."""
-    record = _get_executor_record(run_id)
-    if record.diff_path is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"run '{record.run_id}' has no harvested diff (status: {record.status})",
-        )
-    path = Path(record.diff_path)
-    if repository is not None:
-        known = {
-            r.name for r in (record.repositories or []) if r.writable
-        }
-        if repository not in known:
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "error": f"no harvested per-repository diff for '{repository}'",
-                    "writable_repositories": sorted(known),
-                },
-            )
-        path = path.parent / "diffs" / f"{repository}.patch"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="diff file missing from workspace volume")
-    from fastapi.responses import PlainTextResponse
-
-    return PlainTextResponse(path.read_text())
-
-
-@app.post(
-    "/runs/{run_id}/publications",
-    response_model=PublicationResponse,
-    dependencies=[_internal_auth],
-)
-async def publish_run(run_id: str, request: PublicationRequest):
-    """Reviewed whole-run publication (capability reviewed-publication/v1).
-
-    After human review, an orchestrator asks miragen to graduate one
-    **succeeded** executor run into the configured publication backend
-    (profile ``executor.artifact_sink``). miragen reads its authoritative
-    run/diff, performs the backend writes, and returns **opaque** references
-    only. Orchestrators must not write artifacts/provenance/history to the
-    backend themselves.
-
-    Idempotent on ``idempotency_key``. Backend/network failures are retryable
-    (503) and never change the execution run's status. Validation failures are
-    deterministic 4xx.
-    """
-    if _run_store is None:
-        raise HTTPException(status_code=503, detail="Run store not ready")
-    if _executor is None or _executor.spec.artifact_sink is None:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "publication backend not configured — set executor.artifact_sink "
-                "on the agent profile (kind + url); publication is never auto-fired"
-            ),
-        )
-    pub_store = _publication_store
-    if pub_store is None:
-        # Tests / partial wiring: create beside the run store.
-        pub_store = PublicationStore(_run_store.root / "publications")
-
-    try:
-        record = _get_executor_record(run_id)
-    except HTTPException:
-        raise
-    except AmbiguousRunIdError as e:
-        raise HTTPException(
-            status_code=409,
-            detail={"error": "ambiguous run_id prefix", "candidates": e.candidates},
-        )
-
-    if _publication_backend_override is not None:
-        backend = _publication_backend_override
-    else:
-        sink_spec = _executor.spec.artifact_sink
-        token = (
-            os.environ.get(sink_spec.bearer_token_env)
-            if sink_spec.bearer_token_env
-            else None
-        )
-        try:
-            backend = build_publication_backend(sink_spec, bearer_token=token)
-        except PublicationConfigError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-
-    def _annotate(run: RunRecord, **kw):
-        assert _run_store is not None
-        return _run_store.annotate(run, **kw)
-
-    try:
-        return await publish_reviewed_run(
-            run=record,
-            request=request,
-            store=pub_store,
-            backend=backend,
-            annotate_run=_annotate,
-        )
-    except PublicationConfigError as e:
-        raise HTTPException(status_code=e.status_code or 400, detail=str(e)) from e
-    except PublicationUnavailableError as e:
-        raise HTTPException(
-            status_code=503,
-            detail={"error": str(e), "retryable": True},
-        ) from e
-    except PublicationError as e:
-        status = e.status_code or (503 if e.retryable else 502)
-        raise HTTPException(
-            status_code=status,
-            detail={"error": str(e), "retryable": e.retryable},
-        ) from e
 
 
 @app.get("/runs/{run_id}/events", dependencies=[_internal_auth])
@@ -2272,11 +2005,7 @@ async def get_run_events(run_id: str, limit: int = 200, after: Optional[int] = N
 
     # The executor knows its own runs_root (they can differ in tests/embeds);
     # model-tier streams live beside the run store.
-    path = (
-        _executor._events_path(record.run_id)
-        if _executor is not None
-        else run_events.events_path(_run_store.root, record.run_id)
-    )
+    path = run_events.events_path(_run_store.root, record.run_id)
     limit = min(limit, 1000)
     if after is not None:
         page = run_events.read_events_page(path, after=after, limit=limit)
@@ -2294,10 +2023,10 @@ async def get_run_events(run_id: str, limit: int = 200, after: Optional[int] = N
 @app.get("/runs/{run_id}/snapshot", dependencies=[_internal_auth])
 async def get_run_snapshot(run_id: str):
     """The immutable resolved-EDF snapshot persisted when the run was
-    launched via POST /executor-runs — canonical document, hash, resolved
+    launched via POST /runs — canonical document, hash, resolved
     profile, and repository/secret plans. 404 for runs launched without an
     EDF."""
-    record = _get_executor_record(run_id)
+    record = _get_run_record(run_id)
     snapshot = _run_store.read_snapshot(record.run_id)
     if snapshot is None:
         raise HTTPException(
@@ -2315,7 +2044,7 @@ class ResolveRequest(BaseModel):
     context: Optional[ResolutionContext] = None
 
 
-class ExecutorLaunchRequest(BaseModel):
+class RunLaunchRequest(BaseModel):
     prompt: str = Field(
         description="COMPLETED prompt — persisted and dispatched verbatim: no "
         "timestamp stamping, no header_prompt. Prompt rendering is a "
@@ -2339,11 +2068,14 @@ class ExecutorLaunchRequest(BaseModel):
     # MiraRun's ids for this run or session (execution-refs/v1): persisted in
     # the run's provenance and set as MIRARUN_* in the agent's environment.
     mirarun: Optional[MiraRunRefs] = None
+    # This run's reasoning effort (see TurnRequest.effort). Not persisted:
+    # it shapes the one dispatch, like the prompt's rendering does.
+    effort: Effort | None = None
 
 
 def _edf_compatibility(resolved: ResolvedEDF) -> dict | None:
     """Compare a resolved EDF against the agent this service actually runs.
-    Informational on /profiles/resolve; enforced (409) on /executor-runs —
+    Informational on /profiles/resolve; enforced (409) on /runs —
     Stage 1 keeps the current one-agent-per-service topology, so a launch
     executes with the CONFIGURED executor spec and an EDF that resolves to a
     different executor/model/sandbox belongs to a different deployment."""
@@ -2354,40 +2086,18 @@ def _edf_compatibility(resolved: ResolvedEDF) -> dict | None:
     # keys with the unused one set to None — so presence of the key proves
     # nothing and the value is what distinguishes the tiers.
     wants_model_tier = resolved.resolved_profile.get("spec") is not None
-    if wants_model_tier or _profile.executor is None:
-        # Model tier on at least one side. Both must be model tier, and the
-        # model must match for the same reason it must on the executor tier:
-        # a launch executes with the CONFIGURED agent, so an EDF resolving to
-        # a different one belongs to a different deployment.
-        if not wants_model_tier:
-            issues.append(
-                "configured agent is model-tier but the EDF resolves to executor "
-                f"'{resolved.resolved_profile['executor']['executor']}'"
-            )
-        elif _profile.spec is None:
-            issues.append(
-                "EDF resolves to the model tier but this agent is executor-tier "
-                f"('{_profile.executor.executor}')"
-            )
-        else:
-            want_model = resolved.resolved_profile["spec"]["model"]
-            if want_model != _profile.spec.model:
-                issues.append(
-                    f"EDF resolves to model '{want_model}' but this agent is "
-                    f"configured for '{_profile.spec.model}'"
-                )
-        return {"compatible": not issues, "issues": issues}
+    if not wants_model_tier:
+        issues.append(
+            "this agent is model-tier but the EDF does not resolve to a `spec` backend"
+        )
+    elif _profile.spec is None:
+        issues.append("this agent has no model-tier `spec`")
     else:
-        want = resolved.resolved_profile["executor"]
-        have = _profile.executor
-        if want["executor"] != have.executor:
-            issues.append(f"EDF resolves to executor '{want['executor']}' but this agent runs '{have.executor}'")
-        if want["model"] is not None and want["model"] != have.model:
-            issues.append(f"EDF resolves to model '{want['model']}' but this agent is configured for '{have.model}'")
-        if want["sandbox_mode"] != have.sandbox_mode:
+        want_model = resolved.resolved_profile["spec"]["model"]
+        if want_model != _profile.spec.model:
             issues.append(
-                f"EDF resolves to sandbox_mode '{want['sandbox_mode']}' but this agent "
-                f"runs '{have.sandbox_mode}'"
+                f"EDF resolves to model '{want_model}' but this agent is "
+                f"configured for '{_profile.spec.model}'"
             )
     return {"compatible": not issues, "issues": issues}
 
@@ -2493,22 +2203,24 @@ class TurnRequest(BaseModel):
     mirarun: MiraRunRefs | None = None
     # This turn's run-scoped credentials (base tier only).
     credentials: TurnCredentials | None = None
+    # This turn's reasoning effort, for a cheaper or a deeper turn without
+    # restarting the agent. Omitted = the instance's configured level. Only a
+    # harness that can change it per turn honours it (Grok); the others run
+    # at their configured level.
+    effort: Effort | None = None
 
 
 @app.post("/instances/{name}/turns", status_code=202, dependencies=[_internal_auth])
 async def start_turn(name: str, raw: Request, response: Response):
     """Start a turn in a conversation instance, with its history.
 
-    The base tier's name for what /executor-runs does for it: the same
+    The base tier's name for what /runs does for it: the same
     durable, idempotent acceptance (a retried idempotency_key returns the
     original turn with 200 and duplicate: true), the same admission, and the
     turn's record is readable at GET /instances/{name}/turns/{turn_id} (or
     /runs/{turn_id}). A turn is asynchronous: it can take minutes (tools,
     approvals), so this answers at once with the turn's id."""
     _check_instance_name(name)
-    if _executor is not None:
-        raise HTTPException(status_code=409, detail="an executor-tier agent has no "
-                            "conversation instances; use /executor-runs")
     # Read raw: `credentials` is taken off before the rest is validated, and
     # validated on its own, so no error about any field ever carries a secret.
     try:
@@ -2525,9 +2237,9 @@ async def start_turn(name: str, raw: Request, response: Response):
     if credentials is not None and credentials.model is not None:
         _take_model_token(credentials.model)
     result = await _launch_run(
-        ExecutorLaunchRequest(prompt=request.prompt, idempotency_key=request.idempotency_key,
+        RunLaunchRequest(prompt=request.prompt, idempotency_key=request.idempotency_key,
                               provenance=request.provenance, instance=name, use_history=True,
-                              mirarun=request.mirarun),
+                              mirarun=request.mirarun, effort=request.effort),
         response,
         turn_secret_env=turn_secret_env)
     return {"turn_id": result["run_id"], "instance": name,
@@ -2568,21 +2280,21 @@ async def get_turn(name: str, turn_id: str):
     return record
 
 
-@app.post("/executor-runs", status_code=202, dependencies=[_internal_auth])
-async def launch_executor_run(request: ExecutorLaunchRequest, response: Response):
-    """Idempotent, provenance-carrying executor launch (see `_launch_run`).
+@app.post("/runs", status_code=202, dependencies=[_internal_auth])
+async def launch_run(request: RunLaunchRequest, response: Response):
+    """Idempotent, provenance-carrying run launch (see `_launch_run`).
     Run-scoped credentials reach this route only through the EDF's secret
     bindings (`context.secrets`); the base tier's turn credentials do not."""
     return await _launch_run(request, response)
 
 
 async def _launch_run(
-    request: ExecutorLaunchRequest,
+    request: RunLaunchRequest,
     response: Response,
     *,
     turn_secret_env: dict[str, str] | None = None,
 ):
-    """Idempotent, provenance-carrying executor launch.
+    """Idempotent, provenance-carrying run launch.
 
     `turn_secret_env` is a base-tier turn's run-scoped credentials
     (`TurnCredentials`), already keyed by environment variable name. It joins
@@ -2598,15 +2310,14 @@ async def _launch_run(
     true) instead of launching twice, and the caller decides how to proceed
     with full knowledge of its status.
     """
-    # Both tiers launch here (capability model-tier-launch/v1). The endpoint
-    # name is executor-era and kept for compatibility; what it actually means
-    # is "durable, idempotent, provenance-carrying launch", which is not
-    # tier-specific. A profile with neither backend cannot run at all.
-    if _executor is None and not _model_ready():
+    # Every run launches here (capability run-launch/v1): a durable,
+    # idempotent, provenance-carrying launch. A profile whose model tier is
+    # not ready cannot run at all.
+    if not _model_ready():
         raise HTTPException(
             status_code=400,
-            detail="this agent has no backend configured; /executor-runs requires "
-            "an executor-tier or model-tier profile",
+            detail="this agent has no backend configured; /runs requires "
+            "a model-tier profile",
         )
     if _run_store is None or _profile is None:
         raise HTTPException(status_code=503, detail="Run store not ready")
@@ -2647,38 +2358,6 @@ async def _launch_run(
     elif request.expected_sha256 is not None:
         raise HTTPException(status_code=422, detail="expected_sha256 requires an edf to resolve")
 
-    checkouts: list[RepositoryCheckout] | None = None
-    if resolved is not None and resolved.repository_plan:
-        # Workspace preparation needs an authorized runtime binding for every
-        # opaque connectionRef. Refusing up front beats a mid-run clone
-        # failure — and bindings are ephemeral, so they must arrive with the
-        # launch. They are consumed here and never persisted.
-        bindings = request.context.repositories if request.context is not None else {}
-        missing = [
-            entry.connection_ref
-            for entry in resolved.repository_plan
-            if entry.connection_ref not in bindings
-        ]
-        if missing:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "error": "missing repository bindings",
-                    "missing_connection_refs": sorted(set(missing)),
-                    "hint": "supply context.repositories[connectionRef].clone_url for each repository",
-                },
-            )
-        checkouts = [
-            RepositoryCheckout(
-                name=entry.name,
-                ref=entry.ref,
-                mount_path=entry.mount_path,
-                writable=entry.writable,
-                clone_url=bindings[entry.connection_ref].clone_url,
-            )
-            for entry in resolved.repository_plan
-        ]
-
     provenance = (request.provenance or RunProvenance()).model_copy(
         update={
             "idempotency_key": request.idempotency_key,
@@ -2696,42 +2375,21 @@ async def _launch_run(
     # synchronously so an over-capacity launch answers 429 BEFORE the durable
     # acceptance point — a 429 must never leave a record behind. Claimed after
     # validation on purpose: an invalid EDF deserves its 4xx even at capacity.
-    if (request.instance is not None or request.use_history) and _executor is not None:
-        raise HTTPException(
-            status_code=400,
-            detail="instance/use_history apply to base-tier launches; an executor run's "
-            "thread is its conversation state",
-        )
     release = _admit_or_429(request.instance)
 
     # Durable acceptance point — no awaits between the idempotency lookup
     # above and this write, so a same-key race cannot slip between them
     # (the admission claim is synchronous too).
+    record = None
     try:
-        record = _run_store.start(
+        record = _start_run(
             agent_name=_profile.name,
             trigger="launch",
             prompt=request.prompt,
-            # Guarded: model-tier launches (model-tier-launch/v1) reach here
-            # with no executor block.
-            executor=_profile.executor.executor if _profile.executor else None,
-            model=_profile.executor.model if _profile.executor else None,
             snapshot_sha256=resolved.sha256 if resolved is not None else None,
             provenance=provenance,
             use_history=request.use_history,
             instance=request.instance,
-            repositories=[
-                RepositoryRevision(
-                    name=entry.name,
-                    ref=entry.ref,
-                    mount_path=entry.mount_path,
-                    writable=entry.writable,
-                    commit=entry.commit,
-                )
-                for entry in resolved.repository_plan
-            ]
-            if resolved is not None
-            else None,
         )
         if resolved is not None:
             _run_store.write_snapshot(
@@ -2740,6 +2398,8 @@ async def _launch_run(
             )
     except Exception:
         release()
+        if record is not None:
+            _retire_run(record.run_id)
         raise
 
     # Ephemeral per-launch secret values (e.g. a MiraRun-minted MCP bearer
@@ -2764,11 +2424,13 @@ async def _launch_run(
             await run_agent(
                 request.prompt,
                 record=record,
-                repositories=checkouts,
                 mcp_secret_env=mcp_secret_env or None,
                 use_history=request.use_history,
                 instance=request.instance,
+                effort=request.effort,
             )
+        except RunCancelled:
+            logger.info(f"[{_profile.name}] launched run stopped on request")
         except Exception as e:
             # run_agent already wrote the failure to the record; this is just
             # so a launch exception never propagates into a bare task error.
@@ -3169,11 +2831,6 @@ async def run_stream(request: RunRequest):
     Streaming variant of /run for interactive and hybrid agents.
     Returns a text/event-stream response.
     """
-    if _executor is not None:
-        raise HTTPException(
-            status_code=400,
-            detail="executor-backed agents do not stream text; poll GET /runs/{run_id}/events instead",
-        )
     if not _model_ready():
         raise HTTPException(status_code=503, detail="Agent not ready")
 
@@ -3181,13 +2838,14 @@ async def run_stream(request: RunRequest):
     # Held for the life of the stream: the generator below releases it, and
     # its finally runs on client disconnect too (GeneratorExit).
     release = _admit_or_429(instance)
+    record = None
 
     try:
         prompt = _apply_trigger_prompt(request.prompt)
         history_instance = instance or DEFAULT_INSTANCE
 
         record = (
-            _run_store.start(
+            _start_run(
                 agent_name=_profile.name,
                 trigger="http",
                 prompt=prompt,
@@ -3198,35 +2856,44 @@ async def run_stream(request: RunRequest):
             else None
         )
 
-        memory_packet = None
-        if _memory is not None:
-            memory_packet = await _memory.prepare_context(
-                instance=instance,
-                run_id=record.run_id if record is not None else None,
-                trigger="http",
-                prompt_hint=prompt,
-            )
-        elif _bridge_memory is not None:
-            memory_packet = SimpleNamespace(text=await _bridge_memory.prepare(
+        live = _live_run(record)
+        try:
+            memory_text = await live.step(_memory_context(
                 instance=instance, run_id=record.run_id if record is not None else None,
-                prompt=prompt))
+                trigger="http", prompt=prompt))
+        except RunCancelled as e:
+            await _record_cut(record, live)
+            raise _stopped_409(e) from None
         turn = HarnessTurn(
             prompt=prompt,
             instance=history_instance,
             use_history=request.use_history,
             run_id=record.run_id if record is not None else None,
-            extra_instructions=memory_packet.text if memory_packet is not None else None,
+            extra_instructions=memory_text,
         )
+        live.turn = turn
         harness = _model_harness()
-    except Exception:
+    except BaseException:
         release()
+        if record is not None:
+            _retire_run(record.run_id)
         raise
 
-    async def event_stream():
-        chunks: list[str] = []
+    chunks: list[str] = []
+    stream = TaskStream()
+
+    async def _drive():
+        async with harness.stream(turn) as deltas:
+            async for chunk in deltas:
+                chunks.append(chunk)
+                stream.push(chunk)
+            return deltas.result
+
+    async def _run_stream():
+        """The turn, in a task of its own: it owns the run until everything
+        of it has ended, whatever becomes of the response that reads it."""
         # §18.2: streaming runs get the same run-span/context wrapper as
-        # ordinary runs — identity stamped on every child span, cleanup on
-        # cancellation/failure via the try/finally around the generator.
+        # ordinary runs — identity stamped on every child span.
         run_ctx = (
             _telemetry.run_span(
                 "agent run",
@@ -3238,55 +2905,79 @@ async def run_stream(request: RunRequest):
             else nullcontext()
         )
         try:
-          with run_ctx as run_span:
-            try:
-                async with harness.stream(turn) as stream:
-                    async for chunk in stream:
-                        chunks.append(chunk)
-                        yield f"data: {chunk}\n\n"
-                    stream_result = stream.result
-            except Exception as e:
+            with run_ctx as run_span:
+                try:
+                    result = await live.step(_drive())
+                except RunCancelled as e:
+                    await _record_cut(record, live, output="".join(chunks), timings=e.timings)
+                    raise
+                except Exception as e:
+                    if record is not None and _run_store is not None:
+                        _finish_run(record, status="failed", error=str(e),
+                                    output="".join(chunks) or None,
+                                    timings=getattr(e, "timings", None),
+                                    session_rotated=getattr(e, "session_rotated", None))
+                        _write_model_run_events(record.run_id, error=str(e))
+                        if _memory is not None:
+                            await _memory.finish_turn(
+                                instance=instance, run_id=record.run_id,
+                                trigger="http", status="failed", error=str(e),
+                            )
+                    raise
+                output = "".join(chunks)
                 if record is not None and _run_store is not None:
-                    _run_store.finish(record, status="failed", error=str(e), output="".join(chunks) or None,
-                                      timings=getattr(e, "timings", None))
-                    _write_model_run_events(record.run_id, error=str(e))
+                    usage, tool_calls = result.usage, result.tool_calls
+                    _finish_run(
+                        record,
+                        status="succeeded",
+                        output=output,
+                        usage=usage,
+                        tool_calls=tool_calls,
+                        tool_call_count=len(tool_calls),
+                        tool_call_failures=sum(1 for c in tool_calls if not c.ok),
+                        timings=getattr(result, "timings", None),
+                        session_rotated=getattr(result, "session_rotated", None),
+                    )
+                    _write_model_run_events(
+                        record.run_id, tool_calls=tool_calls, usage=usage, output=output
+                    )
                     if _memory is not None:
                         await _memory.finish_turn(
                             instance=instance, run_id=record.run_id,
-                            trigger="http", status="failed", error=str(e),
+                            trigger="http", status="succeeded", summary=output,
                         )
-                raise
-            if record is not None and _run_store is not None:
-                usage, tool_calls = stream_result.usage, stream_result.tool_calls
-                _run_store.finish(
-                    record,
-                    status="succeeded",
-                    output="".join(chunks),
-                    usage=usage,
-                    tool_calls=tool_calls,
-                    tool_call_count=len(tool_calls),
-                    tool_call_failures=sum(1 for c in tool_calls if not c.ok),
-                    timings=getattr(stream_result, "timings", None),
-                )
-                _write_model_run_events(
-                    record.run_id, tool_calls=tool_calls, usage=usage, output="".join(chunks)
-                )
-                if _memory is not None:
-                    await _memory.finish_turn(
-                        instance=instance, run_id=record.run_id,
-                        trigger="http", status="succeeded", summary="".join(chunks),
-                    )
-                if _bridge_memory is not None:
-                    await _bridge_memory.finish(instance=instance, run_id=record.run_id,
-                                                output="".join(chunks), status="succeeded")
-                if run_span is not None and usage is not None:
-                    if usage.input_tokens:
-                        run_span.set_attribute("gen_ai.usage.input_tokens", usage.input_tokens)
-                    if usage.output_tokens:
-                        run_span.set_attribute("gen_ai.usage.output_tokens", usage.output_tokens)
+                    if _bridge_memory is not None:
+                        await _bridge_memory.finish(instance=instance, run_id=record.run_id,
+                                                    output=output, status="succeeded")
+                    if run_span is not None and usage is not None:
+                        if usage.input_tokens:
+                            run_span.set_attribute("gen_ai.usage.input_tokens", usage.input_tokens)
+                        if usage.output_tokens:
+                            run_span.set_attribute("gen_ai.usage.output_tokens", usage.output_tokens)
+                return result
+        finally:
+            if record is not None:
+                _retire_run(record.run_id)
+            release()
+
+    task = _spawn_background(_run_stream())
+    # Retrieved here too: after a disconnect nobody reads how it ended.
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    stream.attach(task)
+
+    async def event_stream():
+        try:
+            async for chunk in stream:
+                yield f"data: {chunk}\n\n"
+        except RunCancelled:
+            # No [DONE]: the reply is not complete.
+            yield "event: cancelled\ndata:\n\n"
+        else:
             yield "data: [DONE]\n\n"
         finally:
-            release()
+            # The client went away: end the turn. Its task sees it through.
+            if not task.done() and live.cut_short() and record is not None:
+                _cut_run(record.run_id)
 
     headers = {"X-Miragen-Run-Id": record.run_id} if record is not None else None
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers=headers)

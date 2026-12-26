@@ -1,6 +1,5 @@
 import asyncio
 
-import pytest
 
 from miragen.broker import ApprovalBroker
 from miragen.models import ApprovalRequest, ApprovalResponse

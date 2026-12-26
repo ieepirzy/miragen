@@ -4,7 +4,6 @@ set them."""
 
 from __future__ import annotations
 
-from pathlib import Path
 
 import pytest
 
@@ -15,7 +14,6 @@ from miragen.models import (
     mirarun_env,
     passthrough_refused,
 )
-from tests.test_executor_adapters import _claude_executor, _spawn_executor
 
 REFS = {"agent_session_id": "4f0c2a7e-1d2b-4c5e-9f00-112233445566", "lane_id": "lane-1",
         "lane_role": "engineer", "lane_slot": "engineer-1"}
@@ -70,18 +68,5 @@ def test_provenance_keeps_the_refs_across_a_round_trip():
 # ── executor backends ──────────────────────────────────────────────────────
 
 
-async def test_the_claude_code_executor_sets_refs_per_query(tmp_path):
-    captured = []
-    _, executor = _claude_executor(tmp_path, captured=captured)
-    await executor.run_job("go", "cc-refs", execution_env={"MIRARUN_RUN_ID": "run-1"})
-    await executor.run_job("go", "cc-none")
-    assert captured[0][1]["env"] == {"MIRARUN_RUN_ID": "run-1"}
-    assert "env" not in captured[1][1]
 
 
-async def test_the_spawn_executor_sets_refs_in_the_child(tmp_path):
-    _, executor = _spawn_executor(
-        tmp_path, ["/bin/sh", "-c", 'cat >/dev/null; echo "id=$MIRARUN_RUN_ID" > seen.txt'])
-    result = await executor.run_job("x", "sp-refs", execution_env={"MIRARUN_RUN_ID": "run-7"})
-    assert result.status == "succeeded"
-    assert "id=run-7" in Path(result.diff_path).read_text()

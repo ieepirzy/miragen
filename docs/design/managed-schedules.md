@@ -19,7 +19,7 @@ Hard constraints, from the issue and the MiraRun implementation plan:
   behind the running process is the failure mode this design exists to avoid.
 - Prompt rendering, parameter schemas, template versioning, and public
   webhook auth remain MiraRun concerns. MiraGen receives **completed
-  prompts**, exactly as `POST /executor-runs` does.
+  prompts**, exactly as `POST /runs` does.
 
 ## 2. The ScheduleBinding resource
 
@@ -110,7 +110,7 @@ hold firing authority, so a binding can be marked `externally_fired: true`:
   binding, but registers **no** APScheduler job for it, at startup or on
   PUT. `next_fire_at` is therefore `null`.
 - The control plane evaluates the cron itself and launches each fire through
-  `POST /executor-runs`, so those runs carry `trigger: "launch"`, not
+  `POST /runs`, so those runs carry `trigger: "launch"`, not
   `"managed"`.
 - A job registered before the binding was handed over re-reads the binding
   when it fires and does nothing, so a hand-over can't cause a double fire.

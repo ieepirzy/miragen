@@ -36,13 +36,6 @@ def _profile(agent_type=None, **spec_overrides):
     return doc
 
 
-EXECUTOR = {
-    "name": "support-chat",
-    "mode": "interactive",
-    "triggers": [{"type": "http"}],
-    "executor": {"executor": "claude-code", "instructions": "review"},
-}
-
 MEMORY = {
     "backend": "ephemeral",
     "scopes": {"read": ["s"], "propose": ["s"], "default_write": "s"},
@@ -72,7 +65,6 @@ def test_internal_is_unaffected_by_any_rule(tmp_path):
     doc = _profile("internal", model="claude-code:sonnet")
     doc["memory"] = MEMORY
     assert _load(tmp_path, doc, allowed=None).agent_type == "internal"
-    assert load_profile(_write(tmp_path, EXECUTOR)).agent_type == "internal"
 
 
 @pytest.mark.parametrize("raw", ["${AT:-internal}", "${AT}", "inter${X:-}nal"])
@@ -145,9 +137,6 @@ def test_harness_model_fails_even_when_listed(tmp_path, public, model):
         _load(tmp_path, _profile(public, model=model), allowed=allowed)
 
 
-def test_executor_profile_fails(tmp_path, public):
-    with pytest.raises(ValueError, match=r"executor: .*base tier"):
-        _load(tmp_path, {**EXECUTOR, "agent_type": public})
 
 
 def test_memory_block_fails(tmp_path, public):

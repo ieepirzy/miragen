@@ -25,7 +25,12 @@ intentionally have no supersede tool. If you're asked to correct organizational
 knowledge and only have this bridge, say it needs the Loimi connector. Never
 work around it with a fresh `store_put_artifact`.
 
-## Memory tools (MCP server `miragen-bridge`)
+## Memory tools
+
+In Claude Code these come from the memory bridge's **connector**, signed in as
+you (the plugin itself only runs the hooks). Under Codex and Grok Build they
+come from the plugin's `miragen-bridge` server. If none of them is available,
+say so rather than guessing what memory holds.
 
 Everything is scoped by the daemon from the `project` you name — the repository
 remote (`github.com/org/repo`), its name, or your session key
@@ -34,8 +39,10 @@ default project (a chat with no repository).
 
 - `memory_recall(query, project)` — explicit search. Automatic recall is
   selective; an absent packet never means the store is empty. Search when
-  missing prior context matters.
-- `memory_read(record_id)` — one record, by id.
+  missing prior context matters. More matches than one page: follow
+  `next_cursor` (pass it as `cursor` with the same query).
+- `memory_read(record_id)` — one record, by id. A very long payload comes in
+  windows of its JSON: follow `next_payload_offset`, then join and parse.
 - `memory_remember(content, project)` — propose ONE focused, self-contained
   durable observation (a changed preference, a verified fact about this
   project, a decision and its reason). Not a diary; not the transcript.
@@ -69,7 +76,14 @@ reviews, decisions, reports, diffs — with deterministic provenance.
   `suggested_namespaces` records extra relevance as unconfirmed suggestions.
 - `store_search(q, namespaces, kinds)`, `store_get_artifact(id)`,
   `store_lineage(id, direction)` read the store; `store_run_tree(run_id)` shows
-  everything a run produced.
+  everything a run produced. A result is kept to one response: follow
+  `next_cursor` (store_search, and store_lineage, whose large trees come as a
+  flat node list), `next_content_offset` and `next_properties_offset` (a long
+  artifact's content and properties, e.g. a document's `extracted_text`), or
+  `next_artifacts_offset` and `next_children_offset` (a large run tree and its
+  sub-runs) for the rest. A field shortened
+  inside an item lists itself under `truncated_fields` with the call that
+  reads it whole.
 - `store_open_run(task, namespace)` / `store_close_run(run_id, status)` for
   work that should not sit under the session's run (a delegated sub-task).
   Session runs are closed by the daemon at session end.
@@ -83,4 +97,4 @@ research pass. Do not file scratch output or restate the transcript.
 
 - `bridge_status()` — what the bridge is connected to and the projects it knows.
 - `bridge_sessions()` — other sessions, their projects and runs (to find your
-  own run id or a sibling session's project).
+  own run id or a sibling session's project); follow `next_cursor` for more.

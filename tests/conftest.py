@@ -3,6 +3,7 @@ import os
 import pytest
 
 import miragen.app as app_module
+from miragen.harness import procs
 
 
 @pytest.fixture(autouse=True)
@@ -13,6 +14,8 @@ def _reset_admission_state():
     counter would leak across tests. Reset BEFORE each test."""
     app_module._active_runs = 0
     app_module._busy_instances.clear()
+    # Set at the end of every lifespan, for the process that is exiting.
+    procs.shutting_down = False
     yield
 
 

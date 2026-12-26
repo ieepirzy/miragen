@@ -48,17 +48,22 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
-from grok_build_client import AcpSession
+from grok_build_client import AcpRequestError, AcpSession, resolve_grok_bin
 
-from miragen.executor.grok_hermetic import hermetic_home_dir, write_hermetic_home
+from miragen.harness.grok_hermetic import hermetic_home_dir, write_hermetic_home
 from miragen.harness.base import (
-    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, parse_harness_model,
+    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, cuttable,
+    parse_harness_model,
+    usage_so_far,
 )
 from miragen.harness.gateway import ToolGateway
+from miragen.harness.procs import (
+    Proc, adopting_script, end_process, ended, spawned, uncancelled, watching,
+)
 from miragen.harness.served import ServedLedger
-from miragen.harness.timing import TurnTimer
+from miragen.harness.timing import APPROVAL, QUEUE, TOOL, TurnTimer
 from miragen.harness.grok_lifecycle import (
-    Decision, Handoff, Ledger, LifecyclePolicy, SessionStats, ThresholdPolicy,
+    OVERFLOW_REASON, Decision, Handoff, Ledger, LifecyclePolicy, SessionStats, ThresholdPolicy,
     accepted_memory_writes, load_policy, memory_save_prompt, rotation_prompt,
 )
 from miragen.models import AgentProfile, RunUsage, anthropic_usage_fields
@@ -70,6 +75,7 @@ GATEWAY_SERVER = "gateway"
 GATEWAY_TOKEN_ENV = "MIRAGEN_GATEWAY_TOKEN"
 STATE_FILE = "miragen-instances.json"
 PROFILE_FILE = "miragen-agent-profile.md"
+WRAPPER_FILE = "miragen-grok"
 # The only environment a grok process inherits from the container.
 ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
                  "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy")
@@ -78,10 +84,102 @@ ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"
 DISPATCHERS = ("use_tool", "search_tool")
 # grok's reasoning-effort levels (grok 1.0.62: low, medium, high, xhigh).
 EFFORTS = ("low", "medium", "high", "xhigh")
+# The live session option that carries it (ACP configOptions; grok's user
+# guide, "Agent mode: session config options").
+EFFORT_OPTION = "reasoning_effort"
+# How long a turn waits for grok to change it before running at the level
+# the session is at.
+EFFORT_SET_TIMEOUT_S = 10.0
+# How long a timed-out turn may take to end 'cancelled' after session/cancel,
+# before its process is killed anyway.
+CANCEL_SETTLE_S = 5.0
+# How grok says a session no longer fits the model (observed live on
+# 2026-10-05, grok 1.0.41). The ACP answer to the prompt is only the JSON-RPC
+# "Internal error" (-32603); the detail is a block on stderr:
+#   ERROR error=Internal error: {
+#     "message": "API error (status 400 Bad Request): invalid-argument: Failed to start
+#       sampling: [input_too_large] The prompt is too long for this model's context
+#       window (1379801 tokens > 500000 tokens)",            (one line on stderr)
+#     "http_status": 400
+#   }
+# Both must hold. "input_too_large" anywhere else (an echoed prompt or tool
+# result), and an earlier overflow quoted in a death message ("ACP agent
+# closed ...; stderr: ..."), are not an overflow.
+INTERNAL_ERROR_CODE = -32603
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ERROR_BLOCK = re.compile(r"\berror=Internal error: \{\s*$")
+_OVERFLOW_MESSAGE = re.compile(
+    r'^\s*"message":\s*".*\bFailed to start sampling: \[input_too_large\]')
+_OVERFLOW_TOKENS = re.compile(r"\((\d+) tokens > (\d+) tokens\)")
+# How long the stderr detail may trail the "Internal error" it explains
+# (stderr is drained separately from the ACP stream).
+STDERR_LAG_S = 0.2
+# Updates that mean a turn has done something: a model response, text sent
+# on to the client, a tool call (or a request to make one).
+_PROGRESS = frozenset({"usage", "text", "tool_call", "permission_request", "compacted"})
 
 
 class GrokHarnessError(RuntimeError):
     pass
+
+
+class GrokContextOverflowError(GrokHarnessError):
+    """The session has outgrown the model's context window: every turn in it
+    fails before sampling, so the lifecycle policy (which runs after a turn
+    that succeeded) never gets to compact or rotate it."""
+
+    def __init__(self, message: str, *, session_id: str | None = None,
+                 progressed: bool = False, tokens: int | None = None,
+                 window: int | None = None):
+        super().__init__(message)
+        self.session_id = session_id  # the session that no longer fits
+        # The turn had already acted (a model response, text, a tool call)
+        # when a later model request in it was refused: retrying would act twice.
+        self.progressed = progressed
+        self.tokens = tokens          # grok's count of the refused prompt
+        self.window = window          # and the model's window, when it says
+        # The session's context before this turn, when known (from the
+        # instance's state: the last turn's size, 0 in a fresh session).
+        self.context_before: int | None = None
+        # Set once the instance has been moved to a new session.
+        self.session_rotated: str | None = None
+
+    def prompt_alone_too_large(self) -> bool:
+        """The turn's own prompt, without the session before it, is past
+        the window: a new session would refuse it too."""
+        if None in (self.tokens, self.window, self.context_before):
+            return False
+        return self.tokens - self.context_before > self.window
+
+
+class GrokPromptTooLargeError(GrokHarnessError):
+    """The turn's prompt alone is past the model's context window. The
+    session is left as it is: replacing it would not make the prompt fit."""
+
+
+def is_internal_error(update: dict[str, Any]) -> bool:
+    """The agent answered the prompt with JSON-RPC "Internal error" (not: it
+    went away, which is a ConnectionError with no code)."""
+    return (update.get("code") == INTERNAL_ERROR_CODE
+            and str(update.get("message") or "").strip() == "Internal error")
+
+
+def context_overflow(lines: list[str]) -> dict[str, int | None] | None:
+    """grok's input_too_large block among `lines` (see INTERNAL_ERROR_CODE):
+    {"tokens": prompt size, "window": model window} (None where it doesn't
+    say), or None when the lines hold no such block."""
+    clean = [_ANSI.sub("", line) for line in lines]
+    for i, line in enumerate(clean):
+        if not _ERROR_BLOCK.search(line):
+            continue
+        for body in clean[i + 1:i + 8]:
+            if body.strip().startswith("}"):
+                break
+            if _OVERFLOW_MESSAGE.search(body):
+                size = _OVERFLOW_TOKENS.search(body)
+                return {"tokens": int(size[1]) if size else None,
+                        "window": int(size[2]) if size else None}
+    return None
 
 
 @dataclass
@@ -193,16 +291,53 @@ class _Agent:
     ephemeral: bool
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_used: float = field(default_factory=time.monotonic)
+    proc: Proc | None = None  # grok, as it was started
+    seen: set[Proc] = field(default_factory=set)  # what it had started when it was cut
+    dead: bool = False  # a turn in it was cut: its process is ended with the turn
     # Turns that hold this agent (reserved under the spawn lock, before the
     # turn takes `lock`): eviction and the reaper never touch a reserved agent.
     reserved: int = 0
     # How starting it went (spawn / initialize / session_open, ms; the
     # session mode), until the turn it was started for records it.
     startup: dict | None = None
+    # Reasoning effort, by session id: the level this process last saw a
+    # session take (set_config_option), or None once a change's outcome is
+    # unknown (it timed out, and grok may still apply it), so the next prompt
+    # sets its level again. Kept by session id, so a rotated or forked
+    # session is read afresh instead of assumed.
+    effort_now: dict[str, str | None] = field(default_factory=dict)
+    # An ephemeral run's baseline: the level its session started at. A named
+    # instance keeps its baseline in the harness state instead (see
+    # GrokHarness._effort_baseline), so it survives a restart.
+    effort_baseline: dict[str, str | None] = field(default_factory=dict)
 
     @property
     def busy(self) -> bool:
         return self.reserved > 0 or self.lock.locked()
+
+
+def effort_option(options: Any) -> tuple[str | None, list[str] | None] | None:
+    """A session's reasoning-effort option as (the level it is at, the levels
+    it offers), or None when the session lists no such option. ACP lists an
+    option as `{id, currentValue, options: [{value, name}, ...]}`, the
+    values possibly in groups (`{group, options: [...]}`). Read tolerantly:
+    a part the agent leaves out is None ("not said"), never an error."""
+    for opt in options if isinstance(options, list) else []:
+        if not isinstance(opt, dict) or (opt.get("id") or opt.get("configId")) != EFFORT_OPTION:
+            continue
+        current = opt.get("currentValue", opt.get("value"))
+        if isinstance(current, dict):
+            current = current.get("value")
+        values: list[str] = []
+        for entry in opt.get("options") or []:
+            if not isinstance(entry, dict):
+                continue
+            nested = entry.get("options")
+            for item in nested if isinstance(nested, list) else [entry]:
+                if isinstance(item, dict) and isinstance(item.get("value"), str):
+                    values.append(item["value"])
+        return (current if isinstance(current, str) else None), (values or None)
+    return None
 
 
 def _capability_names(profile: AgentProfile) -> list[tuple[str, dict]]:
@@ -329,6 +464,9 @@ class GrokHarness(MiraRunEnv):
         self._spawn_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
         self._reaper: asyncio.Task | None = None
+        # (instance, reason) pairs already logged for a turn effort that could
+        # not be applied: said once per process, then only in the timings.
+        self._effort_noted: set[tuple[str, str]] = set()
         self.prepare()
 
     # ── home, profile, state ─────────────────────────────────────────────
@@ -351,6 +489,21 @@ class GrokHarness(MiraRunEnv):
             "---\n"
         )
         self.settings.workdirs.mkdir(parents=True, exist_ok=True)
+
+    def _grok_bin(self) -> str | None:
+        """grok, started so that it adopts its orphans (procs.ADOPT_ORPHANS).
+        Looked for at each start, as the client does; when there is none to
+        run, the client gets to say so."""
+        real = resolve_grok_bin(self.settings.grok_bin)
+        if real is None or not os.access(real, os.X_OK):
+            return self.settings.grok_bin
+        wrapper, script = self.settings.grok_home / WRAPPER_FILE, adopting_script(real)
+        if not wrapper.is_file() or wrapper.read_text() != script:
+            fresh = wrapper.with_suffix(".new")  # never write to one that is being run
+            fresh.write_text(script)
+            fresh.chmod(0o700)
+            os.replace(fresh, wrapper)
+        return str(wrapper)
 
     def _state_path(self) -> Path:
         return self.settings.grok_home / STATE_FILE
@@ -401,7 +554,7 @@ class GrokHarness(MiraRunEnv):
         workdir.mkdir(parents=True, exist_ok=True)
         effort = self.settings.effort_for(instance)
         acp = self._session_factory(
-            grok_bin=self.settings.grok_bin,
+            grok_bin=self._grok_bin(),
             grok_home=str(self.settings.grok_home),
             always_approve=False,
             model=self.model,
@@ -413,8 +566,10 @@ class GrokHarness(MiraRunEnv):
             strict_auth=True,
         )
         startup: dict = {"t_spawn": time.monotonic(), "effort": effort}
+        proc = None
         try:
             await acp.start()
+            proc = spawned(acp._proc)
             opened = time.monotonic()
             session_id = await self._open_session(acp, instance, str(workdir), ephemeral=ephemeral,
                                                   startup=startup)
@@ -424,9 +579,9 @@ class GrokHarness(MiraRunEnv):
             if acp.close_reason:  # it died on its own: say why, not just "closed"
                 logger.warning("grok harness: agent for %s died while starting: %s",
                                instance, acp.close_reason)
-            await acp.close()  # never leave a half-started agent running
+            await self._end(acp, proc or spawned(acp._proc), instance)  # never leave a half-started agent running
             raise
-        return _Agent(instance=instance, acp=acp, session_id=session_id, ephemeral=ephemeral,
+        return _Agent(instance=instance, acp=acp, proc=proc, session_id=session_id, ephemeral=ephemeral,
                       startup=startup)
 
     async def _open_session(self, acp: AcpSession, instance: str, cwd: str, *,
@@ -460,34 +615,44 @@ class GrokHarness(MiraRunEnv):
         session_id = await acp.session_new(cwd, mcp_servers=[], yolo=False, meta=rules)
         if not ephemeral:
             await self._save_instance(instance, session_id)
+            await self._keep_effort_baseline(instance, acp, session_id)
             if not (known or {}).get("session_started_at"):
                 await self._update_instance(instance, seq=int((known or {}).get("seq") or 1),
                                             session_started_at=time.time(), turns=0,
                                             compactions=0, context_tokens=0, memory_writes=0)
         return session_id
 
-    async def _agent_for(self, instance: str, *, ephemeral: bool) -> _Agent:
+    async def _agent_for(self, instance: str, *, ephemeral: bool,
+                         timer: TurnTimer | None = None) -> _Agent:
+        """The instance's process, started if need be. `timer` gets the time
+        before a start as a `spawn_wait` span: behind another instance's
+        spawn, and stopping idle processes to make room."""
         # A running process needs no lock: a warm turn must never wait behind
         # another instance's spawn (a prewarm holds the lock for ~15 s).
         agent = self._agents.get(instance)
         if agent is not None and agent.acp.alive:
             agent.reserved += 1
             return agent
-        async with self._spawn_lock:
-            agent = self._agents.get(instance)
-            if agent is not None and agent.acp.alive:
+        waited = timer.begin("spawn_wait") if timer is not None else 0
+        try:
+            async with self._spawn_lock:
+                agent = self._agents.get(instance)
+                if agent is not None and agent.acp.alive:
+                    agent.reserved += 1
+                    return agent
+                if agent is not None:  # died since last turn: resume via session/load
+                    await self._drop(instance)
+                await self._evict_for_capacity()
+                if timer is not None:
+                    timer.end(waited)
+                agent = await self._spawn(instance, ephemeral=ephemeral)
                 agent.reserved += 1
+                self._agents[instance] = agent
+                self._ensure_reaper()
                 return agent
-            if agent is not None:  # died since last turn: resume via session/load
-                self._agents.pop(instance, None)
-                with contextlib.suppress(Exception):
-                    await agent.acp.close()
-            await self._evict_for_capacity()
-            agent = await self._spawn(instance, ephemeral=ephemeral)
-            agent.reserved += 1
-            self._agents[instance] = agent
-            self._ensure_reaper()
-            return agent
+        finally:   # the wait was cancelled, or another turn had started it
+            if timer is not None:
+                timer.end(waited)
 
     async def prewarm(self) -> list[str]:
         """Start the configured instances' processes ahead of their first
@@ -540,7 +705,41 @@ class GrokHarness(MiraRunEnv):
         agent = self._agents.pop(instance, None)
         if agent is not None:
             with contextlib.suppress(Exception):
-                await agent.acp.close()
+                await uncancelled(agent.acp.close())
+
+    async def _end(self, acp: AcpSession, proc: Proc | None, instance: str,
+                   seen: set[Proc] = frozenset()) -> None:
+        """End a grok process and every command it or an earlier process of
+        this instance started: they all carry the instance's gateway token.
+        (close() kills its process group at once; a command can leave that.)"""
+        await uncancelled(end_process(proc, acp.close(), self.gateway.credential(instance),
+                                      seen=seen, graceful=False))
+
+    async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
+        """The end of a turn, for its process. The agent stays reserved until
+        its process is gone, so nothing else drops it and calls it done."""
+        try:
+            if ephemeral or agent.dead:
+                if self._agents.get(agent.instance) is agent:
+                    del self._agents[agent.instance]
+                await self._end(agent.acp, agent.proc, agent.instance, agent.seen)
+        finally:
+            agent.reserved -= 1
+
+    async def _wind_down(self, agent: _Agent) -> None:
+        """Let a turn that is being cut end before its process is killed:
+        under ACP the agent answers session/cancel by ending the prompt
+        'cancelled' once it has wound the turn down. A kill before then can
+        catch it writing the session file, and the next turn's session/load
+        gets a session it cannot read."""
+        agent.dead = True
+
+        async def cancel() -> None:
+            # Around the sending too: a grok that reads nothing blocks it.
+            async with asyncio.timeout(CANCEL_SETTLE_S):
+                await agent.acp.cancel(agent.session_id, settle_s=CANCEL_SETTLE_S)
+
+        agent.seen = await watching(agent.proc, cancel())
 
     def _ensure_reaper(self) -> None:
         if self._reaper is None or self._reaper.done():
@@ -587,17 +786,102 @@ class GrokHarness(MiraRunEnv):
 
     async def _turn(self, turn: HarnessTurn, on_text: Callable[[str], None] | None) -> HarnessResult:
         """One turn, timed (Mira#86): the result (or the error) carries where
-        the time went, and one INFO line says it."""
-        timer = TurnTimer()
+        the time went, and one INFO line says it.
+
+        A turn refused because its session has outgrown the model's context
+        window gets the session replaced (see _recover_overflow). It is tried
+        once more in the new session only if the refused try had done
+        nothing yet: a try that already made a tool call, sent text or got a
+        model response fails, since a second try would do all of that again.
+        The next turn then finds the new session. Either way the result (or
+        the error) says `session_rotated = "context_overflow"`, and the
+        timings cover both tries and the replacement between them (span
+        `overflow_recovery`; `first_update_ms` is the try that answered)."""
+        timer = TurnTimer(NAME)
+        rotated: str | None = None
         try:
-            result = await self._timed_turn(turn, on_text, timer)
-        except Exception as exc:
+            try:
+                result = await self._timed_turn(turn, on_text, timer)
+            except GrokContextOverflowError as overflow:
+                instance, ephemeral = self._key(turn)
+                if ephemeral or not self.settings.lifecycle:
+                    raise
+                if not overflow.progressed and overflow.prompt_alone_too_large():
+                    # grok refused the turn's first request for the prompt's
+                    # own size: the session is not what doesn't fit.
+                    size = overflow.tokens - overflow.context_before  # type: ignore[operator]
+                    self.ledger.write(instance, "prompt_too_large", session_id=overflow.session_id,
+                                      tokens=overflow.tokens, window=overflow.window,
+                                      context_before=overflow.context_before)
+                    raise GrokPromptTooLargeError(
+                        f"the prompt alone is about {size} tokens, past the model's "
+                        f"{overflow.window}-token context window; the session was kept "
+                        f"({overflow.context_before} context tokens)") from overflow
+                # Nothing can run in that session any more, a memory save
+                # included: open a new one without asking it for a note.
+                logger.warning("grok harness: %s outgrew the model's context window; "
+                               "starting a new session", instance)
+                with timer.span("overflow_recovery"):
+                    replaced = await self._recover_overflow(instance, overflow)
+                if not replaced:
+                    raise  # the replacement failed: ledgered as maintenance_failed
+                rotated = overflow.session_rotated = OVERFLOW_REASON
+                if overflow.progressed:
+                    logger.warning("grok harness: %s's turn had already acted when it was "
+                                   "refused; not retrying it", instance)
+                    raise
+                cold = timer.cold
+                timer.reset_first("first_update")
+                result = await self._timed_turn(turn, on_text, timer)
+                timer.cold = bool(cold or timer.cold)
+                result.session_rotated = rotated
+                # The refused try's API time went unreported.
+                timer.mark_provider_partial()
+        except (Exception, asyncio.CancelledError) as exc:
             timings = self._safe_timings(timer, None, turn, failed=True)
             with contextlib.suppress(Exception):
                 exc.timings = timings  # type: ignore[attr-defined]
+                if rotated and getattr(exc, "session_rotated", None) is None:
+                    exc.session_rotated = rotated  # type: ignore[attr-defined]
             raise
         result.timings = self._safe_timings(timer, result.usage, turn, failed=False)
         return result
+
+    async def _turn_failed(self, agent: _Agent, update: dict[str, Any], stderr_mark: int, *,
+                           progressed: bool, ephemeral: bool,
+                           context_before: int | None = None) -> None:
+        """Raise the error for a turn grok answered with `update` (an error):
+        GrokContextOverflowError when grok's own stderr says the session
+        outgrew the model, else GrokHarnessError. Called without the agent's
+        lock: stderr can trail the error by a moment, and only an "Internal
+        error" (the one an overflow comes as) is worth waiting for."""
+        new = agent.acp.stderr_since(stderr_mark)
+        overflow = None
+        if is_internal_error(update):
+            deadline = time.monotonic() + STDERR_LAG_S
+            while (overflow := context_overflow(new)) is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+                new = agent.acp.stderr_since(stderr_mark)
+        if overflow is None and update.get("code") == INTERNAL_ERROR_CODE:
+            # Not a shape this harness knows (any -32603, whatever its
+            # message): if grok reworded its overflow report, this is where
+            # it shows.
+            logger.warning("grok harness: %s: grok answered %r (-32603) and its stderr says "
+                           "no known reason: %s", agent.instance, update.get("message"),
+                           " | ".join(new[-5:]) or "(nothing)")
+            if not ephemeral:
+                self.ledger.write(agent.instance, "internal_error",
+                                  session_id=agent.session_id,
+                                  message=str(update.get("message"))[:200],
+                                  stderr=[line[:300] for line in new[-5:]])
+        detail = new[-5:] if new else agent.acp.stderr_tail()[-5:]
+        message = f"grok: {update.get('message')}; stderr: {' | '.join(detail)}"
+        if overflow is not None:
+            error = GrokContextOverflowError(message, session_id=agent.session_id,
+                                             progressed=progressed, **overflow)
+            error.context_before = context_before
+            raise error
+        raise GrokHarnessError(message)
 
     def _safe_timings(self, timer: TurnTimer, usage: RunUsage | None, turn: HarnessTurn, *,
                       failed: bool) -> dict | None:
@@ -626,6 +910,35 @@ class GrokHarness(MiraRunEnv):
         api = usage.api_duration_ms if usage is not None else None
         return timer.as_dict(model_api_ms=api)
 
+    @staticmethod
+    def _note_session(agent: _Agent, timer: TurnTimer) -> None:
+        """The model and effort grok lists for the session, as it runs now."""
+        options = (getattr(agent.acp, "config_options", None) or {}).get(agent.session_id)
+        listed = effort_option(options)
+        timer.effort = agent.effort_now.get(agent.session_id, listed[0] if listed else None)
+        for option in options if isinstance(options, list) else []:
+            if isinstance(option, dict) and option.get("id") == "model":
+                model = option.get("currentValue")
+                timer.model = model if isinstance(model, str) else None
+
+    def _harvest_waits(self, log: Any, timer: TurnTimer) -> None:
+        """What the gateway saw of the turn's tools. It serves every tool but
+        grok's own web built-ins, whose time grok does not report: with those
+        on, tool time is a lower bound, and unknown when the gateway saw none.
+        Requests to the model are not visible at all, only their reported sum."""
+        timer.observe(APPROVAL)
+        if self.builtins:
+            timer.mark_partial(TOOL)
+        else:
+            timer.observe(TOOL)
+        if any("end" not in t for t in log.timings):
+            timer.mark_partial(TOOL)
+        if any("end" not in w for w in log.approval_waits):
+            timer.mark_partial(APPROVAL)
+        for wait in log.approval_waits:
+            timer.add("approval_wait", wait["start"], wait.get("end") or time.monotonic(),
+                      tool=wait["tool"], unfinished=None if "end" in wait else True)
+
     async def _timed_turn(self, turn: HarnessTurn, on_text: Callable[[str], None] | None,
                           timer: TurnTimer) -> HarnessResult:
         instance, ephemeral = self._key(turn)
@@ -639,7 +952,7 @@ class GrokHarness(MiraRunEnv):
         await self._remember_mirarun(instance, ephemeral, turn.mirarun)
         acquired = time.monotonic()
         try:
-            agent = await self._agent_for(instance, ephemeral=ephemeral)
+            agent = await self._agent_for(instance, ephemeral=ephemeral, timer=timer)
         finally:
             self._forget_mirarun(instance)
         timer.add("agent", acquired, time.monotonic())
@@ -658,7 +971,9 @@ class GrokHarness(MiraRunEnv):
                               effort=startup.get("effort") if name == "spawn" else None)
                     at += ms / 1000
         deliver_update = self._update_pending(instance, ephemeral)
-        handoff = None if ephemeral else self._pending_handoff(instance)
+        handoff: Handoff | None = None
+        failure: dict[str, Any] | None = None   # the error grok answered with
+        progressed = False                       # the turn had done something by then
         chunks: list[str] = []
         end: dict[str, Any] = {}
         context_tokens: int | None = None
@@ -669,15 +984,29 @@ class GrokHarness(MiraRunEnv):
             waited = time.monotonic()
             async with agent.lock:
                 timer.add("lock_wait", waited, time.monotonic())
+                timer.observe(QUEUE)
                 agent.last_used = time.monotonic()
+                # Under the lock: a turn queued behind the one that delivers
+                # the handoff must not send it again.
+                handoff = None if ephemeral else self._pending_handoff(instance)
+                context_before = None if ephemeral else self._context_before(instance, agent)
+                stderr_mark = agent.acp.stderr_mark()
                 with self.gateway.turn(instance, turn.run_id,
                                        secret_env=turn.secret_env) as log:
+                    def so_far() -> HarnessResult:
+                        return HarnessResult(
+                            output="".join(chunks), tool_calls=list(log.calls),
+                            usage=usage_so_far([anthropic_usage_fields(r) for r in responses],
+                                               context_tokens=context_tokens))
+
                     try:
                         async with asyncio.timeout(self.settings.turn_timeout_s):
                             after_tool = False
                             with timer.span("compose"):
                                 text_in = self._compose(turn, instructions_update=deliver_update,
                                                         handoff=handoff)
+                            await self._apply_effort(agent, turn.effort, timer)
+                            self._note_session(agent, timer)
                             timer.event("prompt_sent", chars=len(text_in))
                             first = True
                             async for update in agent.acp.prompt(agent.session_id, text_in):
@@ -685,6 +1014,8 @@ class GrokHarness(MiraRunEnv):
                                 if first:
                                     timer.event("first_update", type=kind)
                                     first = False
+                                if kind in _PROGRESS:
+                                    progressed = True
                                 if kind == "usage":
                                     context_tokens = update["context_tokens"]
                                     responses.append(update.get("usage") or {})
@@ -708,32 +1039,44 @@ class GrokHarness(MiraRunEnv):
                                     if on_text:
                                         on_text(text)
                                 elif kind == "error":
-                                    raise GrokHarnessError(
-                                        f"grok: {update.get('message')}; "
-                                        f"stderr: {' | '.join(agent.acp.stderr_tail()[-5:])}")
+                                    failure = update  # the prompt's last update
+                                    turn.partial.result = so_far()
                                 elif kind == "end":
                                     end = update
+                                    turn.partial.settled = True
                                     timer.event("end", stop=update.get("stopReason"))
+                            if (handoff is not None and failure is None and end
+                                    and end.get("stopReason") not in ("cancelled", "refusal")):
+                                # Delivered: cleared before the lock goes.
+                                await self._update_instance(instance, handoff=None, handoff_extra=None)
                     except TimeoutError:
-                        with contextlib.suppress(Exception):
-                            await agent.acp.cancel(agent.session_id)
-                        await self._drop(instance)
+                        await self._wind_down(agent)
                         raise GrokHarnessError(
                             f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
+                    except asyncio.CancelledError:
+                        # Stopped on request, or the caller went away: as for
+                        # a timeout, the process must not carry on with it.
+                        turn.partial.result = so_far()
+                        await self._wind_down(agent)
+                        raise
                     finally:
                         # Also when the turn timed out or the agent died: the
                         # slow tool is what a failed turn's waterfall is for.
+                        self._harvest_waits(log, timer)
                         for t in log.timings:
-                            timer.add("tool_call", t["start"], t.get("end"), tool=t.get("tool"),
+                            timer.add("tool_call", t["start"], t.get("end") or time.monotonic(),
+                                      unfinished=None if t.get("end") else True, tool=t.get("tool"),
                                       upstream=t.get("upstream"), ok=t.get("ok"),
                                       connect_ms=t.get("connect_ms"), call_ms=t.get("call_ms"),
                                       reauthorized=t.get("reauthorized"))
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
-            agent.reserved -= 1
-            if ephemeral:
-                await self._drop(instance)
+            await uncancelled(self._finish(agent, ephemeral=ephemeral))
+        if failure is not None:
+            await self._turn_failed(agent, failure, stderr_mark,
+                                    progressed=progressed or bool(calls), ephemeral=ephemeral,
+                                    context_before=context_before)
         if not agent.acp.alive and not ephemeral:
             await self._drop(instance)  # next turn respawns and session/loads
         stop = end.get("stopReason")
@@ -747,8 +1090,7 @@ class GrokHarness(MiraRunEnv):
             self.served.mark(instance, NAME, seq)
         if not ephemeral and self.settings.lifecycle and stop not in ("cancelled", "refusal"):
             with timer.span("after_turn"):
-                await self._after_turn(instance, context_tokens, native_compactions, calls,
-                                       handoff_delivered=handoff is not None)
+                await self._after_turn(instance, context_tokens, native_compactions, calls)
         if stop == "cancelled":
             raise GrokHarnessError("turn was cancelled")
         if stop == "refusal":
@@ -759,25 +1101,37 @@ class GrokHarness(MiraRunEnv):
                              tool_calls=calls)
 
     async def run(self, turn: HarnessTurn) -> HarnessResult:
-        return await self._turn(turn, None)
+        return await cuttable(turn, self._turn(turn, None))
 
     @contextlib.asynccontextmanager
     async def stream(self, turn: HarnessTurn) -> AsyncIterator[TaskStream]:
         stream = TaskStream()
-        task = asyncio.create_task(self._turn(turn, stream.push))
+        task = asyncio.create_task(cuttable(turn, self._turn(turn, stream.push)))
         stream.attach(task)
         try:
             yield stream
         finally:
             if not task.done():
                 task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
+                await ended(task)
 
     # ── session lifecycle ────────────────────────────────────────────────
     def _pending_handoff(self, instance: str) -> Handoff | None:
-        raw = (self._load_state().get(instance) or {}).get("handoff")
-        return Handoff(**raw) if raw else None
+        entry = self._load_state().get(instance) or {}
+        raw = entry.get("handoff")
+        return Handoff.from_json(raw, entry.get("handoff_extra")) if raw else None
+
+    def _context_before(self, instance: str, agent: _Agent) -> int | None:
+        """The session's context size before a turn, from the state, or
+        None when the state can't say (another session's entry, or turns
+        that never reported their size)."""
+        entry = self._load_state().get(instance) or {}
+        if entry.get("session_id") != agent.session_id:
+            return None
+        tokens = int(entry.get("context_tokens") or 0)
+        if tokens == 0 and int(entry.get("turns") or 0) > 0:
+            return None
+        return tokens
 
     def _stats(self, entry: dict) -> SessionStats:
         return SessionStats(
@@ -788,7 +1142,7 @@ class GrokHarness(MiraRunEnv):
             seq=int(entry.get("seq") or 1))
 
     async def _after_turn(self, instance: str, context_tokens: int | None,
-                          native: list[dict], calls: list, *, handoff_delivered: bool) -> None:
+                          native: list[dict], calls: list) -> None:
         entry = self._load_state().get(instance) or {}
         writes = accepted_memory_writes(calls)
         fields: dict[str, Any] = {
@@ -800,8 +1154,6 @@ class GrokHarness(MiraRunEnv):
             fields["last_memory_write_at"] = time.time()
         if context_tokens is not None:
             fields["context_tokens"] = context_tokens
-        if handoff_delivered:
-            fields["handoff"] = None
         for c in native:
             # grok compacted on its own (its safety net): no memory save ran first.
             self.ledger.write(instance, "compaction", trigger="grok", seq=entry.get("seq", 1),
@@ -823,8 +1175,9 @@ class GrokHarness(MiraRunEnv):
             await self._update_instance(instance, rotation_pending=True)
         self._schedule(instance, decision)
 
-    def _schedule(self, instance: str, decision: Decision) -> asyncio.Task:
-        task = asyncio.create_task(self._maintain(instance, decision),
+    def _schedule(self, instance: str, decision: Decision, *,
+                  overflow: GrokContextOverflowError | None = None) -> asyncio.Task:
+        task = asyncio.create_task(self._maintain(instance, decision, overflow=overflow),
                                    name=f"grok-maintenance-{instance}")
         self._maintenance[instance] = task
         task.add_done_callback(lambda t: self._maintenance.pop(instance, None)
@@ -845,6 +1198,10 @@ class GrokHarness(MiraRunEnv):
         return self.session_info(instance)
 
     async def _prompt_text(self, agent: _Agent, text: str) -> tuple[str, int | None, list[dict]]:
+        """A maintenance prompt (memory save, compaction, handoff note): at
+        the instance's own reasoning effort, whatever the last chat turn
+        asked for."""
+        await self._apply_effort(agent, None)
         chunks: list[str] = []
         context: int | None = None
         compacted: list[dict] = []
@@ -861,11 +1218,179 @@ class GrokHarness(MiraRunEnv):
                     raise GrokHarnessError(f"grok: {update.get('message')}")
         return "".join(chunks), context, compacted
 
-    async def _maintain(self, instance: str, decision: Decision) -> None:
+    async def _apply_effort(self, agent: _Agent, requested: str | None,
+                            timer: TurnTimer | None = None) -> None:
+        """Put the agent's session at the reasoning effort the next prompt
+        should run at, under the agent's lock, right before that prompt.
+
+        Effort is session state: a level a turn asks for stays until changed.
+        So a turn that asks for none goes back to the instance's configured
+        level (GrokSettings.effort_for), or, with none configured, to its
+        baseline: grok's default, the level a session started with no
+        configured level was at, kept in the instance's state so that a
+        restarted process, which loads the session at whatever level the
+        last turn left, still knows where to go back to (_effort_baseline).
+        With neither, a turn's own level would stay for every later turn, so
+        it is refused (`no_baseline`), and a turn without one makes no call. The level a
+        session is at is what grok lists for it (configOptions, from
+        session/new, session/load and every change), never assumed from the
+        spawn flag.
+
+        Never fails the turn. A session that does not offer the option (or
+        the level) is left as it is, and a change grok refuses, does not take
+        or does not answer in time leaves the level it is at; each reason is
+        logged once per instance and recorded in the turn's timings (span
+        `effort`). A change that timed out may still be applied late, so the
+        level is then unknown and the next prompt sets it again. A turn with
+        no effort of its own whose session is already where it should be
+        makes no call and records nothing."""
+        sid = agent.session_id
+        options = (getattr(agent.acp, "config_options", None) or {}).get(sid)
+        option = effort_option(options)
+        if option is None:
+            if requested is not None:
+                self._note_effort(agent.instance, "not_offered",
+                                  "grok lists no reasoning_effort option for this session; "
+                                  "turns run at the level it is at")
+                if timer is not None:
+                    timer.event("effort", requested=requested, action="skipped",
+                                reason="not_offered")
+            return
+        listed, offered = option
+        current = agent.effort_now.get(sid, listed)  # None: not known
+        configured = self.settings.effort_for(agent.instance)
+        baseline = await self._effort_baseline(agent, listed, configured)
+        target = requested or configured or baseline
+        if target is None or target == current:
+            if requested is not None and timer is not None:
+                timer.event("effort", requested=requested, level=current, action="unchanged")
+            return
+        if configured is None and baseline is None:
+            # Only a turn's own level gets here, and nothing would bring the
+            # session back from it.
+            self._note_effort(agent.instance, "no_baseline",
+                              "no reasoning effort is configured and the level this instance's "
+                              "session started at is not known, so a turn's effort could not be "
+                              "undone; turns run at the level the session is at (set "
+                              "MIRAGEN_GROK_EFFORT to allow per-turn effort)")
+            if timer is not None:
+                timer.event("effort", requested=requested, level=current, action="skipped",
+                            reason="no_baseline")
+            return
+        if offered is not None and target not in offered:
+            self._note_effort(agent.instance, f"not_offered:{target}",
+                              f"grok does not offer reasoning effort {target!r} for this session "
+                              f"(it offers {', '.join(offered)})")
+            if timer is not None:
+                timer.event("effort", requested=requested, target=target, level=current,
+                            action="skipped", reason="not_offered")
+            return
+        if configured is not None and not agent.ephemeral:
+            # Before the first change: a pre-existing entry must not later
+            # take this level for grok's default.
+            await self._mark_effort_unknown(agent.instance)
+        started = time.monotonic()
+        try:
+            answered = await agent.acp.set_config_option(sid, EFFORT_OPTION, target,
+                                                         timeout=EFFORT_SET_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001 — the turn runs at the level it is at
+            if isinstance(exc, TimeoutError):
+                error = f"timed out after {EFFORT_SET_TIMEOUT_S:g}s"
+            else:
+                error = f"{type(exc).__name__}: {exc}"[:200]
+            if not isinstance(exc, AcpRequestError):
+                # No answer (a timeout, or the agent went away): grok may
+                # still apply the change, so the level is no longer known and
+                # the next prompt sets it again.
+                agent.effort_now[sid] = current = None
+            self._note_effort(agent.instance, f"failed:{type(exc).__name__}",
+                              f"could not set reasoning effort {target!r} ({error}); the prompt "
+                              f"runs at {current or 'the level the session is at'}")
+            if timer is not None:
+                timer.add("effort", started, time.monotonic(), requested=requested, target=target,
+                          level=current, action="failed", error=error)
+            return
+        after = effort_option(answered)
+        now = after[0] if after is not None and after[0] is not None else target
+        agent.effort_now[sid] = now
+        if now != target:
+            # Accepted, not taken: grok drops the level with a warning when
+            # the model does not support reasoning effort.
+            self._note_effort(agent.instance, f"ignored:{target}",
+                              f"grok accepted reasoning effort {target!r} but the session "
+                              f"stays at {now!r}")
+        if timer is not None:
+            timer.add("effort", started, time.monotonic(), requested=requested, target=target,
+                      level=now, action="set" if now == target else "ignored")
+
+    async def _effort_baseline(self, agent: _Agent, listed: str | None,
+                               configured: str | None) -> str | None:
+        """The level a turn without effort goes back to when none is
+        configured: grok's default for the instance, i.e. the level a session
+        started with no `--reasoning-effort` was at. None: not known, or not
+        needed because a level is configured (no state is read then).
+
+        A named instance keeps it in its state entry (`effort_baseline`),
+        written at each session/new started with no configured level
+        (_keep_effort_baseline), so a restarted process that loads a session
+        a turn left at another level still knows it. A session started under
+        a configured level records nothing: its level is that setting, not
+        grok's default. A key kept as None means not known (an instance that
+        has run under a configured level, see _mark_effort_unknown); it is not
+        guessed later. An entry from before the key existed, read with no
+        level configured, takes the level its session is at now, once: this
+        code changes no session of an instance before its key exists. An
+        ephemeral run has no state: its one session's first reading is kept
+        in memory."""
+        if configured is not None:
+            return None
+        sid = agent.session_id
+        if agent.ephemeral:
+            return agent.effort_baseline.setdefault(sid, listed)
+        entry = self._load_state().get(agent.instance) or {}
+        if "effort_baseline" in entry:
+            return entry["effort_baseline"]
+        await self._update_instance(agent.instance, effort_baseline=listed)
+        return listed
+
+    async def _keep_effort_baseline(self, instance: str, acp: Any, session_id: str) -> None:
+        """At a session/new. Started with no configured level, the fresh
+        session is at grok's default: that becomes the instance's baseline,
+        replacing any earlier one. Started under a configured level, it
+        records no baseline (and keeps one already there)."""
+        if self.settings.effort_for(instance) is not None:
+            await self._mark_effort_unknown(instance)
+            return
+        option = effort_option((getattr(acp, "config_options", None) or {}).get(session_id))
+        level = option[0] if option is not None else None
+        if level is not None:
+            await self._update_instance(instance, effort_baseline=level)
+
+    async def _mark_effort_unknown(self, instance: str) -> None:
+        """Under a configured level: an instance with no `effort_baseline` key
+        gets one set to None ("not known"), so that if the setting is
+        removed later its session's level, which is the setting's or a
+        turn's, is never taken for grok's default. A key already there is
+        kept."""
+        if "effort_baseline" not in (self._load_state().get(instance) or {}):
+            await self._update_instance(instance, effort_baseline=None)
+
+    def _note_effort(self, instance: str, reason: str, message: str) -> None:
+        if (instance, reason) not in self._effort_noted:
+            self._effort_noted.add((instance, reason))
+            logger.warning("grok harness: %s: %s", instance, message)
+
+    async def _maintain(self, instance: str, decision: Decision, *,
+                        overflow: GrokContextOverflowError | None = None) -> None:
+        """Compact or rotate, holding the agent's lock. `overflow`: rotate the
+        session it names, which outgrew the model (no note: see _rotate),
+        and only if it is still the instance's session."""
         try:
             agent = await self._agent_for(instance, ephemeral=False)
         except Exception as exc:  # noqa: BLE001 — maintenance is retried by the next turn's policy
             logger.warning("grok harness: maintenance of %s could not start: %s", instance, exc)
+            self.ledger.write(instance, "maintenance_failed", action=decision.action,
+                              reason=decision.reason, error=str(exc)[:300])
             await self._update_instance(instance, rotation_pending=False)
             return
         run_id = f"maintenance-{os.urandom(6).hex()}"
@@ -874,8 +1399,16 @@ class GrokHarness(MiraRunEnv):
                 agent.last_used = time.monotonic()
                 if decision.action == "compact":
                     await self._compact(agent, run_id, decision)
+                elif overflow is not None and agent.session_id != overflow.session_id:
+                    # Another turn that failed in it had it replaced first: a
+                    # second rotation would discard that new session.
+                    pass
                 else:
-                    await self._rotate(agent, run_id, decision)
+                    if overflow is not None:
+                        # Visible at once (GET /instances): a client adds its
+                        # own recent-transcript context to the next turn.
+                        await self._update_instance(instance, rotation_pending=True)
+                    await self._rotate(agent, run_id, decision, overflow=overflow)
                 agent.last_used = time.monotonic()
         except Exception as exc:  # noqa: BLE001 — logged + ledgered; the session stays usable
             logger.warning("grok harness: %s of %s failed: %s", decision.action, instance, exc)
@@ -912,18 +1445,54 @@ class GrokHarness(MiraRunEnv):
                           tokens_before=done.get("tokens_before"), tokens_after=after,
                           observed=bool(compacted))
 
-    async def _rotate(self, agent: _Agent, run_id: str, decision: Decision) -> None:
+    async def _recover_overflow(self, instance: str, overflow: GrokContextOverflowError) -> bool:
+        """Replace the session `overflow` names, which has outgrown the
+        model's window, with a new one. It runs as scheduled maintenance (its
+        ledger, its error handling, visible to maintenance_running and
+        aclose) and is waited on shielded: a client that goes away mid-turn
+        cancels the wait, never the replacement. True when the instance is
+        in another session now (this replacement's, or one an earlier turn
+        that failed in the same session had made)."""
+        def moved() -> bool:
+            return (self._load_state().get(instance) or {}).get("session_id") != overflow.session_id
+
+        pending = self._maintenance.get(instance)
+        if pending is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(pending)
+        if moved():
+            return True
+        task = self._schedule(instance, Decision("rotate", OVERFLOW_REASON), overflow=overflow)
+        with contextlib.suppress(Exception):
+            await asyncio.shield(task)
+        return moved()
+
+    async def _rotate(self, agent: _Agent, run_id: str, decision: Decision, *,
+                      overflow: GrokContextOverflowError | None = None) -> None:
+        """Memory save + handoff note, then a new session. `overflow`: the
+        session outgrew the model, so it can take no turn: no memory save
+        and no note, and the handoff says so."""
         instance = agent.instance
         entry = self._load_state().get(instance) or {}
         limit = self.settings.handoff_max_chars
-        text, error = "", None
-        with self.gateway.turn(instance, run_id) as log:
-            try:
-                text, _ctx, _c = await self._prompt_text(
-                    agent, rotation_prompt(decision.reason, limit))
-            except Exception as exc:  # noqa: BLE001 — best-effort: rotate anyway, say the note is missing
-                error = f"{type(exc).__name__}: {exc}"[:200]
-            writes = accepted_memory_writes(log.calls)
+        text, error, writes = "", None, 0
+        if overflow is not None:
+            error = "the session had outgrown the model's context window, so it could not write one"
+            earlier = entry.get("handoff") or {}
+            if earlier.get("text"):
+                # The turn that overflowed was the session's first, the one
+                # carrying the note of the session before it: keep that note.
+                text = str(earlier["text"])
+                error = (f"{error}; the note below is the one the session before it wrote "
+                         f"(#{int(entry.get('seq') or 1) - 1})")
+        else:
+            with self.gateway.turn(instance, run_id) as log:
+                try:
+                    text, _ctx, _c = await self._prompt_text(
+                        agent, rotation_prompt(decision.reason, limit))
+                except Exception as exc:  # noqa: BLE001 — best-effort: rotate anyway, say the note is missing
+                    error = f"{type(exc).__name__}: {exc}"[:200]
+                writes = accepted_memory_writes(log.calls)
         text = text.strip()
         rotated_at = time.time()
         memory_writes = int(entry.get("memory_writes") or 0) + writes
@@ -934,15 +1503,21 @@ class GrokHarness(MiraRunEnv):
             compactions=int(entry.get("compactions") or 0),
             context_tokens=int(entry.get("context_tokens") or 0), memory_writes=memory_writes,
             last_memory_write_at=(rotated_at if writes else entry.get("last_memory_write_at")),
-            handoff_error=error or (None if text else "the note came back empty"))
-        if self.on_lifecycle:
-            with contextlib.suppress(Exception):
-                await self.on_lifecycle(instance, "closed", {"reason": decision.reason})
+            handoff_error=error or (None if text else "the note came back empty"),
+            overflow_tokens=overflow.tokens if overflow is not None else None,
+            window_tokens=overflow.window if overflow is not None else None)
         old = agent.session_id
         cwd = str(self.settings.workdirs / instance)
         rules = {"rules": self.instructions} if self.instructions else {}
         new = await agent.acp.session_new(cwd, mcp_servers=[], yolo=False, meta=rules)
+        # Only once the new session exists (and before the state moves on to
+        # it, so the plane closes the old one's sequence).
+        if self.on_lifecycle:
+            with contextlib.suppress(Exception):
+                await self.on_lifecycle(instance, "closed", {"reason": decision.reason})
         agent.session_id = new
+        await self._keep_effort_baseline(instance, agent.acp, new)
+        stored, extra = handoff.split_json()
         retired = list(entry.get("retired") or []) + [{"session_id": old, "retired_at": rotated_at}]
         retired = self._prune_retired(instance, retired)
         await self._update_instance(
@@ -950,12 +1525,14 @@ class GrokHarness(MiraRunEnv):
             instructions_update_pending=False, seq=handoff.prev_seq + 1,
             session_started_at=rotated_at, turns=0, compactions=0, context_tokens=0,
             memory_writes=0, last_memory_write_at=None, rotation_pending=False,
-            handoff=handoff.to_json(), retired=retired)
+            handoff=stored, handoff_extra=extra or None, retired=retired)
         self.ledger.write(instance, "rotation", reason=decision.reason, from_seq=handoff.prev_seq,
                           to_seq=handoff.prev_seq + 1, turns=handoff.turns,
                           compactions=handoff.compactions, context_tokens=handoff.context_tokens,
                           memory_writes=writes, handoff_chars=len(text),
-                          handoff_truncated=handoff.truncated, handoff_error=handoff.handoff_error)
+                          handoff_truncated=handoff.truncated, handoff_error=handoff.handoff_error,
+                          overflow_tokens=handoff.overflow_tokens,
+                          window_tokens=handoff.window_tokens)
 
     def _prune_retired(self, instance: str, retired: list[dict]) -> list[dict]:
         """Delete retired sessions' files once past retention; keep the rest."""
@@ -994,6 +1571,8 @@ class GrokHarness(MiraRunEnv):
                 await asyncio.wait_for(asyncio.shield(task), timeout=5)
         if self._reaper is not None:
             self._reaper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reaper  # it may be ending a process right now
         for instance in list(self._agents):
             await self._drop(instance)
 

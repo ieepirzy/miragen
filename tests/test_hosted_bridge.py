@@ -30,7 +30,6 @@ from tests.test_sessions_plane import (
     PRINCIPAL,
     PROJECT_SCOPE,
     SHARED,
-    STORE_TOKEN,
     Harness,
     envelope,
 )
@@ -46,6 +45,24 @@ def _config(**overrides) -> SessionsConfig:
     )
     base.update(overrides)
     return SessionsConfig(**base)
+
+
+def _git_checkout(repo):
+    """A committed checkout of github.com/org/repo with pricing.py and pkg/."""
+    import subprocess
+
+    (repo / "pkg").mkdir(parents=True)
+    for args in (["init", "-b", "main"], ["config", "user.name", "t"],
+                 ["config", "user.email", "t@example.invalid"],
+                 ["config", "commit.gpgsign", "false"],
+                 ["remote", "add", "origin", "https://github.com/org/repo.git"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+    (repo / "pricing.py").write_text("def price():\n    return 10\n")
+    (repo / "pkg" / "__init__.py").write_text("")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "x"], check=True,
+                   capture_output=True)
+    return repo
 
 
 def _text(result) -> dict:
@@ -393,10 +410,82 @@ class TestBridgeMcp:
         names = {t.name for t in await mcp.list_tools()}
         assert names == {
             "bridge_status", "bridge_sessions",
-            "memory_recall", "memory_read", "memory_remember", "memory_correct", "memory_checkpoint",
+            "memory_recall", "memory_for_resources", "memory_read", "memory_remember", "memory_correct", "memory_checkpoint",
             "store_open_run", "store_close_run", "store_put_artifact", "store_get_artifact",
             "store_lineage", "store_search", "store_list_namespaces", "store_run_tree",
         }
+
+    async def test_resource_tool_requires_observed_local_session(self, tmp_path):
+        h, mcp = self._mcp(tmp_path)
+        missing = _text(await mcp.call_tool("memory_for_resources", {
+            "resources": [{"path": "pricing.py", "symbol": "price"}]}))
+        assert missing["status"] == "unverified"
+        await h.send("SessionStart", source="startup", session="remote", cwd="/workspace/repo",
+                     remote=True, host="cloud", project_remote="https://github.com/org/repo.git")
+        remote = _text(await mcp.call_tool("memory_for_resources", {
+            "resources": [{"path": "pricing.py", "symbol": "price"}], "project": "claude-code:remote"}))
+        assert remote["status"] == "unverified"
+
+    @pytest.mark.parametrize("transport_error", [True, False])
+    async def test_resource_inspection_outage_is_a_structured_status(
+            self, tmp_path, transport_error):
+        """inspect=True calls Loimi directly: an outage (or a refusal) comes
+        back as the JSON status the other memory tools use, not as a
+        protocol-level tool failure. The caller is the daemon's own (an
+        in-process call: no run token), which may name a local session; a
+        run token may not (tests/test_bridge_run_tokens.py)."""
+        repo = _git_checkout(tmp_path / "repo")
+        h, mcp = self._mcp(tmp_path, transport_error=transport_error)
+        # Started in a subdirectory: the repository toplevel is inspected.
+        await h.send("SessionStart", source="startup", session="local", cwd=str(repo / "pkg"),
+                     project_remote="https://github.com/org/repo.git")
+        if not transport_error:
+            # Reachable, but the lookup is refused.
+            from miragen.memory.client import MemoryAPIError
+
+            lifecycle, _, _ = await h.plane.lifecycle_for_project(
+                h.plane.resolve_identity("claude-code:local"))
+
+            async def refuse(body):
+                raise MemoryAPIError(403, {"error": {"message": "scope not readable"}})
+
+            lifecycle.client.lookup_resources = refuse
+        out = _text(await mcp.call_tool("memory_for_resources", {
+            "resources": [{"path": "pricing.py", "symbol": "price"}],
+            "project": "claude-code:local", "inspect": True}))
+        if transport_error:
+            assert out["status"] == "persistence_unavailable"
+        else:
+            assert out["status"] == "rejected" and out["http_status"] == 403
+
+    async def test_resource_tool_refuses_a_session_without_a_project(self, tmp_path):
+        """A session whose project never resolved is refused before any scope
+        is resolved: falling through would provision a name-derived scope
+        for the session key itself."""
+        h, mcp = self._mcp(tmp_path)
+        await h.send("SessionStart", source="startup", session="noproj", cwd="")
+        session = h.plane.registry.get("claude-code:noproj")
+        assert session is not None and session.project is None
+        before = set(h.service.scopes)
+        out = _text(await mcp.call_tool("memory_for_resources", {
+            "resources": [{"path": "pricing.py"}], "project": "claude-code:noproj"}))
+        assert out == {"status": "unverified",
+                       "detail": "the session has no resolved project checkout"}
+        assert set(h.service.scopes) == before
+        assert not any("noproj" in scope for scope in h.service.scopes)
+
+    async def test_resource_tool_never_echoes_subprocess_text(self, tmp_path):
+        """A checkout git cannot read fails as a type and a fixed message:
+        the command line and the daemon's paths stay in the daemon's log."""
+        plain = tmp_path / "not-a-repository"
+        plain.mkdir()
+        h, mcp = self._mcp(tmp_path)
+        await h.send("SessionStart", source="startup", session="plain", cwd=str(plain),
+                     project_remote="https://github.com/org/repo.git")
+        out = _text(await mcp.call_tool("memory_for_resources", {
+            "resources": [{"path": "pricing.py"}], "project": "claude-code:plain"}))
+        assert out == {"status": "unverified",
+                       "detail": "CalledProcessError: checkout inspection unavailable"}
 
     async def test_memory_tools_are_scoped_by_project(self, tmp_path):
         h, mcp = self._mcp(tmp_path)
@@ -463,7 +552,7 @@ class TestBridgeMcp:
             "kind": "decision", "content": "Ship it.", "run_id": session.run_id,
             "sources": [artifact["id"]]}))
         lineage = _text(await mcp.call_tool("store_lineage", {"artifact_id": derived["artifact"]["id"]}))
-        assert lineage["children"][0]["id"] == artifact["id"]
+        assert lineage["children"][0]["artifact"]["id"] == artifact["id"]
         found = _text(await mcp.call_tool("store_search", {"q": "sound"}))
         assert [i["id"] for i in found["items"]] == [artifact["id"]]
         got = _text(await mcp.call_tool("store_get_artifact", {"artifact_id": artifact["id"]}))
@@ -540,13 +629,94 @@ class TestBridgeMcp:
             assert meta.json()["authorization_endpoint"] == "https://memory.example/authorize"
             resource = client.get("/.well-known/oauth-protected-resource")
             assert resource.status_code == 200
-            # The daemon bearer still works alongside OAuth.
-            ok = client.post("/mcp", headers={"Authorization": "Bearer secret",
-                                              "Accept": "application/json, text/event-stream"},
+            accept = {"Accept": "application/json, text/event-stream"}
+            ping = {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}
+            # With OAuth configured the daemon bearer is not an MCP credential:
+            # refused, with the challenge that sends a client to sign in.
+            refused = client.post("/mcp", headers={**accept, "Authorization": "Bearer secret"}, json=ping)
+            assert refused.status_code == 401
+            assert "resource_metadata=" in refused.headers["www-authenticate"]
+            assert client.post("/mcp/", headers={**accept, "Authorization": "Bearer secret"},
+                               json=ping).status_code == 401
+            # An origo access token from the sign-in flow is what opens /mcp.
+            token = _origo_access_token(client)
+            ok = client.post("/mcp", headers={**accept, "Authorization": f"Bearer {token}"}, json=ping)
+            assert ok.status_code == 200
+            # ...and it opens nothing else: the session API keeps the bearer.
+            assert client.get("/sessions/v1/stats",
+                              headers={"Authorization": f"Bearer {token}"}).status_code == 401
+            assert client.get("/sessions/v1/stats", headers={"Authorization": "Bearer secret"}).status_code == 200
+
+    def test_mount_guard_idp_refuses_the_bearer(self, tmp_path, monkeypatch):
+        """Upstream sign-in configured (MCP_IDP_*, as a hosted bridge runs):
+        /mcp refuses the daemon bearer; the session API still takes it."""
+        from miragen.daemon.api import bridge_oauth_from_env
+
+        secret = tmp_path / "idp-secret"
+        secret.write_text("upstream-secret\n")
+        oauth = bridge_oauth_from_env(tmp_path, {
+            "MCP_BASE_URL": "https://memory.example",
+            "MCP_IDP_ISSUER": "https://id.example/realms/staff",
+            "MCP_IDP_CLIENT_ID": "bridge",
+            "MCP_IDP_CLIENT_SECRET_FILE": str(secret),
+            "MCP_IDP_ALLOWED_GROUPS": "engineers",
+            "MCP_CIMD_ALLOWED_CLIENTS": "https://claude.ai/oauth/mcp-oauth-client-metadata",
+        })
+        assert oauth is not None and oauth["idp"] is not None
+        h = Harness(tmp_path)
+        app = create_app(None, token="secret", sessions=h.plane, bridge_oauth=oauth)
+        accept = {"Accept": "application/json, text/event-stream"}
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}
+        with TestClient(app) as client:
+            refused = client.post("/mcp", headers={**accept, "Authorization": "Bearer secret"}, json=ping)
+            assert refused.status_code == 401
+            assert "resource_metadata=" in refused.headers["www-authenticate"]
+            assert client.get("/sessions/v1/stats", headers={"Authorization": "Bearer secret"}).status_code == 200
+            assert client.get("/sessions/v1/stats").status_code == 401
+            # Positive control in the same app: a token the provider vouches
+            # for is let through, so the 401 above is the bearer's, not a
+            # mount that refuses everything.
+            [guard] = [r.app for r in app.routes if getattr(r, "path", None) == "/mcp"]
+            monkeypatch.setattr(guard.provider, "verify_token",
+                                lambda token, resource=None: {"sub": "p"} if token == "signed-in" else None)
+            assert client.post("/mcp", headers={**accept, "Authorization": "Bearer signed-in"},
+                               json=ping).status_code == 200
+            assert client.post("/mcp", headers={**accept, "Authorization": "Bearer secret"},
+                               json=ping).status_code == 401
+
+    def test_mount_guard_without_token_or_oauth_stays_open(self, tmp_path):
+        """A local daemon with neither a token nor OAuth: network isolation,
+        exactly as before."""
+        h = Harness(tmp_path)
+        app = create_app(None, token="", sessions=h.plane)
+        with TestClient(app) as client:
+            ok = client.post("/mcp", headers={"Accept": "application/json, text/event-stream"},
                              json={"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}})
             assert ok.status_code == 200
-            # Health and the session routes are untouched by origo.
-            assert client.get("/sessions/v1/stats", headers={"Authorization": "Bearer secret"}).status_code == 200
+
+
+def _origo_access_token(client) -> str:
+    """The static client's authorization-code flow (auto-approve, PKCE S256)
+    against the app's own origo routes; returns the access token."""
+    import base64
+    import hashlib
+    from urllib.parse import parse_qs, urlsplit
+
+    verifier = "v" * 64
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    redirect = "https://claude.ai/api/mcp/auth_callback"
+    resp = client.get("/authorize", params={
+        "response_type": "code", "client_id": "claude", "redirect_uri": redirect,
+        "code_challenge": challenge, "code_challenge_method": "S256", "state": "st",
+        "resource": "https://memory.example/mcp"}, follow_redirects=False)
+    assert resp.status_code in (302, 303), resp.text
+    code = parse_qs(urlsplit(resp.headers["location"]).query)["code"][0]
+    tok = client.post("/token", data={
+        "grant_type": "authorization_code", "code": code, "redirect_uri": redirect,
+        "client_id": "claude", "client_secret": "s3", "code_verifier": verifier,
+        "resource": "https://memory.example/mcp"})
+    assert tok.status_code == 200, tok.text
+    return tok.json()["access_token"]
 
 
 # ── review findings (PR #97) ─────────────────────────────────────────────────

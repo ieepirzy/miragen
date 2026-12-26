@@ -49,6 +49,11 @@ class ToolCallRecord(BaseModel):
     # The result's own "status" field when it is a JSON object that has one
     # (e.g. a memory write's "accepted"); never the result's content.
     result_status: str | None = None
+    # Set only on a call a stopped run left without a result (run-cancel/v1).
+    # `unknown`: it was running when the run was stopped, so it may or may
+    # not have taken effect; nothing was undone. `not_run`: it was still
+    # waiting for approval and never ran.
+    outcome: Literal["unknown", "not_run"] | None = None
 
 
 # Instance names share the agent-name grammar: they key filesystem paths
@@ -295,6 +300,96 @@ def sum_usage(a: Optional[RunUsage], b: Optional[RunUsage]) -> Optional[RunUsage
     )
 
 
+class TimingTotals(BaseModel):
+    """Measured time, in whole milliseconds (docs/design/run-timing.md).
+
+    None = not measured, and says nothing about the real value; 0 = measured,
+    and there was none. A metric named in `partial` is a lower bound: part of
+    the turn or run it covers was not visible. The metrics overlap (a tool can
+    run while a model answers), so they neither add up to the elapsed time nor
+    may one be derived by subtracting the others from it."""
+
+    # Model requests this process timed itself, from sending the request to
+    # the end of the response: network, provider queueing and the provider
+    # client's own retries are inside. Failed requests count too.
+    model_request_count: Optional[int] = None
+    model_request_ms: Optional[int] = None  # the sum over requests
+    model_active_ms: Optional[int] = None  # the union: overlap counted once
+    # API time the PROVIDER or its CLI reported, on its own clock and by its
+    # own definition. Never compared with, or used to fill, model_request_ms.
+    provider_api_ms: Optional[int] = None
+    # Tool executions, without the approval wait before them.
+    tool_ms: Optional[int] = None  # the sum over calls
+    tool_active_ms: Optional[int] = None  # the union
+    # Unions: time in which at least one such wait was on.
+    approval_wait_ms: Optional[int] = None  # a gated tool call awaiting its decision
+    queue_wait_ms: Optional[int] = None  # behind another turn, a process start or session maintenance
+    partial: list[str] = Field(default_factory=list)
+
+
+# The additive metrics: a run's value is the sum over its turns.
+TIMING_METRICS = tuple(name for name in TimingTotals.model_fields if name != "partial")
+
+
+class TurnTiming(TimingTotals):
+    """One harness turn's measurements. `turn_id` is their identity: the same
+    turn recorded twice (a replay, a repeated finish) counts once."""
+
+    turn_id: str
+    started_at: Optional[datetime] = None  # UTC; for display, never for overlap
+    turn_ms: Optional[int] = None  # elapsed, start to end of the harness turn
+    # The monotonic clock the turn was timed on, and its reading at the start
+    # of the turn. Spans of two turns share a timeline only when their
+    # clock_id is equal.
+    clock_id: Optional[str] = None
+    clock_start_ms: Optional[int] = None
+    harness: Optional[str] = None
+    harness_revision: Optional[str] = None
+    model: Optional[str] = None  # as reported; None also when several answered
+    effort: Optional[str] = None  # the level in effect, when the harness knows it
+
+
+class RunTiming(TimingTotals):
+    """A run's measurements: the metrics summed over `turns`. Turns of a run
+    follow one another, so their unions add up; those of parallel runs do not."""
+
+    wall_ms: Optional[int] = None  # acceptance to finish, idle time included
+    # Acceptance to the start of the first harness turn: queueing, but also
+    # history and memory setup.
+    dispatch_ms: Optional[int] = None
+    idle_ms: Optional[int] = None  # suspended between turns; None = not tracked
+    turns: list[TurnTiming] = Field(default_factory=list)
+
+
+def run_timing(
+    turns: list[TurnTiming],
+    *,
+    wall_ms: Optional[int] = None,
+    dispatch_ms: Optional[int] = None,
+    idle_ms: Optional[int] = None,
+) -> RunTiming:
+    """Total `turns`, each turn_id once (the longer measurement wins). A
+    metric some turn lacks is the sum of the others, marked partial."""
+    distinct: dict[str, TurnTiming] = {}
+    for turn in turns:
+        seen = distinct.get(turn.turn_id)
+        if seen is None or (turn.turn_ms or 0) >= (seen.turn_ms or 0):
+            distinct[turn.turn_id] = turn
+    kept = list(distinct.values())
+    totals: dict[str, int] = {}
+    partial = []
+    for name in TIMING_METRICS:
+        values = [getattr(turn, name) for turn in kept]
+        known = [v for v in values if v is not None]
+        if not known:
+            continue
+        totals[name] = sum(known)
+        if len(known) < len(values) or any(name in turn.partial for turn in kept):
+            partial.append(name)
+    return RunTiming(**totals, partial=partial, wall_ms=wall_ms, dispatch_ms=dispatch_ms,
+                     idle_ms=idle_ms, turns=kept)
+
+
 def _int_or_none(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -337,12 +432,12 @@ def anthropic_usage_fields(raw: Any) -> dict[str, Optional[int]]:
 
 RunStatus = Literal[
     "running", "succeeded", "failed", "interrupted",
-    # Executor-tier states: suspended/failed executor runs are RESUMABLE
-    # (workspace + thread survive); abandoned is the only human-terminal state.
+    # suspended: executor tier only (retired). abandoned: a person stopped the
+    # run; on the model tier with exit_reason "cancelled" (run_control.py).
     "suspended", "abandoned",
 ]
 
-# "launch" = POST /executor-runs: an idempotent, provenance-carrying launch
+# "launch" = POST /runs: an idempotent, provenance-carrying launch
 # from an external control plane (issue #33 Phase B). "managed" = a fire
 # from an API-owned schedule binding (Phase F), distinct from profile-driven
 # "cron" so projections can tell them apart.
@@ -442,9 +537,10 @@ class RepositoryRevision(BaseModel):
 
 # ── Structured interventions (issue #33 Phase G) ─────────────────────────────
 #
-# The executor-emitted question and the human's structured answer. Wire
-# models, lenient (extra="allow"): the question file is agent-authored and
-# the answer may carry product-side fields miragen stores verbatim.
+# The question a retired executor-tier run suspended on. Kept because
+# `RunRecord.pending_intervention` carries it: run records written before the
+# executor tier was retired are still read, and MiraRun reads the field.
+# Lenient (extra="allow"): the question file was agent-authored.
 
 class InterventionOption(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -468,27 +564,6 @@ class InterventionRequest(BaseModel):
     evidence: Optional[str] = None
     affected_repositories: Optional[list[str]] = None
     requested_at: str  # ISO-8601 UTC
-
-
-class InterventionAnswer(BaseModel):
-    """The structured answer/resume payload, bound to the pending
-    intervention by id. `approval_ref` is the server-side authorization
-    hook: recorded immutably in the event stream, never inferred from
-    prompt text."""
-
-    model_config = ConfigDict(extra="allow")
-
-    intervention_id: str = Field(min_length=1)
-    decision: Optional[str] = Field(default=None, description="Chosen option id, when options were offered.")
-    text: Optional[str] = Field(default=None, description="Free-text answer/guidance.")
-    approval_ref: Optional[str] = None
-    answered_by: Optional[str] = None
-
-    @model_validator(mode="after")
-    def validate_has_content(self) -> "InterventionAnswer":
-        if self.decision is None and self.text is None:
-            raise ValueError("an intervention answer requires at least one of `decision` or `text`")
-        return self
 
 
 class TargetOperationProvenance(BaseModel):
@@ -529,12 +604,26 @@ class RunRecord(BaseModel):
     error: Optional[str] = None
     started_at: datetime
     finished_at: Optional[datetime] = None
+    # When someone asked for the run to be stopped. With status `running`: it
+    # has been asked to and has not stopped yet.
+    cancel_requested_at: Optional[datetime] = None
+    # Processes of this run that could not be ended ("pid name"), as last
+    # seen. A run told to stop reads `running` while there are any.
+    still_alive: Optional[list[str]] = None
     duration_s: Optional[float] = None
     usage: Optional[RunUsage] = None
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
     # Where the last turn's time went, when the harness measures it
     # (miragen/harness/timing.py: started_at, cold, total_ms, spans, summary).
     timings: Optional[dict] = None
+    # The whole run's comparable measurements, over every turn. None on
+    # records from before the field.
+    timing: Optional[RunTiming] = None
+    # Why the instance moved to a new session during the last turn (Grok:
+    # "context_overflow": it outgrew the model's window), else None. The
+    # turn after it starts with only the harness's handoff facts, so a client
+    # adds its own recent transcript.
+    session_rotated: Optional[str] = None
     use_history: bool = False
     # The named instance this run belongs to (instance model ADR). None =
     # an ephemeral run with no persistent state scope — the default for
@@ -553,7 +642,7 @@ class RunRecord(BaseModel):
     # Advisory only — the diff on disk is the source of truth either way.
     artifact_stored: Optional[bool] = None
     # Execution provenance (issue #33 Phases A/B) — None for runs launched
-    # outside POST /executor-runs. snapshot_sha256 is the canonical EDF hash;
+    # outside POST /runs. snapshot_sha256 is the canonical EDF hash;
     # the full snapshot document lives beside the record (RunStore snapshots).
     executor: Optional[str] = None
     model: Optional[str] = None
@@ -804,8 +893,7 @@ class VoiceSpec(_ProfileModel):
 
     @model_validator(mode="after")
     def validate_provider_fields(self) -> "VoiceSpec":
-        # Same loud-rejection philosophy as the executor spec: dead config is
-        # a false sense of a guardrail.
+        # Loud rejection: dead config is a false sense of a guardrail.
         if self.provider == "http":
             if not self.url:
                 raise ValueError("voice provider 'http' requires `url`")
@@ -887,8 +975,7 @@ class MemoryExtractionSpec(_ProfileModel):
         description=(
             "Model for extraction/support-checking. Default: the profile's "
             "own spec.model (§17.2: use the main model initially, not an "
-            "unvalidated cheaper substitute). Executor-tier profiles must "
-            "set it explicitly."
+            "unvalidated cheaper substitute)."
         ),
     )
 
@@ -1007,8 +1094,9 @@ _NEVER_PASSTHROUGH_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_CREDE
 _NEVER_PASSTHROUGH = frozenset({
     # Set by the harness itself, or able to run code in every child.
     "HOME", "PATH", "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP",
-    # The MiraDesign plugin's actor name: per instance, set by the harness.
-    "MIRADESIGN_AGENT",
+    # The MiraDesign plugin's actor name and run-token file: per instance,
+    # set by the harness.
+    "MIRADESIGN_AGENT", "MIRADESIGN_RUN_FILE",
     "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
     "ALL_PROXY", "all_proxy", "NODE_EXTRA_CA_CERTS", "BASH_ENV", "ENV",
 })
@@ -1119,8 +1207,9 @@ class AskHumanMiraDesignSpec(_ProfileModel):
         default=None, min_length=1,
         description="File holding a MiraDesign MCP bearer (a MIRADESIGN_MCP_TOKENS entry).")
     to: list[str] = Field(
-        default_factory=lambda: ["ilari"], min_length=1,
-        description="Handles (or actor keys) a question is directed at.")
+        min_length=1,
+        description=("Handles (or actor keys) a question is directed at. Required: there is "
+                     "no default person, because profiles are used across the organization."))
 
     @model_validator(mode="after")
     def _one_token_source(self) -> "AskHumanMiraDesignSpec":
@@ -1134,7 +1223,8 @@ class HarnessSpec(_ProfileModel):
         default="locked",
         description=(
             "'locked' (default): the gateway-only Claude Code session — no built-in "
-            "tools, settings, plugins or skills. 'engineer': an unattended software "
+            "tools, settings, plugins or skills (except the profile's pinned spec.skills, "
+            "read through the Skill tool). 'engineer': an unattended software "
             "engineer (mirarun ADR-041 §4) — built-in tools with bypassPermissions "
             "(the container is the boundary), user settings (not the repository's) and plugins, a "
             "git worktree per instance, broker-wired git/gh, subagent depth limit, "
@@ -1209,6 +1299,19 @@ class HarnessSpec(_ProfileModel):
         ),
     )
 
+    turn_timeout_s: Optional[int] = Field(
+        default=None, ge=60, le=86400,
+        # Left out of serialized profiles when unset, like subagent_model's
+        # default: a v7 runtime (extra=forbid) rejects the key. Set, it
+        # implies contract 8 (inferred_contract).
+        exclude_if=lambda v: v is None,
+        description=(
+            "Any posture: this agent's turn timeout in seconds. Unset uses the "
+            "deployment-wide MIRAGEN_CLAUDE_TURN_TIMEOUT_S (default 600). Still "
+            "raised to outlast gated tool calls when approvals are required."
+        ),
+    )
+
     @field_validator("env_passthrough")
     @classmethod
     def _passthrough_allowed(cls, names: list[str]) -> list[str]:
@@ -1240,6 +1343,31 @@ class HarnessSpec(_ProfileModel):
         ) if value]
         if dead:
             raise ValueError(f"harness fields {dead} only apply to posture: engineer")
+        return self
+
+
+class PinnedSkill(_ProfileModel):
+    """One catalog skill MiraRun pinned into this profile (`spec.skills`,
+    contract v7, miragen/skills.py). The content is the skill's SKILL.md;
+    the digest is checked here, so a profile cannot carry text other than
+    what was pinned."""
+
+    source: str = Field(min_length=1, max_length=128, description="Catalog source key.")
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$", description="The skill's name.")
+    revision: Optional[str] = Field(default=None, description="The source's revision.")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$", description="sha256 of `content`.")
+    description: str = Field(min_length=1, description="When the skill applies.")
+    content: str = Field(min_length=1, max_length=256 * 1024, description="SKILL.md text.")
+
+    @model_validator(mode="after")
+    def content_matches(self) -> "PinnedSkill":
+        from miragen.skills import content_sha256, skill_text_problem
+
+        if content_sha256(self.content) != self.sha256:
+            raise ValueError(f"spec.skills: '{self.name}' does not match its sha256")
+        problem = skill_text_problem(self.name, self.description, self.content)
+        if problem is not None:
+            raise ValueError(f"spec.skills: {problem}")
         return self
 
 
@@ -1275,6 +1403,18 @@ class AgentSpec(_ProfileModel):
         ge=1,
         description="Maps to UsageLimits(request_limit=N) — caps model round-trips per run.",
     )
+    skills: Optional[list[PinnedSkill]] = Field(
+        default=None,
+        # Declaring the field implies profile contract v7 (older runtimes
+        # reject the key); an absent field never reaches a dump.
+        exclude_if=lambda v: v is None,
+        max_length=32,
+        description=(
+            "Catalog skills MiraRun pinned into this profile (miragen/skills.py): "
+            "claude-code loads them as Claude Code skills, pydantic-ai gets their "
+            "descriptions and a read_skill tool. Implies profile contract v7."
+        ),
+    )
     harness: Optional[HarnessSpec] = Field(
         default=None,
         # Declaring the block implies profile contract v4 (older runtimes
@@ -1286,6 +1426,13 @@ class AgentSpec(_ProfileModel):
             "Declaring the block implies profile contract v4."
         ),
     )
+
+    @model_validator(mode="after")
+    def unique_skill_names(self) -> "AgentSpec":
+        names = [skill.name for skill in self.skills or []]
+        if len(names) != len(set(names)):
+            raise ValueError("spec.skills names a skill twice")
+        return self
 
     @model_validator(mode="after")
     def one_instructions_source(self) -> "AgentSpec":
@@ -1303,7 +1450,7 @@ class Limits(_ProfileModel):
         default=None,
         ge=1,
         description=(
-            "Per-run token cap. Executors and the in-flight reserve count budget_tokens: "
+            "Per-run token cap. The in-flight reserve counts budget_tokens: "
             "uncached input + output 1:1, cache reads and writes weighted by the model's "
             "rates from the configured rates source (without one: cache reads left out, "
             "writes 1:1); the model tier also hands it to PydanticAI as "
@@ -1348,431 +1495,6 @@ class Limits(_ProfileModel):
             )
         return self
 
-
-# ── Executor spec (second backend tier) ─────────────────────────────────────
-#
-# Self-harnessed executors (Codex first) own their own agent loop; the
-# contract inverts from messages-in/completions-out to workspace-in /
-# diff-and-events-out. This is a SECOND TIER next to AgentSpec, not another
-# model backend inside it: profiles declare exactly one of `spec` / `executor`.
-
-class ExecutorMCPServer(_ProfileModel):
-    name: str = Field(
-        description="Server name as it appears in the executor's MCP config, e.g. 'loimi'.",
-        pattern=r"^[a-z0-9][a-z0-9_-]*$",
-    )
-    url: str = Field(
-        description="Streamable-HTTP MCP endpoint URL.",
-        min_length=1,
-    )
-    bearer_token_env: Optional[str] = Field(
-        default=None,
-        description=(
-            "Name of the env var holding this agent's bearer token for the server. "
-            "Per-agent Origo confidential-client credentials are supplied to the "
-            "container at spawn (env or mounted secret) and referenced here by NAME — "
-            "the token value never enters the profile."
-        ),
-    )
-
-
-class ArtifactSinkSpec(_ProfileModel):
-    """Publication backend configuration (reviewed graduation only).
-
-    Names the external document/provenance store used by
-    ``POST /runs/{id}/publications`` after human review. It is **not**
-    auto-invoked on executor success — miragen keeps the harvested diff as
-    the local source of truth until an orchestrator explicitly publishes.
-
-    Backend-agnostic: ``kind`` selects the implementation (first: Loimi's
-    plain REST v0 API — this is a backend process publishing on an
-    orchestrator's behalf, not an LLM agent making a tool call, so MCP does
-    not apply here). miragen does not hard-code product flows beyond the
-    registered backends; new kinds plug in without changing the HTTP
-    contract.
-    """
-
-    kind: Literal["loimi"] = Field(
-        default="loimi",
-        description=(
-            "Publication backend implementation. 'loimi' speaks "
-            "POST /v0/runs, POST /v0/artifacts, PATCH /v0/runs/{id} against "
-            "Loimi's plain REST v0 API. Additional kinds may be added "
-            "without changing the /publications contract."
-        ),
-    )
-    url: str = Field(
-        description="Base URL of the publication backend's REST API (e.g. Loimi's LOIMI_API_URL).",
-        min_length=1,
-    )
-    bearer_token_env: Optional[str] = Field(
-        default=None,
-        description="Env var NAME holding the bearer token; value injected at spawn, never in the profile.",
-    )
-    document_kind: str = Field(
-        default="executor_diff",
-        description="`kind` stamped on stored artifacts (backend-specific; Loimi store_put_artifact).",
-    )
-
-
-# ── Leash (host-imposed action gate, issue #38) ──────────────────────────────
-
-# Operation classes a leash may gate — the signals reliably recoverable from a
-# backend's approval request: a file write, a shell command, or network
-# egress. Open-ended shell danger (rm -rf, curl | sh) is caught by
-# deny_commands, not a class.
-GateClass = Literal["write", "command", "network"]
-
-
-class LeashSpec(_ProfileModel):
-    """Opt-in host-imposed action gate. When present, miragen answers the
-    executor's per-action approval requests itself: safe actions are accepted
-    instantly (no stall), gated ones are blocked (they never run) and escalate
-    into a Phase-G intervention for human review. Absent = today's behaviour
-    (no gating). The gate lives entirely in miragen — it costs the agent no
-    context. Deterministic and ~free; an optional classifier (later) handles
-    only the ambiguous shell residue."""
-
-    gate: Optional[list[GateClass]] = Field(
-        default=None,
-        description=(
-            "Operation classes to gate. None = default by agent mode: autonomous "
-            "gets a long leash (['network'] only — plus deny_commands); hybrid a "
-            "short one (['write','command','network'] — every escaping action)."
-        ),
-    )
-    deny_commands: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Regex patterns matched against a command string; a match is gated "
-            "regardless of class — the free-form-shell backstop (e.g. 'rm\\\\s+-rf', "
-            "'curl.*\\\\|\\\\s*sh')."
-        ),
-    )
-
-    @field_validator("deny_commands")
-    @classmethod
-    def validate_patterns(cls, v: list[str]) -> list[str]:
-        import re
-        for pattern in v:
-            try:
-                re.compile(pattern)
-            except re.error as e:
-                raise ValueError(f"invalid deny_commands regex {pattern!r}: {e}")
-        return v
-
-    def gated_classes(self, mode: str) -> set[str]:
-        if self.gate is not None:
-            return set(self.gate)
-        return {"network"} if mode == "autonomous" else {"write", "command", "network"}
-
-
-# grok-build fields that only the headless transport wires (argv flags or
-# the hermetic GROK_HOME it launches against). "Set" = not the default.
-_GROK_HEADLESS_ONLY_FIELDS = (
-    "grok_hermetic",
-    "grok_tools",
-    "grok_disallowed_tools",
-    "grok_permission_mode",
-    "grok_allow",
-    "grok_deny",
-    "grok_max_turns",
-)
-_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-
-
-def _grok_field_set(spec: "ExecutorSpec", name: str) -> bool:
-    value = getattr(spec, name)
-    return bool(value) if isinstance(value, (bool, list)) else value is not None
-
-
-class ExecutorSpec(_ProfileModel):
-    executor: Literal["codex", "claude-code", "spawn", "kimi-code", "grok-build"] = Field(
-        description=(
-            "Executor backend. 'codex' (openai-codex), 'claude-code' "
-            "(claude-agent-sdk), 'kimi-code' (kimi-agent-sdk), 'grok-build' "
-            "(Grok Build CLI headless), or 'spawn' (argv-template fallback). "
-            "The contract is executor-agnostic."
-        ),
-    )
-    instructions: str = Field(
-        description="Task framing prepended to the first prompt of every job.",
-        min_length=1,
-    )
-    model: Optional[str] = Field(
-        default=None,
-        description="Executor-side model override (e.g. a codex model name); executor default when None.",
-    )
-    sandbox_mode: Literal["read-only", "workspace-write", "danger-full-access"] = Field(
-        default="workspace-write",
-        description="Codex sandbox mode, passed per turn. The container itself is the outer sandbox.",
-    )
-    approval_policy: Literal["untrusted", "on-failure", "on-request", "never"] = Field(
-        default="never",
-        description=(
-            "MUST be effective for unattended runs — an executor waiting on interactive "
-            "approval stalls the job. Default 'never' (the container + sandbox_mode are the guard)."
-        ),
-    )
-    network_access: bool = Field(
-        default=False,
-        description="Allow network access inside the executor sandbox (workspace-write mode).",
-    )
-    web_search: bool = Field(default=False)
-    reasoning_effort: Optional[Literal["minimal", "low", "medium", "high"]] = None
-    workspace_root: str = Field(
-        default="/agent/workspaces",
-        description=(
-            "Parent directory for per-run workspaces. Workspace lifetime != container "
-            "lifetime: mount a persistent volume here so suspended/failed runs stay resumable."
-        ),
-    )
-    codex_home: str = Field(
-        default="/agent/codex-home",
-        description=(
-            "CODEX_HOME for the codex executor (maps to the CODEX_HOME env var "
-            "the App Server / openai-codex SDK inherit — not a CodexConfig field). "
-            "auth.json must be volume-mounted here (ephemeral containers fail auth "
-            "on spawn otherwise); miragen writes config.toml (MCP servers) into it "
-            "at startup. See docs/design/codex-auth.md."
-        ),
-    )
-    kimi_home: Optional[str] = Field(
-        default=None,
-        description=(
-            "kimi-code only: KIMI_CODE_HOME for OAuth/config/sessions (default "
-            "/agent/kimi-home when executor is kimi-code). Mount a shared volume "
-            "populated once via `miragen kimi-login`. See docs/design/subscription-homes.md."
-        ),
-    )
-    grok_home: Optional[str] = Field(
-        default=None,
-        description=(
-            "grok-build only: GROK_HOME for OAuth/config/sessions (default "
-            "/agent/grok-home when executor is grok-build). Mount a shared volume "
-            "populated once via `miragen grok-login`. See "
-            "docs/design/subscription-homes.md."
-        ),
-    )
-    grok_transport: Optional[Literal["headless", "acp"]] = Field(
-        default=None,
-        description=(
-            "grok-build only: 'headless' (default, streaming-json one-shot) or "
-            "'acp' (grok agent stdio — required for host leash and preferred for "
-            "MCP injection). See packages/grok-build-client."
-        ),
-    )
-    mcp_servers: Optional[list[ExecutorMCPServer]] = Field(
-        default=None,
-        description="MCP servers injected into the executor's config at startup (e.g. Loimi via Origo).",
-    )
-    grok_auth: Optional[Literal["auto", "subscription"]] = Field(
-        default=None,
-        description=(
-            "grok-build only (default 'auto' on grok-build). 'auto' keeps "
-            "grok's own precedence: the GROK_HOME subscription session wins, "
-            "XAI_API_KEY is the silent metered fallback when no session is "
-            "active. 'subscription' removes XAI_API_KEY / GROK_CODE_XAI_API_KEY "
-            "from the grok process env on every transport, so an expired or "
-            "missing login fails the turn instead of billing the API key."
-        ),
-    )
-    grok_hermetic: bool = Field(
-        default=False,
-        description=(
-            "grok-build headless only. miragen owns GROK_HOME's config.toml "
-            "and requirements.toml and rewrites both atomically at every "
-            "start: Claude/Cursor/Codex compat discovery, subagents, memory, "
-            "managed MCPs, remote managed config, the shared leader and trace "
-            "upload are off; the ONLY MCP servers are this spec's "
-            "`mcp_servers` (headers reference `${bearer_token_env}`, never "
-            "the value), pinned by a requirements.toml URL allowlist that "
-            "also blocks project `.grok/config.toml` / `.mcp.json` servers; "
-            "only managed hooks run. The grok process gets an empty HOME "
-            "(so ~/.claude plugins, ~/.agents skills and ~/.claude.json are "
-            "invisible) and no GROK_* env except GROK_HOME. Auth files in "
-            "GROK_HOME are never touched. The home must be dedicated to this "
-            "agent: prepare() refuses a home another agent owns. See "
-            "docs/design/kimi-and-grok-executors.md."
-        ),
-    )
-    grok_tools: Optional[list[str]] = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "grok-build headless only: built-in tool allowlist (`--tools`), "
-            "e.g. ['search_tool', 'use_tool'] for MCP-only. None = grok's "
-            "default toolset."
-        ),
-    )
-    grok_disallowed_tools: Optional[list[str]] = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "grok-build headless only: tools removed (`--disallowed-tools`); "
-            "'Agent' blocks every subagent. Wins over grok_tools."
-        ),
-    )
-    grok_permission_mode: Optional[
-        Literal["default", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "plan"]
-    ] = Field(
-        default=None,
-        description=(
-            "grok-build headless only: `--permission-mode`. When set it "
-            "replaces the implicit `--always-approve` derived from "
-            "approval_policy='never'. 'dontAsk' denies everything not "
-            "pre-approved by grok_allow — but grok still auto-approves its "
-            "read-only tools (read_file, grep, list_dir, web_search, skills) "
-            "in every mode, so pair it with grok_tools and grok_deny."
-        ),
-    )
-    grok_allow: list[str] = Field(
-        default_factory=list,
-        description=(
-            "grok-build headless only: repeated `--allow` rules, e.g. "
-            "'MCPTool(loimi__store_search)'."
-        ),
-    )
-    grok_deny: list[str] = Field(
-        default_factory=list,
-        description=(
-            "grok-build headless only: repeated `--deny` rules, e.g. 'Bash', "
-            "'Read', 'MCPTool(loimi__*_delete)'. Deny wins over allow."
-        ),
-    )
-    grok_max_turns: Optional[int] = Field(
-        default=None,
-        gt=0,
-        description="grok-build headless only: `--max-turns` cap on agentic turns per job turn.",
-    )
-    turn_timeout_s: Optional[int] = Field(
-        default=1800,
-        gt=0,
-        description=(
-            "Wall-clock cap on a single executor turn, enforced by miragen "
-            "independent of the backend (asyncio timeout around the whole turn). "
-            "On expiry the run suspends (exit_reason='timeout') — resumable, no "
-            "harvest. None disables the cap. The token budget is a spend limit, "
-            "not a clock; this is the clock."
-        ),
-    )
-    command: Optional[list[str]] = Field(
-        default=None,
-        description=(
-            "spawn backend only: argv template run inside the workspace. "
-            "'{workspace}' and '{prompt}' are substituted per element; if no "
-            "element contains '{prompt}', the prompt is written to stdin."
-        ),
-    )
-    artifact_sink: Optional[ArtifactSinkSpec] = Field(
-        default=None,
-        description=(
-            "Publication backend for POST /runs/{id}/publications (reviewed "
-            "graduation). Not auto-called on success — the harvested diff stays "
-            "local until an orchestrator explicitly publishes. Required for the "
-            "reviewed-publication/v1 capability to be usable."
-        ),
-    )
-    leash: Optional[LeashSpec] = Field(
-        default=None,
-        description=(
-            "Opt-in host-imposed action gate (issue #38). Absent = no gating "
-            "(today's behaviour). Present = miragen answers the executor's "
-            "per-action approval requests, blocking gated operations and "
-            "escalating them into a human intervention."
-        ),
-    )
-
-    @model_validator(mode="after")
-    def validate_backend_fields(self) -> "ExecutorSpec":
-        # Same loud-rejection philosophy as the model-tier/executor-tier field
-        # split: dead config is a false sense of a guardrail.
-        if self.executor == "spawn":
-            if not self.command:
-                raise ValueError("spawn executor requires `command` (argv template)")
-            if self.mcp_servers:
-                raise ValueError(
-                    "spawn executor cannot inject `mcp_servers` — a spawned CLI "
-                    "reads its own config; configure its MCP access there"
-                )
-        elif self.command is not None:
-            raise ValueError(f"`command` only applies to the spawn executor, not '{self.executor}'")
-
-        if self.executor == "kimi-code":
-            if self.kimi_home is None:
-                self.kimi_home = "/agent/kimi-home"
-        elif self.kimi_home is not None:
-            raise ValueError(f"`kimi_home` only applies to the kimi-code executor, not '{self.executor}'")
-
-        if self.executor == "grok-build":
-            if self.grok_home is None:
-                self.grok_home = "/agent/grok-home"
-            if self.grok_transport is None:
-                self.grok_transport = "headless"
-            if self.leash is not None and self.grok_transport == "headless":
-                raise ValueError(
-                    "grok-build host leash requires grok_transport: acp "
-                    "(headless has no pre-tool approval seam)"
-                )
-            if self.grok_auth is None:
-                self.grok_auth = "auto"
-            if self.mcp_servers and self.grok_transport == "headless" and not self.grok_hermetic:
-                # Same dead-config rule as leash+headless: plain headless has
-                # no injection seam, so declared servers would silently never
-                # reach the agent. grok_hermetic IS the seam (it writes them
-                # into GROK_HOME/config.toml).
-                raise ValueError(
-                    "grok-build `mcp_servers` with grok_transport: headless requires "
-                    "grok_hermetic: true (miragen then owns GROK_HOME/config.toml); "
-                    "otherwise use grok_transport: acp"
-                )
-            if self.grok_transport != "headless":
-                for field_name in _GROK_HEADLESS_ONLY_FIELDS:
-                    if _grok_field_set(self, field_name):
-                        raise ValueError(
-                            f"`{field_name}` requires grok_transport: headless "
-                            f"(not wired for '{self.grok_transport}')"
-                        )
-            if self.grok_hermetic:
-                for server in self.mcp_servers or []:
-                    env = server.bearer_token_env
-                    if env is not None and not _ENV_NAME_RE.fullmatch(env):
-                        raise ValueError(
-                            f"grok_hermetic: mcp_servers[{server.name}].bearer_token_env "
-                            f"{env!r} is not a plain env var name (it is written as "
-                            "a ${...} reference into config.toml)"
-                        )
-                    if "${" in server.url:
-                        raise ValueError(
-                            f"grok_hermetic: mcp_servers[{server.name}].url must be literal "
-                            "(grok would expand ${...} in it; the URL allowlist needs "
-                            "the exact value)"
-                        )
-            if self.web_search and self.grok_tools is not None and not (
-                {"web_search", "web_fetch"} & set(self.grok_tools)
-            ):
-                raise ValueError(
-                    "grok-build web_search: true is dead config with a grok_tools "
-                    "allowlist that lists neither web_search nor web_fetch"
-                )
-        else:
-            if self.grok_home is not None:
-                raise ValueError(f"`grok_home` only applies to the grok-build executor, not '{self.executor}'")
-            if self.grok_transport is not None:
-                raise ValueError(
-                    f"`grok_transport` only applies to the grok-build executor, not '{self.executor}'"
-                )
-            for field_name in ("grok_auth", *_GROK_HEADLESS_ONLY_FIELDS):
-                if _grok_field_set(self, field_name):
-                    raise ValueError(
-                        f"`{field_name}` only applies to the grok-build executor, "
-                        f"not '{self.executor}'"
-                    )
-
-        return self
-
-
-# ── Top-level agent profile ──────────────────────────────────────────────────
 
 class WatchSource(BaseModel):
     """One source the host polls outside turns, for the agent's inbox
@@ -1933,8 +1655,8 @@ class AgentProfile(_ProfileModel):
         default=None,
         description=(
             "Speech provider (docs/design/voice.md). Presence grants the "
-            "agent a `speak` tool (model tier) and the /mcp/voice mount "
-            "(executor tier), and enables on_complete.speak."
+            "agent a `speak` tool and the /mcp/voice mount, and enables "
+            "on_complete.speak."
         ),
     )
     runtime_tools: RuntimeToolsSpec = Field(
@@ -1975,34 +1697,25 @@ class AgentProfile(_ProfileModel):
             "(each must end in _API_KEY, e.g. TAVILY_API_KEY). The daemon "
             "forwards the variable and its *_API_KEY_FILE secret only when it "
             "holds them. Keys the profile already implies need no entry: each "
-            "pydantic-ai model's provider key (openai: -> OPENAI_API_KEY), a "
-            "kimi-code / grok-build executor's metered fallback, a voice "
+            "pydantic-ai model's provider key (openai: -> OPENAI_API_KEY), a voice "
             "api_key_env, any *_env field naming a key and any ${..._API_KEY} "
-            "reference. Exception: a claude-code executor gets ANTHROPIC_API_KEY, "
-            "and a codex executor CODEX_API_KEY / OPENAI_API_KEY, only when "
-            "listed here — they run on the subscription, which those keys would "
-            "outrank. Everything else is withheld (docs/credential-grants.md). "
+            "reference. A claude-code: model implies no key; Claude Code never "
+            "sees ANTHROPIC_API_KEY, which the harness keeps out of its "
+            "environment. Everything else is withheld (docs/credential-grants.md). "
             "Declaring the field implies profile contract v6."
         ),
     )
     spec: Optional[AgentSpec] = Field(
         default=None,
-        description="Model-tier backend (miragen owns the loop). Exactly one of spec/executor.",
+        description="Model-tier backend (miragen owns the loop). Required.",
     )
-    executor: Optional[ExecutorSpec] = Field(
-        default=None,
-        description="Executor-tier backend (self-harnessed loop). Exactly one of spec/executor.",
-    )
-
-    @property
-    def is_executor(self) -> bool:
-        return self.executor is not None
 
     # -- profile contract (#75) --------------------------------------------
 
     def inferred_contract(self) -> int:
         """The contract level this profile's FEATURES require, regardless
-        of what it declares. The executor tier is the v2 surface; declaring
+        of what it declares. The executor tier was the v2 surface (retired,
+        so nothing implies v2 now; the level stays reserved); declaring
         `agent_type` is v3; everything the model tier ever supported is v1.
 
         Keyed off the field being present in the source, not off its value:
@@ -2010,11 +1723,18 @@ class AgentProfile(_ProfileModel):
         rejects even `agent_type: internal` as an unknown key. Serialization
         drops the default (exclude_if on the field), so a profile that
         never declared it, or declared `internal`, dumps back to contract 1."""
+        harness = self.spec.harness if self.spec is not None else None
+        if harness is not None and harness.turn_timeout_s is not None:
+            # By value: an unset timeout never reaches a dump (exclude_if).
+            return 8
+        if self.spec is not None and "skills" in self.spec.model_fields_set:
+            # By presence: miragend spawns the text as written, and an older
+            # runtime rejects `spec.skills` as an unknown key.
+            return 7
         if "credentials" in self.model_fields_set:
             # By presence, like agent_type: miragend spawns the text as
             # written, and an older runtime rejects even `credentials: []`.
             return 6
-        harness = self.spec.harness if self.spec is not None else None
         if harness is not None and harness.subagent_model == "pin":
             # By value: "inherit" never reaches a dump (exclude_if), so only
             # a pin needs a runtime that knows the key.
@@ -2023,7 +1743,7 @@ class AgentProfile(_ProfileModel):
             return 4
         if "agent_type" in self.model_fields_set:
             return 3
-        return 2 if self.executor is not None else 1
+        return 1
 
     def required_contract(self) -> int:
         """The effective requirement miragend checks the runtime against:
@@ -2051,9 +1771,10 @@ class AgentProfile(_ProfileModel):
             raise ValueError(
                 f"profile declares apiVersion {self.api_version} but uses "
                 f"features requiring {format_api_version(inferred)} "
-                "(the executor tier is a v2 surface, agent_type a v3 one, "
+                "(agent_type is a v3 surface, "
                 "spec.harness a v4 one, spec.harness.subagent_model: pin a v5 one, "
-                "credentials a v6 one) — "
+                "credentials a v6 one, spec.skills a v7 one, "
+                "spec.harness.turn_timeout_s a v8 one) — "
                 "a profile must not understate its runtime requirement"
             )
         return self
@@ -2080,35 +1801,29 @@ class AgentProfile(_ProfileModel):
                     "subagent_model: pin with subagent_depth: 0 is dead config (no subagents)")
         return self
 
-    @model_validator(mode="after")
-    def validate_exactly_one_backend(self) -> AgentProfile:
-        if (self.spec is None) == (self.executor is None):
-            raise ValueError(
-                "an agent profile declares exactly one backend: `spec` (model tier) "
-                "or `executor` (executor tier)"
-            )
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_a_null_retired_executor_key(cls, data: Any) -> Any:
+        """A profile dumped before the executor tier was retired carries
+        `executor: null` (model_dump emitted the unused tier's key), and
+        control planes re-submit such dumps (an EDF resolved_profile, a
+        stored round trip). That null says nothing, so it is accepted and
+        dropped. An executor block that does say something is refused with
+        the reason rather than as an unknown key."""
+        if isinstance(data, dict) and "executor" in data:
+            if data["executor"] is not None:
+                raise ValueError(
+                    "the executor tier is retired: an `executor:` profile no longer "
+                    "runs. Declare a model-tier `spec` (spec.model; for Claude Code, "
+                    "`claude-code:<model>` with spec.harness)"
+                )
+            data = {key: value for key, value in data.items() if key != "executor"}
+        return data
 
     @model_validator(mode="after")
-    def validate_executor_profile_fields(self) -> AgentProfile:
-        if self.executor is None:
-            return self
-        # Model-tier-only knobs on an executor profile are dead config at best
-        # and a false sense of a guardrail at worst — reject loudly.
-        offending = [
-            name for name, value in (
-                ("tools", self.tools),
-                ("approval_required", self.approval_required),
-                ("approval_webhook", self.approval_webhook),
-                ("history_max_messages", self.history_max_messages),
-            ) if value
-        ]
-        if offending:
-            raise ValueError(
-                f"executor-tier profiles do not support model-tier fields: {offending}. "
-                "Tool access is the executor's own; approvals are `executor.approval_policy`; "
-                "history is the executor thread itself."
-            )
+    def validate_has_backend(self) -> AgentProfile:
+        if self.spec is None:
+            raise ValueError("an agent profile declares a `spec` (model-tier) backend")
         return self
 
     @model_validator(mode="after")

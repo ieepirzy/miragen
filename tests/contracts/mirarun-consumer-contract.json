@@ -1,0 +1,3387 @@
+{
+  "auth": {
+    "header": "X-Miragen-Token",
+    "protected_probe": {
+      "method": "GET",
+      "path": "/runs"
+    },
+    "refused_statuses": [
+      401,
+      403
+    ]
+  },
+  "capabilities": {
+    "alternatives": {
+      "run-launch/v1": [
+        "run-launch/v1",
+        "executor-launch/v1"
+      ]
+    },
+    "optional": [
+      "instances/v1",
+      "managed-schedules-external-fire/v1"
+    ],
+    "required": [
+      "edf-resolve/mirarun.io-v1alpha1",
+      "run-launch/v1",
+      "events-cursor/v1",
+      "reviewed-publication/v1"
+    ],
+    "required_on_agent": [
+      "managed-schedules/v1"
+    ]
+  },
+  "change_review_resolution": {
+    "allowed_warnings": [
+      "network.allowedHosts is recorded, but host-level egress enforcement is deployment-owned; miragen only toggles executor sandbox network access"
+    ],
+    "broker_url": "https://broker.consumer-contract.test",
+    "canonical": {
+      "credential_secret": {
+        "count": 1,
+        "expose_as": {
+          "environmentVariable": "MIRARUN_BROKER_CREDENTIAL"
+        },
+        "provider_ref_prefix": "mirarun-change-review-credential://"
+      },
+      "executor_free_keys": [
+        "budget",
+        "kind",
+        "model",
+        "reasoningEffort"
+      ],
+      "executor_inert_defaults": {
+        "approvals": {
+          "unattended": true
+        },
+        "sandbox": {
+          "mode": "workspace-write"
+        },
+        "timeout": "30m"
+      },
+      "executor_kind": "model",
+      "network": {
+        "accepted": [
+          {
+            "allowedHosts": [
+              "broker.consumer-contract.test"
+            ],
+            "outbound": "allowlist"
+          },
+          {
+            "allowedHosts": [
+              "broker.consumer-contract.test:443"
+            ],
+            "outbound": "allowlist"
+          },
+          {
+            "outbound": "deny"
+          }
+        ]
+      },
+      "off_tools": [
+        "shell",
+        "git",
+        "github",
+        "webSearch",
+        "runtimeDiscovery"
+      ],
+      "review_server": {
+        "transport": "streamable-http"
+      },
+      "spec_keys": [
+        "executor",
+        "lifecycle",
+        "network",
+        "secrets",
+        "tools",
+        "workspace"
+      ],
+      "validate_with": "edf_schema"
+    },
+    "canonical_json": {
+      "ensure_ascii": false,
+      "separators": [
+        ",",
+        ":"
+      ],
+      "sort_keys": true
+    },
+    "credential_provider_scheme": "mirarun-change-review-credential://",
+    "credential_variable": "MIRARUN_BROKER_CREDENTIAL",
+    "profile": {
+      "allowed_keys": [
+        "api_version",
+        "approval_delivery",
+        "approval_mode",
+        "approval_required",
+        "approval_timeout_s",
+        "approval_webhook",
+        "history_max_messages",
+        "inject_timestamp",
+        "limits",
+        "memory",
+        "mode",
+        "name",
+        "on_complete",
+        "runtime_tools",
+        "spec",
+        "timezone",
+        "tools",
+        "triggers",
+        "voice",
+        "watch"
+      ],
+      "defaults": {
+        "api_version": null,
+        "approval_delivery": "blocking",
+        "approval_mode": "open",
+        "approval_required": null,
+        "approval_timeout_s": 300,
+        "approval_webhook": null,
+        "history_max_messages": null,
+        "memory": null,
+        "on_complete": null,
+        "runtime_tools": {
+          "schedule": true
+        },
+        "timezone": null,
+        "tools": null,
+        "voice": null,
+        "watch": []
+      },
+      "mode": "interactive",
+      "triggers": [
+        {
+          "header_prompt": null,
+          "type": "http"
+        }
+      ]
+    },
+    "review_url": "https://broker.consumer-contract.test/mcp/change-review",
+    "spec": {
+      "allowed_keys": [
+        "capabilities",
+        "instructions",
+        "instructions_file",
+        "max_steps",
+        "model",
+        "model_settings"
+      ],
+      "capabilities": [
+        "MCP",
+        "Thinking"
+      ],
+      "defaults": {
+        "instructions_file": null,
+        "max_steps": null,
+        "model_settings": null
+      },
+      "mcp_server_keys": [
+        "bearer_token_env",
+        "name",
+        "url"
+      ],
+      "model_pattern": "claude-code:[A-Za-z0-9][A-Za-z0-9._\\[\\]-]{0,127}",
+      "thinking_keys": [
+        "effort"
+      ]
+    }
+  },
+  "contract": "mirarun/miragen-consumer",
+  "contract_version": 1,
+  "edf_fixtures": [
+    {
+      "edf": {
+        "apiVersion": "mirarun.io/v1alpha1",
+        "kind": "Environment",
+        "metadata": {
+          "name": "provider-executor-tier"
+        },
+        "spec": {
+          "executor": {
+            "approvals": {
+              "unattended": true
+            },
+            "kind": "codex",
+            "model": null,
+            "reasoningEffort": "medium",
+            "sandbox": {
+              "mode": "workspace-write"
+            },
+            "timeout": "30m"
+          },
+          "workspace": {
+            "repositories": []
+          }
+        }
+      },
+      "expect": {
+        "meaning": "rejected"
+      },
+      "name": "executor-tier",
+      "source": "docs/contracts/miragen-api/fixtures/executor-tier.json"
+    },
+    {
+      "edf": {
+        "apiVersion": "mirarun.io/v1alpha1",
+        "kind": "Environment",
+        "metadata": {
+          "name": "provider-contract"
+        },
+        "spec": {
+          "executor": {
+            "budget": {
+              "tokensPerRun": 500000
+            },
+            "kind": "model",
+            "model": "test",
+            "reasoningEffort": "medium"
+          },
+          "workspace": {
+            "repositories": []
+          }
+        }
+      },
+      "expect": {
+        "meaning": "ok"
+      },
+      "name": "model-tier",
+      "source": "docs/contracts/miragen-api/fixtures/model-tier.json"
+    },
+    {
+      "edf": {
+        "apiVersion": "mirarun.io/v1alpha1",
+        "kind": "Environment",
+        "metadata": {
+          "name": "default-dev"
+        },
+        "spec": {
+          "executor": {
+            "approvals": {
+              "unattended": true
+            },
+            "budget": {
+              "tokensPerRun": 500000
+            },
+            "kind": "codex",
+            "model": null,
+            "reasoningEffort": "medium",
+            "sandbox": {
+              "mode": "workspace-write"
+            },
+            "timeout": "30m"
+          },
+          "lifecycle": {
+            "afterRun": [],
+            "beforeRun": [],
+            "workspaceSetup": [
+              {
+                "id": "install",
+                "run": "./scripts/bootstrap.sh",
+                "timeout": "10m",
+                "workingDirectory": "app"
+              }
+            ]
+          },
+          "network": {
+            "allowedHosts": [
+              "api.github.com",
+              "github.com"
+            ],
+            "outbound": "allowlist"
+          },
+          "secrets": [
+            {
+              "exposeAs": {
+                "environmentVariable": "GITHUB_TOKEN"
+              },
+              "name": "github-token",
+              "providerRef": "secret-provider://github/app-installation"
+            },
+            {
+              "exposeAs": {
+                "environmentVariable": "PROJECT_CONTEXT_TOKEN"
+              },
+              "name": "project-context-token",
+              "providerRef": "secret-provider://internal/project-context"
+            }
+          ],
+          "targets": [],
+          "tools": {
+            "git": true,
+            "github": true,
+            "mcpServers": [
+              {
+                "auth": {
+                  "bearerTokenSecretRef": "project-context-token"
+                },
+                "name": "project-context",
+                "transport": "streamable-http",
+                "url": "https://example.internal/mcp"
+              }
+            ],
+            "preset": "mirarun-default",
+            "runtimeDiscovery": true,
+            "shell": true,
+            "webSearch": true
+          },
+          "variables": {
+            "LOG_LEVEL": "info"
+          },
+          "workspace": {
+            "repositories": [
+              {
+                "mountPath": "app",
+                "name": "app",
+                "ref": "refs/heads/main",
+                "source": {
+                  "connectionRef": "repo_01",
+                  "provider": "github"
+                },
+                "writable": true
+              },
+              {
+                "mountPath": "contracts",
+                "name": "contracts",
+                "ref": "refs/tags/v2.1.0",
+                "source": {
+                  "connectionRef": "repo_02",
+                  "provider": "github"
+                },
+                "writable": false
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "meaning": "rejected"
+      },
+      "name": "valid-default-dev",
+      "source": "docs/contracts/edf/examples/valid-default-dev.json"
+    },
+    {
+      "edf": {
+        "apiVersion": "mirarun.io/v1alpha1",
+        "kind": "Environment",
+        "metadata": {
+          "name": "dotdot-mount-path"
+        },
+        "spec": {
+          "executor": {
+            "kind": "codex",
+            "timeout": "30m"
+          },
+          "network": {
+            "outbound": "deny"
+          },
+          "targets": [],
+          "workspace": {
+            "repositories": [
+              {
+                "mountPath": "../escape",
+                "name": "app",
+                "ref": "refs/heads/main",
+                "source": {
+                  "connectionRef": "repo_01",
+                  "provider": "github"
+                },
+                "writable": true
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "meaning": "rejected"
+      },
+      "name": "dotdot-mount-path",
+      "source": "docs/contracts/edf/examples/invalid/dotdot-mount-path.json"
+    },
+    {
+      "edf": {
+        "apiVersion": "mirarun.io/v1alpha1",
+        "kind": "Environment",
+        "metadata": {
+          "name": "duplicate-mount-path"
+        },
+        "spec": {
+          "executor": {
+            "kind": "codex",
+            "timeout": "30m"
+          },
+          "network": {
+            "outbound": "deny"
+          },
+          "targets": [],
+          "workspace": {
+            "repositories": [
+              {
+                "mountPath": "app",
+                "name": "app",
+                "ref": "refs/heads/main",
+                "source": {
+                  "connectionRef": "repo_01",
+                  "provider": "github"
+                },
+                "writable": true
+              },
+              {
+                "mountPath": "app",
+                "name": "contracts",
+                "ref": "refs/tags/v2.1.0",
+                "source": {
+                  "connectionRef": "repo_02",
+                  "provider": "github"
+                },
+                "writable": false
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "meaning": "rejected"
+      },
+      "name": "duplicate-mount-path",
+      "source": "docs/contracts/edf/examples/invalid/duplicate-mount-path.json"
+    },
+    {
+      "edf": {
+        "apiVersion": "mirarun.io/v1alpha1",
+        "kind": "Environment",
+        "metadata": {
+          "name": "default-dev"
+        },
+        "spec": {
+          "executor": {
+            "approvals": {
+              "unattended": true
+            },
+            "budget": {
+              "tokensPerRun": 0
+            },
+            "kind": "codex",
+            "model": null,
+            "reasoningEffort": "medium",
+            "sandbox": {
+              "mode": "workspace-write"
+            },
+            "timeout": "30m"
+          },
+          "lifecycle": {
+            "afterRun": [],
+            "beforeRun": [],
+            "workspaceSetup": [
+              {
+                "id": "install",
+                "run": "./scripts/bootstrap.sh",
+                "timeout": "10m",
+                "workingDirectory": "app"
+              }
+            ]
+          },
+          "network": {
+            "allowedHosts": [
+              "api.github.com",
+              "github.com"
+            ],
+            "outbound": "allowlist"
+          },
+          "secrets": [
+            {
+              "exposeAs": {
+                "environmentVariable": "GITHUB_TOKEN"
+              },
+              "name": "github-token",
+              "providerRef": "secret-provider://github/app-installation"
+            },
+            {
+              "exposeAs": {
+                "environmentVariable": "PROJECT_CONTEXT_TOKEN"
+              },
+              "name": "project-context-token",
+              "providerRef": "secret-provider://internal/project-context"
+            }
+          ],
+          "targets": [],
+          "tools": {
+            "git": true,
+            "github": true,
+            "mcpServers": [
+              {
+                "auth": {
+                  "bearerTokenSecretRef": "project-context-token"
+                },
+                "name": "project-context",
+                "transport": "streamable-http",
+                "url": "https://example.internal/mcp"
+              }
+            ],
+            "preset": "mirarun-default",
+            "runtimeDiscovery": true,
+            "shell": true,
+            "webSearch": true
+          },
+          "variables": {
+            "LOG_LEVEL": "info"
+          },
+          "workspace": {
+            "repositories": [
+              {
+                "mountPath": "app",
+                "name": "app",
+                "ref": "refs/heads/main",
+                "source": {
+                  "connectionRef": "repo_01",
+                  "provider": "github"
+                },
+                "writable": true
+              },
+              {
+                "mountPath": "contracts",
+                "name": "contracts",
+                "ref": "refs/tags/v2.1.0",
+                "source": {
+                  "connectionRef": "repo_02",
+                  "provider": "github"
+                },
+                "writable": false
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "meaning": "rejected"
+      },
+      "name": "non-positive-token-budget",
+      "source": "docs/contracts/edf/examples/invalid/non-positive-token-budget.json"
+    },
+    {
+      "edf": {
+        "apiVersion": "mirarun.io/v1alpha1",
+        "kind": "Environment",
+        "metadata": {
+          "name": "non-string-env-var"
+        },
+        "spec": {
+          "executor": {
+            "kind": "codex"
+          },
+          "secrets": [
+            {
+              "exposeAs": {
+                "environmentVariable": 0
+              },
+              "name": "token",
+              "providerRef": "vault://token"
+            }
+          ],
+          "workspace": {
+            "repositories": []
+          }
+        }
+      },
+      "expect": {
+        "meaning": "rejected"
+      },
+      "name": "non-string-env-var",
+      "source": "docs/contracts/edf/examples/invalid/non-string-env-var.json"
+    },
+    {
+      "edf": {
+        "apiVersion": "mirarun.io/v1alpha1",
+        "kind": "Environment",
+        "metadata": {
+          "name": "dangling-secret"
+        },
+        "spec": {
+          "executor": {
+            "kind": "codex"
+          },
+          "secrets": [],
+          "tools": {
+            "mcpServers": [
+              {
+                "auth": {
+                  "bearerTokenSecretRef": "project-context-token"
+                },
+                "name": "project-context",
+                "transport": "streamable-http",
+                "url": "https://example.internal/mcp"
+              }
+            ]
+          },
+          "workspace": {
+            "repositories": []
+          }
+        }
+      },
+      "expect": {
+        "meaning": "rejected"
+      },
+      "name": "undeclared-secret-ref",
+      "source": "docs/contracts/edf/examples/invalid/undeclared-secret-ref.json"
+    },
+    {
+      "edf": {
+        "apiVersion": "mirarun.io/v1alpha1",
+        "experimentalFeatureFlags": {
+          "fooBar": true
+        },
+        "kind": "Environment",
+        "metadata": {
+          "name": "unknown-field"
+        },
+        "spec": {
+          "executor": {
+            "kind": "codex",
+            "timeout": "30m"
+          },
+          "network": {
+            "outbound": "deny"
+          },
+          "targets": [],
+          "workspace": {
+            "repositories": [
+              {
+                "mountPath": "app",
+                "name": "app",
+                "ref": "refs/heads/main",
+                "source": {
+                  "connectionRef": "repo_01",
+                  "provider": "github"
+                },
+                "writable": true
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "meaning": "rejected"
+      },
+      "name": "unknown-field",
+      "source": "docs/contracts/edf/examples/invalid/unknown-field.json"
+    },
+    {
+      "edf": {
+        "apiVersion": "mirarun.io/v1alpha1",
+        "kind": "Environment",
+        "metadata": {
+          "name": "change-review"
+        },
+        "spec": {
+          "executor": {
+            "kind": "model",
+            "model": "claude-code:sonnet"
+          },
+          "network": {
+            "allowedHosts": [
+              "broker.consumer-contract.test"
+            ],
+            "outbound": "allowlist"
+          },
+          "secrets": [
+            {
+              "exposeAs": {
+                "environmentVariable": "MIRARUN_BROKER_CREDENTIAL"
+              },
+              "name": "broker",
+              "providerRef": "mirarun-change-review-credential://broker"
+            }
+          ],
+          "tools": {
+            "git": false,
+            "github": false,
+            "mcpServers": [
+              {
+                "auth": {
+                  "bearerTokenSecretRef": "broker"
+                },
+                "name": "change-review",
+                "transport": "streamable-http",
+                "url": "https://broker.consumer-contract.test/mcp/change-review"
+              }
+            ],
+            "runtimeDiscovery": false,
+            "shell": false,
+            "webSearch": false
+          },
+          "workspace": {
+            "repositories": []
+          }
+        }
+      },
+      "expect": {
+        "check": "change_review_resolution",
+        "meaning": "ok"
+      },
+      "name": "change-review",
+      "source": "mirarun.application.change_review_environment.environment_template"
+    }
+  ],
+  "edf_schema": {
+    "$defs": {
+      "duration": {
+        "description": "Documented duration grammar; resolves to integer seconds. One or more <integer><unit> segments, units from smallest to largest not repeated, e.g. '30m', '10m', '1h30m', '45s'.",
+        "minLength": 2,
+        "pattern": "^([0-9]+h)?([0-9]+m)?([0-9]+s)?$",
+        "type": "string"
+      },
+      "executor": {
+        "additionalProperties": false,
+        "properties": {
+          "approvals": {
+            "additionalProperties": false,
+            "properties": {
+              "unattended": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "budget": {
+            "additionalProperties": false,
+            "properties": {
+              "tokensPerRun": {
+                "exclusiveMinimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "kind": {
+            "description": "Executor adapter selection, e.g. codex, claude-code, spawn.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoningEffort": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "sandbox": {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "enum": [
+                  "read-only",
+                  "workspace-write",
+                  "full-access"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "timeout": {
+            "$ref": "#/$defs/duration"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "lifecycle": {
+        "additionalProperties": false,
+        "description": "Lifecycle phases stay distinct because cacheability, credentials, timeout, and failure policy differ; the schema must not collapse all phases into one script.",
+        "properties": {
+          "afterRun": {
+            "$ref": "#/$defs/lifecyclePhase"
+          },
+          "beforeRun": {
+            "$ref": "#/$defs/lifecyclePhase"
+          },
+          "workspaceSetup": {
+            "$ref": "#/$defs/lifecyclePhase"
+          }
+        },
+        "type": "object"
+      },
+      "lifecyclePhase": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "run": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "timeout": {
+              "$ref": "#/$defs/duration"
+            },
+            "workingDirectory": {
+              "$ref": "#/$defs/mountPath"
+            }
+          },
+          "required": [
+            "id",
+            "run"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "mcpServer": {
+        "additionalProperties": false,
+        "properties": {
+          "auth": {
+            "additionalProperties": false,
+            "properties": {
+              "bearerTokenSecretRef": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "transport": {
+            "enum": [
+              "streamable-http",
+              "sse",
+              "stdio"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "transport",
+          "url"
+        ],
+        "type": "object"
+      },
+      "mountPath": {
+        "description": "Relative, normalized workspace-mount path. Must not be absolute, must not contain '..' path segments, and must not be empty or '.'.",
+        "minLength": 1,
+        "not": {
+          "anyOf": [
+            {
+              "pattern": "^/"
+            },
+            {
+              "pattern": "(^|/)\\.\\.(/|$)"
+            },
+            {
+              "pattern": "(^|/)\\.(/|$)"
+            },
+            {
+              "pattern": "//"
+            },
+            {
+              "pattern": "^$"
+            }
+          ]
+        },
+        "type": "string"
+      },
+      "network": {
+        "additionalProperties": false,
+        "properties": {
+          "allowedHosts": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "outbound": {
+            "description": "Defaults to deny except for explicitly selected presets.",
+            "enum": [
+              "deny",
+              "allowlist"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "outbound"
+        ],
+        "type": "object"
+      },
+      "repository": {
+        "additionalProperties": false,
+        "properties": {
+          "mountPath": {
+            "$ref": "#/$defs/mountPath"
+          },
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "ref": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "source": {
+            "additionalProperties": false,
+            "properties": {
+              "connectionRef": {
+                "description": "Opaque repository connection reference. Never a clone URL containing credentials.",
+                "minLength": 1,
+                "type": "string"
+              },
+              "provider": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "connectionRef"
+            ],
+            "type": "object"
+          },
+          "writable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "source",
+          "ref",
+          "mountPath"
+        ],
+        "type": "object"
+      },
+      "secretRef": {
+        "additionalProperties": false,
+        "description": "Typed reference to a secret. Resolution values are injected ephemerally at run time and are never stored in the EDF or persisted run/event data.",
+        "properties": {
+          "exposeAs": {
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "environmentVariable": {
+                "pattern": "^[A-Z_][A-Z0-9_]*$",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "providerRef": {
+            "description": "Opaque secret-provider reference URI, e.g. secret-provider://github/app-installation.",
+            "minLength": 1,
+            "pattern": "^[a-zA-Z][a-zA-Z0-9+.-]*://.+",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "providerRef",
+          "exposeAs"
+        ],
+        "type": "object"
+      },
+      "target": {
+        "additionalProperties": true,
+        "description": "External target reference. Deferred beyond an empty list until Stage 3; kept open (adapter-owned) here so v1alpha1 documents with targets: [] validate without changes.",
+        "properties": {
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "tools": {
+        "additionalProperties": false,
+        "properties": {
+          "git": {
+            "type": "boolean"
+          },
+          "github": {
+            "type": "boolean"
+          },
+          "mcpServers": {
+            "items": {
+              "$ref": "#/$defs/mcpServer"
+            },
+            "type": "array"
+          },
+          "preset": {
+            "description": "Versioned preset name; expands through a versioned preset before hashing.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "runtimeDiscovery": {
+            "type": "boolean"
+          },
+          "shell": {
+            "type": "boolean"
+          },
+          "webSearch": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "variables": {
+        "additionalProperties": {
+          "type": "string"
+        },
+        "description": "Free-form non-secret environment variables exposed to the run.",
+        "type": "object"
+      },
+      "workspace": {
+        "additionalProperties": false,
+        "properties": {
+          "repositories": {
+            "description": "Repository names and mount paths must be unique and mount paths must not overlap; enforced by the accompanying validator beyond what JSON Schema alone can express.",
+            "items": {
+              "$ref": "#/$defs/repository"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repositories"
+        ],
+        "type": "object"
+      }
+    },
+    "$id": "https://mirarun.io/schemas/edf/v1alpha1.schema.json",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Envelope and validation rules for mirarun.io/v1alpha1 Environment documents, per docs/architecture/implementation-plan.md section 6 (EDF schema proposal). This is declarative desired state, not a serialized MiraGen AgentProfile; canonicalization/resolution into a strict runtime profile happens downstream in MiraGen.",
+    "properties": {
+      "apiVersion": {
+        "const": "mirarun.io/v1alpha1",
+        "description": "Required. Breaking semantic changes require a new apiVersion and explicit conversion."
+      },
+      "kind": {
+        "const": "Environment"
+      },
+      "metadata": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "minLength": 1,
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "spec": {
+        "additionalProperties": false,
+        "properties": {
+          "executor": {
+            "$ref": "#/$defs/executor"
+          },
+          "lifecycle": {
+            "$ref": "#/$defs/lifecycle"
+          },
+          "network": {
+            "$ref": "#/$defs/network"
+          },
+          "secrets": {
+            "items": {
+              "$ref": "#/$defs/secretRef"
+            },
+            "type": "array"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/$defs/target"
+            },
+            "type": "array"
+          },
+          "tools": {
+            "$ref": "#/$defs/tools"
+          },
+          "variables": {
+            "$ref": "#/$defs/variables"
+          },
+          "workspace": {
+            "$ref": "#/$defs/workspace"
+          }
+        },
+        "required": [
+          "executor",
+          "workspace"
+        ],
+        "type": "object"
+      }
+    },
+    "required": [
+      "apiVersion",
+      "kind",
+      "metadata",
+      "spec"
+    ],
+    "title": "MiraRun Environment Definition File (EDF) v1alpha1",
+    "type": "object"
+  },
+  "endpoints": {
+    "abandon": {
+      "capability": null,
+      "invariants": [
+        "echoes_run_id"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/runs/{run_id}/abandon",
+        "query": {
+          "discard_workspace": "true"
+        }
+      },
+      "responses": {
+        "ok": {
+          "$defs": {
+            "_RunUsageResponse": {
+              "additionalProperties": true,
+              "properties": {
+                "cached_input_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "input_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "output_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "type": "object"
+            }
+          },
+          "additionalProperties": true,
+          "properties": {
+            "active_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "affected_repositories": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "blocked_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "change_categories": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "diff_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "duration_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "executor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "exit_reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "finished_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "model": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "pending_intervention": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "prompt": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "provenance": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "repositories": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "resume_count": {
+              "default": 0,
+              "type": "integer"
+            },
+            "run_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "setup_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "snapshot_sha256": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "started_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "status": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "tool_call_count": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "tool_call_failures": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "usage": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/_RunUsageResponse"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "run_id",
+            "status",
+            "started_at"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok",
+        "400": "rejected",
+        "404": "not_found",
+        "409": "rejected",
+        "422": "rejected"
+      }
+    },
+    "delete_schedule": {
+      "capability": "managed-schedules/v1",
+      "invariants": [
+        "echoes_schedule_name"
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/schedules/mr-00000000000000000000000000005eed",
+        "query": {
+          "expected_version": "2"
+        }
+      },
+      "responses": {
+        "conflict": {
+          "$defs": {
+            "_ScheduleSpecResponse": {
+              "properties": {
+                "at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "cron": {
+                  "anyOf": [
+                    {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "every_s": {
+                  "anyOf": [
+                    {
+                      "minimum": 10,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "type": "object"
+            },
+            "binding": {
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "externally_fired": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "instance": {
+                  "anyOf": [
+                    {
+                      "maxLength": 63,
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "metadata": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "name": {
+                  "maxLength": 63,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+                  "type": "string"
+                },
+                "next_fire_at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "prompt": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "provenance": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "schedule": {
+                  "$ref": "#/$defs/_ScheduleSpecResponse"
+                },
+                "version": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "name",
+                "schedule",
+                "prompt",
+                "enabled",
+                "metadata",
+                "version"
+              ],
+              "type": "object"
+            }
+          },
+          "properties": {
+            "detail": {
+              "properties": {
+                "current": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/binding"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "ok": {
+          "$defs": {
+            "_ScheduleSpecResponse": {
+              "properties": {
+                "at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "cron": {
+                  "anyOf": [
+                    {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "every_s": {
+                  "anyOf": [
+                    {
+                      "minimum": 10,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "type": "object"
+            },
+            "binding": {
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "externally_fired": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "instance": {
+                  "anyOf": [
+                    {
+                      "maxLength": 63,
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "metadata": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "name": {
+                  "maxLength": 63,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+                  "type": "string"
+                },
+                "next_fire_at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "prompt": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "provenance": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "schedule": {
+                  "$ref": "#/$defs/_ScheduleSpecResponse"
+                },
+                "version": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "name",
+                "schedule",
+                "prompt",
+                "enabled",
+                "metadata",
+                "version"
+              ],
+              "type": "object"
+            }
+          },
+          "properties": {
+            "deleted": {
+              "$ref": "#/$defs/binding"
+            }
+          },
+          "required": [
+            "deleted"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok",
+        "404": "not_found",
+        "409": "conflict"
+      }
+    },
+    "get_diff": {
+      "capability": null,
+      "request": {
+        "method": "GET",
+        "path": "/runs/{run_id}/diff"
+      },
+      "statuses": {
+        "200": "ok",
+        "400": "rejected",
+        "404": "rejected"
+      }
+    },
+    "get_events": {
+      "capability": "events-cursor/v1",
+      "invariants": [
+        "echoes_run_id",
+        "count_matches:events"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/runs/{run_id}/events",
+        "query": {
+          "after": "0",
+          "limit": "100"
+        }
+      },
+      "responses": {
+        "ok": {
+          "$defs": {},
+          "additionalProperties": true,
+          "properties": {
+            "count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "events": {
+              "items": {
+                "additionalProperties": true,
+                "properties": {
+                  "schema": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "seq": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "ts": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "type": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "seq",
+                  "schema",
+                  "type",
+                  "ts"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "has_more": {
+              "type": "boolean"
+            },
+            "next_after": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "run_id": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "run_id",
+            "count",
+            "events",
+            "next_after",
+            "has_more"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok",
+        "404": "not_found"
+      }
+    },
+    "get_run": {
+      "capability": null,
+      "invariants": [
+        "echoes_run_id"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/runs/{run_id}"
+      },
+      "responses": {
+        "ok": {
+          "$defs": {
+            "_RunUsageResponse": {
+              "additionalProperties": true,
+              "properties": {
+                "cached_input_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "input_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "output_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "type": "object"
+            }
+          },
+          "additionalProperties": true,
+          "properties": {
+            "active_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "affected_repositories": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "blocked_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "change_categories": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "diff_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "duration_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "executor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "exit_reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "finished_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "model": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "pending_intervention": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "prompt": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "provenance": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "repositories": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "resume_count": {
+              "default": 0,
+              "type": "integer"
+            },
+            "run_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "setup_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "snapshot_sha256": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "started_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "status": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "tool_call_count": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "tool_call_failures": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "usage": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/_RunUsageResponse"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "run_id",
+            "status",
+            "started_at"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok",
+        "404": "not_found"
+      }
+    },
+    "health": {
+      "capability": null,
+      "request": {
+        "method": "GET",
+        "path": "/health"
+      },
+      "responses": {
+        "ok": {
+          "$defs": {
+            "_PublicationHealthResponse": {
+              "additionalProperties": true,
+              "properties": {
+                "backend_configured": {
+                  "type": "boolean"
+                },
+                "backend_kind": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "endpoint_supported": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "endpoint_supported",
+                "backend_configured"
+              ],
+              "type": "object"
+            }
+          },
+          "additionalProperties": true,
+          "properties": {
+            "agent": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "publication": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/_PublicationHealthResponse"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "service": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "status": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "status",
+            "capabilities"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok",
+        "401": "unauthorized",
+        "403": "unauthorized"
+      }
+    },
+    "launch": {
+      "capability": "run-launch/v1",
+      "request": {
+        "body": {
+          "context": {
+            "secrets": {
+              "broker": "consumer-contract-secret"
+            }
+          },
+          "edf": {
+            "apiVersion": "mirarun.io/v1alpha1",
+            "kind": "Environment",
+            "metadata": {
+              "name": "provider-contract"
+            },
+            "spec": {
+              "executor": {
+                "budget": {
+                  "tokensPerRun": 500000
+                },
+                "kind": "model",
+                "model": "test",
+                "reasoningEffort": "medium"
+              },
+              "workspace": {
+                "repositories": []
+              }
+            }
+          },
+          "expected_sha256": "{resolved_sha256}",
+          "idempotency_key": "mirarun:run-intent:00000000-0000-0000-0000-000000000001",
+          "mirarun": {
+            "run_id": "00000000-0000-0000-0000-000000000001"
+          },
+          "prompt": "Implement the consumer contract fixture.",
+          "provenance": {
+            "environment_id": "00000000-0000-0000-0000-000000000005",
+            "environment_revision": "7",
+            "requested_by": "00000000-0000-0000-0000-000000000002",
+            "routine_revision_id": "00000000-0000-0000-0000-000000000003",
+            "run_intent_id": "00000000-0000-0000-0000-000000000001",
+            "trigger_invocation_id": "00000000-0000-0000-0000-000000000004"
+          }
+        },
+        "method": "POST",
+        "path": "/runs"
+      },
+      "responses": {
+        "ok": {
+          "additionalProperties": true,
+          "properties": {
+            "duplicate": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "snapshot_sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "status": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "run_id",
+            "status",
+            "snapshot_sha256",
+            "duplicate"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok",
+        "202": "ok",
+        "409": "rejected",
+        "422": "rejected"
+      }
+    },
+    "list_runs": {
+      "capability": null,
+      "invariants": [
+        "count_matches:runs"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/runs",
+        "query": {
+          "limit": "50",
+          "trigger": "launch"
+        }
+      },
+      "responses": {
+        "ok": {
+          "$defs": {
+            "_RunSummaryResponse": {
+              "additionalProperties": true,
+              "properties": {
+                "prompt_preview": {
+                  "default": "",
+                  "type": "string"
+                },
+                "provenance": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "run_id": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "snapshot_sha256": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "started_at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "status": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "trigger": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "required": [
+                "run_id",
+                "status"
+              ],
+              "type": "object"
+            }
+          },
+          "additionalProperties": true,
+          "properties": {
+            "count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "runs": {
+              "items": {
+                "$ref": "#/$defs/_RunSummaryResponse"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "count",
+            "runs"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok"
+      }
+    },
+    "list_schedules": {
+      "capability": "managed-schedules/v1",
+      "invariants": [
+        "count_matches:schedules",
+        "owned_bindings_read"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/schedules"
+      },
+      "responses": {
+        "ok": {
+          "properties": {
+            "count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "schedules": {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "count",
+            "schedules"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok"
+      }
+    },
+    "publish": {
+      "capability": "reviewed-publication/v1",
+      "invariants": [
+        "echoes_run_id",
+        "publication_published"
+      ],
+      "request": {
+        "body": {
+          "idempotency_key": "mirarun:publication:00000000-0000-0000-0000-000000000001",
+          "provenance": {
+            "run_intent_id": "00000000-0000-0000-0000-000000000001"
+          }
+        },
+        "method": "POST",
+        "path": "/runs/{run_id}/publications"
+      },
+      "responses": {
+        "ok": {
+          "additionalProperties": false,
+          "properties": {
+            "backend": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "duplicate": {
+              "type": "boolean"
+            },
+            "external_artifact_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "external_run_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "loimi_artifact_ids": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "loimi_run_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "publication_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "run_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "status": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "publication_id",
+            "run_id",
+            "status",
+            "duplicate",
+            "backend",
+            "external_run_id",
+            "external_artifact_ids"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok",
+        "400": "rejected",
+        "404": "rejected",
+        "409": "rejected",
+        "422": "rejected"
+      }
+    },
+    "put_schedule": {
+      "capability": "managed-schedules/v1",
+      "invariants": [
+        "echoes_schedule_name",
+        "one_schedule_trigger"
+      ],
+      "optional_fields": {
+        "instance": "instances/v1"
+      },
+      "request": {
+        "body": {
+          "enabled": false,
+          "instance": "consumer-contract-state",
+          "metadata": {
+            "routine_revision_id": "00000000-0000-0000-0000-000000000008"
+          },
+          "prompt": "Handle issue 37.",
+          "provenance": {
+            "routine_id": "00000000-0000-0000-0000-000000000006",
+            "trigger_id": "00000000-0000-0000-0000-000000000007"
+          },
+          "schedule": {
+            "cron": "0 3 * * *"
+          }
+        },
+        "method": "PUT",
+        "path": "/schedules/mr-00000000000000000000000000005eed"
+      },
+      "responses": {
+        "conflict": {
+          "$defs": {
+            "_ScheduleSpecResponse": {
+              "properties": {
+                "at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "cron": {
+                  "anyOf": [
+                    {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "every_s": {
+                  "anyOf": [
+                    {
+                      "minimum": 10,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "type": "object"
+            },
+            "binding": {
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "externally_fired": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "instance": {
+                  "anyOf": [
+                    {
+                      "maxLength": 63,
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "metadata": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "name": {
+                  "maxLength": 63,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+                  "type": "string"
+                },
+                "next_fire_at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "prompt": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "provenance": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "schedule": {
+                  "$ref": "#/$defs/_ScheduleSpecResponse"
+                },
+                "version": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "name",
+                "schedule",
+                "prompt",
+                "enabled",
+                "metadata",
+                "version"
+              ],
+              "type": "object"
+            }
+          },
+          "properties": {
+            "detail": {
+              "properties": {
+                "current": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/binding"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "ok": {
+          "$defs": {
+            "_ScheduleSpecResponse": {
+              "properties": {
+                "at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "cron": {
+                  "anyOf": [
+                    {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "every_s": {
+                  "anyOf": [
+                    {
+                      "minimum": 10,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "type": "object"
+            }
+          },
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "externally_fired": {
+              "default": false,
+              "type": "boolean"
+            },
+            "instance": {
+              "anyOf": [
+                {
+                  "maxLength": 63,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "metadata": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "name": {
+              "maxLength": 63,
+              "minLength": 1,
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+              "type": "string"
+            },
+            "next_fire_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "prompt": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "provenance": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "schedule": {
+              "$ref": "#/$defs/_ScheduleSpecResponse"
+            },
+            "version": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "schedule",
+            "prompt",
+            "enabled",
+            "metadata",
+            "version"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok",
+        "201": "ok",
+        "409": "conflict",
+        "422": "rejected"
+      }
+    },
+    "resolve": {
+      "capability": "edf-resolve/mirarun.io-v1alpha1",
+      "request": {
+        "body": {
+          "context": {
+            "instructions": "Review the pull request."
+          },
+          "edf": {
+            "apiVersion": "mirarun.io/v1alpha1",
+            "kind": "Environment",
+            "metadata": {
+              "name": "provider-contract"
+            },
+            "spec": {
+              "executor": {
+                "budget": {
+                  "tokensPerRun": 500000
+                },
+                "kind": "model",
+                "model": "test",
+                "reasoningEffort": "medium"
+              },
+              "workspace": {
+                "repositories": []
+              }
+            }
+          }
+        },
+        "method": "POST",
+        "path": "/profiles/resolve"
+      },
+      "responses": {
+        "ok": {
+          "additionalProperties": true,
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "canonical": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "name": {
+              "type": "string"
+            },
+            "repository_plan": {
+              "items": {
+                "properties": {
+                  "connection_ref": {
+                    "type": "string"
+                  },
+                  "provider": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "connection_ref",
+                  "provider"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "resolved_profile": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "resolver_version": {
+              "type": "string"
+            },
+            "secret_bindings": {
+              "items": {
+                "properties": {
+                  "environment_variable": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "provider_ref": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "resolver_version",
+            "api_version",
+            "name",
+            "sha256",
+            "canonical",
+            "resolved_profile"
+          ],
+          "type": "object"
+        },
+        "rejected": {
+          "properties": {
+            "detail": {
+              "properties": {
+                "errors": {
+                  "items": {
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "errors"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "detail"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok",
+        "422": "rejected"
+      }
+    },
+    "resume": {
+      "capability": null,
+      "invariants": [
+        "echoes_run_id"
+      ],
+      "request": {
+        "body": {
+          "prompt": "Go on."
+        },
+        "method": "POST",
+        "path": "/runs/{run_id}/resume"
+      },
+      "responses": {
+        "ok": {
+          "$defs": {
+            "_RunUsageResponse": {
+              "additionalProperties": true,
+              "properties": {
+                "cached_input_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "input_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "output_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "type": "object"
+            }
+          },
+          "additionalProperties": true,
+          "properties": {
+            "active_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "affected_repositories": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "blocked_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "change_categories": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "diff_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "duration_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "executor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "exit_reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "finished_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "model": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "pending_intervention": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "prompt": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "provenance": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "repositories": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "resume_count": {
+              "default": 0,
+              "type": "integer"
+            },
+            "run_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "setup_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "snapshot_sha256": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "started_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "status": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "tool_call_count": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "tool_call_failures": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "usage": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/_RunUsageResponse"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "run_id",
+            "status",
+            "started_at"
+          ],
+          "type": "object"
+        }
+      },
+      "statuses": {
+        "200": "ok",
+        "400": "rejected",
+        "404": "not_found",
+        "409": "rejected",
+        "422": "rejected"
+      }
+    }
+  },
+  "events": {
+    "cursor_rules": [
+      "next_after_never_moves_backwards",
+      "next_after_advances_while_has_more",
+      "sequences_strictly_increase",
+      "sequences_are_after_the_cursor",
+      "next_after_is_the_last_sequence",
+      "event_schema_is_supported"
+    ],
+    "supported_schemas": [
+      "miragen/run-event/v1",
+      "miragen/executor-event/v1"
+    ]
+  },
+  "model_tier_run_controls": {
+    "abandon": "rejected",
+    "get_diff": "rejected",
+    "publish": "rejected",
+    "resume": "rejected"
+  },
+  "owned_binding_name_pattern": "^mr-[0-9a-f]{32}$",
+  "placeholders": {
+    "resolved_sha256": "{resolved_sha256}",
+    "run_id": "{run_id}"
+  },
+  "run_statuses": {
+    "terminal": [
+      "abandoned",
+      "cancelled",
+      "failed",
+      "succeeded"
+    ]
+  },
+  "source": {
+    "generator": "scripts/export_miragen_consumer_contract.py",
+    "path": "docs/contracts/miragen-api/consumer-contract.json",
+    "repository": "ieepirzy/mirarun"
+  },
+  "vendored_from": {
+    "commit": "b0095c8bd05cabc4a149d7afe42af62a352c4623",
+    "path": "docs/contracts/miragen-api/consumer-contract.json",
+    "repository": "ieepirzy/mirarun"
+  }
+}

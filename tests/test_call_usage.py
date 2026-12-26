@@ -215,44 +215,10 @@ class _Obj:
         self.__dict__.update(kw)
 
 
-def test_claude_code_executor_normalises_result_usage():
-    from miragen.executor.base import _usage_from_payload
-    from miragen.executor.claude_code import _normalize
-
-    message = type("ResultMessage", (), {})()
-    message.session_id, message.is_error = None, False
-    message.usage = {"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 100,
-                     "cache_creation_input_tokens": 20,
-                     "cache_creation": {"ephemeral_5m_input_tokens": 15,
-                                        "ephemeral_1h_input_tokens": 5}}
-    (payload,) = _normalize(message)
-    usage = _usage_from_payload(payload["usage"])
-    assert (usage.input_tokens, usage.cached_input_tokens, usage.cache_write_tokens,
-            usage.cache_write_1h_tokens, usage.output_tokens) == (127, 100, 20, 5, 3)
 
 
-def test_kimi_adds_cache_read_and_creation_to_input_other():
-    from miragen.executor.kimi_code import _usage_from_status
-
-    raw = _Obj(input_other=10, output=2, input_cache_read=50, input_cache_creation=5)
-    assert _usage_from_status(_Obj(token_usage=raw)) == {
-        "input_tokens": 65, "output_tokens": 2, "cached_input_tokens": 50,
-        "cache_write_tokens": 5,
-    }
 
 
-def test_grok_build_headless_is_uncached_and_acp_is_full():
-    from miragen.executor.grok_build import _usage_from_client
-
-    headless = {"input_tokens": 7210, "cache_read_input_tokens": 41000,
-                "cache_creation_input_tokens": 0, "output_tokens": 1893}
-    assert _usage_from_client(headless) == {
-        "input_tokens": 48210, "output_tokens": 1893, "cached_input_tokens": 41000,
-        "cache_write_tokens": 0,
-    }
-    assert _usage_from_client({"inputTokens": 48210, "outputTokens": 5}) == {
-        "input_tokens": 48210, "output_tokens": 5,
-    }
 
 
 def test_grok_harness_acp_usage_is_already_inclusive():
@@ -265,30 +231,6 @@ def test_grok_harness_acp_usage_is_already_inclusive():
     assert (snake.input_tokens, snake.cached_input_tokens) == (450, 400)
 
 
-def test_codex_reports_cache_writes_only_when_sent():
-    from miragen.executor.codex import _usage_from_turn
-    from miragen.harness.codex import _usage
-    from pydantic import BaseModel, ConfigDict, Field
-
-    class TokenUsageBreakdown(BaseModel):
-        # The openai-codex SDK model's shape: the cache-write count defaults
-        # to 0, so only model_fields_set tells "sent" from "absent".
-        model_config = ConfigDict(populate_by_name=True)
-        cache_write_input_tokens: int | None = Field(0, alias="cacheWriteInputTokens")
-        cached_input_tokens: int = Field(alias="cachedInputTokens")
-        input_tokens: int = Field(alias="inputTokens")
-        output_tokens: int = Field(alias="outputTokens")
-
-    common = {"inputTokens": 900, "cachedInputTokens": 400, "outputTokens": 10,
-              "reasoningOutputTokens": 0, "totalTokens": 910}
-    absent = TokenUsageBreakdown.model_validate(common)
-    sent = TokenUsageBreakdown.model_validate({**common, "cacheWriteInputTokens": 30})
-    turn = lambda b: _Obj(usage=_Obj(last=b))  # noqa: E731
-    assert "cache_write_tokens" not in _usage_from_turn(turn(absent))
-    assert _usage_from_turn(turn(sent))["cache_write_tokens"] == 30
-    assert _usage_from_turn(turn(sent))["input_tokens"] == 900  # already inclusive
-    assert _usage(common).cache_write_tokens is None
-    assert _usage({**common, "cacheWriteInputTokens": 30}).cache_write_tokens == 30
 
 
 def test_model_turn_event_carries_the_full_usage(tmp_path):

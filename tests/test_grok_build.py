@@ -565,6 +565,23 @@ class TestHarnessSessionHeader:
                                {"state": {"goal": "g"}, "project": "mcp:default"}, "grok-build:g-1")
             assert other["project"] == "mcp:default"
 
+    async def test_resource_recall_takes_the_connection_session(self, tmp_path):
+        """memory_for_resources, like the other memory tools, uses the
+        connection's session when `project` is omitted: Grok cannot see the
+        session header to pass it."""
+        h = Harness(tmp_path, config=_config())
+        await h.send("SessionStart", harness="grok-build", session="g-1", source="new")
+        app = create_app(None, token="secret", sessions=h.plane)
+        unnamed = "provide an observed local session key"
+        with TestClient(app) as client:
+            args = {"resources": [{"path": "pricing.py", "symbol": "price"}]}
+            bound = self._call(client, "memory_for_resources", args, "grok-build:g-1")
+            unbound = self._call(client, "memory_for_resources", args, None)
+        # The session was found; its checkout (a path in the fixture, not a
+        # git repository here) is what cannot be verified.
+        assert bound["status"] == "unverified" and unnamed not in bound["detail"]
+        assert unbound["status"] == "unverified" and unnamed in unbound["detail"]
+
     async def test_the_connection_session_attributes_a_note_sent_to_another_project(
             self, tmp_path):
         """#104 review: an explicit project names the scope, and the

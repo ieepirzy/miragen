@@ -129,6 +129,14 @@ def _doc(golden: dict, harness: dict) -> dict:
     return {**base, "spec": {**base["spec"], "harness": harness}}
 
 
+def _without_retired_executor_key(dump: dict) -> dict:
+    """The golden predates the executor tier's retirement, when model_dump
+    also emitted the unused tier's key as `executor: null`. A dump without
+    it is still accepted by a v4 image (the field defaulted to None there)."""
+    assert dump["executor"] is None
+    return {key: value for key, value in dump.items() if key != "executor"}
+
+
 @pytest.mark.parametrize("explicit", [False, True], ids=["unset", "explicit-inherit"])
 @pytest.mark.parametrize("name", ["locked_block", "engineer_minimal", "engineer_full"])
 def test_an_inherit_profile_dumps_exactly_as_before_this_field(name, explicit):
@@ -144,8 +152,9 @@ def test_an_inherit_profile_dumps_exactly_as_before_this_field(name, explicit):
         harness["subagent_model"] = "inherit"
     prof = AgentProfile.model_validate(_doc(golden, harness))
     python = json.loads(json.dumps(prof.model_dump(by_alias=True), default=str))
-    assert python == golden["dumps"][name]["python"]
-    assert json.loads(prof.model_dump_json(by_alias=True)) == golden["dumps"][name]["json"]
+    assert python == _without_retired_executor_key(golden["dumps"][name]["python"])
+    assert json.loads(prof.model_dump_json(by_alias=True)) == \
+        _without_retired_executor_key(golden["dumps"][name]["json"])
     again = AgentProfile.model_validate(prof.model_dump(by_alias=True))
     assert again.required_contract() == 4
 
@@ -173,8 +182,7 @@ def test_the_example_lane_requires_contract_5():
     assert load_profile(EXAMPLE).required_contract() == 5
 
 
-@pytest.mark.parametrize("fixture", ["tests.test_edf_model_tier:model_tier_edf",
-                                     "tests.test_edf:minimal_edf"])
+@pytest.mark.parametrize("fixture", ["tests.test_edf_model_tier:model_tier_edf"])
 def test_edf_resolved_profile_and_its_snapshot_never_carry_the_field(fixture):
     """edf.py's resolved_profile (profile.model_dump(mode="json")) and the
     /profiles/resolve payload (daemon/contract.py: resolved.model_dump(mode=

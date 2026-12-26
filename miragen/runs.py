@@ -6,18 +6,20 @@ import uuid
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from miragen.models import (
     CallUsage,
-    InterventionRequest,
-    RepositoryRevision,
     RunProvenance,
     RunRecord,
     RunSummary,
+    RunTiming,
     RunUsage,
     ToolCallRecord,
+    TurnTiming,
     budget_tokens,
+    run_timing,
 )
 
 _PROMPT_MAX = 20_000
@@ -54,11 +56,9 @@ class RunStore:
         prompt: str,
         use_history: bool = False,
         instance: str | None = None,
-        executor: str | None = None,
         model: str | None = None,
         snapshot_sha256: str | None = None,
         provenance: RunProvenance | None = None,
-        repositories: list[RepositoryRevision] | None = None,
     ) -> RunRecord:
         record = RunRecord(
             run_id=_new_run_id(),
@@ -69,18 +69,16 @@ class RunStore:
             started_at=datetime.now(timezone.utc),
             use_history=use_history,
             instance=instance,
-            executor=executor,
             model=model,
             snapshot_sha256=snapshot_sha256,
             provenance=provenance,
-            repositories=repositories,
         )
         self._write(record)
         return record
 
     def find_by_idempotency_key(self, key: str) -> RunRecord | None:
         """Newest run whose provenance carries `key`. This is the launch
-        dedupe lookup: POST /executor-runs persists the key inside provenance
+        dedupe lookup: POST /runs persists the key inside provenance
         before acknowledging, so a retried launch (including one retried after
         an ambiguous response or a process crash) recovers the original run
         instead of launching twice."""
@@ -107,27 +105,24 @@ class RunStore:
         error: str | None = None,
         usage: RunUsage | None = None,
         tool_calls: Sequence[ToolCallRecord] = (),
-        thread_id: str | None = None,
-        workspace: str | None = None,
         exit_reason: str | None = None,
-        diff_path: str | None = None,
-        repositories: list[RepositoryRevision] | None = None,
-        affected_repositories: list[str] | None = None,
-        change_categories: list[str] | None = None,
-        setup_s: float | None = None,
         tool_call_count: int | None = None,
         tool_call_failures: int | None = None,
-        pending_intervention: InterventionRequest | None = None,
         timings: dict | None = None,
+        session_rotated: str | None = None,
     ) -> RunRecord:
-        """Telemetry params (`setup_s`, tool-call counts) are the run's
-        ACCUMULATED values — callers sum across turns before passing; None
-        keeps whatever the record already carries (an executor that can't
-        report a metric never zeroes it)."""
+        """Tool-call counts are the run's ACCUMULATED values; None keeps
+        whatever the record already carries. Fields only the retired
+        executor tier wrote (thread and workspace handles, the harvested
+        diff, repositories, setup time, a pending intervention) are left as
+        the record has them: a record read back from before the retirement
+        keeps them."""
         finished_at = datetime.now(timezone.utc)
         duration_s = (finished_at - record.started_at).total_seconds()
-        # A resumed run keeps its first started_at (reopen): the gap to this
-        # turn would include the earlier turns and the blocked time.
+        timings, turn = _take_turn(timings)
+        # A resumed run (an executor-tier record from before the
+        # retirement) keeps its first started_at: the gap to this turn would
+        # include the earlier turns and the blocked time.
         if not record.resume_count:
             timings = _with_dispatch(timings, record.started_at)
         updated = record.model_copy(update={
@@ -137,71 +132,31 @@ class RunStore:
             "finished_at": finished_at,
             "duration_s": duration_s,
             # active = wall clock minus time spent suspended awaiting a human
-            # (blocked_s accumulates in reopen()).
+            # (blocked_s: only executor-tier records resumed before the
+            # retirement have any).
             "active_s": duration_s - (record.blocked_s or 0),
             "usage": usage,
             "tool_calls": list(tool_calls),
-            # Executor-tier handles: never clear an already-recorded value —
-            # thread/workspace bindings survive every state transition.
-            "thread_id": thread_id or record.thread_id,
-            "workspace": workspace or record.workspace,
             "exit_reason": exit_reason,
-            "diff_path": diff_path or record.diff_path,
-            "repositories": repositories or record.repositories,
-            # Outcome classification is only written when the caller supplies
-            # it (successful harvest). Keep prior values on non-harvest finishes.
-            "affected_repositories": (
-                affected_repositories
-                if affected_repositories is not None
-                else record.affected_repositories
-            ),
-            "change_categories": (
-                change_categories
-                if change_categories is not None
-                else record.change_categories
-            ),
-            "setup_s": setup_s if setup_s is not None else record.setup_s,
             "tool_call_count": tool_call_count if tool_call_count is not None else record.tool_call_count,
             "tool_call_failures": tool_call_failures if tool_call_failures is not None else record.tool_call_failures,
-            # set on suspension (exit_reason 'intervention'); cleared by reopen()
-            "pending_intervention": pending_intervention
-            if pending_intervention is not None else record.pending_intervention,
             # The finishing turn's own (None clears an earlier turn's).
             "timings": timings,
+            "timing": _run_timing(record, turn, timings, duration_s),
+            "session_rotated": session_rotated,
         })
         self._write(updated)
         self._prune()
         return updated
 
+    def save(self, record: RunRecord) -> None:
+        """Persist a running record changed in place."""
+        self._write(record)
+
     def annotate(self, record: RunRecord, **updates) -> RunRecord:
         """Write advisory fields onto an already-finished record (e.g. the
-        artifact-sink outcome) without touching status or timing."""
+        run's audio artifacts) without touching status or timing."""
         updated = record.model_copy(update=updates)
-        self._write(updated)
-        return updated
-
-    def reopen(self, record: RunRecord) -> RunRecord:
-        """Executor resume: transition a suspended/failed run back to running,
-        preserving its thread/workspace bindings and accumulated usage.
-        Telemetry: counts the resume and accumulates the blocked interval —
-        the time this run sat suspended/failed awaiting a human decision."""
-        blocked_s = record.blocked_s
-        if record.finished_at is not None:
-            blocked_s = (blocked_s or 0) + (
-                datetime.now(timezone.utc) - record.finished_at
-            ).total_seconds()
-        updated = record.model_copy(update={
-            "status": "running",
-            "finished_at": None,
-            "duration_s": None,
-            "active_s": None,
-            "error": None,
-            "exit_reason": None,
-            "resume_count": record.resume_count + 1,
-            "blocked_s": blocked_s,
-            # answered or superseded either way — the event stream keeps history
-            "pending_intervention": None,
-        })
         self._write(updated)
         return updated
 
@@ -329,10 +284,9 @@ def tokens_used_since(store: RunStore, since: datetime, model: str | None = None
 
     Records with no usage (e.g. a run that failed before the model responded,
     or a fresh `running` record that hasn't finished a turn yet) contribute 0
-    — unknown usage counts as 0, not as unbounded. A *resumed* run
-    (`RunStore.reopen()`) is `running` again but keeps the `usage` it
-    accumulated before suspension, so it is NOT unknown here — this already
-    counts it. Callers enforcing a daily budget need `reserved_tokens_in_flight`
+    — unknown usage counts as 0, not as unbounded. A `running` record that
+    already carries usage (an executor-tier run resumed before the
+    retirement) is NOT unknown here — this already counts it. Callers enforcing a daily budget need `reserved_tokens_in_flight`
     alongside this to also account for runs that haven't finished a turn yet.
     """
     total = 0
@@ -357,8 +311,8 @@ def reserved_tokens_in_flight(
     see miragen#58. Each in-flight run reserves up to `per_run_reserve` tokens
     (a profile's `limits.tokens_per_run`, its own worst-case-per-run bound)
     when one is configured, MINUS whatever usage it has already recorded — a
-    resumed run (`RunStore.reopen()`) keeps its prior accumulated usage across
-    the status flip back to `running`, and `tokens_used_since` already counts
+    `running` record can carry usage from earlier turns (an executor-tier run
+    resumed before the retirement), and `tokens_used_since` already counts
     that; reserving the full `per_run_reserve` again on top of it would double
     -count and falsely exceed the budget for unrelated runs. Without
     `per_run_reserve` there is no bound to size a reservation on at all, so a
@@ -511,6 +465,39 @@ def extract_run_details(result: Any) -> tuple[RunUsage, list[ToolCallRecord]]:
     return usage, tool_calls
 
 
+def extract_partial_details(
+    messages: Sequence[Any], not_run: set[str],
+) -> tuple[str, RunUsage | None, list[ToolCallRecord]]:
+    """(text, usage, tool calls) of a PydanticAI run that was stopped, from
+    the messages it had exchanged. Usage covers the model requests that were
+    answered: one cut mid-answer reports nothing. `not_run` holds the ids of
+    calls that were still waiting for approval."""
+    from pydantic_ai.usage import RunUsage as PaiUsage
+
+    total = PaiUsage()
+    texts: list[str] = []
+    called: list[str] = []
+    returned: set[str] = set()
+    for message in messages:
+        if getattr(message, "kind", None) == "response":
+            total.requests += 1
+            total.incr(message.usage)
+        for part in message.parts:
+            if part.part_kind == "text" and part.content:
+                texts.append(part.content)
+            elif part.part_kind == "tool-call" and part.tool_call_id not in called:
+                called.append(part.tool_call_id)
+            elif part.part_kind in ("tool-return", "retry-prompt"):
+                returned.add(part.tool_call_id)
+    usage, calls = extract_run_details(SimpleNamespace(
+        usage=total, all_messages=lambda: messages, new_messages=lambda: messages))
+    for call_id, call in zip(called, calls, strict=True):  # both in first-seen order
+        if call_id not in returned:
+            call.ok = False
+            call.outcome = "not_run" if call_id in not_run else "unknown"
+    return "\n\n".join(texts), usage if total.requests else None, calls
+
+
 def run_retention_from_env() -> int:
     return int(os.environ.get("MIRAGEN_RUN_RETENTION", 200))
 
@@ -562,3 +549,43 @@ def _with_dispatch(timings: dict | None, run_started: datetime) -> dict | None:
     summary = dict(timings.get("summary") or {})
     summary["dispatch_ms"] = gap_ms
     return {**timings, "summary": summary}
+
+
+def _take_turn(timings: dict | None) -> tuple[dict | None, TurnTiming]:
+    """The harness's TurnTiming, carried under `turn` in its timings, and the
+    timings without it (its id stays, to join the spans to the turn). A turn
+    nothing measured gets one with every metric None, so that the run's totals
+    show the gap."""
+    if isinstance(timings, dict) and "turn" in timings:
+        rest = {k: v for k, v in timings.items() if k != "turn"}
+        try:
+            turn = TurnTiming.model_validate(timings["turn"])
+            return {**rest, "turn_id": turn.turn_id}, turn
+        except ValueError:   # measurement never fails a finish
+            timings = rest
+    return timings, TurnTiming(turn_id=uuid.uuid4().hex)
+
+
+def _run_timing(record: RunRecord, turn: TurnTiming, timings: dict | None,
+                duration_s: float) -> RunTiming:
+    earlier = list(record.timing.turns) if record.timing is not None else []
+    if not earlier and record.resume_count:
+        # Resumed from a record without measurements: its turns are a gap.
+        earlier = [TurnTiming(turn_id=f"{record.run_id}:unmeasured")]
+    if record.timing is not None:
+        dispatch_ms = record.timing.dispatch_ms
+    else:
+        summary = timings.get("summary") if isinstance(timings, dict) else None
+        dispatch_ms = _whole_ms((summary or {}).get("dispatch_ms"))
+    return run_timing(
+        [*earlier, turn],
+        wall_ms=_whole_ms(duration_s * 1000),
+        dispatch_ms=dispatch_ms,
+        idle_ms=None if record.blocked_s is None else _whole_ms(record.blocked_s * 1000),
+    )
+
+
+def _whole_ms(value: float | None) -> int | None:
+    # Differences of wall-clock times: a clock set back makes them negative,
+    # which is unknown, not 0.
+    return None if value is None or value < 0 else round(value)
