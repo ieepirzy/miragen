@@ -971,7 +971,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         await uncancelled(end_process(proc, client.disconnect(),
                                       self.gateway.credential(instance), seen=seen))
 
-    async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
+    async def _finish(self, agent: _Agent, *, ephemeral: bool,
+                      on_transcript: Callable[..., None] | None = None) -> None:
         """The end of a turn, for its process. The agent stays reserved until
         its process is gone, so nothing else drops it and calls it done."""
         try:
@@ -981,8 +982,11 @@ class ClaudeCodeHarness(MiraRunEnv):
                 await self._end(agent.client, agent.proc, agent.instance, agent.seen)
         finally:
             agent.reserved -= 1
+        path = (self._session_file(agent.session_id)
+                if ephemeral or on_transcript is not None else None)
+        if on_transcript is not None and path is not None:
+            await asyncio.to_thread(on_transcript, path, leaving=ephemeral)
         if ephemeral:  # nothing of a one-off run outlives it
-            path = self._session_file(agent.session_id)
             if path is not None:
                 path.unlink()
                 shutil.rmtree(path.with_suffix(""), ignore_errors=True)
@@ -1131,7 +1135,8 @@ class ClaudeCodeHarness(MiraRunEnv):
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
-            await uncancelled(self._finish(agent, ephemeral=ephemeral))
+            await uncancelled(self._finish(agent, ephemeral=ephemeral,
+                                           on_transcript=turn.on_transcript))
         if result is None:
             raise ClaudeCodeHarnessError("claude ended the turn without a result")
         if not ephemeral:

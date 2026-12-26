@@ -17,6 +17,7 @@ domain types.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -207,6 +208,48 @@ def test_a_launch_claim_settle_and_event_push_round_trip(world, tmp_path):
     pushed = next(kw for kind, kw in service.calls if kind == "events")
     assert pushed["run"].run_id == record.run_id
     assert [e.sequence for e in pushed["page"].events] == [1, 2]
+
+
+def test_a_captured_conversation_is_stored_by_the_hubs_own_service(world, tmp_path):
+    """miragen's own event announces the hash, and MiraRun's own service finds
+    it there and takes the bytes, through the real client and route."""
+    rc = pytest.importorskip("mirarun.application.run_conversations")
+    from miragen.conversation_capture import CaptureSettings, ConversationCaptures
+
+    service, hub = world
+    store = RunStore(root=tmp_path / "runs")
+    record = store.start(agent_name="analyst", trigger="launch", prompt="go")
+    captures = ConversationCaptures(
+        store, CaptureSettings(30),
+        emit=lambda run_id, event: run_events.append_event(
+            run_events.events_path(store.root, run_id), event))
+    data = b'{"schema":"miragen/conversation/v1"}\n'
+    sha = hashlib.sha256(data).hexdigest()
+    captures._set(record.run_id, "ready", sha256=sha, bytes=len(data))
+    page = run_events.read_events_page(run_events.events_path(store.root, record.run_id), after=0)
+
+    objects: dict[str, bytes] = {}
+    kept = rc.RunConversationService(
+        SimpleNamespace(size=lambda key: len(objects[key]) if key in objects else None,
+                        put=objects.__setitem__),
+        None,
+        SimpleNamespace(events=lambda _intent: [
+            e for kind, kw in service.calls if kind == "events" for e in kw["page"].events]),
+        SimpleNamespace(record=lambda **_: None),
+        SimpleNamespace(retention_days=30, readers=frozenset()), service.tenant)
+    service.store_conversation = lambda spoke, *, run_intent_id, sha256, data: kept.store(
+        run_intent_id, sha256, data, by="spoke")
+
+    run_intent_id = uuid4()
+    with pytest.raises(HubRefused) as refused:
+        hub.store_conversation(run_intent_id, sha, data)  # not announced yet
+    assert refused.value.status_code == 404
+    hub.push_events(run_intent_id, store.get(record.run_id).model_dump(mode="json"), {
+        "run_id": record.run_id, "count": len(page.events), "events": page.events,
+        "next_after": page.next_after, "has_more": page.has_more})
+    hub.store_conversation(run_intent_id, sha, data)
+    hub.store_conversation(run_intent_id, sha, data)
+    assert objects == {f"conversations/{sha}": data}
 
 
 def test_a_wrong_token_is_refused(world):

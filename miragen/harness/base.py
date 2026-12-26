@@ -84,6 +84,10 @@ class HarnessTurn:
     # (Grok); the others run at their configured level.
     effort: Effort | None = None
     partial: TurnPartial = field(default_factory=TurnPartial, repr=False, compare=False)
+    # Conversation capture (miragen/conversation_capture.py): called once as
+    # the turn ends, however it ends, with the session file, by a harness that
+    # keeps one. `leaving=True`: the harness deletes the file right after.
+    on_transcript: Callable[..., None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass

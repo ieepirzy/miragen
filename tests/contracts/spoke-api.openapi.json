@@ -1143,6 +1143,78 @@
         ]
       }
     },
+    "/api/spoke/v1/runs/{run_intent_id}/conversations/{sha256}": {
+      "put": {
+        "description": "The redacted conversation of a run this spoke launched, after the\nevent that announces its hash. Repeating it is safe. 404 when this\nhub keeps none.",
+        "operationId": "store_conversation_api_spoke_v1_runs__run_intent_id__conversations__sha256__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_intent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Run Intent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sha256",
+            "required": true,
+            "schema": {
+              "title": "Sha256",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Store Conversation",
+        "tags": [
+          "spoke"
+        ]
+      }
+    },
     "/api/spoke/v1/runs/{run_intent_id}/events": {
       "post": {
         "description": "A page of events for a run this spoke launched (ADR-045 \u00a72): the\nprojector applies it exactly as a page it pulled.",

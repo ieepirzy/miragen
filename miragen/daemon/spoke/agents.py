@@ -11,7 +11,9 @@ The agent app's base-tier API (`miragen/app.py`), guarded by the agent's
 - `POST /runs/{id}/resume`, `POST /runs/{id}/abandon`: take no idempotency
   key, so the spoke forwards them at most once;
 - `GET /runs/{id}/events?after=N` and `GET /runs/{id}`: the run's event
-  pages and its record.
+  pages and its record;
+- `GET /runs/{id}/conversation` and `POST …/conversation/outcome`: a captured
+  conversation, and what became of it.
 """
 
 from __future__ import annotations
@@ -147,6 +149,33 @@ class AgentClient:
             raise AgentRejected(response.status_code, _detail(response))
         record = response.json()
         return record if isinstance(record, dict) else None
+
+    def conversation(self, endpoint: str, token: str, run_id: str, *, max_bytes: int) -> bytes:
+        """The run's redacted conversation, refused past `max_bytes`: the
+        agent's container is not trusted to keep to a size."""
+        data = bytearray()
+        try:
+            with self._client.stream(
+                "GET", endpoint.rstrip("/") + f"/runs/{run_id}/conversation",
+                headers={"X-Miragen-Token": token},
+            ) as response:
+                if response.status_code != 200:
+                    raise AgentRejected(response.status_code, "no conversation")
+                for chunk in response.iter_bytes():
+                    data += chunk
+                    if len(data) > max_bytes:
+                        raise AgentRejected(413, "the conversation is too large")
+        except httpx.HTTPError as exc:
+            raise AgentOutcomeUnknown(type(exc).__name__) from exc
+        return bytes(data)
+
+    def conversation_outcome(
+        self, endpoint: str, token: str, run_id: str, *, stored: bool, reason: str | None = None
+    ) -> None:
+        response = self._send("POST", endpoint, f"/runs/{run_id}/conversation/outcome", token,
+                              json={"stored": stored, "reason": reason})
+        if response.status_code not in (200, 204, 404):  # 404: already settled
+            raise AgentRejected(response.status_code, _detail(response))
 
 
 def _detail(response: httpx.Response) -> str:

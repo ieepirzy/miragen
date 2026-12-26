@@ -309,6 +309,14 @@ Per the issue's phasing and stop-for-review rules:
   `cancel()`; `/approvals` is not stretched into an executor intervention
   model.
 
+## A run's conversation (`run-conversation/v1`)
+
+`RunRecord.conversation`, the events `conversation.captured`, `.stored` and
+`.failed`, `GET /runs/{id}/conversation` and
+`POST /runs/{id}/conversation/outcome`: see
+[conversation-capture.md](conversation-capture.md). The capability says the
+routes exist, not that capture is on.
+
 ## Stopping a run (`run-cancel/v1`)
 
 `POST /runs/{run_id}/abandon`, no body, same `X-Miragen-Token` as the other
