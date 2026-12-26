@@ -1,0 +1,227 @@
+"""What the MCP server's own tools may read, and what they give back."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import threading
+
+import pytest
+
+from graph_exec import Limits, ToolCall
+from graph_exec.local import files
+from graph_exec.local.config import Config
+from graph_exec.local.paths import Paths, Place, open_place
+from graph_exec.local.tools import LocalTools
+
+needs_rg = pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")
+
+
+@pytest.fixture
+def world(tmp_path):
+    """A project, and next to it what must not be reached."""
+    root = tmp_path / "project"
+    (root / "src/deep").mkdir(parents=True)
+    (root / "src/api.py").write_text("one\nsecret word here\nthree\n")
+    (root / "src/deep/more.py").write_text("def more(): pass\n")
+    (root / "notes.md").write_text("notes\n")
+    (root / ".env").write_text("KEY=secret\n")
+    (root / "node_modules/x").mkdir(parents=True)
+    (root / "node_modules/x/index.py").write_text("")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "other.txt").write_text("secret of another project\n")
+    (root / "link.txt").symlink_to(outside / "other.txt")
+    (root / "linked").symlink_to(outside)
+    (root / "inner.py").symlink_to("src/api.py")
+    (root / "innocent.txt").symlink_to(".env")
+    (tmp_path / "project-2").mkdir()
+    (tmp_path / "project-2/x.txt").write_text("secret\n")
+    return root
+
+
+@pytest.fixture
+def tools(world, tmp_path):
+    return LocalTools(Config(roots=(world,)), spill=tmp_path / "kept")
+
+
+async def call(tools, tool, **args):
+    return await tools.call(ToolCall(tool, args, "g", "n", None, ""))
+
+
+@pytest.mark.parametrize("path,why", [
+    ("../outside/other.txt", "outside the folders"),
+    ("../project-2/x.txt", "outside the folders"),
+    ("/etc/hostname", "outside the folders"),
+    ("link.txt", "outside the folders"),
+    ("linked/other.txt", "outside the folders"),
+    ("src/../../outside/other.txt", "outside the folders"),
+    (".env", "does not read '.env'"),
+    (".ENV", "does not read '.ENV'"),
+    ("innocent.txt", "does not read '.env'"),
+    ("src/../.env", "does not read '.env'"),
+    (".git/config", "does not read '.git'"),
+    ("deploy/server.pem", "does not read 'server.pem'"),
+    (".aws/config", "does not read '.aws'"),
+])
+async def test_what_is_not_read(tools, path, why):
+    for tool, args in (("read", {}), ("list", {}), ("search", {"pattern": "secret"})):
+        if tool in tools.names:
+            result = await call(tools, tool, path=path, **args)
+            assert result.status == "denied" and why in result.reason and not result.text, tool
+
+
+async def test_the_name_of_a_link_counts_too(tools, world):
+    (world / "id_rsa").symlink_to("notes.md")
+    assert (await call(tools, "read", path="id_rsa")).status == "denied"
+
+
+async def test_more_names_can_be_refused(world):
+    tools = LocalTools(Config(roots=(world,), refuse=("*.MD",)))
+    assert (await call(tools, "read", path="notes.md")).status == "denied"
+    assert "notes.md" not in (await call(tools, "list")).text
+    with pytest.raises(ValueError, match="one name"):
+        Paths([world], refuse=["config/*.yaml"])
+
+
+async def test_a_file_that_becomes_a_link_after_the_check_is_not_followed(world):
+    place = Paths([world]).find("src/api.py")
+    (world / "src/api.py").unlink()
+    (world / "src/api.py").symlink_to(world.parent / "outside/other.txt")
+    with pytest.raises(OSError):
+        os.close(open_place(place))
+    shutil.rmtree(world / "src")
+    (world / "src").symlink_to(world.parent / "outside")
+    with pytest.raises(OSError):
+        os.close(open_place(Place(world, ("src", "other.txt"))))
+
+
+async def test_only_regular_files_are_opened(tools, world):
+    os.mkfifo(world / "pipe")
+    result = await call(tools, "read", path="pipe")
+    assert (result.status, result.reason) == ("failed", "pipe is not a regular file")
+
+
+async def test_read(tools, world):
+    whole = await call(tools, "read", path="src/api.py")
+    assert (whole.status, whole.text, whole.cut) == ("ok", "one\nsecret word here\nthree\n", False)
+    assert (await call(tools, "read", path="inner.py")).text == whole.text
+    assert (await call(tools, "read", path=str(world / "notes.md"))).text == "notes\n"
+    assert (await call(tools, "read", path="src/api.py", offset=2, limit=1)).text \
+        == "secret word here\n"
+    assert (await call(tools, "read", path="src/api.py", offset=3)).text == "three\n"
+
+
+@pytest.mark.parametrize("args,reason", [
+    ({"path": "nope.py"}, "there is no nope.py"),
+    ({"path": "src"}, "src is a folder: use list"),
+    ({"path": "src/api.py", "offset": 9}, "src/api.py has 3 lines"),
+    ({"path": "src/api.py", "offset": 0}, "'offset' is 1 or more"),
+    ({"path": "src/api.py", "limit": "x"}, "'limit' is a number, not 'x'"),
+    ({"path": "blob"}, "blob is not a text file"),
+    ({"path": "src/api.py\nnotes.md"}, 'a path is one line. For one call per line of an output use '
+                                       '"each"'),
+    ({"path": ""}, "the path is empty"),
+])
+async def test_what_went_wrong_is_said(tools, world, args, reason):
+    (world / "blob").write_bytes(b"\x7fELF\0\0")
+    result = await call(tools, "read", **args)
+    assert (result.status, result.reason) == ("failed", reason)
+
+
+async def test_a_long_file_is_cut_and_says_so(world):
+    (world / "long.txt").write_text("x" * 200_000 + "\nend\n")
+    tools = LocalTools(Config(roots=(world,)), limits=Limits(output_chars=1_000))
+    result = await call(tools, "read", path="long.txt")
+    assert result.cut and len(result.text) <= 1_000 + 65_536
+    assert (await call(tools, "read", path="long.txt", offset=2)).text == "end\n"
+
+
+async def test_list(tools):
+    assert (await call(tools, "list")).text.split("\n") == [
+        "inner.py", "innocent.txt", "link.txt", "linked", "node_modules/", "notes.md", "src/"]
+    assert (await call(tools, "list", path="src", depth=2)).text.split("\n") == [
+        "src/api.py", "src/deep/", "src/deep/more.py"]
+    assert (await call(tools, "list", path="notes.md")).status == "failed"
+
+
+@pytest.mark.parametrize("glob,found", [
+    ("*.py", ["inner.py", "src/api.py", "src/deep/more.py"]),
+    ("src/*.py", ["src/api.py"]),
+    ("src/**/*.py", ["src/api.py", "src/deep/more.py"]),
+    ("**/*.{md,txt}", ["innocent.txt", "link.txt", "notes.md"]),
+    ("?otes.md", ["notes.md"]),
+    ("*.p", [""]),
+])
+async def test_globs(tools, glob, found):
+    # What a link leads to is not looked at, and node_modules is not entered.
+    assert (await call(tools, "list", glob=glob)).text.split("\n") == found
+
+
+async def test_a_long_list_is_cut(tools, world, monkeypatch):
+    monkeypatch.setattr(files, "MAX_ENTRIES", 2)
+    result = await call(tools, "list")
+    assert result.cut and result.text == "inner.py\ninnocent.txt"
+    assert (await call(tools, "list", glob="*" * 9)).status == "failed"
+
+
+async def test_work_in_a_thread_has_ended_before_a_cancellation_goes_on():
+    began, ended = threading.Event(), []
+
+    def work(stop):
+        began.set()
+        stop.wait(10)
+        ended.append(True)
+
+    task = asyncio.create_task(files.in_thread(work))
+    await asyncio.to_thread(began.wait)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert ended == [True]
+
+
+@needs_rg
+async def test_search(tools):
+    result = await call(tools, "search", pattern="secret")
+    # .env has the word too, and so have the files behind the links.
+    assert (result.status, result.text) == ("ok", "src/api.py:2:secret word here")
+    assert (await call(tools, "search", pattern="secret", files=True)).text == "src/api.py"
+    around = await call(tools, "search", pattern="SECRET", ignore_case=True, context=1, path="src")
+    assert around.text.split("\n") == [
+        "src/api.py:1-one", "src/api.py:2:secret word here", "src/api.py:3-three"]
+    assert (await call(tools, "search", pattern="no such")).text == ""
+    assert (await call(tools, "search", pattern="def", glob="*.md")).text == ""
+
+
+@needs_rg
+@pytest.mark.parametrize("args", [
+    {"pattern": "--pre=touch hacked"}, {"pattern": "x", "glob": "--pre=touch hacked"},
+    {"pattern": "x", "path": "--pre=touch"}, {"pattern": "-f/etc/passwd"},
+])
+async def test_nothing_the_model_writes_is_a_flag_for_ripgrep(tools, world, args):
+    result = await call(tools, "search", **args)
+    assert not result.text or result.status == "failed"
+    assert not (world / "hacked").exists()
+
+
+@needs_rg
+async def test_search_says_what_is_wrong_with_a_pattern(tools):
+    result = await call(tools, "search", pattern="(")
+    assert result.status == "failed" and "unclosed group" in result.reason
+
+
+async def test_kept_outputs_can_be_read_again(tools, tmp_path):
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    (kept / "abc.txt").write_text("a\nb\n")
+    assert (await call(tools, "read", path=str(kept / "abc.txt"), offset=2)).text == "b\n"
+    assert (await call(tools, "list", path=str(kept))).status == "denied"
+
+
+def test_roots_must_exist(tmp_path):
+    with pytest.raises(ValueError):
+        Paths([tmp_path / "no"])
+    with pytest.raises(ValueError):
+        Paths([])

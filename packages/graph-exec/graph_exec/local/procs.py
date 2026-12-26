@@ -32,42 +32,73 @@ async def run(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], keep: i
     with `stop_when_full=False` the rest is dropped. `merge`: stderr goes into
     `out`."""
     mark = uuid.uuid4().hex
-    process = await asyncio.create_subprocess_exec(
-        *argv, cwd=cwd, env={**env, MARK: mark}, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT if merge else asyncio.subprocess.PIPE,
-        start_new_session=True)
     full = asyncio.Event()
-    out, err = bytearray(), bytearray()
-    readers = [asyncio.create_task(_read(process.stdout, out, keep, full))]
-    if process.stderr is not None:
-        readers.append(asyncio.create_task(_read(process.stderr, err, 20_000, None)))
-    waits = [asyncio.create_task(process.wait())]
-    if stop_when_full:
-        waits.append(asyncio.create_task(full.wait()))
-    try:
-        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        # Nothing is awaited before this, so a second cancellation cannot
-        # come first.
-        _kill(process.pid, mark)
-        for wait in waits[1:]:
-            wait.cancel()
-        # What holds the pipes open is dead; if not, do not wait for it.
-        await asyncio.wait([waits[0], *readers], timeout=_GRACE_S)
-        for reader in readers:
-            reader.cancel()
-    return Done(code=process.returncode if process.returncode is not None else -1,
-                out=out.decode("utf-8", "replace"), err=err.decode("utf-8", "replace"),
-                cut=full.is_set())
+    async with _Pipe(keep, full) as out, _Pipe(20_000) as err:
+        # Pipes of our own: asyncio's `wait()` would wait for its pipes too,
+        # and a program left in the background holds them open.
+        process = await asyncio.create_subprocess_exec(
+            *argv, cwd=cwd, env={**env, MARK: mark}, stdin=asyncio.subprocess.DEVNULL,
+            stdout=out.end, stderr=out.end if merge else err.end, start_new_session=True)
+        out.close_end()
+        err.close_end()
+        ended = asyncio.create_task(process.wait())
+        waits = [ended]
+        if stop_when_full:
+            waits.append(asyncio.create_task(full.wait()))
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # Nothing is awaited before this, so a second cancellation cannot
+            # come first.
+            _kill(process.pid, mark)
+            for wait in waits[1:]:
+                wait.cancel()
+            # What held the pipes open is dead; if not, do not wait for it.
+            await asyncio.wait([ended, out.closed, err.closed], timeout=_GRACE_S)
+        return Done(code=-1 if process.returncode is None else process.returncode,
+                    out=out.kept.decode("utf-8", "replace"), err=err.kept.decode("utf-8", "replace"),
+                    cut=full.is_set())
 
 
-async def _read(stream: asyncio.StreamReader | None, into: bytearray, keep: int,
-                full: asyncio.Event | None) -> None:
-    while stream is not None and (chunk := await stream.read(65_536)):
-        if len(into) + len(chunk) > keep and full is not None:
-            full.set()
-        into += chunk[:keep - len(into)]
+class _Pipe(asyncio.Protocol):
+    """A pipe a program writes into. Keeps the first `most` bytes."""
+
+    def __init__(self, most: int, full: asyncio.Event | None = None) -> None:
+        self.kept = bytearray()
+        self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.end = -1  # the program's side
+        self._most, self._full = most, full
+        self._transport: asyncio.BaseTransport | None = None
+
+    async def __aenter__(self) -> _Pipe:
+        ours, self.end = os.pipe()
+        side = os.fdopen(ours, "rb", 0)
+        try:
+            self._transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: self, side)
+        except BaseException:
+            side.close()
+            self.close_end()
+            raise
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        self.close_end()
+        if self._transport is not None:
+            self._transport.close()
+
+    def close_end(self) -> None:
+        if self.end >= 0:
+            os.close(self.end)
+            self.end = -1
+
+    def data_received(self, data: bytes) -> None:
+        if len(self.kept) + len(data) > self._most and self._full is not None:
+            self._full.set()
+        self.kept += data[:self._most - len(self.kept)]
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if not self.closed.done():
+            self.closed.set_result(None)
 
 
 def _kill(pid: int, mark: str) -> None:

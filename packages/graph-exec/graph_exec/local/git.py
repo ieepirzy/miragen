@@ -87,7 +87,7 @@ _REVISION = re.compile(r"\^?[A-Za-z0-9_@][A-Za-z0-9_./@{}^~+-]{0,250}")
 # Set for every call, over any configuration file.
 _CONFIG = {
     "core.fsmonitor": "false", "core.hooksPath": os.devnull, "core.pager": "cat",
-    "log.showSignature": "false", "status.submoduleSummary": "false", "blame.ignoreRevsFile": "",
+    "log.showSignature": "false", "status.submoduleSummary": "false",
     "safe.bareRepository": "explicit", "color.ui": "false", "core.quotePath": "false",
 }
 _PROGRAMS = r"^(filter\..*\.(clean|smudge|process|required)|diff\.(.*\.)?(command|textconv|external))$"
@@ -207,6 +207,9 @@ async def git(paths: Paths, program: str, args: Sequence[str], cwd: str, keep: i
         name, *command.fixed, *asked.flags, *asked.revisions, "--",
         *(wanted if name == "blame" else (f":(top,literal){path}" for path in wanted)),
         *(f":(top,exclude,literal){path}" for path in left_out)])
+    if name == "blame" and result.status != "ok" and "invalid object name" in result.text:
+        # git quotes a line of that file, whichever file it is.
+        return ToolResult("failed", reason="blame.ignoreRevsFile does not name a list of commits")
     if left_out:
         shown = ", ".join(left_out[:5]) + (" ..." if len(left_out) > 5 else "")
         return ToolResult(result.status, f"[not shown, this server does not read them: {shown}]\n"
