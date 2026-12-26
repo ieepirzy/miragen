@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from miragen.models import (
+    DEFAULT_INSTANCE,
     CallUsage,
     RunProvenance,
     RunRecord,
@@ -22,7 +23,7 @@ from miragen.models import (
     run_timing,
 )
 
-_PROMPT_MAX = 20_000
+PROMPT_MAX = 20_000
 _OUTPUT_MAX = 100_000
 _ARGS_MAX = 2_000
 
@@ -65,7 +66,7 @@ class RunStore:
             agent_name=agent_name,
             trigger=trigger,
             status="running",
-            prompt=prompt[:_PROMPT_MAX],
+            prompt=prompt[:PROMPT_MAX],
             started_at=datetime.now(timezone.utc),
             use_history=use_history,
             instance=instance,
@@ -196,6 +197,11 @@ class RunStore:
             if len(summaries) >= limit:
                 break
         return summaries
+
+    def of_instance(self, instance: str) -> list[RunRecord]:
+        """The runs that took part in the instance's conversation, oldest first."""
+        return [record for record in self._iter_records()
+                if record.use_history and (record.instance or DEFAULT_INSTANCE) == instance]
 
     def sweep_interrupted(self) -> int:
         """Rewrite any record still `running` (from a killed process) as `interrupted`."""
