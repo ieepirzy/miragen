@@ -492,6 +492,38 @@ environment variables.
 outputs hold whatever a command printed or a tool returned, so a snapshot of a
 session can carry a secret that way. Treat it like the workspace itself.
 
+### As an instance snapshot
+
+Side questions (#267), prefix exports (#273) and moving a session (#177) share
+one type, the instance snapshot (proposed in #285): a conversation cut at a
+complete step, as PydanticAI's stored messages. A native session gives one with
+a pure function of its log: read the lines up to the cut, take the view as it
+was there, write it as messages.
+
+- **A message per entry.** A reply is the provider's own when the `pydantic-ai`
+  plugin made it (that is how it is stored), else its text and calls. Results
+  and notes become the parts of one request, with the system text as its
+  `instructions`. Every message carries the time from the log and the id of its
+  run, so no turn has to be guessed from times.
+- **The same rule for a complete step**: every call has its result. Step 0 of a
+  run is what its first request held; step *n* is what the request after *n*
+  complete steps held. A call that a crash left open is not complete. It gets a
+  result ("the outcome is not known") when the next message arrives, and from
+  then on it is.
+- **The view as it was, not as it is.** After an edit, the start of today's
+  view is not what the model saw then. So the cut is made in the log and not in
+  the finished list of messages, and the number of the step comes from the log
+  too: counting it in the messages would miss steps that were edited out. A
+  reader who wants what happened, and not what was sent, gets every original
+  entry instead.
+- **Runs that failed or were stopped are there**, unlike in PydanticAI's
+  history, because the log keeps them.
+
+A snapshot is for reading and for asking from. It does not hold the tool
+definitions, the hook and task state or the saved outputs. So a side question
+that wants the cached prefix takes the tools from the log's `setup` line, and
+moving a session moves its directory, not a snapshot.
+
 ## How a turn ends
 
 | Reason | When | Run record |
