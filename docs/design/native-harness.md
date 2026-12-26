@@ -20,8 +20,11 @@ Three ideas shape it.
 shell, its own memory and a meter, and leaves the rest to it. With frontier
 models it beat each vendor's own harness in all 11 settings, by 5.1 points on
 average at 45% lower cost per task. With lower-tier models on one benchmark the
-result reversed: the vendor harnesses led by 5.1 to 6.7 points. These are the
-authors' own numbers and nobody has repeated them yet.
+result reversed: the vendor harnesses led by 5.1 to 6.7 points. Most of the
+saving comes from the short prompt and the single tool: putting one vendor's
+prompt and tools back raised cost by 52% and 67%. Letting the model edit its
+context adds less (see [the view](#the-conversation-a-complete-log-and-an-editable-view)).
+These are the authors' own numbers and nobody has repeated them yet.
 
 **Make every part replaceable.** [Hermes Agent][hermes] (Nous Research, MIT)
 hands each plugin one context object with `register_*` methods, and its rule is
@@ -85,8 +88,8 @@ What we ship is built from the same six:
 | `stall-guard` | hook | yes | warns, then stops, when nothing new comes in |
 | `local-runner` | runner | with a shell | bash in the agent's container |
 | `shell` | tool | with a shell | `shell(command, timeout_s)` |
-| `transcript` | view, prompt | with a shell | the model edits its own context |
-| `trim` | view | without a shell | replaces old results when the context is nearly full |
+| `trim` | view | yes | replaces old results when the context is nearly full |
+| `transcript` | view, prompt | no, needs a shell | the model edits its own context |
 | `command-hooks` | hook | no | hooks as scripts, without a package |
 | `tasks` | tool, hook | no | a task list outside the conversation |
 | `guided` | prompt | no | a short working method, for weaker models |
@@ -251,9 +254,11 @@ keeping its state in files of its own (its documentation, 2026-12-26). A guard
 that someone wrote should not stop guarding because it crashed, so our default
 is the other way round.
 
-**Order.** Hooks for one event run one after the other: by `order`, then
-built-ins first, then as the profile lists them. Each sees what the one before
-it changed. The first refusal ends the row.
+**Order.** Hooks for one event run one after the other: by `order` (a number, 0
+if not given), then built-ins first, then as the profile lists them. Each sees
+what the one before it changed. The first refusal ends the row. `output-cap`
+and `meter` have a high number and so run last: the cap saves a result as the
+other hooks left it.
 
 **State.** JSON, at most 32 KB, in one of three scopes: `turn` (empty at each
 new message), `session`, or `instance` (survives a session rotation). A
@@ -267,6 +272,19 @@ arguments before it runs and a result before it is first seen, never anything
 already sent. The model's own reply stays as it wrote it. When arguments were
 changed, the result says so, and the log has both versions. The same input must
 give the same bytes; the conformance tests run every hook twice.
+
+**Removing something from a result.** When a hook changes a result, the core
+keeps the original beside it, so the record stays complete. That is wrong for a
+hook that removes a secret, so a deciding hook can add `discard: true`: then
+the original is not stored anywhere, and the log says which hook removed
+something and how long the original was. If a deciding hook fails, the original
+is not stored either, because nobody knows what the hook would have removed.
+
+A redacting hook that sets `discard` can promise that what it removes does not
+reach the model, the provider, the log, the saved outputs or the run record.
+It cannot promise more. The arguments of the call are logged as the model wrote
+them, a hook that runs before it has seen the original, and the command itself
+may have written the secret to a file.
 
 **Sending back** has a limit: after five refusals in one turn, the turn ends as
 `not_accepted`.
@@ -402,8 +420,16 @@ intended call, result, hook answer, edit, failure and stop. Every line has a
 number that never changes. A reply is stored as the provider returned it.
 
 **The view** is a list of those numbers: what the next request contains. New
-entries join it at the end. With `transcript` on, the view is also a file, one
-entry per line, and the model may edit it with the shell:
+entries join it at the end.
+
+The split is in the core from the start, because resuming, snapshots and `trim`
+need it. Letting the *model* edit the view is a plugin, `transcript`, and off
+by default. The evidence for it is thinner than for the rest: when *Freehand*
+replaced it with a summary at 90% of the window, accuracy did not change on
+either benchmark, and cost rose by 18% on one and by about 5% on the other,
+where the difference was not significant ([section 5.2][freehand]). It pays on
+very long runs. With `transcript` on, the view is also a file, one entry per
+line, and the model may edit it with the shell:
 
 | The model can | How |
 |---|---|
@@ -446,9 +472,8 @@ broken many of them itself ([arXiv 2612.25352][frames]). So:
 - With no edit, each request is the previous one plus new entries. A test
   compares the bytes on the wire.
 - An edit breaks the cache from the edited entry on. That is worth it when it
-  removes a lot: on one long benchmark, editing cut cumulative input from
-  21.09M to 8.92M tokens ([Freehand][freehand]). It is not worth it one line at
-  a time. The prompt says so, and the meter shows the cached share.
+  removes a lot, and not one line at a time. The prompt of `transcript` says
+  so, and the meter shows the cached share.
 
 ### After a crash, and on another machine
 
@@ -461,7 +486,11 @@ Everything a session needs is in one directory, for #177: the log (which holds
 all plugin and hook state), the view, the saved outputs and the workspace.
 Files are named relative to it. Nothing lives only in the process between
 turns. The harness never writes a secret of its own; settings hold the names of
-environment variables. (What a command prints is logged as it is.)
+environment variables.
+
+**That does not make the directory free of secrets.** The log and the saved
+outputs hold whatever a command printed or a tool returned, so a snapshot of a
+session can carry a secret that way. Treat it like the workspace itself.
 
 ## How a turn ends
 
@@ -544,12 +573,12 @@ Not supported: patching the loop, writing to the log, importing anything but
 `miragen.harness.native.api`. The log carries a format version and may be read.
 
 **Help for weaker models** is a choice of plugins, made per profile: `guided`,
-`tasks`, `trim`, a lower `output-cap`, more tools. In one study compacting
+`tasks`, an earlier `trim`, a lower `output-cap`, more tools. In one study compacting
 earlier made runs 1.47 to 1.70 times as expensive and lowered success by 13% to
 24%, though not every one of those differences was statistically detectable
-([arXiv 2612.05657][tax]). So `trim` acts late, at 80% of the window, calls no
-model, and is off where the model can edit its own view. Which models need what
-is a question for measurement, not for this note.
+([arXiv 2612.05657][tax]). So `trim` acts late, at 80% of the window, and calls
+no model. Which models need what is a question for measurement, not for this
+note.
 
 ## One model for two levels
 
@@ -588,7 +617,7 @@ Against #175's own list:
 | capability system | kept, as the plugins above; no resolver with degradation levels: a missing part refuses the profile |
 | lifecycle hooks | kept, with state |
 | event-native runtime, replayable | the log; no separate event bus |
-| compaction boundary, context strategies | **changed**: the model edits its view, and a strategy is a `view` plugin |
+| compaction boundary, context strategies | **changed**: the log is never compacted, and a strategy is a `view` plugin |
 | checkpoints | **changed**: the log is the state. Resume reads it and repeats nothing |
 | native file and git tools | **left out**: the shell has them |
 | delegation, sub-agents | **left out**, see above |
@@ -599,6 +628,18 @@ Also not built: parallel calls by the model (a tool can dispatch in parallel),
 token streaming (a stream delivers the answer in one piece), images in the
 view, `spec.skills`, and a way to edit the view without a shell. The last one
 is the likeliest next plugin.
+
+## Order of work
+
+By how good the evidence is and how much depends on it:
+
+1. the core, the plugin host, hooks with state, and the built-ins `shell`,
+   `output-cap`, `meter`, `stall-guard`, `trim` and `command-hooks`;
+2. `tasks`;
+3. an example plugin as a package of its own, and the conformance tests for
+   plugin authors;
+4. `transcript`, in its own pull request: the most code and the most risk for
+   the smaller gain.
 
 ## How we will judge it
 
@@ -615,7 +656,7 @@ Fixed before any measurement:
   runs included, divided by accepted tasks. Native wins if the 95% interval of
   the ratio lies below 1.
 - **By tier.** Frontier and lower-tier models are reported apart, each with and
-  without `guided`, `tasks` and `trim`.
+  without `guided` and `tasks`. `transcript` is judged by itself, on long runs.
 - **Also reported.** Stall stops, and how many of those tasks succeed when run
   again without the guard.
 
