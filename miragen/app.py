@@ -2054,7 +2054,8 @@ class RunLaunchRequest(BaseModel):
     # Base-tier launches only: the named instance the run converses with,
     # and whether it continues that instance's conversation (instances/v1).
     # A durable, idempotent launch *into a conversation* — what a control
-    # plane driving a persistent agent needs (Mira).
+    # plane driving a persistent agent needs (Mira). With use_history and no
+    # name, that conversation is `default`, as on /run.
     instance: Optional[str] = Field(default=None, pattern=INSTANCE_NAME_PATTERN)
     use_history: bool = False
     edf: Optional[dict] = None
@@ -2071,6 +2072,9 @@ class RunLaunchRequest(BaseModel):
     # This run's reasoning effort (see TurnRequest.effort). Not persisted:
     # it shapes the one dispatch, like the prompt's rendering does.
     effort: Effort | None = None
+
+    def effective_instance(self) -> Optional[str]:
+        return self.instance or (DEFAULT_INSTANCE if self.use_history else None)
 
 
 def _edf_compatibility(resolved: ResolvedEDF) -> dict | None:
@@ -2371,11 +2375,12 @@ async def _launch_run(
         }
     )
 
-    # Launches carry no named instance but still occupy a run slot, claimed
-    # synchronously so an over-capacity launch answers 429 BEFORE the durable
+    # The run slot, and the turn of the conversation this run uses, claimed
+    # synchronously so a launch that cannot run now answers 429 BEFORE the durable
     # acceptance point — a 429 must never leave a record behind. Claimed after
     # validation on purpose: an invalid EDF deserves its 4xx even at capacity.
-    release = _admit_or_429(request.instance)
+    instance = request.effective_instance()
+    release = _admit_or_429(instance)
 
     # Durable acceptance point — no awaits between the idempotency lookup
     # above and this write, so a same-key race cannot slip between them
@@ -2389,7 +2394,7 @@ async def _launch_run(
             snapshot_sha256=resolved.sha256 if resolved is not None else None,
             provenance=provenance,
             use_history=request.use_history,
-            instance=request.instance,
+            instance=instance,
         )
         if resolved is not None:
             _run_store.write_snapshot(
@@ -2426,7 +2431,7 @@ async def _launch_run(
                 record=record,
                 mcp_secret_env=mcp_secret_env or None,
                 use_history=request.use_history,
-                instance=request.instance,
+                instance=instance,
                 effort=request.effort,
             )
         except RunCancelled:
