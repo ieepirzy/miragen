@@ -23,10 +23,12 @@ from miragen.snapshot import (
     SNAPSHOT_FORMAT,
     Cut,
     HistoryUnreadable,
+    IncompleteStep,
     InstanceSnapshot,
     NoSuchCut,
     boundaries,
     read_history,
+    snapshot_of,
     take_snapshot,
     turns,
 )
@@ -48,7 +50,9 @@ def _looks_then_answers(messages, _info):
 class Talk:
     """One instance's conversation, as the app tier stores it."""
 
-    def __init__(self, root):
+    def __init__(self, root, cap=None):
+        self.cap = cap  # history_max_messages
+        self.saved: dict[str, int] = {}  # default.runs.jsonl
         self.store = RunStore(root=root / "runs")
         self.path = root / "default.json"
         self.agent = Agent(FunctionModel(_looks_then_answers))
@@ -66,13 +70,16 @@ class Talk:
         record = self.start(prompt, **fields)
         history = ModelMessagesTypeAdapter.validate_json(self.path.read_bytes()) \
             if self.path.exists() else None
+        if history and self.cap:
+            history = history[-self.cap:]
         result = await self.agent.run(prompt, message_history=history)
         self.path.write_bytes(result.all_messages_json())
+        self.saved[record.run_id] = len(result.all_messages())
         return self.store.finish(record, status="succeeded", output=result.output)
 
-    def snapshot(self, cut=None):
+    def snapshot(self, cut=None, **more):
         return take_snapshot(read_history(self.path), self.store.of_instance("default"),
-                             instance="default", cut=cut)
+                             instance="default", cut=cut, **more)
 
 
 @pytest.fixture
@@ -264,7 +271,79 @@ class TestRunTheHistoryDoesNotHold:
         assert (snapshot.instance, len(snapshot.messages)) == (None, 1)
 
 
+class TestAlreadyCut:
+    """snapshot_of: for a caller that knows its cut."""
+
+    def test_keeps_what_the_caller_says_of_the_cut(self, talk):
+        """An edited view: its steps cannot be counted from the messages."""
+        run = talk.start("hi", model="test:m")
+        view = [_request(PROMPT, timestamp=T0.isoformat()), _response(TEXT)]
+        snapshot = snapshot_of(view, instance="default", run=run, step=17, messages_are="complete")
+        assert (snapshot.messages, snapshot.step, snapshot.messages_are) == (view, 17, "complete")
+        assert (snapshot.run_id, snapshot.profile.model) == (run.run_id, "test:m")
+
+    @pytest.mark.parametrize("messages", [
+        [_response(_call("1"))],
+        [_request(PROMPT), _response(_call("1"))],
+        [_request(PROMPT), _response(TEXT, state="interrupted")]])
+    def test_refuses_messages_that_end_inside_a_step(self, messages):
+        with pytest.raises(IncompleteStep):
+            snapshot_of(messages, instance="default", run=None, step=0)
+
+    def test_what_it_cannot_tell_stays_unknown(self):
+        snapshot = snapshot_of([], instance="default", run=None, step=0)
+        assert (snapshot.messages_are, snapshot.profile, snapshot.at) == (None, None, None)
+
+
+class TestWhatTheMessagesAre:
+    async def test_the_last_run_saved_what_it_was_given(self, talk):
+        await talk.turn("first")
+        second = await talk.turn("second")
+        assert talk.snapshot().messages_are == "as_sent"
+        assert talk.snapshot(Cut(run_id=second.run_id)).messages_are == "as_sent"
+
+    async def test_also_when_old_messages_were_dropped_for_it(self, tmp_path):
+        talk = Talk(tmp_path, cap=4)
+        await talk.turn("first")
+        second = await talk.turn("second")
+        snapshot = talk.snapshot(Cut(run_id=second.run_id))
+        assert (len(snapshot.messages), snapshot.messages_are) == (5, "as_sent")
+
+    async def test_an_earlier_run_needs_proof(self, talk):
+        first = await talk.turn("first")
+        await talk.turn("second")
+        cut = Cut(run_id=first.run_id, step=1)
+        assert talk.snapshot(cut).messages_are is None
+        assert talk.snapshot(cut, saved_count=talk.saved[first.run_id]).messages_are == "as_sent"
+
+    async def test_messages_dropped_since_an_earlier_run(self, tmp_path):
+        """It was given more than the history holds now."""
+        talk = Talk(tmp_path, cap=8)
+        await talk.turn("first")
+        second = await talk.turn("second")
+        await talk.turn("third")
+        snapshot = talk.snapshot(Cut(run_id=second.run_id), saved_count=talk.saved[second.run_id])
+        assert snapshot.run_id == second.run_id
+        assert snapshot.messages_are is None
+
+    async def test_a_run_the_history_does_not_hold(self, talk):
+        await talk.turn("first")
+        assert talk.snapshot(Cut(run_id=talk.start("second").run_id)).messages_are is None
+
+
 class TestTurns:
+    async def test_a_run_named_by_its_messages_beats_the_time(self, talk):
+        """A harness that marks messages with miragen's own run id."""
+        first = await talk.turn("first")
+        second = await talk.turn("second")
+        messages = read_history(talk.path)
+        for message in messages[:6]:
+            message["run_id"] = second.run_id
+        for message in messages[6:]:
+            message["run_id"] = first.run_id
+        assert [t.run_id for t in turns(messages, [first, second])] == [
+            second.run_id, first.run_id]
+
     async def test_survives_a_capped_history(self, talk):
         """history_max_messages drops from the front, so counts no longer index it."""
         await talk.turn("first")
@@ -318,10 +397,17 @@ class TestFormat:
     def test_says_it_carries_no_workspace(self, talk):
         assert talk.snapshot().model_dump()["workspace"] == {"captured": False}
 
-    def test_a_format_it_does_not_know_is_refused(self, talk):
-        data = talk.snapshot().model_dump() | {"format": "miragen/instance-snapshot/v2"}
+    @pytest.mark.parametrize("change", [
+        {"format": "miragen/instance-snapshot/v2"},
+        {"workspace": {"captured": True}}, {"messages_are": "edited"}])
+    def test_what_would_mislead_an_old_reader_is_refused(self, talk, change):
         with pytest.raises(ValidationError):
-            InstanceSnapshot.model_validate(data)
+            InstanceSnapshot.model_validate(talk.snapshot().model_dump() | change)
+
+    def test_a_field_added_later_is_ignored(self, talk):
+        """Why v1 may only gain fields whose loss does no harm."""
+        snapshot = talk.snapshot()
+        assert InstanceSnapshot.model_validate(snapshot.model_dump() | {"later": 1}) == snapshot
 
 
 class TestReadHistory:

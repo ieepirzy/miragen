@@ -33,6 +33,9 @@ SNAPSHOT_FORMAT = "miragen/instance-snapshot/v1"
 # "unknown" would read as a fact.
 Message = dict[str, Any]
 InputFrom = Literal["history", "run_record", "run_record_truncated"]
+# complete: everything that happened up to the cut. as_sent: what the model was
+# given there, after trimming or edits.
+MessagesAre = Literal["complete", "as_sent"]
 
 _CALLS = frozenset({"tool-call", "builtin-tool-call"})
 _RESULTS = frozenset({"tool-return", "builtin-tool-return", "retry-prompt"})
@@ -69,6 +72,10 @@ class Cut(BaseModel):
         return self
 
 
+class IncompleteStep(SnapshotError):
+    """The messages given for a snapshot end inside a step."""
+
+
 class ProfileRevision(BaseModel):
     """What the run's record says it ran with. None: not recorded. It is never
     filled in from the profile the agent has now."""
@@ -103,6 +110,8 @@ class InstanceSnapshot(BaseModel):
     input_from: InputFrom = "history"
     # No tool call is left without its result.
     messages: list[Message]
+    # None: the source cannot tell which.
+    messages_are: MessagesAre | None = None
     profile: ProfileRevision | None
     workspace: Workspace = Field(default_factory=Workspace)
 
@@ -164,17 +173,21 @@ def message_times(message: Message) -> list[datetime]:
 
 def turns(messages: Sequence[Message], runs: Sequence[RunRecord]) -> list[Turn]:
     """The conversation by run. An instance runs one turn at a time, so a turn
-    belongs to the run that was going when its input arrived. The saved message
-    counts (`<instance>.runs.jsonl`) are not used: they stop matching once
-    `history_max_messages` has dropped old messages."""
+    belongs to the run its messages name, or else to the run that was going
+    when its input arrived. The saved message counts (`<instance>.runs.jsonl`)
+    do not say: they stop matching once `history_max_messages` has dropped old
+    messages."""
     ordered = sorted(runs, key=lambda run: run.started_at)
+    known = {run.run_id for run in runs}
     edges = [*_turn_starts(messages), len(messages)]
     found: list[Turn] = []
     for start, end in pairwise(edges):
         times = message_times(messages[start])
         at = times[0] if times else None
-        run_id = next((run.run_id for run in reversed(ordered) if at is not None
-                       and run.started_at <= at <= (run.finished_at or at)), None)
+        run_id = messages[start].get("run_id")  # pydantic-ai's own, unless it is one of ours
+        if run_id not in known:
+            run_id = next((run.run_id for run in reversed(ordered) if at is not None
+                           and run.started_at <= at <= (run.finished_at or at)), None)
         found.append(Turn(run_id=run_id, start=start, end=end, at=at))
     return found
 
@@ -183,15 +196,40 @@ def _turn_starts(messages: Sequence[Message]) -> list[int]:
     complete = {0, *boundaries(messages)}
     starts = []
     for index, message in enumerate(messages):
-        mark = message.get("run_id")  # pydantic-ai's own id for the run
+        mark = message.get("run_id")
         before = messages[index - 1].get("run_id") if index else None
         if index == 0 or (mark or before) and mark != before:
             starts.append(index)
         elif not mark and index in complete and any(
                 part["part_kind"] == "user-prompt" for part in message["parts"]):
-            # Stored before pydantic-ai marked its messages.
+            # Stored before pydantic-ai marked its messages with a run.
             starts.append(index)
     return starts
+
+
+def snapshot_of(
+    messages: Sequence[Message],
+    *,
+    instance: str | None,
+    run: RunRecord | None,
+    step: int,
+    messages_are: MessagesAre | None = None,
+    input_from: InputFrom = "history",
+) -> InstanceSnapshot:
+    """A snapshot of messages that are already cut, for a caller that knows
+    where: a harness that cuts in its own log, whose steps cannot be counted
+    from a view that was edited. take_snapshot cuts a stored history.
+
+    `run` is the record of the run the cut falls in, and the only source of the
+    profile. Raises IncompleteStep when the messages end inside a step."""
+    ends = boundaries(messages)
+    if messages and (not ends or ends[-1] != len(messages)):
+        raise IncompleteStep("the messages end with a tool call that has no result, or with an "
+                             "answer that is half received")
+    return InstanceSnapshot(
+        instance=instance, run_id=run.run_id if run else None, step=step,
+        at=_available(messages), input_from=input_from, messages=list(messages),
+        messages_are=messages_are, profile=_profile_revision(run) if run else None)
 
 
 def take_snapshot(
@@ -200,13 +238,19 @@ def take_snapshot(
     *,
     instance: str | None,
     cut: Cut | None = None,
+    saved_count: int | None = None,
 ) -> InstanceSnapshot:
-    """`messages` up to `cut`, or up to the last complete step without one.
+    """A stored history up to `cut`, or up to the last complete step without one.
 
     `runs` are the instance's run records (RunStore.of_instance), or the one
     record of a run without a conversation. Raises NoSuchCut rather than
     cutting somewhere else; only `cut.at`, which names a moment and not a
-    step, goes back to the last complete step before it."""
+    step, goes back to the last complete step before it.
+
+    `saved_count` is how many messages the history held when the cut's run
+    saved it (`message_count` in `<instance>.runs.jsonl`). It can prove that
+    nothing was dropped since; without it, a cut in any but the last run has
+    `messages_are` None."""
     records = {run.run_id: run for run in runs}
     ends = boundaries(messages)
     conversation = turns(messages, runs)
@@ -215,7 +259,8 @@ def take_snapshot(
         turn = next((t for t in conversation if t.start < end <= t.end), None)
         run = records.get(turn.run_id) if turn and turn.run_id else None
         step = sum(turn.start < n < end for n in ends) if turn else 0
-        return _snapshot(messages[:end], instance, run, step)
+        return snapshot_of(messages[:end], instance=instance, run=run, step=step,
+                           messages_are=_what_they_are(messages, turn, saved_count))
 
     run = records.get(cut.run_id)
     if run is None:
@@ -235,7 +280,22 @@ def take_snapshot(
         if step >= len(own):
             raise NoSuchCut(f"run '{run.run_id}' has {max(len(own) - 1, 0)} complete steps "
                             f"after its input, not {step}")
-    return _snapshot(messages[:own[step]], instance, run, step)
+    return snapshot_of(messages[:own[step]], instance=instance, run=run, step=step,
+                       messages_are=_what_they_are(messages, turn, saved_count))
+
+
+def _what_they_are(messages: Sequence[Message], turn: Turn | None,
+                   saved_count: int | None) -> MessagesAre | None:
+    """Whether a stored history still holds what the model was given in `turn`.
+
+    A run is given the history as far as `history_max_messages` allows, and
+    saves just that and its own messages. So the last run's save is as it was
+    sent, and an earlier run's part is too if nothing was dropped from the
+    front since: its messages then still end where they did. It is never known
+    to be complete, as a turn that failed or was stopped is not saved."""
+    if turn is not None and turn.end in (len(messages), saved_count):
+        return "as_sent"
+    return None
 
 
 def _at_recorded_input(
@@ -255,22 +315,14 @@ def _at_recorded_input(
     started = run.started_at.isoformat()
     given = {"kind": "request", "timestamp": started, "parts": [
         {"part_kind": "user-prompt", "content": run.prompt, "timestamp": started}]}
-    return _snapshot(
-        [*messages[:kept], given], instance, run, 0,
+    return snapshot_of(
+        [*messages[:kept], given], instance=instance, run=run, step=0,
         input_from="run_record_truncated" if len(run.prompt) >= PROMPT_MAX else "run_record")
 
 
 def _available(messages: Sequence[Message]) -> datetime | None:
     times = message_times(messages[-1]) if messages else []
     return times[-1] if times else None
-
-
-def _snapshot(messages: Sequence[Message], instance: str | None, run: RunRecord | None,
-              step: int, input_from: InputFrom = "history") -> InstanceSnapshot:
-    return InstanceSnapshot(
-        instance=instance, run_id=run.run_id if run else None, step=step,
-        at=_available(messages), input_from=input_from, messages=list(messages),
-        profile=_profile_revision(run) if run else None)
 
 
 def _profile_revision(run: RunRecord) -> ProfileRevision:
