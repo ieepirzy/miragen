@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-ResultStatus = Literal["ok", "failed", "denied", "pending"]
+ResultStatus = Literal["ok", "failed", "denied", "pending", "cancelled", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -23,9 +23,9 @@ class ToolTraits:
     # Only a tool that is sure to change nothing may say True. False, the
     # default, also means "not known": the call then runs alone.
     read_only: bool = False
-    # Parameter name -> required. Lets a wrong or missing name be reported
-    # before anything runs. None: not checked here.
-    params: Mapping[str, bool] | None = None
+    # The JSON schema of its arguments, as the model would get it. Lets a wrong
+    # name or value be reported before anything runs. None: not checked here.
+    parameters: Mapping[str, Any] | None = None
     # Parameters that may not hold a reference to another node's output, for
     # text something will parse as code: a shell command, SQL.
     literal_args: frozenset[str] = frozenset()
@@ -65,14 +65,16 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class ToolResult:
-    """`failed`: it ran and went wrong. `denied`: the host's gate said no, it
-    did not run. `pending`: it has not run yet (an approval that is delivered
-    later). Only `ok` lets the nodes that need it start."""
+    """`failed`: it ran and went wrong. `denied`: the host's hooks or gate said
+    no, so it never ran. `cancelled`: it never ran because the host is
+    stopping. `unknown`: it was cut off while it ran and may have taken
+    effect. `pending`: it has not run yet and may still (an approval that is
+    delivered later). Only `ok` lets the nodes that need it start."""
 
     status: ResultStatus
     text: str = ""
-    reason: str = ""  # one short line, e.g. "exit 1"
-    data: Any = None  # the parsed value, if the tool has one; else text is parsed on demand
+    reason: str = ""  # one short line, e.g. "exit 1"; if empty, the first line of `text`
+    structured: Any = None  # the value, if the tool gave one; else `text` is parsed on demand
     cut: bool = False  # the host already dropped part of `text`
 
 

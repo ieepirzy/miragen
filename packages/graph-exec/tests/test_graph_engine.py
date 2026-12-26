@@ -397,3 +397,49 @@ def test_old_spill_files_go(tmp_path):
     assert spill.prune(keep=3) == 2
     assert spill.prune(keep=3, max_age_s=-1) == 3
     assert not list(tmp_path.iterdir()) and len(set(paths)) == 5
+
+
+async def test_the_record_says_what_became_of_each_call():
+    """`outcome` is about the call; `status` also counts filters and limits."""
+    world = World()
+    world.add("lost", fixed("", status="unknown"))
+    world.add("closing", fixed("", status="cancelled"))
+    world.add("hang", hang, read_only=True)
+    result = await go(world, node("fine", "look", filter=[{"json": "no"}]), node("lost", "lost"),
+                      node("closing", "closing"), node("plan_b", needs=["lost"], when="failed"),
+                      node("hang", "hang", timeout_s=0.05),
+                      node("each", "break", each=["1", "2"], args={"q": "{{item}}"}))
+    record = {n["id"]: (n["status"], [c["outcome"] for c in n["calls"]])
+              for n in result.to_dict()["nodes"]}
+    assert record == {
+        "fine": ("failed", ["ok"]), "lost": ("unknown", ["unknown"]),
+        "closing": ("cancelled", ["cancelled"]), "plan_b": ("ok", ["ok"]),
+        "hang": ("timeout", ["unknown"]), "each": ("failed", ["failed", "cancelled"])}
+    assert "cut off while it ran: lost" in result.text
+
+
+async def test_without_a_reason_the_first_line_of_the_text_is_it():
+    world = World()
+    world.add("no", fixed("\nNot run: too many calls.\n", status="denied"))
+    world.add("bad", fixed("Traceback\n  line 3\nKeyError", status="failed"))
+    result = await go(world, node("a", "no"), node("b", "bad"))
+    assert reasons(result) == {"a": "Not run: too many calls.", "b": "Traceback"}
+    assert result.text.count("too many calls") == 1 and "KeyError" in result.text
+
+
+async def test_a_host_that_keeps_the_time_is_never_cut_short(monkeypatch):
+    clock = {"skip": 0.0}
+    now = time.monotonic
+    monkeypatch.setattr("graph_exec.engine.time.monotonic", lambda: now() + clock["skip"])
+    world = World()
+
+    async def approve(call):
+        clock["skip"] = 1e6  # a person took their time, and the host cannot tell us
+        await asyncio.sleep(0.01)
+        return ToolResult("ok", "sent")
+
+    world.add("send", approve)
+    limits = Limits(node_timeout_s=None, graph_timeout_s=None)
+    assert (await go(world, node("a", "send"), node("b"), limits=limits)).ok
+    clock["skip"] = 0.0
+    assert not (await go(world, node("a", "send"), node("b"))).ok

@@ -22,17 +22,17 @@ import time
 import uuid
 from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from graph_exec import filters, refs
 from graph_exec.limits import DEFAULT, Limits
-from graph_exec.protocol import Dispatcher, ToolCall, ToolResult
+from graph_exec.protocol import Dispatcher, ResultStatus, ToolCall, ToolResult
 from graph_exec.spec import ITEM, Graph, Node
 
-Status = Literal["ok", "failed", "denied", "pending", "timeout", "cancelled", "skipped"]
+Status = Literal["ok", "failed", "denied", "pending", "timeout", "unknown", "cancelled", "skipped"]
 # Statuses `when: failed` reacts to. A denial is not among them: "no" is an
 # answer, not a fault to work around.
-_WENT_WRONG = ("failed", "timeout")
+_WENT_WRONG = ("failed", "timeout", "unknown")
 
 
 @dataclass
@@ -45,6 +45,10 @@ class CallRun:
     label: str = ""  # which item, or which arguments the references became
     status: Status = "skipped"
     reason: str = "not run"
+    # What became of the call itself, whatever a filter or a time limit made
+    # of the node: "cancelled" is "it never ran", "unknown" "cut off while it
+    # ran". These are the words of the host's own record.
+    outcome: ResultStatus = "cancelled"
     text: str = ""  # after the filters
     data: Any = None
     output_chars: int = 0  # as the tool returned it
@@ -236,13 +240,14 @@ class GraphRun:
         self._wake()
 
     def _left(self, run: NodeRun) -> float | None:
-        """Seconds until the node's limit; None while it waits for a person."""
-        if run.node.id in self._waits or run.started is None:
+        """Seconds until the node's limit; None while it waits for a person,
+        or if it has none."""
+        if run.node.id in self._waits or run.started is None or run.node.timeout_s is None:
             return None
         return run.node.timeout_s - (time.monotonic() - run.started - run.waited)
 
     def _graph_left(self) -> float | None:
-        if self._graph_wait_since is not None:
+        if self._graph_wait_since is not None or self.limits.graph_timeout_s is None:
             return None
         return self.limits.graph_timeout_s - (time.monotonic() - self.began - self._graph_waited)
 
@@ -398,7 +403,7 @@ class GraphRun:
             await self._call(run, call)
 
     async def _call(self, run: NodeRun, call: CallRun) -> None:
-        call.started = time.monotonic()
+        call.started, call.outcome = time.monotonic(), "unknown"
         request = ToolCall(tool=run.node.tool, args=copy.deepcopy(call.args),
                            graph_id=self.graph_id, node_id=run.node.id, index=call.index,
                            args_digest=call.args_digest, _wait=lambda on: self._waiting(run, on))
@@ -407,13 +412,14 @@ class GraphRun:
         except Exception as exc:  # noqa: BLE001 — whatever it is, the call did not succeed
             result = ToolResult("failed", reason=one_line(f"{type(exc).__name__}: {exc}"))
         if not isinstance(result, ToolResult) or not isinstance(result.text, str) \
-                or result.status not in ("ok", "failed", "denied", "pending"):
+                or result.status not in get_args(ResultStatus):
             result = ToolResult("failed", reason="the host gave no usable result")
+        call.outcome = result.status
         await self._keep(run.node, call, result)
         call.ended = time.monotonic()
 
     async def _keep(self, node: Node, call: CallRun, result: ToolResult) -> None:
-        text, data = result.text, result.data
+        text, data = result.text, result.structured
         call.output_chars, call.cut = len(text), result.cut
         if len(text) > self.limits.output_chars:
             text, data = text[:self.limits.output_chars], None
@@ -422,6 +428,8 @@ class GraphRun:
             call.cut = result.cut or first is None or text.count("\n") < first
         status: Status = result.status
         reason = one_line(result.reason)
+        if status != "ok" and not reason:
+            reason = one_line(next((line for line in text.splitlines() if line.strip()), ""))
         if node.filters:
             try:
                 kept, kept_data = await filters.apply(node.filters, text, data)

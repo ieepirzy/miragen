@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
-from graph_exec import filters, refs
+from graph_exec import filters, refs, schema
 from graph_exec.limits import DEFAULT, Limits
 from graph_exec.protocol import ToolTraits
 
@@ -56,7 +56,7 @@ class Node:
     when: str
     filters: tuple[dict[str, Any], ...]
     show: bool
-    timeout_s: float
+    timeout_s: float | None
     exclusive: bool  # it may change something: nothing runs next to it
 
 
@@ -71,7 +71,7 @@ def help_text(limits: Limits) -> str:
     return HELP % {"max_each": limits.max_each, "tokens": round(limits.result_chars / 4, -2)}
 
 
-def input_schema(tools: Iterable[str] = ()) -> dict[str, Any]:
+def input_schema(tools: Iterable[str] = (), limits: Limits = DEFAULT) -> dict[str, Any]:
     """The JSON schema of the tool's input. Small on purpose: it is sent with
     every request. What it leaves out, `parse` reports in words."""
     tool: dict[str, Any] = {"type": "string"}
@@ -86,8 +86,9 @@ def input_schema(tools: Iterable[str] = ()) -> dict[str, Any]:
         "when": {"enum": list(WHEN)},
         "filter": {"type": "array", "items": {"type": "object"}},
         "show": {"type": "boolean"},
-        "timeout_s": {"type": "number"},
     }
+    if limits.node_timeout_s is not None:
+        node["timeout_s"] = {"type": "number"}
     return {
         "type": "object",
         "properties": {
@@ -226,26 +227,35 @@ def _node(at: int, raw: Any, ids: list[str], traits: Callable[[str], ToolTraits 
         bad('"show" is true or false')
 
     timeout = raw.get("timeout_s", limits.node_timeout_s)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout:
+    if limits.node_timeout_s is None:
+        if timeout is not None:
+            bad('there is no "timeout_s" here: the time limit is the turn\'s')
+    elif isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout:
         bad('"timeout_s" is a number of seconds')
-        timeout = limits.node_timeout_s
+    else:
+        timeout = min(float(timeout), limits.max_node_timeout_s)
     if len(problems) > before:
         return None
     return Node(id=name, tool=tool, args=args, needs=needs, each=each, when=when,
                 filters=tuple(chain), show=raw.get("show", True),
-                timeout_s=min(float(timeout), limits.max_node_timeout_s),
+                timeout_s=timeout,
                 exclusive=known is None or not known.read_only)
 
 
 def _check_args(args: dict[str, Any], tool: str, traits: ToolTraits,
                 bad: Callable[[str], None]) -> None:
-    if traits.params is not None:
-        takes = ", ".join(f"{p}{'' if required else '?'}" for p, required in traits.params.items())
-        for key in args:
-            if key not in traits.params:
-                bad(f"{tool} has no argument '{key}'{_meant(key, traits.params)}; "
+    if traits.parameters is not None:
+        params, others = schema.names(traits.parameters)
+        takes = ", ".join(f"{p}{'' if required else '?'}" for p, required in params.items())
+        for key, value in args.items():
+            if key not in params and not others:
+                bad(f"{tool} has no argument '{key}'{_meant(key, params)}; "
                     f"it takes: {takes or 'none'}")
-        for key, required in traits.params.items():
+            wrong = schema.problem(value, (traits.parameters.get("properties") or {}).get(key),
+                                   traits.parameters)
+            if wrong:
+                bad(f"{tool}'s '{key}' {wrong}")
+        for key, required in params.items():
             if required and key not in args:
                 bad(f"{tool} needs the argument '{key}'; it takes: {takes}")
     for key in sorted(traits.literal_args & args.keys()):

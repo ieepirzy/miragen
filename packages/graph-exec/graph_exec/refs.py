@@ -84,6 +84,12 @@ def _strings(value: Any) -> Iterator[str]:
             yield from _strings(item)
 
 
+def whole(text: str) -> bool:
+    """Whether `text` is one reference and nothing else."""
+    match = _REF.fullmatch(text)
+    return match is not None and not match.group(1)
+
+
 def find(value: Any) -> list[tuple[str, str]]:
     """Every (id, path) that `value` refers to, in order."""
     return [(m.group(2), m.group(3)) for text in _strings(value)

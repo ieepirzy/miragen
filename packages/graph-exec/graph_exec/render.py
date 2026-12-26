@@ -15,8 +15,8 @@ from graph_exec.engine import CallRun, GraphRun, NodeRun, one_line
 from graph_exec.protocol import Spill
 
 # The order the statuses are listed in: what needs attention first.
-_LISTED = ("failed", "timeout", "denied", "pending", "cancelled", "skipped", "ok")
-_NAMES = {"pending": "waiting for approval"}
+_LISTED = ("failed", "timeout", "unknown", "denied", "pending", "cancelled", "skipped", "ok")
+_NAMES = {"pending": "waiting for approval", "unknown": "cut off while it ran"}
 MIN_SHARE = 400  # characters: a smaller piece of an output is not worth its header
 
 
@@ -40,6 +40,7 @@ class GraphResult:
                 "reason": node.reason, "waited_ms": round(node.waited * 1000, 1),
                 "calls": [{
                     "index": call.index, "args_digest": call.args_digest, "status": call.status,
+                    "outcome": call.outcome,
                     "output_chars": call.output_chars, "kept_chars": len(call.text),
                     "spilled": self.spilled.get(_name(node, call)),
                     "start_ms": _ms(run.began, call.started),
@@ -76,7 +77,9 @@ def _title(node: NodeRun, call: CallRun) -> str:
 
 def _shown(node: NodeRun, call: CallRun) -> bool:
     """A hidden node still shows what went wrong."""
-    return bool(call.text) and (node.node.show or call.status != "ok")
+    if not call.text or (call.index is None and call.text.strip() == call.reason != ""):
+        return False  # nothing that the status line does not say
+    return node.node.show or call.status != "ok"
 
 
 def _summary(nodes: list[NodeRun], most: int) -> str:

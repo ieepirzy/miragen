@@ -37,6 +37,9 @@ a `Dispatcher` that runs one call. Why it is built this way:
 nothing after the first that goes wrong, except nodes with `when: failed` or
 `always`.
 
+A graph is held against the tools' own JSON schemas before anything runs. All
+problems come back at once, each with what to write instead.
+
 ## What it promises
 
 - **Same outcome as one call at a time.** A node that may change something runs
@@ -54,7 +57,9 @@ nothing after the first that goes wrong, except nodes with `when: failed` or
 - **Nothing is left out in silence.** The text has about 2,000 tokens for all
   outputs. What does not fit is kept in a file, and the text says where.
 - **Same results, same bytes.** The text holds no times or run ids, so it does
-  not disturb a prompt cache. Times and argument digests are in `to_dict()`.
+  not disturb a prompt cache. `to_dict()` has the times, the digest of each call's
+  arguments and what became of it: `ok`, `failed`, `denied`, `cancelled` (it never
+  ran), `unknown` (cut off while it ran) or `pending`.
 
 ## Use
 
@@ -64,8 +69,8 @@ from graph_exec import DirSpill, GraphError, ToolCall, ToolResult, ToolTraits, r
 
 class MyTools:
     def traits(self, tool: str) -> ToolTraits | None:
-        return {"read": ToolTraits(read_only=True, params={"path": True}),
-                "write": ToolTraits(params={"path": True, "text": True})}.get(tool)
+        return {"read": ToolTraits(read_only=True, parameters=READ_SCHEMA),
+                "write": ToolTraits(parameters=WRITE_SCHEMA)}.get(tool)
 
     async def call(self, call: ToolCall) -> ToolResult:
         if not await my_gate(call.tool, call.args, parent=call.graph_id):
@@ -84,7 +89,8 @@ Three things only the host can get right:
 
 - An exception from the gate itself must become `denied` or raise. Never `ok`.
 - Put `with call.waiting():` around a wait for a person. The time limits stand
-  still meanwhile.
+  still meanwhile. A host that keeps the time itself sets
+  `Limits(node_timeout_s=None, graph_timeout_s=None)` and cancels the graph.
 - When `call()` is cancelled, end what it started before returning.
 
 `help_text(limits)` and `input_schema(tools)` give the description and the JSON

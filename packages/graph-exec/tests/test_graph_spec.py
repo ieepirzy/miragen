@@ -10,7 +10,9 @@ from graph_exec import GraphError, Limits, ToolTraits, help_text, input_schema, 
 from graph_exec.spec import NODE_KEYS
 
 TOOLS = {
-    "read": ToolTraits(read_only=True, params={"path": True, "limit": False}),
+    "read": ToolTraits(read_only=True, parameters={
+        "type": "object", "required": ["path"],
+        "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}}),
     "search": ToolTraits(read_only=True),
     "write": ToolTraits(),
     "bash": ToolTraits(literal_args=frozenset({"command"})),

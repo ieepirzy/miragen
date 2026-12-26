@@ -21,9 +21,12 @@ class Limits:
     # The whole result text: about 2,000 tokens at 4 characters a token. At
     # least 2,000 characters, so that every node's status always fits.
     result_chars: int = 8_000
-    node_timeout_s: float = 120.0
+    # None: the host keeps the time, and cancels the graph when it is up. A
+    # node cannot ask for a `timeout_s` then. For a host whose clock stands
+    # still during approvals in a way it cannot tell us (`ToolCall.waiting`).
+    node_timeout_s: float | None = 120.0
     max_node_timeout_s: float = 600.0
-    graph_timeout_s: float = 600.0
+    graph_timeout_s: float | None = 600.0
     # How long a cancelled call may take to stop before the graph goes on
     # without it (and starts nothing more).
     cancel_grace_s: float = 10.0
