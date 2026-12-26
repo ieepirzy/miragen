@@ -59,6 +59,7 @@ from miragen.models import (
     ApprovalResponse,
     CronTrigger as ProfileCronTrigger,
     IntervalTrigger as ProfileIntervalTrigger,
+    LoadedHistory,
     MiraRunRefs,
     RunProvenance,
     RunRecord,
@@ -290,11 +291,29 @@ def _load_history_messages(instance: str) -> list:
         return []
 
 
+def _load_run_history(instance: str, run_id: str | None) -> list:
+    """The history a run continues from, noted on its record: only a run that
+    succeeds saves a history that shows it."""
+    messages = _cap_history(_load_history_messages(instance))
+    live = _live_runs.get(run_id) if run_id else None
+    if live is not None and live.record is not None and _run_store is not None:
+        live.record.loaded_history = LoadedHistory(
+            messages_run_id=messages[-1].run_id if messages else None,
+            message_count=len(messages))
+        try:
+            _run_store.save(live.record)
+        except OSError:
+            logger.warning("Failed to note a run's history on its record", exc_info=True)
+    return messages
+
+
 def _save_history_messages(instance: str, messages: list, run_id: str | None) -> None:
     path = _history_file(instance)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(ModelMessagesTypeAdapter.dump_json(messages))
+    # The line first: after a crash in between, a line without messages is
+    # harmless, and messages without a line belong to no known run.
     _append_history_sidecar(instance, run_id, messages)
+    path.write_bytes(ModelMessagesTypeAdapter.dump_json(messages))
 
 
 def _guidance_kwargs() -> dict:
@@ -340,7 +359,7 @@ def _model_harness() -> Harness:
             extra_instructions=extra_instructions,
             **_guidance_kwargs(),
         ),
-        load_history=lambda instance: _cap_history(_load_history_messages(instance)),
+        load_history=_load_run_history,
         save_history=_save_history_messages,
     )
 
@@ -551,8 +570,12 @@ def _append_history_sidecar(instance: str, run_id: str | None, messages: list) -
         })
         sidecar = _history_sidecar(instance)
         sidecar.parent.mkdir(parents=True, exist_ok=True)
-        with open(sidecar, "a") as f:
-            f.write(line + "\n")
+        with open(sidecar, "ab+") as f:
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":  # a line that a crash cut short
+                    line = "\n" + line
+            f.write((line + "\n").encode())
     except Exception:
         logger.warning("Failed to append history sidecar entry")
 

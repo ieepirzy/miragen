@@ -141,10 +141,20 @@ without touching the `history.json` format now: every time history is saved
 
 `messages_run_id` is the `run_id` that PydanticAI gave to the messages of this
 turn, an id of its own. It says which stored messages the run produced, also after
-`history_max_messages` has dropped older ones. When PydanticAI loads a history it
-joins two requests in a row into one without a `run_id` (a streamed turn can end
-with a request); such a request holds the input of the run whose answer follows it.
-Lines written before this field existed do not have it.
+`history_max_messages` has dropped older ones. Lines written before this field
+existed do not have it. The line is written before the history, so a crash can leave
+a line whose messages were never saved, but no messages without their line.
+
+One kind of message has no `run_id`. A streamed turn can end with a request of its
+own ("Tool not executed"), and when PydanticAI loads the history it joins that with
+the next turn's input. In a joined request the tool results belong to the run before
+it, and the prompt to the run whose answer is the message directly after it. Do not
+look further ahead than that one message.
+
+A turn that failed, was stopped or is still running saves no history. The run record
+says what such a run had before it: `loaded_history` holds the `messages_run_id` of
+the turn it continued from (null for an empty history) and how many messages it was
+given.
 
 Append-only JSONL, written in the same code path that writes `history.json`,
 subject to the same best-effort error handling (a failed sidecar write logs a
