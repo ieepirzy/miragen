@@ -1,0 +1,103 @@
+# graph-exec
+
+Run a graph of tool calls in one model turn and return one short result.
+
+An agent usually spends a whole model request on each tool call. When the next
+calls are already known (search, then read what was found, then look at the
+log), the model can send them together: `graph-exec` checks the graph, runs what
+can run side by side, waits where something depends on something else, and
+returns one filtered text.
+
+The package has no dependencies and knows no particular agent. The host gives it
+a `Dispatcher` that runs one call. Why it is built this way:
+[docs/design/graph-exec.md](https://github.com/ieepirzy/miragen/blob/main/docs/design/graph-exec.md).
+
+## A graph
+
+```json
+{"nodes": [
+  {"id": "files", "tool": "search", "args": {"pattern": "def main", "files": true}},
+  {"id": "read", "tool": "read", "each": "files", "args": {"path": "{{item}}"},
+   "filter": [{"head": 40}]},
+  {"id": "log", "tool": "git", "args": {"args": ["log", "--oneline", "-10"]}}
+]}
+```
+
+| Field | |
+|---|---|
+| `id`, `tool`, `args` | the call. `{{id}}` in an argument is that node's output, `{{id.a[0].b}}` a value in its JSON output. A string that is only a reference keeps the value's type. `\{{` is a literal `{{` |
+| `needs` | nodes that must be over first. Nodes referred to are needed anyway |
+| `each` | a list, or a node id (`files`, `files.items`): one call for each item or line, with `{{item}}` in `args` |
+| `when` | `ok` (default): every needed node succeeded. `failed`: one of them failed or timed out. `always` |
+| `filter` | in order: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`, `{"count": true}` |
+| `show` | whether the output is in the result. Default: yes, unless another node uses it. What a call that went wrong said is always shown |
+| `timeout_s` | up to the host's limit |
+
+`stop_on_error: true` on the graph runs the nodes one at a time and starts
+nothing after the first that goes wrong, except nodes with `when: failed` or
+`always`.
+
+## What it promises
+
+- **Same outcome as one call at a time.** A node that may change something runs
+  alone, in the order written. Read-only nodes run side by side, but never
+  across such a node. The host's tool registry says which tools are read-only;
+  a tool it says nothing about counts as changing.
+- **Every call is the host's.** The dispatcher gets each call with its final
+  arguments, when it is about to run. That is the place for hooks, permission
+  rules and the audit. The engine retries nothing and runs nothing ahead.
+- **Only a clear success counts as one.** After a failure, a denial, a timeout or
+  an approval that is still open, the nodes that need it are skipped, with the
+  reason. The others go on. What there is, is always returned.
+- **Nothing is evaluated.** No expressions, no code. A pattern that could take
+  very long is matched in a child process with a time limit.
+- **Nothing is left out in silence.** The text has about 2,000 tokens for all
+  outputs. What does not fit is kept in a file, and the text says where.
+- **Same results, same bytes.** The text holds no times or run ids, so it does
+  not disturb a prompt cache. Times and argument digests are in `to_dict()`.
+
+## Use
+
+```python
+from graph_exec import DirSpill, GraphError, ToolCall, ToolResult, ToolTraits, run_graph
+
+
+class MyTools:
+    def traits(self, tool: str) -> ToolTraits | None:
+        return {"read": ToolTraits(read_only=True, params={"path": True}),
+                "write": ToolTraits(params={"path": True, "text": True})}.get(tool)
+
+    async def call(self, call: ToolCall) -> ToolResult:
+        if not await my_gate(call.tool, call.args, parent=call.graph_id):
+            return ToolResult("denied", reason="not allowed by the profile")
+        return ToolResult("ok", await my_tools[call.tool](**call.args))
+
+
+try:
+    result = await run_graph(what_the_model_sent, MyTools(), spill=DirSpill("/var/lib/agent/spill"))
+    print(result.text)
+except GraphError as error:
+    print(error)  # nothing has run; every problem, and what to write instead
+```
+
+Three things only the host can get right:
+
+- An exception from the gate itself must become `denied` or raise. Never `ok`.
+- Put `with call.waiting():` around a wait for a person. The time limits stand
+  still meanwhile.
+- When `call()` is cancelled, end what it started before returning.
+
+`help_text(limits)` and `input_schema(tools)` give the description and the JSON
+schema for the tool the model sees. `GraphRun` has `cancel()`, for a host that
+wants to stop a graph and keep what there is.
+
+## Tests
+
+```bash
+pip install -e ./packages/graph-exec pytest pytest-asyncio
+pytest packages/graph-exec/tests
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

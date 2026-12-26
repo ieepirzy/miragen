@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "graph-exec"
+version = "0.1.0"
+description = "Run a graph of tool calls in one model turn and return one short result"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+authors = [
+    { name = "ieepirzy" },
+]
+keywords = ["agent", "tools", "graph", "llm"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries",
+]
+# The engine is standard library only, so any harness can carry it.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/ieepirzy/miragen/tree/main/packages/graph-exec"
+Repository = "https://github.com/ieepirzy/miragen"
+Documentation = "https://github.com/ieepirzy/miragen/blob/main/packages/graph-exec/README.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["graph_exec"]
+
+[tool.hatch.build.targets.sdist]
+include = ["graph_exec", "README.md", "LICENSE", "pyproject.toml"]
