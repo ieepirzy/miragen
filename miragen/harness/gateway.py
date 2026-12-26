@@ -56,7 +56,13 @@ from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
-from miragen.approval import ApprovalDenied, approval_gated, decide_approval, with_approver_note
+from miragen.approval import (
+    ApprovalDenied,
+    ApprovalFailed,
+    approval_gated,
+    decide_approval,
+    with_approver_note,
+)
 from miragen.harness.threads import tracked_threads
 from miragen.models import AgentProfile, ToolCallRecord
 
@@ -532,6 +538,9 @@ class ToolGateway:
             log.approval_waits.append(wait)
             try:
                 response = await decide_approval(self.profile, name, arguments)
+            except ApprovalFailed as exc:
+                return self._record(log, name, arguments, ok=False, result=_error(str(exc)),
+                                    gate_failure=exc.reason)
             except ApprovalDenied as exc:
                 return self._record(log, name, arguments, ok=False, result=_error(str(exc)))
             finally:
@@ -672,11 +681,13 @@ class ToolGateway:
             _CURRENT.reset(token)
 
     def _record(self, log: TurnLog, name: str, arguments: dict, *, ok: bool,
-                result: types.CallToolResult) -> types.CallToolResult:
+                result: types.CallToolResult,
+                gate_failure: str | None = None) -> types.CallToolResult:
         if not log.stopped:  # else cut_run has recorded it
             log.calls.append(ToolCallRecord(
                 tool_name=name, args=_args_json(arguments), ok=ok,
-                result_status=_result_status(result)))
+                result_status=_result_status(result),
+                outcome="not_run" if gate_failure else None, reason=gate_failure))
         if self._tz is not None:
             result = with_local_time(result, datetime.now(self._tz))
         return result
