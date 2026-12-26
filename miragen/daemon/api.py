@@ -26,6 +26,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from miragen.daemon.agent_runs import AGENT_RUNS_CAPABILITY, register_agent_runs
 from miragen.daemon.contract import CONTRACT_CAPABILITIES, register_contract_routes
 from miragen.daemon.core import (
     AGENT_NAME_PATTERN,
@@ -51,6 +52,7 @@ DAEMON_CAPABILITIES = (
     "transfer/v1",
     "schedules/v1",
     "validate/v1",
+    AGENT_RUNS_CAPABILITY,
 )
 
 
@@ -204,9 +206,10 @@ def create_app(
         if remotes:
             capabilities.append("remote-agents/v1")
         if isolated:
-            # Neither schedules nor the run-control contract are served on an
+            # Neither schedules, the run-control contract nor agent-runs are served on an
             # isolated daemon (core.py ISOLATED_AGENTS_ENV).
-            capabilities = [c for c in capabilities if c != "schedules/v1"]
+            capabilities = [c for c in capabilities
+                            if c not in ("schedules/v1", AGENT_RUNS_CAPABILITY)]
         if core is not None and internal_token and not isolated:
             # The run-control contract is served only when the shared agent
             # token exists to authenticate it (and to forward downstream), so
@@ -282,6 +285,12 @@ def create_app(
     @app.get("/agents/{name}", dependencies=guarded)
     def get_agent(name: str) -> dict:
         return core.get_agent(name)
+
+    # -- runs and approvals, read through the daemon (agent_runs.py) ---------
+    # Not on an isolated daemon: it shares no network with its agents.
+    if not isolated:
+        register_agent_runs(app, core, guarded, agent_token=lambda _name: internal_token,
+                            transport=contract_transport)
 
     # -- lifecycle ----------------------------------------------------------
 

@@ -1,0 +1,161 @@
+/* Glass grades: ultrathin (floating chrome), thin (the window), regular (tiles), thick (sheets).
+ * Each is tinted a little with the wallpaper's tint; busy wallpapers raise the opacity. */
+.mat-ultrathin,
+.mat-thin,
+.mat-regular,
+.mat-thick {
+  --_alpha: 0.3;
+  --_blur: 20px;
+  background:
+    linear-gradient(
+      color-mix(in srgb, var(--wp-tint) 10%, transparent),
+      color-mix(in srgb, var(--wp-tint) 6%, transparent)
+    ),
+    rgb(var(--glass-base) / min(1, calc(var(--_alpha) * var(--wp-glass-strength))));
+  backdrop-filter: blur(var(--_blur)) saturate(var(--mat-saturate));
+  box-shadow:
+    inset 0 0 0 1px var(--glass-edge),
+    inset 0 1px 0 0 var(--glass-highlight),
+    var(--glass-shadow);
+}
+.mat-ultrathin { --_alpha: var(--mat-ultrathin-alpha); --_blur: var(--mat-ultrathin-blur); }
+.mat-thin { --_alpha: var(--mat-thin-alpha); --_blur: var(--mat-thin-blur); }
+.mat-regular {
+  --_alpha: var(--mat-regular-alpha);
+  --_blur: var(--mat-regular-blur);
+  box-shadow:
+    inset 0 0 0 1px var(--glass-edge),
+    inset 0 1px 0 0 var(--glass-highlight),
+    0 1px 2px rgb(0 0 0 / 0.04);
+}
+.mat-thick { --_alpha: var(--mat-thick-alpha); --_blur: var(--mat-thick-blur); }
+
+@supports not (backdrop-filter: blur(1px)) {
+  .mat-ultrathin, .mat-thin, .mat-regular, .mat-thick {
+    background: rgb(var(--glass-base) / 0.96);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+}
+html,
+body,
+#app {
+  height: 100%;
+}
+body {
+  font: var(--text-body);
+  color: var(--text-primary);
+  background: var(--c-night);
+  -webkit-font-smoothing: antialiased;
+  font-optical-sizing: auto;
+  overflow: hidden;
+}
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+  border: 0;
+  background: none;
+}
+a {
+  color: inherit;
+  text-decoration: none;
+}
+:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+.mono {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.muted {
+  color: var(--text-secondary);
+}
+.faint {
+  color: var(--text-tertiary);
+}
+.caption {
+  font: var(--text-caption);
+  letter-spacing: 0.02em;
+}
+.scroll {
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--separator) transparent;
+}
+
+/* Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--control-height);
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  background: var(--fill-control);
+  font: var(--text-callout);
+  font-weight: 550;
+  transition: background var(--dur-fade), transform calc(var(--dur-snappy) * var(--motion-scale)) var(--ease-snappy);
+}
+.btn:hover { background: var(--fill-control-hover); }
+.btn:active { transform: scale(0.97); background: var(--fill-control-pressed); }
+.btn.primary { background: var(--text-primary); color: rgb(var(--glass-base)); }
+.btn.primary:hover { opacity: 0.9; }
+.btn.critical { color: var(--state-critical); }
+.btn:disabled { opacity: 0.5; cursor: default; }
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: var(--fill-quiet);
+  font: var(--text-caption);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+  flex: none;
+}
+.dot.ok { background: var(--state-positive); }
+.dot.busy { background: var(--accent); box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent); animation: pulse calc(1.8s / max(var(--motion-scale), 0.01)) infinite; }
+.dot.attention { background: var(--state-attention); }
+.dot.down { background: var(--state-critical); }
+
+@keyframes pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent); }
+  70% { box-shadow: 0 0 0 7px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dot.busy { animation: none; }
+}
