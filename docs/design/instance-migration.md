@@ -92,8 +92,8 @@ an unfinished step out, and may have only a run record to go by.
 **A bundle holds private text.** Besides the messages, each stored request has the
 whole system prompt and the memory that was given to that run.
 
-The export reads the files only when the instance is suspended and its lock is
-free, since writing the history is not atomic today.
+The export reads the files only after a suspend, which needs the instance's lock:
+writing the history is not atomic today.
 
 The **bundle's id is the sha256 of `manifest.json`**, which names every other
 part by its sha256. The same state always gives the same parts. Paths, links
