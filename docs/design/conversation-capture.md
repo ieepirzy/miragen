@@ -92,6 +92,10 @@ without a `stored` or `failed` after it.
 
 - Runs that MiraRun starts by calling an agent directly (the agents host): the
   conversation is captured and then reported `not_collected`.
+- MiraRun's lane sessions (`agent_session_id` with a `lane_id`): not captured,
+  and nothing says so. They are sessions, not runs, so neither the run events
+  that carry the hash nor the hub's route apply to them. They need the same on
+  MiraRun's session turns.
 - Codex and Grok Build runs: reported `harness_not_supported`.
 - `miragen/instance-snapshot/v1` (#267, #273) is another thing: a cut of the
   history MiraGen itself holds, for replay. Claude Code keeps its own session, so
