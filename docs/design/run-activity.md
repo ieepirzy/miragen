@@ -185,7 +185,7 @@ only facts. `phases(events) -> list[Phase]` lives in the same module.
 | `change` | `edit` |
 | `verify` | `test` |
 | `coordinate` | `coordinate` |
-| `blocked` | `ask`, until the matching `approval.decided` |
+| `blocked` | `ask`, until the matching `approval.decided` (or `intervention.answered` / `intervention.superseded`) |
 | `done` | `turn_end` |
 
 **Sticky.** A phase holds until the evidence clearly says otherwise. One
@@ -194,9 +194,27 @@ consecutive steps of another phase's evidence to switch (`blocked` and `done`
 switch at once). `shell`, `tool`, `message` and `prompt` carry no phase
 evidence and join the current phase.
 
+**The switch takes its first step along.** When the second consecutive step
+confirms a switch, the first one moves out of the phase it ended and into the
+new one. Otherwise the edit that starts a change would be drawn under
+`explore`, and the first test run under `change`. A phase left with no steps
+by this is dropped.
+
+**The first evidence sets the first phase at once.** Steps with no evidence
+before it (an opening shell command, a message) wait and then join that
+phase, so a run never opens with an unnamed group.
+
+**An answer resumes.** The answer that ends `blocked` closes it, and the
+phase before it (the last one that is neither `blocked` nor `done`) carries
+on: the steps after an approval belong to the work it unblocked, not to a
+new phase. If the first step after the answer already argues for another
+phase, it counts as the first step of a possible switch, as above.
+
 A wrong phase costs little (it only changes how the steps are grouped
-on screen), so the rules stay simple. They can be tuned against real runs
-once the console shows them.
+on screen), so the rules stay simple. The last three rules came from the
+first console (#263) showing real-shaped runs: an edit left under `explore`,
+and the steps after an approval pulled into `done`. The rules are in
+`miragen/activity.py` with their tests, and can be tuned further the same way.
 
 ### 5.1 Self-reported phase (optional, later)
 
@@ -257,8 +275,9 @@ derived classes and phases.
    from the harness's message stream, or do they stay post-hoc?
 3. Should mirarun's projector read `class`, or keep its own classification?
    The spoke relays events unchanged, so the key reaches it either way.
-4. Where does the console's code live: this repo (a package beside
-   `packages/grok-build-client`) or its own repo?
+4. ~~Where does the console's code live?~~ Settled by #263: in this repo,
+   `miragen/console/` (the process) and `console/` (the UI), with
+   `miragen/activity.py` beside them.
 
 ## 9. Slices
 
@@ -266,10 +285,14 @@ Each is an app-code PR; none needs deploy config.
 
 1. `activity.py` with `classify` and its tests; `class` + `class_v` on the
    post-hoc events. Useful on its own: the console can group steps today.
+   `activity.py` and `classify` landed in #263; writing `class` + `class_v`
+   on events is what is left.
 2. Live writes from the gateway: call ids, one writer per turn hung off the
    `TurnLog`, and the end-of-turn write skipping streamed ids.
 3. The PydanticAI hook.
 4. `approval.requested` / `approval.decided` (§3.3); `ask` and `blocked`
    depend on it.
-5. `phases()` and its tests.
+5. `phases()` and its tests. Done in #263, together with reader-side
+   classification: the console classifies events as it reads them, so it
+   works before slice 1 adds `class` to written events.
 6. `report_phase` in the runtime tool library (optional).
