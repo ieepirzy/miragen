@@ -606,7 +606,16 @@ def test_an_isolated_workspace_is_group_writable_only(tmp_path):
 
 def test_the_gateway_runs_unprivileged_and_hardened():
     gateway = _stack()["services"]["lanes-gateway"]
-    assert gateway["image"].split(":-", 1)[1].startswith("nginxinc/nginx-unprivileged:")
+    assert gateway["image"].split(":-", 1)[1].startswith("nginx:")
+    assert gateway["user"] == "101:101"  # the official image would start as root
+    # A fresh log volume is handed to that uid first, and Docker must not reset it.
+    init = _stack()["services"]["gateway-logs-init"]
+    assert init["image"] == gateway["image"]
+    assert init["entrypoint"] == ["chown", "101:101", "/var/cache/nginx"]
+    assert init["network_mode"] == "none" and init["cap_add"] == ["CHOWN"]
+    assert gateway["depends_on"]["gateway-logs-init"]["condition"] == "service_completed_successfully"
+    for service in (init, gateway):
+        assert service["volumes"] == ["gateway-logs:/var/cache/nginx:nocopy"]
     assert "@sha256:" in gateway["image"]
     assert gateway["cap_drop"] == ["ALL"]
     assert gateway["pids_limit"] <= 256
