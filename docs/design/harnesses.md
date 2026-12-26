@@ -8,7 +8,8 @@ implemented; the tool gateway and the Grok Build harness follow.
 The base tier (`spec:` profiles) was PydanticAI-only. PydanticAI was never
 meant to be the only harness. A self-contained agent CLI such as Grok Build
 (on its subscription) is a harness the same way Claude Code is, even when it
-drives a single model family. Later candidates include Hermes.
+drives a single model family. Later candidates include Hermes. MiraGen's own
+harness is designed in [native-harness.md](native-harness.md).
 
 The executor tier, which ran one-off worker jobs (a workspace, diff
 harvest, resumable threads, interventions), was a different thing. It was
