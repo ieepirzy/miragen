@@ -417,6 +417,24 @@ class TestHistorySidecar:
             messages_run_id=two, message_count=3)
         assert records["alone"].loaded_history is None
 
+    async def test_a_note_that_fails_never_costs_the_history(self, profile, tmp_path, monkeypatch):
+        monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
+        app_module._profile = profile
+        store = app_module._run_store = RunStore(root=tmp_path / "runs")
+        given = []
+
+        def answer(messages, info):
+            given.append(len(messages))
+            return ModelResponse(parts=[TextPart("ok")])
+
+        app_module._agent = Agent(FunctionModel(answer))
+        monkeypatch.setattr(store, "save", MagicMock(side_effect=ValueError("no")))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            for prompt in ("one", "two"):
+                await c.post("/run", json={"prompt": prompt, "use_history": True})
+        assert store.save.call_count == 2
+        assert given == [1, 3]
+
     async def test_sidecar_failure_never_fails_the_run(
         self, profile, mock_agent_with_usage, tmp_path, monkeypatch
     ):

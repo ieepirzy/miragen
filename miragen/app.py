@@ -295,15 +295,16 @@ def _load_run_history(instance: str, run_id: str | None) -> list:
     """The history a run continues from, noted on its record: only a run that
     succeeds saves a history that shows it."""
     messages = _cap_history(_load_history_messages(instance))
-    live = _live_runs.get(run_id) if run_id else None
-    if live is not None and live.record is not None and _run_store is not None:
-        live.record.loaded_history = LoadedHistory(
-            messages_run_id=messages[-1].run_id if messages else None,
-            message_count=len(messages))
-        try:
+    try:
+        live = _live_runs.get(run_id) if run_id else None
+        if live is not None and live.record is not None and _run_store is not None:
+            live.record.loaded_history = LoadedHistory(
+                messages_run_id=messages[-1].run_id if messages else None,
+                message_count=len(messages))
             _run_store.save(live.record)
-        except OSError:
-            logger.warning("Failed to note a run's history on its record", exc_info=True)
+    except Exception:
+        # Raised further, it would cost the run its conversation.
+        logger.warning("Failed to note a run's history on its record", exc_info=True)
     return messages
 
 
