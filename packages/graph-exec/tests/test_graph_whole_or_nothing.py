@@ -402,7 +402,7 @@ async def test_a_value_that_holds_nothing_is_an_empty_output(value):
     result = await go(world, j, node("rm", "change", args={"value": "build/{{a}}"}),
                       node("rm_each", "change", each="a", args={"value": "build/{{item}}"}))
     assert world.version == 0 and "skipped: rm (a is empty)" in result.text
-    assert "a (no output)" in result.text
+    assert "a (no output)" in result.text and statuses(result)["rm_each"] == "ok"
     world.add("no", fixed('{"dir": false, "n": 0}'), read_only=True)
     await go(world, node("a", "no", filter=[{"json": "dir"}]), node("b", args={"v": "{{a}}"}),
              node("c", "no", filter=[{"json": "n"}]), node("d", args={"v": "{{c}}"}))

@@ -29,7 +29,7 @@ a `Dispatcher` that runs one call. Why it is built this way:
 | `needs` | nodes that must be over first. Nodes referred to are needed anyway |
 | `each` | a list, or a node id (`files`, `files.items`): one call for each item or line, with `{{item}}` in `args`. At most 16: a longer list is refused, and nothing of it is run |
 | `when` | `ok` (default): every needed node succeeded. `failed`: one of them failed, timed out or was cut off; a denial is none of these. `always` |
-| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`. `head` and `tail` count lines, or the items of a list that `json` gave |
+| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`. The first three take lines, or after `json` the items of its list. The lines of a JSON output can be looked at, but are not passed on: put `json` first |
 | `show` | whether the output is in the result. Default: yes, unless another node uses it. What a call that went wrong said is always shown |
 | `timeout_s` | for the whole node, from its first call, up to the host's limit |
 
@@ -57,7 +57,11 @@ to write instead.
 - **A reference gives all of an output or nothing.** If a part is missing (it was
   too long, an item failed or was not run, a call was cut off, a filter did not
   fit), the node that refers to it does not run, and the result says why. The
-  output of a single call that failed can be used, with `when`.
+  output of a single call that failed can be used, with `when`. An output that
+  holds nothing (empty, `null`, `[]`, `{}`) is not put into an argument.
+- **An output is read as lines or as a list, not first one and then the other.** A
+  list on one line passes a line filter whole, so `each` would go over all of it.
+  It is refused, and the result says what to write.
 - **Nothing is evaluated.** No expressions, no code. A pattern with special
   characters is compiled and matched in a child process with an empty
   environment, 5 seconds and 256 MB. Where the system cannot limit a process's
@@ -106,7 +110,11 @@ What only the host can get right:
   "needs approval, call it directly". The result names it with its final
   arguments, so the model can make that call by itself.
 - If the turn has limits of its own, pass what is left of them when the graph
-  starts: `left=Left(seconds=..., calls=...)`.
+  starts: `left=Left(seconds=..., calls=...)`. That is read once. If your turn can
+  get shorter while a graph runs, use `GraphRun` and call its `cancel()`: it ends
+  the graph and keeps what there is. Cancelling `run_graph` loses it.
+- `Limits(output_chars=...)` above the default needs more memory for patterns
+  too: raise `filters.GREP_MEMORY` with it.
 - `ToolTraits(structured=True)` for a tool that gives structured content. If it is
   missing once (a hook changed the output), the text is not parsed in its place:
   a node that needs a value from it does not run.

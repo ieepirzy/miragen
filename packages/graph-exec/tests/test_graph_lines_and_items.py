@@ -87,6 +87,12 @@ async def test_a_list_in_the_last_line_is_named_before_it_is_gone_over():
     assert (await changed(said, [{"tail": 1}], each="f.files"))[0] == NAMES
 
 
+async def test_lines_that_only_begin_like_json_are_lines():
+    said = "[INFO] a.tmp\n[INFO] keep.py\n{x} b.tmp"
+    assert (await changed(said, [{"grep": "tmp"}]))[0] == ["[INFO] a.tmp", "{x} b.tmp"]
+    assert (await changed(said, [{"head": 1}], each=None, args={"v": "{{f}}"}))[0] == ["[INFO] a.tmp"]
+
+
 async def test_lines_of_json_can_be_looked_at():
     world = World()
     world.add("find", fixed(SAID["pretty"]), read_only=True)
