@@ -17,10 +17,10 @@ from pydantic_ai.models import Model, ModelRequestParameters, infer_model
 from pydantic_ai.tools import ToolDefinition
 
 from miragen.harness.native.api import (
-    API, BaseModel, CallUsage, ContextFull, Facts, Message, ModelReply, ModelRequest, Plugin,
-    Registrar, RequestRejected, ToolCall, Unavailable,
+    API, BaseModel, CallUsage, ContextFull, Facts, Message, ModelError, ModelReply, ModelRequest,
+    Plugin, PluginError, Registrar, RequestRejected, ToolCall, Unavailable, api_key,
 )
-from miragen.memory.selection import endpoint_model, resolve_api_key, validate_selector_config
+from miragen.memory.selection import endpoint_model, validate_selector_config
 from miragen.runs import _pai_token_fields
 
 RAW_KIND = "pydantic-ai/1"
@@ -49,7 +49,10 @@ class Settings(BaseModel, extra="forbid"):
 
 def _register(r: Registrar) -> None:
     settings: Settings = r.settings
-    validate_selector_config(r.facts.model, settings.base_url, settings.api_key_env)
+    try:
+        validate_selector_config(r.facts.model, settings.base_url, settings.api_key_env)
+    except ValueError as exc:
+        raise PluginError(str(exc)) from None
     r.model(_asking(settings, r.facts))
 
 
@@ -59,8 +62,7 @@ def _asking(settings: Settings, facts: Facts) -> Callable[[ModelRequest], Awaita
 
     async def ask(request: ModelRequest) -> ModelReply:
         if not made:
-            made.append(infer_model(request.model) if settings.base_url is None else endpoint_model(
-                request.model, settings.base_url, resolve_api_key(settings.api_key_env)))
+            made.append(_model(settings, request.model))
         try:
             response = await model_request(
                 made[0], _messages(request),
@@ -77,12 +79,23 @@ def _asking(settings: Settings, facts: Facts) -> Callable[[ModelRequest], Awaita
                 raise ContextFull(str(exc)) from exc
             if exc.status_code in (400, 422):
                 raise RequestRejected(str(exc)) from exc
-            raise
+            if exc.status_code in (401, 403):  # some servers repeat the key they were given
+                raise ModelError(f"the provider refused the key (HTTP {exc.status_code})") from None
+            raise ModelError(str(exc)) from exc
         except ModelAPIError as exc:
             raise Unavailable(str(exc)) from exc
         return _reply(response)
 
     return ask
+
+
+def _model(settings: Settings, name: str) -> Model:
+    if settings.base_url is not None:
+        return endpoint_model(name, settings.base_url, api_key(settings.api_key_env))
+    try:
+        return infer_model(name)
+    except Exception as exc:  # no key, or no such provider: each client has its own error
+        raise ModelError(str(exc)) from None
 
 
 def _options(facts: Facts) -> dict[str, Any]:
@@ -119,8 +132,8 @@ def _messages(request: ModelRequest) -> list[pai.ModelMessage]:
 
 
 def _response(m: Message) -> pai.ModelResponse:
-    """The reply as the provider gave it, when this plugin has it; with its
-    text replaced when that was edited since."""
+    """The reply as the provider gave it, when this plugin has it. It has not when
+    another one asked for it, or when it was edited."""
     if m.raw_kind != RAW_KIND:
         text: list[pai.ModelResponsePart] = [pai.TextPart(m.text)] if m.text else []
         return pai.ModelResponse(timestamp=_NO_TIME, parts=[*text, *(
@@ -128,14 +141,6 @@ def _response(m: Message) -> pai.ModelResponse:
                              tool_call_id=c.id) for c in m.calls)])
     response = pai.ModelMessagesTypeAdapter.validate_python([m.raw])[0]
     assert isinstance(response, pai.ModelResponse)
-    if _text(response) != m.text:
-        kept: list[pai.ModelResponsePart] = []
-        for part in response.parts:
-            if not isinstance(part, pai.TextPart):
-                kept.append(part)
-            elif m.text and not any(isinstance(p, pai.TextPart) for p in kept):
-                kept.append(pai.TextPart(m.text))
-        response.parts = kept
     return response
 
 
@@ -148,13 +153,14 @@ def _reply(response: pai.ModelResponse) -> ModelReply:
             args, written = part.args, part.args_as_json_str()
             if not isinstance(args, dict):
                 try:
-                    args = json.loads(args or "{}")
+                    args = json.loads(args or "{}", parse_constant=_no_constant)
                 except ValueError:
                     args = None
-            calls.append(ToolCall(part.tool_call_id, part.tool_name,
-                                  args if isinstance(args, dict) else None, written))
+            calls.append(ToolCall(id=part.tool_call_id, name=part.tool_name, written=written,
+                                  args=args if isinstance(args, dict) else None))
+    text = "\n\n".join(p.content for p in response.parts if isinstance(p, pai.TextPart))
     return ModelReply(
-        text=_text(response), calls=tuple(calls),
+        text=text, calls=tuple(calls),
         finish={"length": "cut_off", "content_filter": "refused"}.get(  # type: ignore[arg-type]
             response.finish_reason or "", "done"),
         usage=CallUsage(at=response.timestamp, model=response.model_name,
@@ -162,8 +168,8 @@ def _reply(response: pai.ModelResponse) -> ModelReply:
         raw=pai.ModelMessagesTypeAdapter.dump_python([response], mode="json")[0], raw_kind=RAW_KIND)
 
 
-def _text(response: pai.ModelResponse) -> str:
-    return "\n\n".join(p.content for p in response.parts if isinstance(p, pai.TextPart))
+def _no_constant(name: str) -> None:
+    raise ValueError(f"{name} is not JSON")
 
 
 plugin = Plugin(name="pydantic-ai", api=API, register=_register, settings=Settings)

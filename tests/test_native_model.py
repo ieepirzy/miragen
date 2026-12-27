@@ -171,7 +171,7 @@ async def test_an_endpoint_gets_its_own_key_or_none(agent, server, monkeypatch):
 async def test_a_reply_that_is_no_answer_stops_the_turn(agent, server, answers, reason):
     with pytest.raises(TurnStopped) as stopped:
         await run(agent, server, *answers)
-    assert stopped.value.exit_reason == reason, stopped.value
+    assert stopped.value.reason == reason, stopped.value
     assert server.script == []  # an unavailable provider was asked again, and no other
 
 
@@ -179,8 +179,28 @@ async def test_a_provider_that_comes_back_is_no_failure(agent, server):
     assert (await run(agent, server, problem(503, "overloaded"), openai("hi"))).output == "hi"
 
 
-async def test_arguments_that_are_not_json_come_back_to_the_model(agent, server):
-    await run(agent, server, openai(None, ("c1", "shout", '{"text": "a')), openai("sorry"))
+async def test_a_server_that_repeats_the_key_does_not_get_it_into_the_log(agent, server, monkeypatch):
+    monkeypatch.setenv("EXAMPLE_API_KEY", OWN_KEY)
+    use(agent, server, OPENAI, api_key_env="EXAMPLE_API_KEY")
+    with pytest.raises(TurnStopped, match="refused the key .HTTP 401.") as stopped:
+        await run(agent, server, problem(401, f"no such key: {OWN_KEY}"))
+    everything = "".join(p.read_text() for p in agent.folder.rglob("*") if p.is_file())
+    assert OWN_KEY not in everything + str(stopped.value)
+
+
+@pytest.mark.parametrize("settings, says", [
+    ({"api_key_env": "EXAMPLE_API_KEY"}, "api_key_env names EXAMPLE_API_KEY, but neither"),
+    ({"base_url": None}, "OPENAI_API_KEY")])
+async def test_a_key_that_is_missing_is_named(agent, server, monkeypatch, settings, says):
+    monkeypatch.delenv("OPENAI_API_KEY")
+    use(agent, server, OPENAI, **settings)
+    with pytest.raises(TurnStopped, match=says):
+        await run(agent, server)
+
+
+@pytest.mark.parametrize("written", ['{"text": "a', '{"text": NaN}'])
+async def test_arguments_that_are_not_json_come_back_to_the_model(agent, server, written):
+    await run(agent, server, openai(None, ("c1", "shout", written)), openai("sorry"))
     last = json.loads(server.seen[-1][1])["messages"][-1]
     assert last["role"] == "tool" and "not a JSON object" in last["content"]
 
@@ -195,7 +215,7 @@ def as_sent(*messages):
 async def test_a_reply_of_another_plugin_is_sent_as_text_and_calls():
     [asked, answered, result] = as_sent(
         Message(role="user", text="go"),
-        Message(role="assistant", text="Yes.", calls=(ToolCall("c1", "shout", {"text": "a"}),),
+        Message(role="assistant", text="Yes.", calls=(ToolCall(id="c1", name="shout", args={"text": "a"}),),
                 raw={"what": "ever"}, raw_kind="other/1"),
         Message(role="tool", text="A", call_id="c1", tool="shout"))
     assert [p.part_kind for p in answered.parts] == ["text", "tool-call"]
@@ -203,12 +223,49 @@ async def test_a_reply_of_another_plugin_is_sent_as_text_and_calls():
     assert result.parts[0].tool_call_id == "c1"
 
 
-async def test_an_edited_reply_keeps_its_calls_and_loses_its_old_text(agent, server):
-    def shorten(view):
-        return [{"id": e.id} | ({"text": "(short)"} if e.text == "Long story." else {})
-                for e in view.entries]
+def thinks(text, call_id, signature):
+    return anthropic({"type": "thinking", "thinking": "Hm.", "signature": signature},
+                     {"type": "text", "text": text},
+                     {"type": "tool_use", "id": call_id, "name": "shout", "input": {"text": "a"}},
+                     stop="tool_use")
+
+
+def shorten(view):
+    """The first reply, as soon as there is another one."""
+    old, new = "Long story.", {"text": "(short)"}
+    late = any(e.text == "Yes." for e in view.entries)
+    return [{"id": e.id} | (new if late and e.text == old else {}) for e in view.entries]
+
+
+async def test_an_edited_reply_goes_among_others_that_are_as_the_provider_gave_them(agent, server):
+    """What the edit took out is not sent in any form. The provider's own form of
+    the replies around it stays, with its signature."""
+    use(agent, server, ANTHROPIC)
     agent.plugin("shorten", lambda r: r.view(shorten))
     agent.restart()
-    await run(agent, server, openai("Long story.", ("c1", "shout", '{"text": "a"}')), openai("ok"))
-    reply = json.loads(server.seen[-1][1])["messages"][-2]
-    assert reply["content"] == "(short)" and reply["tool_calls"][0]["id"] == "c1"
+    await run(agent, server, thinks("Long story.", "c1", "Zmlyc3Q="),
+              thinks("Yes.", "c2", "c2Vjb25k"), anthropic({"type": "text", "text": "done"}))
+    sent = json.loads(server.seen[-1][1])["messages"]
+    assert [m["role"] for m in sent] == ["user", "assistant", "user", "assistant", "user"]
+    assert [b["type"] for b in sent[1]["content"]] == ["text", "tool_use"]
+    assert sent[1]["content"][0]["text"] == "(short)" and sent[1]["content"][1]["id"] == "c1"
+    assert [b["type"] for b in sent[3]["content"]] == ["thinking", "text", "tool_use"]
+    assert "c2Vjb25k" in server.seen[-1][1]
+    assert "Long story." not in server.seen[-1][1] and "Zmlyc3Q=" not in server.seen[-1][1]
+
+
+async def test_a_provider_that_wants_the_signature_back_gets_the_old_reply(agent, server):
+    """An edit of the very last reply can cost the signed reasoning that a provider
+    wants to see again while a call is open. It refuses, and the edit is undone."""
+    use(agent, server, ANTHROPIC)
+    agent.plugin("shorten", lambda r: r.view(lambda view: [
+        {"id": e.id} | ({"text": "(short)"} if e.text == "Long story." else {})
+        for e in view.entries]))
+    agent.restart()
+    result = await run(
+        agent, server, thinks("Long story.", "c1", "Zmlyc3Q="),
+        problem(400, "messages.1.content.0.type: Expected `thinking`, but found `text`"),
+        anthropic({"type": "text", "text": "done"}))
+    assert result.output == "done"
+    assert "Zmlyc3Q=" not in server.seen[1][1] and "Zmlyc3Q=" in server.seen[2][1]
+    assert "the edit was undone" in server.seen[2][1]
