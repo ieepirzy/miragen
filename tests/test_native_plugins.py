@@ -120,21 +120,21 @@ def test_settings_are_checked_when_the_profile_loads(agent):
     refuses(agent, "order must be a whole number")
     agent.plugins["bench"] = False
     refuses(agent, "only a built-in one is ever on")
-    agent.plugins = {"scripted": {"x": 1}}
+    agent.plugins = {"scripted": {"x": 1}, "pydantic-ai": False}
     refuses(agent, "takes no settings, got x")
 
 
 def test_a_model_is_needed(agent):
-    agent.plugins = {}
+    agent.plugins = {"pydantic-ai": False}
     refuses(agent, "no enabled plugin provides a `model`")
-    agent.plugins, agent.spec = {"scripted": {}}, {"model": "native:"}
+    agent.plugins, agent.spec = {}, {"model": "native:"}
     refuses(agent, "names no model")
 
 
 # ── the thin default ─────────────────────────────────────────────────────────
 
 async def test_what_is_not_switched_on_costs_nothing(agent):
-    agent.plugins = {"scripted": {}, "basics": False}
+    agent.plugins = {"scripted": {}, "pydantic-ai": False, "basics": False}
     agent.plugin("idle", registering(("prompt", ("UNWANTED",), {})), on=False)
     await agent.run(reply("ok"))
     [request] = agent.requests
@@ -196,10 +196,45 @@ def test_profiles_the_harness_cannot_honour_do_not_load(tmp_path, over, why):
         load_profile(path, allowed_providers="openai-chat,native", allowed_hosts="")
 
 
+@pytest.mark.parametrize("model, settings, keys", [
+    ("anthropic:m", None, {"ANTHROPIC_API_KEY"}),
+    ("openai-chat:m", {"base_url": "https://models.example.com/v1"}, set()),
+    ("openai-chat:m", {"base_url": "https://models.example.com/v1",
+                       "api_key_env": "EXAMPLE_API_KEY"}, {"EXAMPLE_API_KEY"}),
+    ("openai-chat:m", False, set()),
+])
+def test_an_agent_gets_the_key_its_endpoint_needs_and_no_other(model, settings, keys):
+    spec = {"model": f"native:{model}"}
+    if settings is not None:
+        spec["native"] = {"plugins": {"pydantic-ai": settings}}
+    profile = AgentProfile.model_validate(yaml.safe_load(source(spec=spec)))
+    assert credential_plan(profile).api_keys == keys
+
+
 def test_a_plugins_key_is_granted_by_the_name_in_its_settings():
-    spec = {"model": "native:lab:m", "native": {"plugins": {"lab": {"api_key_env": "LAB_API_KEY"}}}}
+    spec = {"model": "native:lab:m", "native": {"plugins": {
+        "pydantic-ai": False, "lab": {"api_key_env": "LAB_API_KEY"}}}}
     profile = AgentProfile.model_validate(yaml.safe_load(source(spec=spec)))
     assert credential_plan(profile).api_keys == {"LAB_API_KEY"}
+
+
+# Made up, and put together here: a scanner takes the whole for a real one.
+MADE_UP = "-".join(("made", "up"))
+LOGIN = ":".join(("somebody", MADE_UP))
+
+
+@pytest.mark.parametrize("settings, why", [
+    ({"api_key_env": "EXAMPLE_API_KEY"}, "only with base_url"),
+    ({"base_url": f"https://{LOGIN}@models.example.com/v1"}, "may not hold a user"),
+    ({"base_url": f"https://models.example.com/v1?key={MADE_UP}"}, "may not hold a user"),
+    ({"base_url": "https://models.example.com/v1", "api_key": MADE_UP}, "api_key: Extra inputs"),
+])
+def test_an_endpoint_that_cannot_be_used_refuses_the_profile(agent, settings, why):
+    agent.plugins, agent.spec = {"pydantic-ai": settings}, {"model": "native:openai-chat:m"}
+    refuses(agent, why)
+    agent.plugins, agent.spec = {"pydantic-ai": {"base_url": "https://models.example.com/v1"}}, {
+        "model": "native:google-gla:m"}
+    refuses(agent, "OpenAI- or Anthropic-compatible")
 
 
 def test_a_deleted_instance_is_forgotten_by_a_harness_that_is_not_running(tmp_path):
