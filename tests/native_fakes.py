@@ -56,7 +56,7 @@ class Agent:
         monkeypatch.syspath_prepend(str(self.site))
         self.script: list[Any] = []
         self.requests: list[ModelRequest] = []
-        self.plugins: dict[str, Any] = {"scripted": {}}
+        self.plugins: dict[str, Any] = {"pydantic-ai": False, "scripted": {}}
         self.over: dict[str, Any] = {}
         self.native: dict[str, Any] = {}
         self.spec: dict[str, Any] = {}
