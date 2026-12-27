@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import os
 import time
 
 import pytest
 from graph_fakes import World, echo, fixed
 
-from graph_exec import DirSpill, GraphRun, Left, Limits, ToolResult, parse, run_graph
+from graph_exec import DirSpill, GraphRun, Left, Limits, ToolResult, filters, parse, run_graph
 
 
 def node(id, tool="look", **more):
@@ -67,17 +69,34 @@ async def test_an_empty_output_skips_what_needs_it_and_an_each_over_nothing_is_f
     assert [c.node_id for c in world.calls] == ["l", "free"]
 
 
-async def test_too_many_items_are_cut_for_reading_and_refused_for_changing():
+@pytest.mark.parametrize("tool", ["look", "change"])
+async def test_too_many_items_are_refused(tool):
+    """Also for a tool that only reads: `deploy` would take a check of the first
+    16 files for a check of all of them."""
     world = World()
-    world.add("list", fixed("\n".join("abcde")), read_only=True)
-    nodes = [node("l", "list"), node("x", each="l", args={"q": "{{item}}"})]
-    result = await go(world, *nodes, limits=Limits(max_each=3))
-    assert statuses(result)["x"] == "ok"
-    assert "x (3 calls, 2 more items were NOT run)" in result.text
-    nodes[1]["tool"] = "change"
-    result = await go(world, *nodes, limits=Limits(max_each=3))
-    assert statuses(result)["x"] == "failed"
-    assert world.version == 0
+    world.add("list", fixed("\n".join(f"f{i}" for i in range(40))), read_only=True)
+    result = await go(world, node("files", "list"), node("check", tool, each="files", args={"p": "{{item}}"}),
+                      node("deploy", "change", needs=["check"]))
+    assert statuses(result) == {"files": "ok", "check": "failed", "deploy": "skipped"}
+    assert reasons(result)["check"].startswith("files has 40 items and at most 16 can be run, so none was")
+    assert [c.tool for c in world.calls] == ["list"] and world.version == 0 and not result.ok
+
+
+@pytest.mark.parametrize("text, each", [
+    ("\n".join(f"f{i}" for i in range(40)), "files"),
+    (json.dumps([f"f{i}" for i in range(40)]), "files"),
+    (json.dumps([f"f{i}" for i in range(40)], indent=1), "files"),
+    (json.dumps({"found": {"names": [f"f{i}" for i in range(40)]}}), "files.found.names")])
+async def test_what_the_refusal_says_to_write_instead_works(text, each):
+    world = World()
+    world.add("list", fixed(text), read_only=True)
+    files, check = node("files", "list"), node("check", each=each, args={"p": "{{item}}"})
+    said = reasons(await go(world, files, check))["check"].partition("To take the first: ")[2]
+    fix, _, other = said.partition(" in files")
+    files |= json.loads("{" + fix + "}")
+    check |= json.loads("{" + other.removeprefix(", and ") + "}")
+    result = await go(world, files, check)
+    assert result.ok and [c.args["p"] for c in world.calls if c.tool == "look"] == [f"f{i}" for i in range(16)]
 
 
 async def test_the_dispatcher_gets_the_final_arguments_and_cannot_change_the_record():
@@ -186,7 +205,7 @@ async def test_the_graph_limit_ends_what_runs_and_returns_the_rest():
     world = World()
     world.add("hang", hang, read_only=True)
     result = await go(world, node("a"), node("b", "hang"), node("c", "change"),
-                      limits=Limits(graph_timeout_s=0.05))
+                      limits=Limits(graph_timeout_s=1))
     assert statuses(result) == {"a": "ok", "b": "timeout", "c": "skipped"}
     assert "== a" in result.text and not result.ok
     assert not world.active
@@ -197,11 +216,11 @@ async def test_the_graph_stops_before_the_hosts_time_is_up():
     would be lost."""
     world = World()
     world.add("hang", hang, read_only=True)
-    ends = time.monotonic() + 0.4
-    limits = Limits(reserve_s=0.2)
+    ends = time.monotonic() + 2
+    limits = Limits(reserve_s=1)
     result = await run_graph(
         {"nodes": [node("a"), node("b", "hang"), node("c", "change"), node("d", needs=["c"])]},
-        world, limits, left=lambda: Left(seconds=ends - time.monotonic()))
+        world, limits, left=Left(seconds=2))
     assert time.monotonic() < ends
     assert statuses(result) == {"a": "ok", "b": "timeout", "c": "skipped", "d": "skipped"}
     assert not result.ok and world.version == 0
@@ -212,9 +231,34 @@ async def test_the_graph_stops_before_the_hosts_time_is_up():
 async def test_nothing_starts_when_there_is_no_time():
     world = World()
     result = await run_graph({"nodes": [node("a"), node("b", "change")]}, world,
-                             left=lambda: Left(seconds=3))
+                             left=Left(seconds=3))
     assert statuses(result) == {"a": "skipped", "b": "skipped"} and not world.log
     assert not result.ok
+
+
+async def test_the_hosts_time_counts_from_the_start_of_the_check(monkeypatch):
+    async def slow(patterns):
+        await asyncio.sleep(0.3)
+        return {}
+
+    monkeypatch.setattr(filters, "wrong_patterns", slow)
+    result = await run_graph({"nodes": [node("a")]}, World(), left=Left(seconds=10.2))
+    assert statuses(result) == {"a": "skipped"}
+
+
+@pytest.mark.parametrize("limits, seconds, why", [
+    (Limits(graph_timeout_s=1), None, "the graph is over its limit of 1 s"),
+    (Limits(reserve_s=1), 2, "the time for this turn is nearly up")])
+async def test_time_still_counts_when_no_calls_are_left(limits, seconds, why):
+    world, began = World(), time.monotonic()
+    world.add("hang", hang, read_only=True)
+    nodes = [node("a", "hang"), node("b", each=["1", "2"], args={"q": "{{item}}"}),
+             node("c", "change")]
+    result = await run_graph({"nodes": nodes}, world, limits, left=Left(seconds=seconds, calls=2))
+    assert time.monotonic() - began < 10
+    assert statuses(result) == {"a": "timeout", "b": "skipped", "c": "skipped"} and not world.active
+    assert reasons(result) == {"a": why, "b": "it needs 2 calls, and 1 are left in this turn",
+                               "c": "no calls are left for it in this turn"}
 
 
 class Counting(World):
@@ -235,7 +279,7 @@ async def test_the_graph_makes_no_more_calls_than_the_host_gives():
     world.add("three", fixed("x\ny\nz"), read_only=True)
     nodes = [node("a", "three"), node("b"), node("c", each="a", args={"q": "{{item}}"}),
              node("d", "change"), node("e")]
-    result = await run_graph({"nodes": nodes}, world, left=lambda: Left(calls=world.left))
+    result = await run_graph({"nodes": nodes}, world, left=Left(calls=4))
     # Two are left when c needs three: none of them is made, and nothing after.
     assert statuses(result) == {"a": "ok", "b": "ok", "c": "skipped", "d": "skipped", "e": "skipped"}
     assert reasons(result)["c"] == "it needs 3 calls, and 2 are left in this turn"
@@ -246,24 +290,22 @@ async def test_calls_that_are_announced_count_before_they_are_made():
     world = Counting(3)
     nodes = [node("a", each=["1", "2"], args={"q": "{{item}}"}),
              node("b", each=["1", "2"], args={"q": "{{item}}"}), node("c")]
-    result = await run_graph({"nodes": nodes}, world, left=lambda: Left(calls=world.left))
+    result = await run_graph({"nodes": nodes}, world, left=Left(calls=3))
     assert statuses(result) == {"a": "ok", "b": "skipped", "c": "ok"}
     assert reasons(result)["b"] == "it needs 2 calls, and 1 are left in this turn"
 
 
-async def test_a_host_that_fails_to_say_what_is_left_leaves_nothing_running():
-    world, asked = World(), []
-    world.add("hang", hang, read_only=True)
+async def test_calls_that_were_not_made_can_be_made_by_others():
+    world = Counting(4)
 
-    def left():
-        asked.append(1)
-        if len(asked) > 4:
-            raise RuntimeError("no turn")
-        return Left(seconds=10.05)
+    async def second_fails(call):
+        return ToolResult("failed" if call.index == 1 else "ok", "said")
 
-    with pytest.raises(RuntimeError):
-        await run_graph({"nodes": [node("a", "hang")]}, world, left=left)
-    assert not world.active and not await leftover_tasks()
+    world.add("apply", second_fails)
+    nodes = [node("a", "apply", each=["1", "2", "3"], args={"q": "{{item}}"}),
+             node("b", each=["1", "2"], args={"q": "{{item}}"}, needs=["a"], when="always"), node("c")]
+    result = await run_graph({"nodes": nodes}, world, left=Left(calls=4))
+    assert statuses(result) == {"a": "failed", "b": "ok", "c": "skipped"} and world.left == 0
 
 
 # ── cancelling ───────────────────────────────────────────────────────────
@@ -319,8 +361,8 @@ async def test_a_call_that_ignores_its_cancellation_lets_nothing_run_next_to_it(
         return ToolResult("ok", "finished after all")
 
     world.add("deaf", deaf)
-    limits = Limits(cancel_grace_s=0.05)
-    result = await go(world, node("a", "deaf", timeout_s=0.05, each=["x", "y"], args={"q": "{{item}}"}),
+    limits = Limits(cancel_grace_s=0.3)
+    result = await go(world, node("a", "deaf", timeout_s=1, each=["x", "y"], args={"q": "{{item}}"}),
                       node("b", "change"), node("c"), limits=limits)
     assert statuses(result) == {"a": "timeout", "b": "skipped", "c": "skipped"}
     assert "did not stop when told to" in reasons(result)["a"]
@@ -331,6 +373,32 @@ async def test_a_call_that_ignores_its_cancellation_lets_nothing_run_next_to_it(
         pass
     assert (result.text, [c.status for c in result.run.nodes[0].calls]) == before
     assert [c.index for c in world.calls] == [0], "it went on to the next item after its limit"
+
+
+async def test_a_call_that_was_given_up_is_in_the_log(caplog):
+    """All that is left of it, if the caller went away: it gets no result."""
+    world, release, heard = World(), asyncio.Event(), asyncio.Event()
+
+    async def deaf(call):
+        heard.set()
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+        return ToolResult("ok")
+
+    world.add("deaf", deaf)
+    task = asyncio.create_task(run_graph(
+        {"nodes": [node("a", "deaf", each=["hunter2", "y"], args={"q": "{{item}}"})]}, world,
+        Limits(cancel_grace_s=0.1), graph_id="call_7"))
+    await heard.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [r.getMessage() for r in caplog.records if r.name.startswith("graph_exec")] == [
+        "graph call_7: told to stop and may still be running: a[0] (deaf)"]
+    release.set()
+    while await leftover_tasks():
+        pass
 
 
 async def test_a_call_that_finishes_anyway_does_not_go_on_with_the_next_item():

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
 
 from graph_exec import filters
@@ -15,7 +14,7 @@ from graph_exec.spec import Graph, GraphError, parse
 
 async def run_graph(spec: Any, dispatcher: Dispatcher, limits: Limits = DEFAULT, *,
                     graph_id: str | None = None, spill: Spill | None = None,
-                    left: Callable[[], Left] | None = None) -> GraphResult:
+                    left: Left | None = None) -> GraphResult:
     """Check, run and render a graph. Raises GraphError, with nothing run,
     when it cannot be run as written; anything that goes wrong after that is
     in the result.
@@ -24,8 +23,8 @@ async def run_graph(spec: Any, dispatcher: Dispatcher, limits: Limits = DEFAULT,
     before that is used up, so that what it has is not lost. A host that wants
     to stop a graph and keep what there is uses GraphRun and its `cancel()`."""
     graph = parse(spec, dispatcher.traits, limits)
-    await _check_patterns(graph)
     run = GraphRun(graph, dispatcher, limits, graph_id=graph_id, left=left)
+    await _check_patterns(graph)
     return render(await run.run(), spill)
 
 

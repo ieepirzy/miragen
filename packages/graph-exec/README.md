@@ -28,9 +28,9 @@ harnesses that cannot be a host. Why it is built this way:
 |---|---|
 | `id`, `tool`, `args` | the call. `{{id}}` in an argument is all of that node's output, `{{id.a[0].b}}` a value in its JSON output. A string that is only a reference keeps the value's type. `\{{` is a literal `{{` |
 | `needs` | nodes that must be over first. Nodes referred to are needed anyway |
-| `each` | a list, or a node id (`files`, `files.items`): one call for each item or line, with `{{item}}` in `args` |
+| `each` | a list, or a node id (`files`, `files.items`): one call for each item or line, with `{{item}}` in `args`. At most 16: a longer list is refused, and nothing of it is run |
 | `when` | `ok` (default): every needed node succeeded. `failed`: one of them failed, timed out or was cut off; a denial is none of these. `always` |
-| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}` |
+| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`. `head` and `tail` count lines, or the items of a list that `json` gave |
 | `show` | whether the output is in the result. Default: yes, unless another node uses it. What a call that went wrong said is always shown |
 | `timeout_s` | for the whole node, from its first call, up to the host's limit |
 
@@ -56,11 +56,13 @@ to write instead.
   made. The result then shows the output as it was, and why the filter did not
   fit. What a failed call said is not filtered.
 - **A reference gives all of an output or nothing.** If a part is missing (it was
-  too long, some items were not run, a call was cut off, a filter did not fit),
-  the node that refers to it does not run, and the result says why.
+  too long, an item failed or was not run, a call was cut off, a filter did not
+  fit), the node that refers to it does not run, and the result says why. The
+  output of a single call that failed can be used, with `when`.
 - **Nothing is evaluated.** No expressions, no code. A pattern with special
-  characters is compiled and matched in a child process with a time limit and an
-  empty environment.
+  characters is compiled and matched in a child process with an empty
+  environment, 5 seconds and 256 MB. Where the system cannot limit a process's
+  memory (macOS), only the time counts.
 - **Nothing is left out in silence.** The text has 8,000 characters for all
   outputs, about 2,000 tokens. What does not fit is kept in a file, and the text
   says where, and whether the file has all of it. If the model cannot open files,
@@ -104,11 +106,14 @@ What only the host can get right:
 - A call that a person has to approve becomes `denied`, with a reason such as
   "needs approval, call it directly". The result names it with its final
   arguments, so the model can make that call by itself.
-- If the turn has limits of its own, pass `left=lambda: Left(seconds=..., calls=...)`.
+- If the turn has limits of its own, pass what is left of them when the graph
+  starts: `left=Left(seconds=..., calls=...)`.
 - `ToolTraits(structured=True)` for a tool that gives structured content. If it is
   missing once (a hook changed the output), the text is not parsed in its place:
   a node that needs a value from it does not run.
-- When `call()` is cancelled, end what it started before returning.
+- When `call()` is cancelled, end what it started before returning. A call that
+  goes on is given up after five seconds or so: the result says so, and the logger
+  `graph_exec` names it.
 
 `help_text(limits)` and `input_schema(tools)` give the description and the JSON
 schema for the tool the model sees. `GraphRun` has `cancel()`, for a host that

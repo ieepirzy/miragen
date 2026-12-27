@@ -27,8 +27,7 @@ _LIKE_OURS = re.compile(r"(^|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])(?=== |\[\.\.\.
 
 @dataclass(frozen=True)
 class GraphResult:
-    # Every node succeeded, with all its items, or was skipped because of its
-    # `when`.
+    # Every node succeeded, or was skipped because of its `when`.
     ok: bool
     text: str
     run: GraphRun
@@ -45,7 +44,6 @@ class GraphResult:
             "duration_ms": _ms(run.began, run.over),
             "nodes": [{
                 "id": node.node.id, "tool": node.node.tool, "status": node.status,
-                "reason": node.recorded_reason, "left_out": node.left_out,
                 "calls": [{
                     "index": call.index, "args_digest": call.args_digest, "status": call.status,
                     "outcome": call.outcome, "cut": call.cut, "filter_did_not_fit": bool(call.misfit),
@@ -72,12 +70,10 @@ class _Section:
 
 def render(run: GraphRun, spill: Spill | None = None) -> GraphResult:
     most = run.limits.result_chars
-    head = _summary(run.nodes, most // 2)
-    sections = [_section(node, call, body) for node in run.nodes for call in node.calls
-                if (node.node.show or call.status != "ok" or call.misfit) and (body := _said(call))]
+    head, sections = _summary(run.nodes, most)
     spilled: dict[str, str] = {}
     body = _sections(sections, most - len(head), spill, spilled)
-    ok = all(node.status == "ok" and not node.left_out or node.by_condition for node in run.nodes)
+    ok = all(node.status == "ok" or node.by_condition for node in run.nodes)
     # Half a surrogate pair (JSON can hold one) could not be sent as UTF-8.
     text = (head + body).encode("utf-8", "replace").decode("utf-8")
     return GraphResult(ok=ok, text=text, run=run, spilled=spilled)
@@ -91,28 +87,35 @@ def _section(node: NodeRun, call: CallRun, body: str) -> _Section:
     return _Section(name, frame, body, whole=not call.cut)
 
 
-def _said(call: CallRun) -> str:
-    """What there is to show of a call beside its status."""
+def _said(call: CallRun, reason: int) -> str:
+    """What there is to show of a call beside its status, which has `reason`
+    characters of the reason."""
     if call.status == "denied" and call.label:
         # The model has not seen what the references became, and it may have
         # to make this call by itself.
         args = f"args: {refs.dumps(call.args)}"
         return args if call.text.strip() in ("", call.reason) else f"{args}\n{call.text}"
-    if call.index is None and call.text.strip() == call.reason:
+    if call.index is None and call.text.strip() == call.reason and len(call.reason) <= reason:
         return ""  # the status line says it
     return call.text
 
 
-def _summary(nodes: list[NodeRun], most: int) -> str:
-    """Every node's status. It comes before any output, so an output that
-    imitates it cannot pass for it. When there is too little room, the reasons
-    are shortened, then left out. Statuses stay, and so does every word on
-    something that is missing."""
-    for reason in (200, 80, 0):
+def _summary(nodes: list[NodeRun], most: int) -> tuple[str, list[_Section]]:
+    """Every node's status, and what comes after it. The statuses are first, so
+    an output that imitates them cannot pass for them. The reasons are only
+    shortened, then left out, if there is no room for them: they get what the
+    outputs leave, or half. Statuses stay, and so does every word on something
+    that is missing."""
+    lengths = [0, 80, 200, 4_000]
+    while True:
+        reason = lengths.pop()
         text = _statuses(nodes, reason)
-        if len(text) <= most:
-            break
-    return text
+        sections = [_section(node, call, body) for node in nodes for call in node.calls
+                    if (node.node.show or call.status != "ok" or call.misfit)
+                    and (body := _said(call, reason))]
+        free = most - sum(len(one.frame) + len(one.text) + 1 for one in sections)
+        if not lengths or len(text) <= (free if reason > 200 else max(free, most // 2)):
+            return text, sections
 
 
 def _statuses(nodes: list[NodeRun], reason: int) -> str:
@@ -121,7 +124,7 @@ def _statuses(nodes: list[NodeRun], reason: int) -> str:
         found = [node for node in nodes if node.status == status]
         name = _NAMES.get(status, status)
         if reason and status != "ok":
-            whys = {id(node): "; ".join(filter(None, (node.why(reason), *_missing(node))))
+            whys = {id(node): "; ".join(filter(None, (node.why(reason), _cut_note(node))))
                     for node in found}
             for why in dict.fromkeys(whys.values()):
                 ids = ", ".join(node.node.id for node in found if whys[id(node)] == why)
@@ -134,25 +137,20 @@ def _statuses(nodes: list[NodeRun], reason: int) -> str:
     return "\n".join(out) + "\n"
 
 
-def _missing(node: NodeRun) -> list[str]:
-    """What is not there although the status does not say so."""
-    notes = []
-    if node.left_out:
-        notes.append(f"{node.left_out} more items were NOT run")
-    if any(call.cut for call in node.calls):
-        notes.append("output cut")
-    return notes
+def _cut_note(node: NodeRun) -> str:
+    return "output cut" if any(call.cut for call in node.calls) else ""
 
 
 def _short_notes(node: NodeRun) -> list[str]:
     return ([f"{node.not_run} NOT run"] if node.not_run else []) + (
-        ["cut"] if any(call.cut for call in node.calls) else [])
+        ["cut"] if _cut_note(node) else [])
 
 
 def _notes(node: NodeRun) -> list[str]:
     """Beside an `ok`."""
     notes = [f"{len(node.calls)} calls"] if node.node.each is not None else []
-    notes += _missing(node)
+    if cut := _cut_note(node):
+        notes.append(cut)
     if any(call.misfit for call in node.calls):
         notes.append("the filter did not fit")
     elif node.text and not node.node.show:

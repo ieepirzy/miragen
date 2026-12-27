@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 import pytest
-from graph_fakes import World, echo, fixed
+from graph_fakes import World, fixed
 
 from graph_exec import DirSpill, GraphError, Limits, ToolResult, run_graph
 
@@ -42,16 +42,29 @@ ITEM = {"value": "{{item}}"}
 
 # ── the whole output or nothing ──────────────────────────────────────────
 @pytest.mark.parametrize("user", [
-    node("use", "change", args={"v": "{{read}}"}),
-    node("use", "change", each="read", args={"v": "{{item}}"}),
-    node("use", "change", needs=["read"], when="always", args={"v": "{{read}}"})])
-async def test_items_that_were_not_run_are_missed_by_what_uses_the_rest(user):
+    node("use", "change", args={"v": "{{read}}"}, needs=["read"], when="always"),
+    node("use", "change", each="read", args={"v": "{{item}}"}, needs=["read"], when="always")])
+@pytest.mark.parametrize("wrong", [[1, 2], [3]])
+async def test_items_that_failed_are_missed_by_what_uses_the_rest(user, wrong):
     world = World()
-    world.add("list", numbered(40), read_only=True)
-    world.add("echo", echo, read_only=True)
-    result = await go(world, node("files", "list"), node("read", "echo", each="files", args=ITEM), user)
-    assert world.version == 0 and statuses(result)["use"] == "failed" and not result.ok
-    assert "24 of its items were not run" in result.text
+
+    async def read(call):
+        if call.index in wrong:
+            raise FileNotFoundError("no such file")
+        return ToolResult("ok", f"body of {call.args['value']}")
+
+    world.add("read", read, read_only=True)
+    result = await go(world, node("read", "read", each=list("abcd"), args=ITEM), user)
+    assert world.version == 0 and statuses(result)["use"] == "failed"
+    assert f"(the output of read is not whole: read[{wrong[0]}] failed)" in result.text
+
+
+async def test_items_that_were_not_run_are_missed_by_what_uses_the_rest():
+    world = World()
+    result = await go(world, node("t", "break", each=["1", "2", "3"], args=ITEM),
+                      node("use", "change", args={"v": "{{t}}"}, needs=["t"], when="always"))
+    assert world.version == 1 and statuses(result)["use"] == "failed"
+    assert "the output of t is not whole: 2 of its items were not run" in result.text
 
 
 async def test_a_call_that_did_not_end_has_no_output_to_hand_on():
@@ -63,7 +76,7 @@ async def test_a_call_that_did_not_end_has_no_output_to_hand_on():
         return ToolResult("ok", f"part {call.index}")
 
     world.add("slow", slow, read_only=True)
-    result = await go(world, node("a", "slow", each=["x", "y", "z"], args=ITEM, timeout_s=0.05),
+    result = await go(world, node("a", "slow", each=["x", "y", "z"], args=ITEM, timeout_s=1),
                       node("b", "change", needs=["a"], when="always", args={"v": "{{a}}"}),
                       node("no", "refuse"),
                       node("c", "change", needs=["no"], when="always", args={"v": "{{no}}"}))
@@ -111,7 +124,7 @@ async def test_whatever_a_filter_raises_the_call_succeeded():
 async def test_time_that_ends_in_the_filter_does_not_undo_a_success():
     world = World()
     world.add("make", fixed("a" * 40 + "!"))
-    result = await go(world, node("t", "make", timeout_s=0.3, filter=[{"grep": "(a+)+$"}]),
+    result = await go(world, node("t", "make", timeout_s=1.5, filter=[{"grep": "(a+)+$"}]),
                       node("again", "change", needs=["t"], when="failed"),
                       node("use", "change", args={"v": "{{t}}"}))
     assert statuses(result) == {"t": "ok", "again": "skipped", "use": "failed"} and world.version == 0
@@ -167,18 +180,12 @@ async def test_the_last_lines_are_not_picked_from_what_lost_its_end():
 
 
 # ── what is missing is said ──────────────────────────────────────────────
-@pytest.mark.parametrize("status", ["failed", "unknown", "denied"])
-async def test_missing_parts_are_said_whatever_the_status(status):
+@pytest.mark.parametrize("status", ["ok", "failed", "unknown", "denied"])
+async def test_a_cut_output_is_said_whatever_the_status(status):
     world = World()
-    world.add("list", numbered(40), read_only=True)
-
-    async def some(call):
-        return ToolResult(status if call.index == 3 else "ok", "x", cut=call.index == 3)
-
-    world.add("some", some, read_only=True)
-    result = await go(world, node("files", "list"), node("check", "some", each="files", args=ITEM))
-    assert "24 more items were NOT run; output cut)" in result.text.split("\n\n")[0]
-    assert not result.ok
+    world.add("some", fixed("x", status, cut=True), read_only=True)
+    result = await go(world, node("check", "some"))
+    assert "output cut)" in result.text.split("\n\n")[0]
 
 
 @pytest.mark.parametrize("status", ["ok", "failed"])
@@ -197,20 +204,18 @@ async def test_a_file_is_only_called_all_of_it_if_it_is(status, tmp_path):
 
 async def test_missing_parts_are_said_when_space_is_short():
     world = World()
-    world.add("list", numbered(40), read_only=True)
-    world.add("echo", echo, read_only=True)
     world.add("cutter", fixed("data", cut=True), read_only=True)
 
     async def bad(call):
         return ToolResult("failed", reason=f"{call.node_id} {'E' * 60} the disk is full")
 
     world.add("bad", bad, read_only=True)
-    result = await go(world, node("files", "list"), node("read_all", "echo", each="files", args=ITEM),
-                      node("c", "cutter"), *[node(f"node_number_{i}", "bad") for i in range(24)],
-                      node("each_bad", "bad", each=["1", "2"], args=ITEM), limits=Limits(result_chars=2_000))
+    result = await go(world, node("c", "cutter"), *[node(f"node_number_{i}", "bad") for i in range(24)],
+                      node("change_all", "break", each=["1", "2", "3"], args=ITEM),
+                      limits=Limits(result_chars=2_000))
     head = result.text.split("\n\n")[0]
     assert len(head) <= 1_000 and "EEE" not in head
-    assert "read_all (24 NOT run)" in head and "c (cut)" in head
+    assert "change_all (2 NOT run)" in head and "c (cut)" in head
 
 
 async def test_each_item_that_went_wrong_is_named():
@@ -225,10 +230,46 @@ async def test_each_item_that_went_wrong_is_named():
     result = await go(world, node("r", "read", each=list("abcde"), args=ITEM))
     assert result.text.startswith("failed: r (3 done, [1] failed: FileNotFoundError: no file b, "
                                   "[3] failed: FileNotFoundError: no file d)\n")
-    world.add("bad", fixed("", "failed", reason="x" * 60), read_only=True)
-    result = await go(world, node("r", "bad", each=list(range(16)), args=ITEM))
+
+
+async def test_reasons_are_only_shortened_when_there_is_no_room():
+    world = World()
+
+    async def bad(call):
+        raise ValueError("e" * 120 + f" cause {call.node_id}{call.index}.")
+
+    world.add("bad", bad, read_only=True)
+    many = [node(f"n{i}", "bad") for i in range(26)]
+    each = node("e", "bad", each=list(range(16)), args=ITEM)
+    result = await go(world, *many)
+    assert all(f" cause n{i}None." in result.text for i in range(26)) and len(result.text) < 8_000
+    result = await go(world, each)
+    assert all(f" cause e{i}." in result.text for i in range(16))
+    # With outputs that need the room, they get a line each, then less.
+    world.add("long", fixed("x" * 20_000), read_only=True)
+    result = await go(world, node("long", "long"), each)
     line = result.text.split("\n")[0]
-    assert "[0] failed: xxx" in line and line.endswith(" more went wrong)") and len(line) < 220
+    assert "[0] failed: ValueError" in line and line.endswith(" more went wrong)") and len(line) < 220
+    result = await go(world, node("long", "long"), *many, each)
+    assert len(result.text) <= 8_000 and "eee" in result.text and " cause " not in result.text
+
+
+async def test_a_reason_that_is_shortened_is_shown_as_an_output():
+    """If a call's whole output is its reason, it is shown once: in the status,
+    if that has all of it."""
+    world = World()
+
+    async def bad(call):
+        return ToolResult("failed", f"{call.node_id} {'e' * 180} cause")
+
+    world.add("bad", bad, read_only=True)
+    world.add("long", fixed("x" * 20_000), read_only=True)
+    result = await go(world, node("a", "bad"), node("long", "long"))
+    assert result.text.count(" cause") == 1 and "== a" not in result.text
+    result = await go(world, *[node(f"n{i}", "bad") for i in range(20)], limits=Limits(result_chars=4_000))
+    head, _, body = result.text.partition("\n\n")
+    assert " cause" not in head and "failed: n19 (n19 eee" in head
+    assert "== n0\nn0 eee" in body and "more outputs do not fit" in body
 
 
 async def test_a_change_that_was_cut_off_says_how_far_it_came():
@@ -240,8 +281,8 @@ async def test_a_change_that_was_cut_off_says_how_far_it_came():
         return ToolResult("ok", "")
 
     world.add("rm", remove)
-    result = await go(world, node("del", "rm", each=list("abcde"), args=ITEM, timeout_s=0.05))
-    assert result.text == ("timeout: del (2 done, [2] unknown, 2 not run; over its limit of 0.05 s; "
+    result = await go(world, node("del", "rm", each=list("abcde"), args=ITEM, timeout_s=1))
+    assert result.text == ("timeout: del (2 done, [2] unknown, 2 not run; over its limit of 1 s; "
                            "it may have taken effect)\n")
 
 
@@ -250,11 +291,11 @@ async def test_waiting_for_a_free_place_is_not_the_nodes_own_time():
     world = World()
 
     async def slow(call):
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(1.5)
         return ToolResult("ok", "done")
 
     world.add("slow", slow, read_only=True)
-    result = await go(world, *[node(f"s{i}", "slow") for i in range(8)], node("quick", timeout_s=0.1),
+    result = await go(world, *[node(f"s{i}", "slow") for i in range(8)], node("quick", timeout_s=1),
                       node("plan_b", "change", needs=["quick"], when="failed"))
     assert statuses(result)["quick"] == "ok" and world.version == 0
 
@@ -268,7 +309,7 @@ async def test_what_never_got_a_place_did_not_run():
 
     world.add("hang", hang, read_only=True)
     result = await go(world, node("a", "hang"), node("b"), node("c", each=["1"], args=ITEM),
-                      limits=Limits(max_parallel=1, graph_timeout_s=0.05))
+                      limits=Limits(max_parallel=1, graph_timeout_s=1))
     assert statuses(result) == {"a": "timeout", "b": "skipped", "c": "skipped"}
     assert [c.node_id for c in world.calls] == ["a"]
 
@@ -283,14 +324,14 @@ async def test_a_process_that_stood_still_does_not_give_up_on_its_calls():
             await asyncio.sleep(30)
         finally:
             if call.node_id == "a":
-                time.sleep(0.4)  # noqa: ASYNC251 — the whole process stands still
+                time.sleep(1.5)  # noqa: ASYNC251 — the whole process stands still
             await asyncio.sleep(0.05)
             ended.append(call.node_id)
         return ToolResult("ok")
 
     world.add("hang", hang, read_only=True)
-    result = await go(world, node("a", "hang", timeout_s=0.05), node("b", "hang", timeout_s=0.05),
-                      node("c", "change"), limits=Limits(cancel_grace_s=0.2))
+    result = await go(world, node("a", "hang", timeout_s=1), node("b", "hang", timeout_s=1),
+                      node("c", "change"), limits=Limits(cancel_grace_s=1))
     assert sorted(ended) == ["a", "b"] and not world.active
     assert statuses(result) == {"a": "timeout", "b": "timeout", "c": "ok"}
 
@@ -352,6 +393,22 @@ async def test_an_object_is_one_item_as_text_too(tool):
     assert [c.args["value"] for c in called(world, "del")] == [{"files": ["a", "b"]}]
 
 
+@pytest.mark.parametrize("value", [None, [], {}])
+async def test_a_value_that_holds_nothing_is_an_empty_output(value):
+    """Not the word for it: `rm build/null`."""
+    world = World()
+    world.add("j", fixed(json.dumps({"dir": value})), read_only=True)
+    j = node("a", "j", filter=[{"json": "dir"}])
+    result = await go(world, j, node("rm", "change", args={"value": "build/{{a}}"}),
+                      node("rm_each", "change", each="a", args={"value": "build/{{item}}"}))
+    assert world.version == 0 and "skipped: rm (a is empty)" in result.text
+    assert "a (no output)" in result.text
+    world.add("no", fixed('{"dir": false, "n": 0}'), read_only=True)
+    await go(world, node("a", "no", filter=[{"json": "dir"}]), node("b", args={"v": "{{a}}"}),
+             node("c", "no", filter=[{"json": "n"}]), node("d", args={"v": "{{c}}"}))
+    assert [c.args for c in called(world, "b") + called(world, "d")] == [{"v": "false"}, {"v": "0"}]
+
+
 async def test_an_item_that_is_empty_stops_all_of_them():
     world = World()
     result = await go(world, node("a", "change", each=["x", " ", "y"], args=ITEM))
@@ -398,9 +455,7 @@ async def test_a_value_from_an_output_can_be_too_deep():
 # ── what the host is told ────────────────────────────────────────────────
 async def test_a_graph_that_left_something_out_is_not_ok():
     world = World()
-    world.add("list", numbered(17), read_only=True)
     world.add("none", fixed(" \n"), read_only=True)
-    assert not (await go(world, node("l", "list"), node("e", each="l", args=ITEM))).ok
     assert not (await go(world, node("a", "none"), node("deploy", "change", args={"v": "{{a}}"}))).ok
     assert (await go(world, node("a"), node("b", needs=["a"], when="failed"), node("c", needs=["b"]))).ok
     assert not (await go(world, node("a", "miss"), node("b", needs=["a"], when="always"))).ok
@@ -416,7 +471,7 @@ async def test_the_record_holds_nothing_of_an_output():
         raise RuntimeError(secret)
 
     world.add("crash", crash)
-    world.add("list", numbered(17), read_only=True)
+    world.add("list", fixed("1"), read_only=True)
     result = await go(world, node("a", "bad"), node("b", "rows"), node("c", args={"q": "{{b.x}}"}),
                       node("d", "rows", filter=[{"json": "x"}]), node("e", "crash"),
                       node("f", each=[secret], args=ITEM), node("l", "list"),
@@ -425,8 +480,7 @@ async def test_the_record_holds_nothing_of_an_output():
     record = result.to_dict()
     assert "hunter2" not in json.dumps(record)
     nodes = {n["id"]: n for n in record["nodes"]}
-    assert nodes["c"]["reason"] == "a reference could not be filled in"
-    assert nodes["g"]["left_out"] == 1 and nodes["a"]["left_out"] == 0
+    assert nodes["c"]["status"] == "failed" and nodes["c"]["calls"] == []
     assert nodes["d"]["calls"][0]["filter_did_not_fit"] is True
     world.add("long", fixed("x" * 30), read_only=True)
     cut = await go(world, node("a", "long"), limits=Limits(output_chars=20))
