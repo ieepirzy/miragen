@@ -845,9 +845,9 @@ comes separately (#306). **Until it is merged, a run that was stopped for
 `budget` counts as 0 against `tokens_per_day`.** `exit_reason` is
 recorded already.
 
-Every call the model made is on the run record exactly once, also when it is cut
-off at any point: the gateway records the calls it knows the end of, and the core
-adds the ones it did not.
+Every call that has an `asked` line is on the run record exactly once, wherever the
+turn is cut off: the gateway records the calls it knows the end of, and the core
+adds the others.
 
 ## Where safety lives
 
