@@ -706,7 +706,7 @@ GET /history?run_id=3f2a1b9c&instance=support
 → {"message_count": 8, "messages": [...], "run_id": "3f2a1b9c..."}
 ```
 
-Without `run_id`, returns the newest `limit` messages (default 20, max 200). With `run_id`, returns the message slice that existed right after that run saved history, correlated via the instance's `<instance>.runs.jsonl` sidecar; an unknown or non-history-saving `run_id` returns `404`. If the instance has no history yet, returns an empty list rather than erroring.
+Without `run_id`, returns the newest `limit` messages (default 20, max 200). With `run_id`, returns the message slice that existed right after that run saved history, correlated via the instance's `<instance>.runs.jsonl` sidecar; an unknown or non-history-saving `run_id` returns `404`, and so does a run whose messages are not in the history (any more). If the instance has no history yet, returns an empty list rather than erroring.
 
 ---
 

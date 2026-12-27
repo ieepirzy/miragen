@@ -365,17 +365,17 @@ def _model_harness() -> Harness:
     )
 
 
-def _sidecar_message_count(instance: str, run_id: str) -> int | None:
+def _sidecar_entry(instance: str, run_id: str) -> dict | None:
     """
-    message_count recorded in the instance's sidecar the last time `run_id`
-    saved history, or None if that run never appears there. History only ever
-    grows by appending, so that count is also the prefix length of the current
+    The line the instance's sidecar got the last time `run_id` saved history,
+    or None if that run never appears there. History only ever grows by
+    appending, so its message_count is also the prefix length of the current
     history at save time.
     """
     sidecar = _history_sidecar(instance)
     if not sidecar.exists():
         return None
-    count = None
+    found = None
     for line in sidecar.read_text().splitlines():
         line = line.strip()
         if not line:
@@ -385,8 +385,8 @@ def _sidecar_message_count(instance: str, run_id: str) -> int | None:
         except ValueError:
             continue
         if entry.get("run_id") == run_id:
-            count = entry.get("message_count")
-    return count
+            found = entry
+    return found
 
 
 def _migrate_legacy_history() -> None:
@@ -2622,16 +2622,22 @@ async def get_history(
     Without run_id: newest `limit` messages (default 20, max 200).
     With run_id: the message slice the history held right after that run saved
     it, recovered via the instance's sidecar. 404 if that run never saved
-    history there.
+    history there, or its messages are not in it.
     """
     _check_instance_name(instance)
     messages = _load_history_messages(instance)
 
     if run_id is not None:
-        message_count = _sidecar_message_count(instance, run_id)
-        if message_count is None:
+        entry = _sidecar_entry(instance, run_id)
+        if entry is None or entry.get("message_count") is None:
             raise HTTPException(status_code=404, detail={"error": f"no history entry for run_id '{run_id}'"})
-        sliced = messages[:message_count]
+        # The line is written before the messages, whose write may have failed;
+        # and messages are dropped or overwritten later.
+        mark = entry.get("messages_run_id")
+        if mark and all(message.run_id != mark for message in messages):
+            raise HTTPException(status_code=404, detail={
+                "error": f"the messages of run_id '{run_id}' are not in the history"})
+        sliced = messages[:entry["message_count"]]
         return HistoryResponse(
             message_count=len(sliced),
             messages=simplify_history_messages(sliced),
