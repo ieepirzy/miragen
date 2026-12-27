@@ -13,7 +13,6 @@ import asyncio
 import contextlib
 import contextvars
 import copy
-import fnmatch
 import inspect
 import json
 import logging
@@ -26,17 +25,13 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from miragen.harness.native import api
-from miragen.harness.native.api import UNCHANGED, Answer, Event
+from miragen.harness.native.api import UNCHANGED, Answer, Event, ToolFinished
 from miragen.harness.native.log import LAST_WORDS, REASONS, Log, Stopped, dumps
+from miragen.harness.native.parts import KINDS, Hook, allowed
 from miragen.plugins import Plugin, blame
 
 logger = logging.getLogger("miragen.native")
 
-EVENTS: dict[str, type[Event]] = {e.name: e for e in (
-    api.InputReceived, api.ToolStarting, api.ToolFinished, api.StepFinished, api.TurnFinishing,
-    api.TurnFinished)}
-KINDS = ("change", "decide", "observe")
 STATE_MAX_BYTES = 32 * 1024
 _REASON = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _FIELDS: dict[str, type] = {"note": str, "args": dict, "text": str, "structured": object,
@@ -59,26 +54,6 @@ def fault(exc: BaseException) -> str:
     if isinstance(exc, (Junk, NoAnswer)):
         return f"{type(exc).__name__}: {exc}"
     return blame(exc.__cause__ if isinstance(exc, Escaped) and exc.__cause__ else exc)
-
-
-@dataclass(frozen=True)
-class Hook:
-    plugin: Plugin
-    label: str  # "lab-bench", or "lab-bench#2" for a plugin's second one
-    event: str
-    fn: Callable[[Any, Any], Any]
-    kind: str
-    match: str
-    scope: str
-    order: int
-    timeout_s: float
-    closed: bool  # what its failure means, if it changes or decides
-    state: str = ""  # which of the plugin's states it has
-
-    def minds(self, event: Event) -> bool:
-        tool = getattr(event, "tool", None)
-        return self.event == event.name and (
-            tool is None or fnmatch.fnmatchcase(tool, self.match))
 
 
 @dataclass
@@ -296,7 +271,7 @@ class Hooks:
                 if isinstance(exc, NoAnswer):
                     self.hung.add(hook.label)
             finally:
-                if hook.kind == "change" and isinstance(out.event, api.ToolFinished):
+                if hook.kind == "change" and isinstance(out.event, ToolFinished):
                     # It has seen it only if it gives it back.
                     out.event = replace(out.event, structured=None)
         if answer is not None:
@@ -306,7 +281,7 @@ class Hooks:
     def _fail(hook: Hook, out: Outcome) -> None:
         if not out.failed:
             out.failed, out.by = True, hook.label
-        if isinstance(out.event, api.ToolFinished):
+        if isinstance(out.event, ToolFinished):
             # What it would have removed is not known, so nobody gets the text.
             out.keep = None
             out.event = replace(out.event, text=(
@@ -384,8 +359,3 @@ def as_json(value: Any, what: str) -> str:
         return dumps(value)
     except (TypeError, ValueError):
         raise Junk(f"{what} is not JSON, or nested too deep") from None
-
-
-def allowed(event: Event | type[Event], kind: str) -> frozenset[str]:
-    more = {"change": event.changes, "decide": event.decisions}.get(kind, frozenset())
-    return more | ({"note"} if event.notes else frozenset())

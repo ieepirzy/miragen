@@ -28,10 +28,10 @@ from miragen.harness.native.api import (
     Unavailable, View, cut_middle,
 )
 from miragen.harness.native.hooks import (
-    EVENTS, Hooks, NoAnswer, Notes, Outcome, States, call_plugin, fault, plugin_dir,
+    Hooks, NoAnswer, Notes, Outcome, States, call_plugin, fault, plugin_dir,
 )
 from miragen.harness.native.log import TURN, Log, Stopped
-from miragen.harness.native.parts import Parts
+from miragen.harness.native.parts import EVENTS, Parts
 from miragen.harness.native.usage import usage_of
 from miragen.harness.procs import uncancelled
 from miragen.harness.timing import TurnTimer

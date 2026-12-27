@@ -28,6 +28,7 @@ from miragen.harness.native.calls import serve
 from miragen.harness.native.hooks import call_plugin, fault
 from miragen.harness.native.log import Log, Stopped, Story
 from miragen.harness.native.loop import Limits, Turn
+from miragen.harness.native.parts import NAME
 from miragen.harness.procs import ended
 from miragen.harness.served import ServedLedger
 from miragen.harness.timing import APPROVAL, MODEL, TOOL, TurnTimer
@@ -36,7 +37,6 @@ from miragen.voice import with_voice_guidance
 
 logger = logging.getLogger("miragen.native")
 
-NAME = "native"
 CLOSE_TIMEOUT_S = 10.0
 # The run record has a few words that all harnesses share; the session's log and
 # the message say it more exactly.

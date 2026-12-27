@@ -21,12 +21,13 @@ from miragen.approval import parse_approval_rule
 from miragen.harness.base import parse_harness_model
 from miragen.harness.engineer import is_engineer
 from miragen.harness.native.api import (
-    Call, Facts, Registrar, View,
+    Call, Event, Facts, InputReceived, Registrar, StepFinished, ToolFinished, ToolStarting,
+    TurnFinished, TurnFinishing, View,
 )
-from miragen.harness.native.hooks import EVENTS, KINDS, Hook, allowed
 from miragen.models import AgentProfile, NativeSpec
 from miragen.plugins import Found, Plugin, PluginError, bounded, find, settings_of
 
+NAME = "native"
 GROUP = "miragen.native"
 _BUILTIN = "miragen.harness.native.builtin"
 # name -> where it is. They are on unless the profile switches them off.
@@ -35,6 +36,9 @@ BUILTINS = {
     "memory-packet": f"{_BUILTIN}.memory_packet:plugin",
 }
 RUN_CODE = "run_code"
+EVENTS: dict[str, type[Event]] = {e.name: e for e in (
+    InputReceived, ToolStarting, ToolFinished, StepFinished, TurnFinishing, TurnFinished)}
+KINDS = ("change", "decide", "observe")
 # What a hook may take: agents wait for the first, and expect to at the end.
 HOOK_TIMEOUT_MAX_S = 30.0
 LONG_HOOK_TIMEOUT_MAX_S = 600.0  # turn.finishing: running tests, say
@@ -48,6 +52,26 @@ class PluginTool:
     name: str
     fn: Callable[..., Any]
     call_param: str | None  # the parameter that takes the Call
+
+
+@dataclass(frozen=True)
+class Hook:
+    plugin: Plugin
+    label: str  # "lab-bench", or "lab-bench#2" for a plugin's second one
+    event: str
+    fn: Callable[[Any, Any], Any]
+    kind: str
+    match: str
+    scope: str
+    order: int
+    timeout_s: float
+    closed: bool  # what its failure means, if it changes or decides
+    state: str = ""  # which of the plugin's states it has
+
+    def minds(self, event: Event) -> bool:
+        tool = getattr(event, "tool", None)
+        return self.event == event.name and (
+            tool is None or fnmatch.fnmatchcase(tool, self.match))
 
 
 @dataclass
@@ -254,6 +278,11 @@ class _Registrar(Registrar):
 
     def _ordered(self, order: int) -> int:
         return order if self._order is None else self._order
+
+
+def allowed(event: Event | type[Event], kind: str) -> frozenset[str]:
+    more = {"change": event.changes, "decide": event.decisions}.get(kind, frozenset())
+    return more | ({"note"} if event.notes else frozenset())
 
 
 def exposed(fn: Callable[..., Any], name: str, call_param: str | None,

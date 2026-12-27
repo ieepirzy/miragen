@@ -13,7 +13,7 @@ from httpx import ASGITransport, AsyncClient
 import miragen.app as app_module
 from miragen import plugins as plugins_module
 from miragen.credentials import credential_plan
-from miragen.daemon.core import ValidationFailed, validate_profile_text
+from miragen.daemon.core import LifecycleCore, ValidationFailed, validate_profile_text
 from miragen.factory import register_approval_handler
 from miragen.harness import forget_inactive_harnesses
 from miragen.harness.native import builtin, parts
@@ -90,6 +90,24 @@ def test_what_cannot_be_used_refuses_the_profile(agent, name, plugin, why):
     refuses(agent, why)
 
 
+@pytest.mark.parametrize("event", ["tool.starting", "turn.finishing"])
+def test_a_hook_that_could_refuse_has_to_say_its_kind(agent, event):
+    """A guard whose author forgot the kind would only watch."""
+    agent.plugin("guard", registering(("hook", (event, nothing), {})))
+    refuses(agent, f"'guard': a hook on {event} has to say its kind: `decide` can refuse, "
+                   "`change` can alter the arguments, `observe` can do neither")
+    agent.plugin("guard", registering(("hook", (event, nothing), {"kind": "observe"}),
+                                      ("hook", ("tool.finished", nothing), {})))
+    agent.check()
+
+
+@pytest.mark.parametrize("name", ["../x", "a/b", "Lab", ".hidden", "-x", "a b", "", "x" * 64])
+def test_a_name_that_cannot_be_part_of_a_path_is_refused(agent, name):
+    install(agent.site, "x", plug(name, 1, nothing))
+    agent.plugins[name] = {}
+    refuses(agent, "is not a name a plugin can have: small letters")
+
+
 def test_a_plugin_that_does_not_finish_loading_is_refused(agent, monkeypatch):
     monkeypatch.setattr(plugins_module, "LOAD_TIMEOUT_S", 0.05)
     monkeypatch.setattr(plugins_module.bounded, "__defaults__", (0.05,))
@@ -130,6 +148,24 @@ def test_settings_are_checked_when_the_profile_loads(agent):
     refuses(agent, "only a built-in one is ever on")
     agent.plugins = {"scripted": {"x": 1}}
     refuses(agent, "takes no settings, got x")
+
+
+def test_settings_are_shown_as_the_profile_has_them(agent, monkeypatch):
+    class Keyed(BaseModel):
+        api_key: str
+    key = "sk" + "-from-the-environment"
+    got = []
+    monkeypatch.setenv("LAB_API_KEY", key)
+    agent.plugin("keyed", lambda r: got.append(r.settings.api_key), settings=Keyed)
+    agent.plugins["keyed"] = {"api_key": "${LAB_API_KEY}", "order": 3}
+    profile = agent.profile
+    assert parts.load(profile, agent.root).described()["keyed"] == {
+        "version": "1.0", "settings": {"api_key": "${LAB_API_KEY}", "order": 3}}
+    # Not from a file: nobody can say what in it is a key.
+    again = AgentProfile.model_validate(profile.model_dump())
+    assert parts.load(again, agent.root).described()["keyed"]["settings"] == {
+        "api_key": "(not shown)", "order": "(not shown)"}
+    assert set(got) == {key}
 
 
 def test_a_model_is_needed(agent):
@@ -186,6 +222,21 @@ def test_the_daemon_checks_the_built_ins_and_leaves_the_rest_to_the_agent(tmp_pa
     path.write_text(source(**theirs))
     with pytest.raises(PluginError, match="not installed"):
         load_profile(path)
+
+
+def test_the_daemon_never_imports_a_plugin(agent, tmp_path):
+    """Neither when it checks a profile nor when it works out the agent's keys."""
+    (agent.site / "unwanted.py").write_text("raise SystemExit('imported')")
+    info = agent.site / "unwanted-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: unwanted\nVersion: 1.0\n")
+    (info / "entry_points.txt").write_text("[miragen.native]\nunwanted = unwanted:plugin\n")
+    text = source(spec={"native": {"plugins": {"unwanted": {"api_key_env": "LAB_API_KEY"}}}})
+    core = LifecycleCore(tmp_path / "daemon", None, base_image="ghcr.io/example/miragen:test",
+                         internal_token="t" * 12, environ={}, runner=None, not_found=KeyError)
+    assert validate_profile_text(text)["name"] == "n"
+    assert core._credentials_for("n", text).api_keys == {"LAB_API_KEY"}
+    assert "unwanted" not in sys.modules
 
 
 @pytest.mark.parametrize("over, why", [
