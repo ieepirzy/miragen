@@ -92,7 +92,7 @@ class AgentClient:
         response = self._send("POST", endpoint, f"/instances/{instance}/turns", token, json=body)
         if response.status_code not in (200, 202):
             raise AgentRejected(response.status_code, _detail(response))
-        return response.json()
+        return _object(response)
 
     def put_model_credential(self, endpoint: str, token: str, credential: dict[str, str]) -> None:
         """Hand the agent its workload's refreshed model token."""
@@ -111,7 +111,7 @@ class AgentClient:
         response = self._send("POST", endpoint, f"/runs/{run_id}/{action}", token, **kwargs)
         if response.status_code != 200:
             raise AgentRejected(response.status_code, _detail(response))
-        return response.json()
+        return _object(response)
 
     def events(
         self, endpoint: str, token: str, run_id: str, *, after: int, limit: int = 200
@@ -123,7 +123,7 @@ class AgentClient:
         )
         if response.status_code != 200:
             raise AgentRejected(response.status_code, _detail(response))
-        return response.json()
+        return _object(response)
 
     def get_turn(
         self, endpoint: str, token: str, *, instance: str, turn_id: str
@@ -135,8 +135,7 @@ class AgentClient:
             return None
         if response.status_code != 200:
             raise AgentRejected(response.status_code, _detail(response))
-        record = response.json()
-        return record if isinstance(record, dict) else None
+        return _object(response)
 
     def run_record(self, endpoint: str, token: str, run_id: str) -> dict[str, Any] | None:
         """`GET /runs/{id}`, unchanged; None when the agent has no such run."""
@@ -145,8 +144,19 @@ class AgentClient:
             return None
         if response.status_code != 200:
             raise AgentRejected(response.status_code, _detail(response))
-        record = response.json()
-        return record if isinstance(record, dict) else None
+        return _object(response)
+
+
+def _object(response: httpx.Response) -> dict[str, Any]:
+    """The answer's JSON object. Anything else on a success (a proxy's page,
+    an answer cut short) leaves the outcome unknown."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise AgentOutcomeUnknown(f"agent answered {response.status_code} without a JSON object")
+    return body
 
 
 def _detail(response: httpx.Response) -> str:

@@ -1,10 +1,11 @@
 import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
+from uuid import uuid4
 
 import pytest
 
-from miragen.models import RunRecord, RunUsage, ToolCallRecord, sum_usage
+from miragen.models import RunProvenance, RunRecord, RunUsage, ToolCallRecord, sum_usage
 from miragen.runs import (
     AmbiguousRunIdError,
     RunStore,
@@ -13,6 +14,15 @@ from miragen.runs import (
     simplify_history_messages,
     tokens_used_since,
 )
+
+
+def _backdated(store, **fields) -> RunRecord:
+    """A launched run, still running, that started before every other one."""
+    record = store.start(agent_name="a", trigger="launch", prompt="long", **fields)
+    store._path_for(record).unlink()
+    record = record.model_copy(update={"started_at": record.started_at - timedelta(hours=1)})
+    store.save(record)
+    return record
 
 
 class TestRunStoreStartFinish:
@@ -198,6 +208,36 @@ class TestRunStoreList:
 
 
 class TestRunStoreRetention:
+    def _finish_newer(self, store, count: int) -> None:
+        # A second apart: records are ordered by their start, to the second.
+        newest = max(record.started_at for record in store._iter_records())
+        for n in range(1, count + 1):
+            store.finish(
+                RunRecord(run_id=uuid4().hex, agent_name="a", trigger="cron", status="running",
+                          prompt=f"p{n}", started_at=newest + timedelta(seconds=n)),
+                status="succeeded",
+            )
+
+    def test_a_running_record_is_never_pruned(self, tmp_path):
+        store = RunStore(root=tmp_path, retention=3)
+        long_run = _backdated(store, provenance=RunProvenance(idempotency_key="k"))
+        self._finish_newer(store, 6)
+
+        # A retried launch still finds it instead of starting a second run.
+        assert store.find_by_idempotency_key("k").run_id == long_run.run_id
+        assert len(list(tmp_path.glob("*.json"))) == 4
+
+    def test_the_run_that_just_finished_outlives_its_own_prune(self, tmp_path):
+        store = RunStore(root=tmp_path, retention=3)
+        long_run = _backdated(store)
+        self._finish_newer(store, 6)
+        store.finish(long_run, status="succeeded")
+
+        assert store.get(long_run.run_id).status == "succeeded"
+        self._finish_newer(store, 1)
+        assert store.get(long_run.run_id) is None
+        assert len(list(tmp_path.glob("*.json"))) == 3
+
     def test_prunes_oldest_beyond_retention(self, tmp_path):
         store = RunStore(root=tmp_path, retention=5)
         base = datetime(2026, 1, 1, tzinfo=timezone.utc)
