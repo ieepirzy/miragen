@@ -94,6 +94,7 @@ from miragen.daemon.spawn.kubernetes_workloads import KubernetesWorkloadDriver, 
 from miragen.daemon.spoke.agents import (
     STOPPED_RUN_STATUSES,
     TURN_KEY_MAX,
+    AgentAnswerTooLarge,
     AgentClient,
     AgentOutcomeUnknown,
     AgentRejected,
@@ -119,6 +120,7 @@ from miragen.daemon.spoke.resolve import (
     resolve_allowed,
     source_sha256,
 )
+from miragen.events import EVENT_SCHEMA
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +176,17 @@ _MAX_EVENT_BYTES = 256 * 1024
 _ENVELOPE_KEYS = ("seq", "schema", "type", "ts", "target", "run_id")
 # Hub refusals that concern one item (a delivery, a run, an intent), not the
 # spoke as a whole: that item is dropped or skipped, the loop goes on.
-_ITEM_REFUSALS = frozenset({404, 409, 422})
+_ITEM_REFUSALS = frozenset({404, 409, 413, 422})
+# An item (a run, a delivery, a workload) that failed in a way nobody
+# foresaw, or that the hub cannot take, is left alone this long, doubled each
+# time, so that the others are served meanwhile.
+_HOLD_SECONDS = 5.0
+_HOLD_MAX_SECONDS = 300.0
+# A whole tick that fails like that this often in a row ends the process: the
+# restarts are what a person is alerted about.
+_UNFORESEEN_TICKS = 10
+# What an agent may call a run: it becomes part of an address.
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 # Model tokens live 15 minutes; refresh this far ahead, never more often than
 # the hub mints (once a minute per workload), and retry a failed hand-over.
 _MODEL_REFRESH_MARGIN = timedelta(minutes=5)
@@ -366,6 +378,8 @@ class Spoke:
     version: str = field(default_factory=lambda: spoke_version())
     host_name: Callable[[], str] = socket.gethostname
     started_at: datetime | None = None
+    # Items left alone for now: how often each has failed, and until when.
+    _held: dict[tuple[str, object], tuple[int, float]] = field(default_factory=dict)
     _turns: _Turns = field(default_factory=_Turns)
     _turn_ends: float = float("inf")
     # Claimed deliveries that may be sent only once and wait for a tick.
@@ -574,6 +588,27 @@ class Spoke:
         tracked = self.workloads.get(intent_id)
         return (tracked.slow, tracked.served_at) if tracked is not None else (False, 0.0)
 
+    # -- one item's trouble -----------------------------------------------------
+
+    def _is_held(self, what: str, item: object) -> bool:
+        return self._held.get((what, item), (0, 0.0))[1] > self.monotonic()
+
+    def _hold(self, what: str, item: object) -> None:
+        now = self.monotonic()
+        failures = self._held.get((what, item), (0, 0.0))[0] + 1
+        delay = min(_HOLD_MAX_SECONDS, _HOLD_SECONDS * 2 ** min(failures - 1, 10))
+        self._held[what, item] = (failures, now + delay)
+        # Forget those that are long gone.
+        self._held = {key: (count, until) for key, (count, until) in self._held.items()
+                      if now - until < 2 * _HOLD_MAX_SECONDS}
+
+    def _unforeseen(self, what: str, item: object) -> None:
+        """Called while handling an exception nobody foresaw for this item,
+        such as one an agent's answer provoked: said in full, as an error, and
+        the others go on."""
+        logger.exception("%s %s failed in an unforeseen way; the others go on", what, item)
+        self._hold(what, item)
+
     # -- one tick ---------------------------------------------------------------
 
     def tick(self) -> bool:
@@ -636,20 +671,24 @@ class Spoke:
     def _contained(self, what: str, item: object, handler: Callable[[Any], None],
                    value: Any) -> None:
         """One item's trouble never stops the others. A refusal about the
-        spoke itself (401, 403, 413, 429...) is not one item's, so it ends
-        the tick and the loop backs off."""
+        spoke itself (401, 403, 429...) is not one item's, so it ends the
+        tick and the loop backs off."""
         try:
             handler(value)
+        except HubUnavailable:
+            raise
         except HubRefused as exc:
             if exc.status_code not in _ITEM_REFUSALS:
                 raise
             logger.error("%s %s: %s", what, item, exc)
         except SpawnOperationFailed as exc:
             logger.error("%s %s: the cluster API failed: %s", what, item, exc)
+        except Exception:  # noqa: BLE001 - one item's, whatever it is
+            self._unforeseen(what, item)
 
     def run_forever(self, *, should_stop: Callable[[], bool] = lambda: False,
                     sleep: Callable[[float], None] = time.sleep) -> None:
-        failures = 0
+        failures = unforeseen = 0
         recovered = False
         while not should_stop():
             try:
@@ -657,12 +696,23 @@ class Spoke:
                     self.recover()
                     recovered = True
                 busy = self.tick()
-                failures = 0
+                failures = unforeseen = 0
             except (HubUnavailable, HubRefused, SpawnOperationFailed) as exc:
                 self._check_health()
                 failures += 1
                 delay = self.backoff(failures)
                 logger.warning("%s (%s); retrying in %.0fs", type(exc).__name__, exc, delay)
+                sleep(delay)
+                continue
+            except Exception:  # noqa: BLE001 - not one item's, see _UNFORESEEN_TICKS
+                self._check_health()
+                failures += 1
+                unforeseen += 1
+                if unforeseen >= _UNFORESEEN_TICKS:
+                    raise
+                delay = self.backoff(failures)
+                logger.exception("a tick failed in an unforeseen way (%d in a row);"
+                                 " retrying in %.0fs", unforeseen, delay)
                 sleep(delay)
                 continue
             self._check_health()
@@ -726,6 +776,11 @@ class Spoke:
                 if exc.status_code not in _ITEM_REFUSALS:
                     raise
                 self.pending_acks.pop(intent.intent_id, None)
+            except HubUnavailable:
+                raise
+            except Exception:  # noqa: BLE001 - one item's, whatever it is
+                self.pending_acks.pop(intent.intent_id, None)
+                self._unforeseen("ack", intent.intent_id)
 
     def _labels(self, intent: ClaimedIntent) -> dict[str, str] | str:
         labels = {
@@ -978,6 +1033,8 @@ class Spoke:
     def watch(self) -> None:
         for intent_id, tracked in sorted(self.workloads.items(),
                                          key=lambda item: self._slow_last(item[0])):
+            if self._is_held("workload", intent_id):
+                continue
             try:
                 ended = self._report_status(tracked)
             except HubUnavailable:
@@ -989,6 +1046,9 @@ class Spoke:
                 continue
             except SpawnOperationFailed as exc:
                 logger.warning("watching %s failed: %s", tracked.name, exc)
+                continue
+            except Exception:  # noqa: BLE001 - one item's, whatever it is
+                self._unforeseen("workload", intent_id)
                 continue
             if tracked.last_phase == "absent":
                 self.workloads.pop(intent_id, None)
@@ -1035,8 +1095,21 @@ class Spoke:
             raise
 
     def retry_settles(self) -> None:
-        for pending in list(self.pending_settles.values()):
-            self._settle(pending.delivery, pending.status, pending.detail, pending.result)
+        for delivery_id, pending in list(self.pending_settles.items()):
+            if self._is_held("settle", delivery_id):
+                continue
+            try:
+                self._settle(pending.delivery, pending.status, pending.detail, pending.result)
+            except HubUnavailable:
+                # The hub may be down, or fail on this one alone: next time
+                # the others go first.
+                self._hold("settle", delivery_id)
+                raise
+            except HubRefused:
+                raise
+            except Exception:  # noqa: BLE001 - one item's, whatever it is
+                self.pending_settles.pop(delivery_id, None)
+                self._unforeseen("settle", delivery_id)
 
     def handle_delivery(self, delivery: ClaimedDelivery) -> None:
         pending = self.pending_settles.get(delivery.delivery_id)
@@ -1243,9 +1316,9 @@ class Spoke:
                 mirarun=_mapping(payload.get("mirarun")),
                 credentials=_turn_credentials(delivery.credentials),
             )
-            turn_id = str(accepted.get("turn_id") or "")
-            if not turn_id:
-                raise AgentOutcomeUnknown("the agent accepted the turn without an id")
+            turn_id = accepted.get("turn_id")
+            if not isinstance(turn_id, str) or not _RUN_ID.fullmatch(turn_id):
+                raise AgentOutcomeUnknown("the agent accepted the turn without a usable id")
             self._track_run(delivery, turn_id)
             detail = f"turn {turn_id}" + (" (duplicate)" if accepted.get("duplicate") else "")
             result = None
@@ -1340,13 +1413,20 @@ class Spoke:
 
         The cursor follows the hub's answer (`last_event_sequence`): the hub
         skips events it already has, so the spoke resumes from the hub's
-        position rather than its own. A 413 halves the page size for good and
-        a request without an answer for a while, down to one event; an event
-        too big to send alone goes up as its envelope."""
+        position rather than its own. A 413 halves the page size for good, and
+        a request without an answer or a page larger than the spoke takes for
+        a while, down to one event. An event too big to send alone goes up as
+        its envelope, and one too big even to read as a note that it was
+        there."""
         if run.page is None and not run.caught_up:
             try:
                 page = self.agents.events(endpoint, token, run.agent_run_id,
                                           after=run.after, limit=run.page_limit)
+            except AgentAnswerTooLarge:
+                if run.page_limit > 1:
+                    run.page_limit = max(1, run.page_limit // 2)
+                    return True
+                page = _unread_event(run)
             except AgentOutcomeUnknown:
                 run.page_limit = max(1, run.page_limit // 2)
                 raise
@@ -1418,12 +1498,18 @@ class Spoke:
                 raise
 
     def _relay_run(self, key: str, run: TrackedRun) -> None:
+        if self._is_held("run", key):
+            return
         try:
             with self._item_turn(run):
                 self._pump(key, run)
+            self._held.pop(("run", key), None)
         except _NoTimeLeft:
             return
         except HubUnavailable:
+            # The hub may be down, or fail on this run's page alone: next
+            # time the others go first.
+            self._hold("run", key)
             raise
         except HubRefused as exc:
             if exc.status_code == 404:
@@ -1435,6 +1521,8 @@ class Spoke:
         except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
                 SpawnOperationFailed) as exc:
             logger.warning("relaying events of %s failed: %s", run.agent_run_id, exc)
+        except Exception:  # noqa: BLE001 - one item's, whatever it is
+            self._unforeseen("run", key)
 
     def refresh_model_tokens(self) -> None:
         """Refresh each live workload's model token before it expires and
@@ -1491,11 +1579,18 @@ class Spoke:
                 # Only the workload's name and an exception's type name.
                 logger.warning("model access hand-over to %s failed: %s",
                                tracked.name, type(exc).__name__)
+            except Exception as exc:  # noqa: BLE001 - one item's, whatever it is
+                tracked.model_retry_at = now + _MODEL_MINT_INTERVAL
+                # No traceback: its message could hold the token.
+                logger.error("model access for %s failed in an unforeseen way: %s",
+                             tracked.name, type(exc).__name__)
 
     def _post_result(self, pending: PendingTurnResult) -> None:
         """Post a finished turn's record. A turn still running stays; one the
         agent or the hub no longer knows (404, 409) is dropped."""
         delivery_id = pending.delivery_id
+        if self._is_held("result", delivery_id):
+            return
         tracked = self.workloads.get(pending.intent_id)
         if tracked is None:
             self.pending_results.pop(delivery_id, None)
@@ -1519,6 +1614,7 @@ class Spoke:
         except _NoTimeLeft:
             return
         except HubUnavailable:
+            self._hold("result", delivery_id)
             raise
         except HubRefused as exc:
             if exc.status_code in (404, 409):
@@ -1529,6 +1625,8 @@ class Spoke:
         except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
                 SpawnOperationFailed) as exc:
             logger.warning("reading turn %s failed: %s", pending.turn_id, exc)
+        except Exception:  # noqa: BLE001 - one item's, whatever it is
+            self._unforeseen("result", delivery_id)
 
     def _drain_runs(self, intent_id: UUID) -> bool:
         """Before a workload goes, relay what its runs still have: nothing can
@@ -1576,9 +1674,9 @@ class Spoke:
                 if self._turn_over():
                     return False
         except HubRefused as exc:
-            # 413: one event is too large even alone. Raised, it would keep
-            # this workload from ever being reported ended.
-            if exc.status_code not in _ITEM_REFUSALS | {413}:
+            # 413 included: one event is too large even alone. Raised, it
+            # would keep this workload from ever being reported ended.
+            if exc.status_code not in _ITEM_REFUSALS:
                 raise
             logger.warning("draining events of %s: %s", run.agent_run_id, exc)
         except AgentOutcomeUnknown as exc:
@@ -1588,6 +1686,10 @@ class Spoke:
             if isinstance(exc, AgentUnreachable) and self._turn_over():
                 return False  # out of time, which says nothing about the agent
             logger.warning("draining events of %s failed: %s", run.agent_run_id, exc)
+        except HubUnavailable:
+            raise
+        except Exception:  # noqa: BLE001 - one item's, whatever it is
+            self._unforeseen("run", key)
         self.runs.pop(key, None)
         return True
 
@@ -1602,6 +1704,18 @@ def _iso(value: str | None) -> str | None:
     except ValueError:
         return None
     return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).isoformat()
+
+
+def _unread_event(run: TrackedRun) -> dict[str, Any]:
+    """A page in place of one event the spoke cannot take: that it was there,
+    so the run goes on after it. Sequences are contiguous (miragen/events.py),
+    so its number is known."""
+    seq = run.after + 1
+    logger.warning("event %s of %s is larger than the spoke takes; passed on without its"
+                   " content", seq, run.agent_run_id)
+    return {"run_id": run.agent_run_id, "count": 1, "next_after": seq, "has_more": True,
+            "events": [{"seq": seq, "schema": EVENT_SCHEMA, "type": "event.unread",
+                        "ts": datetime.now(UTC).isoformat(), "truncated": True}]}
 
 
 def _capped(page: dict[str, Any]) -> dict[str, Any]:

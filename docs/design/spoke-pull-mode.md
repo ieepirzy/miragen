@@ -223,6 +223,23 @@ limits, one that answers slowly holds up every other agent, the hub's
   only one request per tick is relayed all the same.
 - A tick that had no time for everyone says so once in the log.
 
+**An agent's answer concerns that agent alone.** The spoke passes on what
+agents write, and an agent can write anything.
+
+- What JSON cannot carry is replaced before it is sent, and counted in the
+  log: half of a surrogate pair with U+FFFD, a number that is not finite with
+  null.
+- An answer over 16 MiB, or over a million values, is not taken. An event page
+  is then read in smaller parts. One event too large by itself goes up as
+  `event.unread`, without its content, and the run goes on after it.
+- Compressed answers are not taken: their real size is unknown.
+- A run, delivery or workload that fails in a way nobody foresaw is logged as
+  an error with its traceback and left alone for 5 seconds, doubled each time
+  up to 5 minutes. So is a run whose page the hub answers with a 5xx, so that
+  the others go first next time.
+- A tick that fails like that as a whole is retried with backoff. Ten in a row
+  end the process, so that its restarts raise an alert.
+
 ## 3. Configuration
 
 Annotated in the module docstring of `miragen/daemon/spoke/config.py`:

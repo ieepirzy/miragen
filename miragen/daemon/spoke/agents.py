@@ -23,13 +23,25 @@ from typing import Any
 
 import httpx
 
-from miragen.daemon.spoke.deadline import DEADLINE, DeadlineTransport
+from miragen.daemon.spoke.deadline import DEADLINE, AnswerTooLarge, DeadlineTransport
 from miragen.daemon.spoke.redact import scrub
+from miragen.daemon.spoke.wire import Unsendable, encode
 
 TURN_KEY_MAX = 200  # TurnRequest.idempotency_key max_length
 # RunStatus (miragen/models.py) values in which a run is not running: its
 # event stream is complete until something resumes it.
+# The most an agent may answer with. An event page holds up to 200 events and
+# is read again in smaller parts when it is larger than this; a run's record
+# holds 100,000 characters of output and 2,000 per tool call.
+MAX_ANSWER_BYTES = 16 * 1024 * 1024
+# The most values in it, counted by the characters that separate them. Parsed,
+# `[],[],` takes over 20 times its size, and the spoke's container has 512 MiB.
+# Commas inside text count too, so a page of tables may be read in parts.
+MAX_ANSWER_VALUES = 1_000_000
 STOPPED_RUN_STATUSES = frozenset({"succeeded", "failed", "interrupted", "suspended", "abandoned"})
+
+
+_MAX_DETAIL_BYTES = 64 * 1024
 
 
 class AgentRejected(Exception):
@@ -49,11 +61,16 @@ class AgentOutcomeUnknown(Exception):
     connection, a 5xx). For at-most-once kinds this is `uncertain`."""
 
 
+class AgentAnswerTooLarge(AgentOutcomeUnknown):
+    """The agent's answer is larger than the spoke takes."""
+
+
 class AgentClient:
     def __init__(self, *, timeout: float = 30.0, transport: httpx.BaseTransport | None = None,
                  monotonic: Callable[[], float] = time.monotonic):
-        """`timeout` limits a whole request, its answer included."""
-        self._client = httpx.Client(timeout=timeout, transport=transport or DeadlineTransport())
+        """`timeout` limits a whole request, its answer included, and
+        MAX_ANSWER_BYTES the answer's size."""
+        self._client = httpx.Client(timeout=timeout, transport=transport or DeadlineTransport(max_bytes=MAX_ANSWER_BYTES))
         self._timeout = timeout
         self._monotonic = monotonic
         self._until: float | None = None
@@ -84,11 +101,22 @@ class AgentClient:
             if now >= self._until:
                 raise AgentUnreachable("no time left for this agent; not sent")
             until = min(until, self._until)
+        headers = {"X-Miragen-Token": token}
+        if "json" in kwargs:
+            try:
+                kwargs["content"], _ = encode(kwargs.pop("json"))
+            except Unsendable as exc:
+                raise AgentRejected(422, "the request cannot be written as JSON") from exc
+            headers["Content-Type"] = "application/json"
         try:
             response = self._client.request(
                 method, endpoint.rstrip("/") + path,
-                headers={"X-Miragen-Token": token}, extensions={DEADLINE: until}, **kwargs,
+                headers=headers, extensions={DEADLINE: until}, **kwargs,
             )
+        except AnswerTooLarge as exc:
+            raise AgentAnswerTooLarge(str(exc)) from exc
+        except (httpx.InvalidURL, UnicodeError) as exc:
+            raise AgentRejected(400, "the request has no valid address") from exc
         except httpx.ConnectError as exc:
             raise AgentUnreachable(type(exc).__name__) from exc
         except httpx.HTTPError as exc:
@@ -179,9 +207,12 @@ class AgentClient:
 def _object(response: httpx.Response) -> dict[str, Any]:
     """The answer's JSON object. Anything else on a success (a proxy's page,
     an answer cut short) leaves the outcome unknown."""
+    content = response.content
+    if content.count(b",") + content.count(b"[") + content.count(b"{") > MAX_ANSWER_VALUES:
+        raise AgentAnswerTooLarge(f"over {MAX_ANSWER_VALUES} values")
     try:
         body = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         body = None
     if not isinstance(body, dict):
         raise AgentOutcomeUnknown(f"agent answered {response.status_code} without a JSON object")
@@ -190,10 +221,15 @@ def _object(response: httpx.Response) -> dict[str, Any]:
 
 def _detail(response: httpx.Response) -> str:
     """The peer's error detail, bounded and scrubbed of anything token-shaped."""
+    if len(response.content) > _MAX_DETAIL_BYTES:
+        return "a long error answer"
     try:
         body = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return scrub(response.text[:200])
     if isinstance(body, dict) and isinstance(body.get("detail"), str):
         return scrub(body["detail"][:200])
-    return scrub(str(body)[:200])
+    try:
+        return scrub(str(body)[:200])
+    except RecursionError:
+        return "an unreadable error answer"

@@ -1,10 +1,11 @@
-"""HTTP requests with a limit on the whole request.
+"""HTTP requests with a limit on the whole request, in time and in size.
 
 httpx's timeouts are per read and per write: a server that sends one byte
 now and then never runs into them. The spoke handles its workloads one after
 another, so one such agent would hold up all the others. This transport
 gives each request one deadline, from connecting to the last byte of the
-answer, by shortening every socket wait to what is left of it.
+answer, by shortening every socket wait to what is left of it. An answer
+over `max_bytes` is cut off as it arrives, before it fills the spoke's memory.
 """
 
 from __future__ import annotations
@@ -20,6 +21,10 @@ DEADLINE = "miragen_deadline"
 # A write waits per send, so a large one is handed over in parts and the
 # deadline is looked at between them.
 _WRITE_BYTES = 16 * 1024
+
+
+class AnswerTooLarge(httpx.TransportError):
+    """The answer has more bytes than the transport takes."""
 
 
 class _Stream(httpcore.NetworkStream):
@@ -73,7 +78,11 @@ class _Backend(httpcore.NetworkBackend):
 class DeadlineTransport(httpx.BaseTransport):
     """One connection per request. The deadline is `time.monotonic()` seconds
     in the request's `extensions[DEADLINE]`; without one, only the ordinary
-    timeouts apply. The answer is read whole before it is returned."""
+    timeouts apply. The answer is read whole before it is returned, and only
+    as it is: a compressed one could be many times larger than it looks."""
+
+    def __init__(self, *, max_bytes: int) -> None:
+        self._max_bytes = max_bytes
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         until = request.extensions.get(DEADLINE)
@@ -84,10 +93,22 @@ class DeadlineTransport(httpx.BaseTransport):
         url = httpcore.URL(scheme=request.url.raw_scheme, host=request.url.raw_host,
                            port=request.url.port, target=request.url.raw_path)
         extensions = {k: v for k, v in request.extensions.items() if k == "timeout"}
+        headers = [(name, value) for name, value in request.headers.raw
+                   if name.lower() != b"accept-encoding"]
+        body = bytearray()
         try:
-            with httpcore.ConnectionPool(network_backend=_Backend(left)) as pool:
-                answer = pool.request(request.method, url, headers=request.headers.raw,
-                                      content=request.read(), extensions=extensions)
+            with (
+                httpcore.ConnectionPool(network_backend=_Backend(left)) as pool,
+                pool.stream(request.method, url, content=request.read(), extensions=extensions,
+                            headers=[*headers, (b"Accept-Encoding", b"identity")]) as answer,
+            ):
+                if any(name.lower() == b"content-encoding" and value.lower() != b"identity"
+                       for name, value in answer.headers):
+                    raise httpx.DecodingError("the answer is compressed", request=request)
+                for chunk in answer.iter_stream():
+                    body += chunk
+                    if len(body) > self._max_bytes:
+                        raise AnswerTooLarge(f"over {self._max_bytes} bytes", request=request)
         except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
             # Nothing was sent.
             raise httpx.ConnectError(str(exc), request=request) from exc
@@ -95,5 +116,5 @@ class DeadlineTransport(httpx.BaseTransport):
             raise httpx.ReadTimeout(str(exc), request=request) from exc
         except (httpcore.NetworkError, httpcore.ProtocolError) as exc:
             raise httpx.TransportError(str(exc), request=request) from exc
-        return httpx.Response(answer.status, headers=answer.headers, content=answer.content,
+        return httpx.Response(answer.status, headers=answer.headers, content=bytes(body),
                               request=request)
