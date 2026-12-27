@@ -1,0 +1,248 @@
+"""The MCP server as a harness meets it: a program that is started, spoken to
+and stopped."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from mcp import ClientSession, StdioServerParameters, types
+from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamable_http_client
+from test_graph_local_commands import FAMILY, alive, pids
+
+from graph_exec.local.config import Command, Config, ConfigError
+from graph_exec.local.tools import TOKEN_ENV
+from graph_exec.mcp_server import RECORD, build, main
+
+TOKEN = "a-token-that-is-made-up-for-tests"
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "a.txt").write_text("alpha\n")
+    (root / "long.txt").write_text("line\n" * 5_000)
+    (root / ".env").write_text("KEY=secret\n")
+    (tmp_path / "family.py").write_text(FAMILY)
+    argv = json.dumps([sys.executable, str(tmp_path / "family.py"), str(tmp_path)])
+    (tmp_path / "graph.toml").write_text(f"[commands.family]\nargv = {argv}\n")
+    return root
+
+
+def command(project: Path, *more: str) -> StdioServerParameters:
+    env = {**os.environ, "XDG_CACHE_HOME": str(project.parent / "cache"), "PYTHONUNBUFFERED": "1"}
+    return StdioServerParameters(command=sys.executable, env=env, cwd=project,
+                                 args=["-m", "graph_exec.mcp_server", "--root", str(project), *more])
+
+
+@contextlib.asynccontextmanager
+async def connected(project: Path, *more: str):
+    async with stdio_client(command(project, *more)) as (read, write), \
+            ClientSession(read, write) as session:
+        await session.initialize()
+        yield session
+
+
+def text(result: types.CallToolResult) -> str:
+    (block,) = result.content
+    assert isinstance(block, types.TextContent)
+    return block.text
+
+
+READ = {"id": "a", "tool": "read", "args": {"path": "a.txt"}}
+
+
+async def test_a_graph_over_stdio(project):
+    async with connected(project) as session:
+        (tool,) = (await session.list_tools()).tools
+        assert tool.name == "run_graph" and tool.annotations and tool.annotations.readOnlyHint
+        assert tool.annotations.destructiveHint is False
+        assert (await session.list_tools()).tools == [tool]
+
+        result = await session.call_tool("run_graph", {"nodes": [
+            READ, {"id": "b", "tool": "read", "args": {"path": ".env"}}]})
+        assert not result.isError and result.structuredContent is None
+        assert text(result) == "denied: b (.env: this server does not read '.env')\nok: a\n\n== a\nalpha\n"
+        assert result.meta and [n["status"] for n in result.meta[RECORD]["nodes"]] == ["ok", "denied"]
+
+        result = await session.call_tool("run_graph", {"nodes": [{"id": "a", "tool": "reed"}]})
+        assert result.isError and "Nothing was run" in text(result)
+        assert (await session.call_tool("run_graph", {})).isError
+        assert (await session.call_tool("other", {"nodes": [READ]})).isError
+
+
+async def test_what_was_cut_can_be_read_with_the_next_graph(project):
+    async with connected(project) as session:
+        result = text(await session.call_tool("run_graph", {"nodes": [
+            {"id": "a", "tool": "read", "args": {"path": "long.txt"}}]}))
+        assert len(result) <= 8_000
+        kept = result.partition("all of it: ")[2].partition(" ...]")[0]
+        again = await session.call_tool("run_graph", {"nodes": [
+            {"id": "a", "tool": "read", "args": {"path": kept, "offset": 4_999}}]})
+        assert text(again).endswith("== a\nline\nline\n")
+
+
+async def test_a_command_makes_the_tool_one_that_may_change_things(project):
+    async with connected(project, "--config", str(project.parent / "graph.toml")) as session:
+        (tool,) = (await session.list_tools()).tools
+        assert tool.annotations and tool.annotations.readOnlyHint is False
+        assert tool.annotations.destructiveHint is True and "family {}: runs" in (tool.description or "")
+
+
+FAMILY_GRAPH = {"nodes": [{"id": "a", "tool": "family"}]}
+
+
+async def test_a_cancelled_request_ends_what_it_started(project):
+    async with connected(project, "--config", str(project.parent / "graph.toml")) as session:
+        asked = asyncio.create_task(session.call_tool("run_graph", FAMILY_GRAPH))
+        started = await pids(project.parent, 3)
+        number = session._request_id - 1
+        await session.send_notification(types.ClientNotification(types.CancelledNotification(
+            params=types.CancelledNotificationParams(requestId=number))))
+        await gone(started)
+        with contextlib.suppress(Exception):
+            await asked  # the SDK answers a cancelled request with an error
+        # The server is still there.
+        assert not (await session.call_tool("run_graph", {"nodes": [READ]})).isError
+
+
+async def gone(started: list[int]) -> None:
+    ends = time.monotonic() + 10
+    while any(alive(pid) for pid in started):
+        assert time.monotonic() < ends, "something the server started is still running"
+        await asyncio.sleep(0.02)
+
+
+@pytest.mark.parametrize("how", ["SIGTERM", "SIGINT", "end of input"])
+async def test_a_server_that_is_stopped_leaves_nothing_running(project, how):
+    parameters = command(project, "--config", str(project.parent / "graph.toml"))
+    server = await asyncio.create_subprocess_exec(
+        parameters.command, *parameters.args, env=parameters.env, cwd=project,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    assert server.stdin
+    for message in (
+        {"id": 1, "method": "initialize", "params": {
+            "protocolVersion": types.LATEST_PROTOCOL_VERSION, "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}}},
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/call", "params": {"name": "run_graph", "arguments": FAMILY_GRAPH}},
+    ):
+        server.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
+    started = await pids(project.parent, 3)
+    if how == "end of input":
+        server.stdin.close()
+    else:
+        server.send_signal(getattr(signal, how))
+    async with asyncio.timeout(15):
+        assert await server.wait() == 0
+    assert not any(alive(pid) for pid in started)
+
+
+@contextlib.asynccontextmanager
+async def serving(project: Path, *more: str):
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    parameters = command(project, "--http", f"127.0.0.1:{port}", *more)
+    server = await asyncio.create_subprocess_exec(
+        parameters.command, *parameters.args, env={**(parameters.env or {}), TOKEN_ENV: TOKEN},
+        cwd=project, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        for _ in range(500):
+            with contextlib.suppress(OSError):
+                socket.create_connection(("127.0.0.1", port), 1).close()
+                break
+            await asyncio.sleep(0.02)
+        yield port, server
+    finally:
+        if server.returncode is None:
+            server.terminate()
+        async with asyncio.timeout(15):
+            await server.wait()
+
+
+async def test_http_takes_only_the_token(project):
+    async with serving(project) as (port, _):
+        url = f"http://127.0.0.1:{port}/mcp"
+        hello = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": types.LATEST_PROTOCOL_VERSION, "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}}}
+        accept = {"Accept": "application/json, text/event-stream"}
+        right = {**accept, "Authorization": f"Bearer {TOKEN}"}
+        async with httpx.AsyncClient(trust_env=False) as client:
+            for wrong in ({}, {"Authorization": "Bearer x"}, {"Authorization": f"Bearer {TOKEN}x"},
+                          {"Authorization": TOKEN}):
+                assert (await client.post(url, json=hello, headers={**accept, **wrong})).status_code == 401
+            assert (await client.post(url, json=hello, headers=right)).status_code == 200
+            # A web page that points its own name at this address.
+            assert (await client.post(url, json=hello, headers={**right, "Host": "evil.example"})
+                    ).status_code == 421
+            assert (await client.post(url, json=hello, headers={**right, "Origin": "http://evil.example"})
+                    ).status_code == 403
+
+
+async def test_a_graph_over_http_and_a_stop_in_the_middle(project):
+    config = str(project.parent / "graph.toml")
+    async with serving(project, "--config", config) as (port, server):
+        async with httpx.AsyncClient(trust_env=False, headers={"Authorization": f"Bearer {TOKEN}"}) as client:
+            with contextlib.suppress(Exception):  # the connection breaks when the server stops
+                async with streamable_http_client(f"http://127.0.0.1:{port}/mcp", http_client=client) \
+                        as (read, write, _), ClientSession(read, write) as session:
+                    await session.initialize()
+                    result = await session.call_tool("run_graph", {"nodes": [READ]})
+                    assert text(result) == "ok: a\n\n== a\nalpha\n"
+                    asked = asyncio.create_task(session.call_tool("run_graph", FAMILY_GRAPH))
+                    started = await pids(project.parent, 3)
+                    server.terminate()
+                    async with asyncio.timeout(15):
+                        await server.wait()
+                    asked.cancel()
+        assert server.returncode is not None
+        await gone(started)
+
+
+def test_http_needs_a_token(project, monkeypatch, capsys):
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
+    with pytest.raises(SystemExit, match="needs a token of 24 characters"):
+        main(["--root", str(project), "--http", "127.0.0.1:1"])
+    monkeypatch.setenv(TOKEN_ENV, TOKEN)
+    with pytest.raises(SystemExit, match="HOST:PORT"):
+        main(["--root", str(project), "--http", "8080"])
+    with pytest.raises(SystemExit, match="every root must be a folder"):
+        main(["--root", str(project / "none")])
+
+
+def test_a_home_folder_is_no_default(project, monkeypatch):
+    monkeypatch.setenv("HOME", str(project))
+    monkeypatch.chdir(project)
+    with pytest.raises(ConfigError, match="say which folders"):
+        build(Config())
+    assert build(Config(roots=(project,))).tools.read_only
+
+
+def test_the_definition_stays_the_same(project):
+    config = Config(roots=(project,), commands=(Command("tests", ("pytest",)),))
+    first, second = build(config), build(config)
+    assert first.tool == second.tool
+    schema = first.tool.inputSchema["properties"]["nodes"]["items"]["properties"]["tool"]
+    assert schema["enum"] == sorted(first.tools.names)
+
+
+def test_kept_outputs_of_other_projects_are_apart(project):
+    other = project.parent / "other"
+    other.mkdir()
+    folders = {build(Config(roots=roots)).tools.paths.also_read
+               for roots in ((project,), (other,), (project, other))}
+    assert len(folders) == 3

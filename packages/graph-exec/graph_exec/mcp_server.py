@@ -30,7 +30,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
-from starlette.routing import Mount
+from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from graph_exec import DirSpill, GraphError, GraphResult, Limits, __version__, help_text, input_schema
@@ -53,7 +53,7 @@ class Service:
         # whole prompt again.
         self.tool = types.Tool(
             name=TOOL, description=f"{help_text(limits)}\nTools:\n{tools.about()}",
-            inputSchema=input_schema(tools.names, limits),
+            inputSchema=input_schema(tools.names),
             annotations=types.ToolAnnotations(
                 title="Run a graph of tool calls", readOnlyHint=tools.read_only,
                 destructiveHint=not tools.read_only, openWorldHint=False))
@@ -144,6 +144,14 @@ class Guard:
         await self.app(scope, receive, send)
 
 
+class _Endpoint:
+    def __init__(self, manager: StreamableHTTPSessionManager) -> None:
+        self._manager = manager
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self._manager.handle_request(scope, receive, send)
+
+
 def http_app(service: Service, token: str, hosts: Sequence[str]) -> ASGIApp:
     manager = StreamableHTTPSessionManager(
         service.server(), security_settings=TransportSecuritySettings(allowed_hosts=list(hosts)))
@@ -156,7 +164,7 @@ def http_app(service: Service, token: str, hosts: Sequence[str]) -> ASGIApp:
             finally:
                 await service.close()
 
-    return Guard(Starlette(routes=[Mount("/mcp", app=manager.handle_request)], lifespan=lifespan),
+    return Guard(Starlette(routes=[Route("/mcp", _Endpoint(manager))], lifespan=lifespan),
                  token)
 
 
@@ -179,7 +187,8 @@ def build(config: Config) -> Service:
         if here in (Path(here.anchor), Path.home()):
             raise ConfigError(f"started in {here}: say which folders may be read with --root")
         config = Config(**{**vars(config), "roots": (here,)})
-    limits = Limits(result_chars=config.result_chars)
+    limits = Limits(result_chars=config.result_chars, graph_timeout_s=config.time_limit_s,
+                    max_node_timeout_s=max(config.time_limit_s, Limits.max_node_timeout_s))
     # A folder for each set of roots: one project's outputs are not another's.
     names = "\n".join(sorted(os.path.realpath(root) for root in config.roots))
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")

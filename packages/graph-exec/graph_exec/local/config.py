@@ -42,6 +42,7 @@ class Config:
     refuse: tuple[str, ...] = ()
     commands: tuple[Command, ...] = ()
     result_chars: int = DEFAULT.result_chars
+    time_limit_s: float = DEFAULT.graph_timeout_s
     log: Path | None = None
     source: Path | None = None
 
@@ -52,7 +53,7 @@ def load(path: Path) -> Config:
     except (OSError, ValueError) as exc:
         raise ConfigError(f"{path}: {exc}") from None
     try:
-        known = {"roots", "refuse", "commands", "result_chars", "log"}
+        known = {"roots", "refuse", "commands", "result_chars", "time_limit_s", "log"}
         if unknown := sorted(raw.keys() - known):
             raise ConfigError(f"unknown setting {', '.join(unknown)}; there is: "
                               + ", ".join(sorted(known)))
@@ -60,10 +61,14 @@ def load(path: Path) -> Config:
         chars = raw.get("result_chars", DEFAULT.result_chars)
         if not isinstance(chars, int) or not 2_000 <= chars <= 100_000:
             raise ConfigError("result_chars is a number from 2,000 to 100,000")
+        seconds = raw.get("time_limit_s", DEFAULT.graph_timeout_s)
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 1 <= seconds <= 86_400:
+            raise ConfigError("time_limit_s is a number of seconds, 1 or more")
         log = raw.get("log")
         return Config(
             roots=tuple(base / os.path.expanduser(root) for root in _texts(raw, "roots")),
             refuse=_texts(raw, "refuse"), result_chars=chars, source=path,
+            time_limit_s=float(seconds),
             log=base / os.path.expanduser(log) if isinstance(log, str) else None,
             commands=tuple(_command(name, one) for name, one
                            in _table(raw.get("commands", {}), "commands").items()))

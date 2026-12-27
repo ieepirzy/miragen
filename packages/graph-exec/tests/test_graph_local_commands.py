@@ -139,6 +139,7 @@ def test_the_file(tmp_path):
         roots = ["project"]
         refuse = ["*.sqlite"]
         result_chars = 6000
+        time_limit_s = 50
         log = "calls.jsonl"
         [commands.tests]
         argv = ["pytest", "-q"]
@@ -146,7 +147,7 @@ def test_the_file(tmp_path):
         read_only = true
     """))
     assert config.roots == (tmp_path / "project",) and config.log == tmp_path / "calls.jsonl"
-    assert (config.refuse, config.result_chars) == (("*.sqlite",), 6000)
+    assert (config.refuse, config.result_chars, config.time_limit_s) == (("*.sqlite",), 6000, 50.0)
     (tests,) = config.commands
     assert (tests.name, tests.argv, tests.read_only) == ("tests", ("pytest", "-q"), True)
     assert tests.allows("-k") and tests.allows("tests/x.py") and not tests.allows("x tests/x.py")
@@ -156,6 +157,7 @@ def test_the_file(tmp_path):
     ("root = 'x'", "unknown setting root"),
     ("roots = 'x'", "roots is a list of texts"),
     ("result_chars = 10", "from 2,000 to 100,000"),
+    ("time_limit_s = 0", "time_limit_s is a number of seconds"),
     ("[commands.read]\nargv = ['x']", "choose another name"),
     ("[commands.x]", '"argv" is the command as a list'),
     ("[commands.x]\nargv = 'rm -r'", "argv is a list of texts"),
