@@ -12,7 +12,14 @@ from uuid import UUID
 import pytest
 
 from miragen.daemon.spoke.config import SpokeConfigInvalid
-from miragen.daemon.spoke.resolve import EdfRefused, resolve_allowed, source_sha256
+from miragen.daemon.spoke import resolve as spoke_resolve
+from miragen.daemon.spoke.resolve import (
+    EdfRefused,
+    resolution_result,
+    resolve_allowed,
+    shape_error,
+    source_sha256,
+)
 from miragen.edf import resolve_edf
 from tests.spoke_fakes import offered_delivery, offered_intent
 from tests.test_kubernetes_workloads import NS
@@ -147,6 +154,81 @@ def test_an_edf_nested_too_deep_is_invalid_and_the_loop_goes_on():
     assert _settle(world, good)["result"]["resolution"] == "resolved"
 
 
+def _policy(section=ALLOW):
+    return _config(namespaces={NS: {"classes": ["ephemeral"], "organizations": [str(TENANT)],
+                                    "edf": section}}).namespaces[NS].edf
+
+
+def _nested(levels: int, value) -> dict:
+    for _ in range(levels):
+        value = {"x": value}
+    return value
+
+
+def test_an_edf_with_too_many_elements_is_refused_before_it_is_validated(monkeypatch):
+    # The limit is lowered: the real one bounds the validator's memory, which
+    # a test on a shared machine must not try out.
+    monkeypatch.setattr(spoke_resolve, "MAX_EDF_ELEMENTS", 40)
+    validated = []
+    monkeypatch.setattr(spoke_resolve, "validate_edf", lambda d: validated.append(d))
+    for edf in (_with(workspace={"repositories": [{}] * 41}),
+                _with(variables={f"V{i}": "x" for i in range(41)}),
+                _with(workspace={"repositories": [[{}] * 6] * 6})):
+        with pytest.raises(EdfRefused, match="more than 40 elements"):
+            resolve_allowed(edf, _policy())
+    assert validated == []
+
+
+def test_the_shape_limits_are_exact(monkeypatch):
+    monkeypatch.setattr(spoke_resolve, "MAX_EDF_ELEMENTS", 5)
+    monkeypatch.setattr(spoke_resolve, "MAX_EDF_DEPTH", 4)
+    assert shape_error({"a": [1, 2], "b": {"c": 1}}) is None  # 5 elements
+    assert "elements" in shape_error({"a": [1, 2], "b": {"c": 1, "d": 1}})
+    assert shape_error(_nested(3, {})) is None  # 4 levels
+    assert "levels deep" in shape_error(_nested(4, {}))
+    assert "levels deep" in shape_error([[[[[]]]]])
+
+
+@pytest.mark.parametrize("levels", range(250, 257))
+def test_no_depth_the_serializer_gives_up_at_gets_past_the_refusal(monkeypatch, levels):
+    # With the depth limit out of the way: validating, dumping and measuring
+    # give up at different depths, and each is a refusal.
+    monkeypatch.setattr(spoke_resolve, "MAX_EDF_DEPTH", 1000)
+    edf = _with(targets=[{"name": "staging", "deep": _nested(levels, {})}])
+    try:
+        resolution_result(resolve_allowed(edf, _policy({**ALLOW, "targets": ["staging"]})), "a" * 64)
+    except EdfRefused as refused:
+        assert "could not be processed" in str(refused)
+
+
+@pytest.mark.parametrize("number", [float("inf"), float("-inf"), float("nan")])
+def test_a_number_that_is_not_json_is_refused(number):
+    # The resolver would write it down as null: another document than the
+    # one that was hashed.
+    policy = _policy({**ALLOW, "targets": ["staging"]})
+    edf = _with(targets=[{"name": "staging", "weight": [number]}])
+    with pytest.raises(EdfRefused, match="not finite"):
+        resolve_allowed(edf, policy)
+
+
+def test_an_edf_over_the_size_limit_is_refused():
+    edf = _with(variables={"X": "x" * spoke_resolve.MAX_JSON_BYTES})
+    with pytest.raises(EdfRefused, match="the EDF is over"):
+        resolve_allowed(edf, _policy())
+
+
+def test_the_flags_a_preset_stands_for_need_that_preset():
+    flags = {"git": True, "github": True, "shell": True, "webSearch": True,
+             "runtimeDiscovery": True}
+    written_out = _with(tools=flags)
+    with pytest.raises(EdfRefused) as refused:
+        resolve_allowed(written_out, _policy({"presets": []}))
+    assert {e["loc"] for e in refused.value.errors} == {f"spec.tools.{f}" for f in flags}
+    assert all(e["code"] == "spoke_refused" for e in refused.value.errors)
+    resolve_allowed(written_out, _policy())
+    resolve_allowed(_with(tools=dict.fromkeys(flags, False)), _policy({"presets": []}))
+
+
 @pytest.mark.parametrize("steps", [2500, 6000])  # a 422 and a 413 from the hub
 def test_an_edf_that_resolves_to_more_than_the_hub_takes_is_invalid(steps):
     world = _world()
@@ -188,6 +270,20 @@ def test_the_errors_are_bounded_and_repeat_no_credential():
         assert all(len(e["message"]) <= 310 and len(e["loc"]) <= 210 for e in errors)
 
 
+@pytest.mark.parametrize("before", [250, 270, 290, 1000, 1020])
+def test_a_credential_across_a_cut_leaves_no_piece(before):
+    secret = "sk" + "A1b2" * 12
+    text = ("x y " * 300)[:before] + " " + secret + " tail" * 100
+    (error,) = EdfRefused([{"loc": "", "message": text}]).errors
+    assert "skA1" not in error["message"] and len(error["message"]) <= 300
+
+
+def test_a_long_run_of_credentials_does_not_bring_the_last_piece_into_view():
+    secret = "sk" + "A1b2" * 50  # redacting the first ones shortens the text
+    (error,) = EdfRefused([{"loc": "", "message": f"{secret} " * 20}]).errors
+    assert "skA1" not in error["message"]
+
+
 def test_resolving_opens_nothing_and_runs_nothing():
     # The document names a server, a repository and commands. Validating and
     # resolving it touches no socket, file or process (audit hook events).
@@ -226,6 +322,30 @@ def test_a_namespace_this_spoke_does_not_serve_for_that_tenant_is_rejected(names
     assert settled["status"] == "rejected" and "result" not in settled
 
 
+def test_the_agents_own_namespace_wins_over_the_one_the_hub_names():
+    other = "agents-other"
+    base = {"classes": ["ephemeral"], "organizations": [str(TENANT)]}
+    world = World(namespaces={NS: base, other: {**base, "edf": ALLOW}})
+    intent = world.running()  # in NS, which resolves nothing
+    payload = {"revision_id": "11111111-1111-4111-8111-111111111111", "edf": EDF,
+               "source_sha256": source_sha256(EDF), "namespace": other}
+    delivery = world.deliver(intent, kind="resolve", payload=payload)
+    world.spoke.tick()
+    result = _settle(world, delivery)["result"]
+    assert result["resolution"] == "invalid"
+    assert "no edf allowlist" in result["errors"][0]["message"]
+
+
+@pytest.mark.parametrize("change", [{"edf": None}, {"edf": "x"}, {"source_sha256": None}])
+def test_a_resolve_without_its_document_or_hash_is_rejected(change):
+    world = _world()
+    delivery = _resolve_delivery(world)
+    delivery["payload"].update(change)
+    world.spoke.tick()
+    settled = _settle(world, delivery)
+    assert settled["status"] == "rejected" and "is missing" in settled["detail"]
+
+
 # -- the launch re-check ------------------------------------------------------
 
 def _launch(world: World, environment, profile=PROFILE) -> dict:
@@ -257,6 +377,18 @@ def test_a_launch_whose_hash_differs_is_refused_and_never_forwarded():
     delivery = _launch(world, {"edf": EDF, "resolved_sha256": "0" * 64})
     settled = _settle(world, delivery)
     assert settled["status"] == "rejected" and "different hash" in settled["detail"]
+    assert not _turns(world)
+
+
+@pytest.mark.parametrize("environment", [
+    {}, [], "x", 0, False, {"edf": EDF}, {"resolved_sha256": "a" * 64},
+    {"edf": None, "resolved_sha256": "a" * 64}, {"edf": EDF, "resolved_sha256": None},
+])
+def test_a_launch_with_a_malformed_environment_is_refused_not_unchecked(environment):
+    world = _world()
+    delivery = _launch(world, environment)
+    settled = _settle(world, delivery)
+    assert settled["status"] == "rejected" and "payload.environment" in settled["detail"]
     assert not _turns(world)
 
 
@@ -343,6 +475,50 @@ def test_an_agent_started_before_the_pin_gets_no_work_until_it_is_applied_again(
     taken = world.deliver(intent)
     world.spoke.tick()
     assert _settle(world, taken)["status"] == "accepted"
+
+
+def _unpinned_world():
+    from miragen.daemon.spoke.loop import workload_name
+
+    world = World(namespaces={NS: {"classes": ["ephemeral"], "organizations": [str(TENANT)],
+                                   "runtime_class": "gvisor"}})
+    intent = world.running()
+    name = workload_name(UUID(intent["intent_id"]))
+    del world.k8s.objects["jobs"][name]["spec"]["template"]["spec"]["runtimeClassName"]
+    return world, intent, name
+
+
+def test_outside_the_pin_nothing_resumes_but_abandon_and_discard_still_pass():
+    world, intent, _ = _unpinned_world()
+    resume = world.deliver(intent, kind="resume", payload={"run_id": "t-1", "prompt": "go on"})
+    abandon = world.deliver(intent, kind="abandon", payload={"run_id": "t-1"})
+    discard = world.deliver(intent, kind="discard", payload={"instance": "main"})
+    world.spoke.tick()
+    assert _settle(world, resume)["status"] == "rejected"
+    assert "RuntimeClass" in _settle(world, resume)["detail"]
+    sent = [w for who, w in world.timeline if who == "agent"]
+    assert not any(w.endswith("/resume") for w in sent)
+    for allowed in (abandon, discard):
+        assert "RuntimeClass" not in (_settle(world, allowed).get("detail") or "")
+    assert any("/abandon" in w for w in sent) and any("instances/main" in w for w in sent), sent
+
+
+def test_a_restarted_spoke_names_the_agents_outside_the_pin(caplog):
+    world, _, name = _unpinned_world()
+    world.spoke.recover()
+    assert any(name in r.message and "RuntimeClass 'gvisor'" in r.message for r in caplog.records)
+    caplog.clear()
+    world.k8s.objects["jobs"][name]["spec"]["template"]["spec"]["runtimeClassName"] = "gvisor"
+    world.spoke.recover()
+    assert not any("RuntimeClass" in r.message for r in caplog.records)
+
+
+def test_an_unknown_top_level_key_is_warned_about(caplog):
+    _config(heartbeats={"interval_seconds": 5})
+    assert any("heartbeats" in r.message for r in caplog.records)
+    caplog.clear()
+    _config(heartbeat={"interval_seconds": 5}, poll={}, agent_timeout_seconds=5)
+    assert not caplog.records
 
 
 def test_an_intent_is_refused_when_its_template_does_not_run_under_the_pinned_class():

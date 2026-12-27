@@ -116,7 +116,9 @@ Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
 - **`namespaces.<name>.edf`** (optional): what an EDF resolved for that
   namespace may name: `presets`, `tool_servers` (an MCP server URL, exact,
   or a prefix when the entry ends with `/`) and `targets`. A namespace
-  without it resolves no EDF. An EDF names no image; the class template's
+  without it resolves no EDF. A tool flag (`git`, `shell`, `webSearch`...) is
+  allowed when an allowed preset turns it on, whether or not the EDF names
+  the preset. An EDF names no image; the class template's
   image is what runs. What follows a prefix must be plain path segments: no
   `..`, escape or query.
 - **`namespaces.<name>.runtime_class`** (optional): the RuntimeClass every
@@ -127,7 +129,11 @@ Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
 
 An unknown key in a namespace or its `edf` stops the spoke at start: a
 misspelt pin must not read as none. Ship the image that knows a key before
-the config that uses it.
+the config that uses it. An unknown key at the top of the file is only logged
+as a warning.
+
+Agents already running outside a namespace's `runtime_class` are listed in a
+warning when the spoke starts.
 
 ### EDF resolution in the cluster
 
@@ -148,7 +154,9 @@ agent needs to run. It settles the delivery:
 
 Resolving is a pure function of the document. Nothing it names is run,
 fetched or read, and it needs no credential. An EDF, and its resolved form,
-may be at most 256 KiB, the hub's own limit; whatever else goes wrong with
+may be at most 256 KiB, the hub's own limit. An EDF may be nested at most 64
+levels deep and have at most 20,000 elements, checked before anything
+validates it; the hub refuses the same when an environment is created. Whatever else goes wrong with
 one is an `invalid`, never an exception in the loop. Errors are cut to 50 of
 300 characters and scrubbed of what looks like a credential. Resolves are
 handled after the other deliveries of a claim.

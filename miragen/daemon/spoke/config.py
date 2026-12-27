@@ -48,6 +48,7 @@ and templates this file names. Nothing here ever comes from the hub.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,6 +61,8 @@ import yaml
 from miragen.daemon.spawn.kubernetes_workloads import WORKLOAD_CLASSES, WorkloadTemplate
 from miragen.model_token import gateway_url_allowed
 
+logger = logging.getLogger(__name__)
+
 _DNS1123 = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _LABEL_KEY = re.compile(r"^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
 
@@ -68,6 +71,8 @@ _LABEL_KEY = re.compile(r"^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?[A-Za-z0-9]([
 # `.` or `..` segment, escape, query or backslash, which a client or a server
 # could read as a path outside the prefix.
 _PLAIN_PATH = re.compile(r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+)*/?")
+_TOP_KEYS = frozenset({"hub", "poll", "images", "classes", "namespaces", "network_label_keys",
+                       "agent_timeout_seconds", "heartbeat"})
 _NAMESPACE_KEYS = frozenset({"classes", "organizations", "edf", "runtime_class"})
 _EDF_KEYS = ("presets", "tool_servers", "targets")
 
@@ -179,6 +184,12 @@ def load_config(path: str | Path) -> SpokeConfig:
 
 
 def parse_config(raw: dict[str, Any]) -> SpokeConfig:
+    unknown = set(raw) - _TOP_KEYS
+    if unknown:
+        # A warning only: nothing up here narrows what may run, and a config
+        # may be ahead of the image. But `heartbeats:` must not go unnoticed.
+        logger.warning("spoke config: ignoring unknown keys %s",
+                       sorted(str(k) for k in unknown))
     hub = _mapping(raw, "hub")
     url = str(hub.get("url") or "")
     if not url.startswith("https://") and not url.startswith("http://"):

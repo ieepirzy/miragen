@@ -269,7 +269,8 @@ class Spoke:
         """Pick up the workloads this spoke already runs, from their labels
         and annotations. Event cursors are not recovered (see the design
         note): a run's relay restarts only when the hub delivers to it again."""
-        for namespace in self.config.namespaces:
+        for namespace, policy in self.config.namespaces.items():
+            unpinned = []
             for item in self.driver.list_managed(namespace):
                 try:
                     intent_id = UUID(item.annotations[INTENT_ANNOTATION])
@@ -293,6 +294,14 @@ class Spoke:
                     model_expires_at=(self.clock() if template is not None
                                       and template.model_gateway_url else None),
                 )
+                if policy.runtime_class is not None and self.driver.runtime_class(
+                        namespace, item.name, item.workload_class) != policy.runtime_class:
+                    unpinned.append(item.name)
+            if unpinned:
+                logger.warning(
+                    "%s: %s do not run under RuntimeClass '%s', which the namespace requires;"
+                    " they get no work until they are applied again",
+                    namespace, ", ".join(sorted(unpinned)), policy.runtime_class)
         self.resync_open_runs()
 
     def resync_open_runs(self) -> None:
