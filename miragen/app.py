@@ -9,8 +9,10 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Callable
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from collections.abc import Callable, Iterator
+from contextlib import (
+    AbstractContextManager, asynccontextmanager, contextmanager, nullcontext, suppress,
+)
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -623,36 +625,51 @@ def _cut_run(run_id: str) -> None:
     get_broker().withdraw_run(run_id)
 
 
+@contextmanager
+def _logging_errors(run_id: str | None) -> Iterator[None]:
+    """For a step of ending a failed run: an error in it is logged, and
+    neither stops the other steps nor hides why the run failed."""
+    try:
+        yield
+    except Exception:
+        logger.error("could not write down all of how run %s ended", run_id, exc_info=True)
+
+
 async def _record_unfinished(
     record: RunRecord, live: LiveRun, *, ending: dict[str, str], outcome: str,
-    output: str | None, **finish: Any,
+    output: str | None, step: Callable[[], AbstractContextManager] = nullcontext, **finish: Any,
 ) -> str | None:
     """End a run that has no result, keeping what it had done as far as its
     harness knows: output, usage and tool calls. What the harness does not say
     stays unknown (None), never 0. `outcome` is the memory's word for the
-    ending. Returns the output kept."""
+    ending. Each step is done inside `step()`. Returns the output kept."""
     partial = live.turn.partial.result if live.turn is not None else None
     calls = partial.tool_calls if partial is not None else []
     output = output or (partial.output if partial is not None else None) or None
     usage = partial.usage if partial is not None else None
     if _run_store is not None:
-        _finish_run(
-            record, **ending, output=output, usage=usage, tool_calls=calls,
-            tool_call_count=len(calls) if partial is not None else None,
-            tool_call_failures=(sum(1 for c in calls if not c.ok)
-                                if partial is not None else None),
-            **finish,
-        )
-        _write_model_run_events(record.run_id, tool_calls=calls, usage=usage, output=output,
-                                error=ending["error"], cancelled=live.requested)
-        _record_audio_artifacts(record.run_id)
+        with step():
+            _finish_run(
+                record, **ending, output=output, usage=usage, tool_calls=calls,
+                tool_call_count=len(calls) if partial is not None else None,
+                tool_call_failures=(sum(1 for c in calls if not c.ok)
+                                    if partial is not None else None),
+                **finish,
+            )
+            # The last event says what the record says. A stop asked for too
+            # late to cut the turn has not ended it.
+            _write_model_run_events(record.run_id, tool_calls=calls, usage=usage, output=output,
+                                    error=ending["error"],
+                                    cancelled=ending["status"] == STOPPED_STATUS)
+            _record_audio_artifacts(record.run_id)
     if _memory is not None:
-        await _memory.finish_turn(
-            instance=record.instance, run_id=record.run_id, trigger=record.trigger,
-            status=outcome, error=ending["error"],
-            # A failure is remembered as its error.
-            summary=output if outcome != "failed" else None,
-        )
+        with step():
+            await _memory.finish_turn(
+                instance=record.instance, run_id=record.run_id, trigger=record.trigger,
+                status=outcome, error=ending["error"],
+                # A failure is remembered as its error.
+                summary=output if outcome != "failed" else None,
+            )
     return output
 
 
@@ -660,17 +677,21 @@ async def _record_failed(
     record: RunRecord | None, live: LiveRun, exc: Exception, *,
     instance: str | None, output: str | None = None,
 ) -> None:
-    """End a run that ended with an error."""
+    """End a run that ended with an error. Raises none of its own: the caller
+    raises `exc`."""
+    run_id = record.run_id if record is not None else None
     if record is not None:
         output = await _record_unfinished(
             record, live, outcome="failed", output=output,
+            step=lambda: _logging_errors(run_id),
             ending={"status": "failed", "error": str(exc),
                     "exit_reason": getattr(exc, "exit_reason", None) or EXIT_ERROR},
             timings=getattr(exc, "timings", None),
             session_rotated=getattr(exc, "session_rotated", None))
     if _bridge_memory is not None:
-        await _bridge_memory.finish(instance=instance, run_id=record.run_id if record else None,
-                                    output=output, status="failed")
+        with _logging_errors(run_id):
+            await _bridge_memory.finish(instance=instance, run_id=run_id,
+                                        output=output, status="failed")
 
 
 async def _record_cut(

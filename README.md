@@ -686,7 +686,7 @@ GET /runs/3f2a1b9c
 → {"run_id": "3f2a1b9c...", "status": "succeeded", "output": "...", "tool_calls": [...], ...}
 ```
 
-A run that fails keeps what is known of it: the text so far as `output`, the tool calls, the usage, and `exit_reason` (`usage_limit` for `tokens_per_run` or `max_steps`, `timeout`, or `error` for anything else). What the harness could not say is `null`, not 0. A call that was in progress has `ok: false` and `outcome: "unknown"`: it may have taken effect.
+A run that fails keeps what is known of it: the text so far as `output`, the tool calls, the usage, and `exit_reason` (`usage_limit` for `tokens_per_run` or `max_steps`, `timeout`, or `error` for anything else). What the harness could not say is `null`, not 0. A request that was cut in the middle of its answer may be missing from the usage, so a failed run's total can be too low. A call that was in progress has `ok: false` and `outcome: "unknown"`: it may have taken effect.
 
 `/run/async` is the non-blocking counterpart to `/run` — useful when a caller (notably miragen-mcp, with its own timeout) can't hold a connection open for a long-running agent:
 

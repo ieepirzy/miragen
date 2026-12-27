@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 
 import pytest
 
@@ -210,7 +211,8 @@ async def test_a_call_whose_carrier_is_gone_is_in_the_record():
         assert gateway.calls_so_far(log) == log.calls
 
 
-async def test_a_stopped_runs_calls_are_not_recorded_twice():
+@pytest.mark.parametrize("carrier_goes_too", [False, True])
+async def test_a_stopped_runs_calls_are_not_recorded_twice(carrier_goes_too):
     gateway = ToolGateway(grok.profile(), runtime_tools=[slow])
     with gateway.turn("chat", "r1") as log:
         carrier = asyncio.create_task(
@@ -219,5 +221,9 @@ async def test_a_stopped_runs_calls_are_not_recorded_twice():
             await asyncio.sleep(0)
         gateway.cut_run("r1")
         assert len(gateway.calls_so_far(log)) == 1
-        await carrier
+        if carrier_goes_too:  # the stop ends the agent's process as well
+            carrier.cancel()
+        with suppress(asyncio.CancelledError):
+            await carrier
+        assert carrier.cancelled() is carrier_goes_too
         assert len(log.calls) == len(gateway.calls_so_far(log)) == 1

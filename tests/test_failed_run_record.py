@@ -17,8 +17,10 @@ from pydantic_ai.usage import RequestUsage
 import miragen.app as app_module
 from miragen.events import events_path
 from miragen.factory import build_agent
+from miragen.harness import pydantic_ai as pydantic_ai_harness
 from miragen.harness.base import HarnessResult
 from miragen.models import AgentProfile, ToolCallRecord
+from miragen.run_control import STOPPED_ERROR
 from miragen.runs import RunStore
 
 BOOM = "provider went away"
@@ -143,7 +145,9 @@ async def test_a_failed_stream_keeps_what_it_spent_and_did(world):
     await by_route(c, "/run/stream")
     record, events = await ending(c)
     assert (record.status, record.error, record.exit_reason) == ("failed", BOOM, "error")
-    assert record.usage.requests >= 1 and record.usage.input_tokens and record.usage.output_tokens
+    # One answered request, counted and listed once.
+    assert record.usage.requests == len(record.usage.calls) == 1
+    assert record.usage.input_tokens and record.usage.output_tokens
     assert [(t.tool_name, t.ok) for t in record.tool_calls] == [("look", True)]
     assert events[-1]["type"] == "turn.failed" and events[-1]["usage"]["input_tokens"]
 
@@ -208,8 +212,9 @@ async def test_a_stream_that_breaks_off_in_a_tool_call_counts_it_too(world):
     rounds = iter([0, 1])
 
     async def breaks_off(_messages, _info):
-        yield {1: DeltaToolCall("look", json.dumps({"path": "/a"}), tool_call_id="c1")}
-        if next(rounds) == 1:
+        n = next(rounds)
+        yield {1: DeltaToolCall("look", json.dumps({"path": "/a"}), tool_call_id=f"c{n}")}
+        if n == 1:
             raise RuntimeError(BOOM)
 
     use()
@@ -255,6 +260,20 @@ async def test_unknown_stays_unknown(world):
     record, _events = await ending(c)
     # No request was answered: nothing is known of tokens, and no tool ran.
     assert record.usage is None and record.tool_call_count == 0
+
+
+async def test_not_knowing_what_it_did_does_not_hide_why_it_failed(world, monkeypatch):
+    c, use = world
+    use(says(LOOK), RuntimeError(BOOM))
+
+    def broken(*_a):
+        raise KeyError("a message nobody expected")
+
+    monkeypatch.setattr(pydantic_ai_harness, "extract_partial_details", broken)
+    await by_route(c, "/run")
+    record, _events = await ending(c)
+    assert (record.status, record.error) == ("failed", BOOM)
+    assert (record.usage, record.tool_call_count) == (None, None)
 
 
 class SilentHarness:
@@ -336,14 +355,16 @@ async def test_a_launch_that_cannot_be_stored_does_not_read_as_running(world, mo
 class Recorder:
     """Stands in for the memory lifecycle and the memory bridge."""
 
-    def __init__(self):
+    def __init__(self, error: Exception | None = None):
         self.finished: list[dict] = []
-
-    async def finish_turn(self, **kw):
-        self.finished.append(kw)
+        self.error = error
 
     async def finish(self, **kw):
         self.finished.append(kw)
+        if self.error is not None:
+            raise self.error
+
+    finish_turn = finish
 
 
 @pytest.mark.parametrize("path, step, said", [
@@ -367,6 +388,91 @@ async def test_both_memories_hear_of_a_failed_run(world, monkeypatch, path, step
     assert [(k["status"], k["error"], k["summary"]) for k in memory.finished] == [
         ("failed", BOOM, None)]
     assert [(k["status"], k["output"]) for k in bridge.finished] == [("failed", said)]
+
+
+@pytest.mark.parametrize("path", ["/run", "/run/stream"])
+@pytest.mark.parametrize("breaks", ["turn", "memory step"])
+async def test_trouble_with_the_ending_does_not_hide_why_the_run_failed(
+        world, monkeypatch, caplog, path, breaks):
+    """The record can't be written and the memory is down: the error is still
+    the run's own, and both memories are asked."""
+    c, use = world
+    use(RuntimeError(BOOM))
+    memory, bridge = Recorder(OSError("memory is down")), Recorder(OSError("bridge is down"))
+
+    async def context(**_kw):
+        if breaks == "memory step":
+            raise RuntimeError(BOOM)
+
+    def disk_full(*_a, **_kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(app_module, "_memory_context", context)
+    monkeypatch.setattr(app_module, "_memory", memory)
+    monkeypatch.setattr(app_module, "_bridge_memory", bridge)
+    monkeypatch.setattr(app_module._run_store, "finish", disk_full)
+    seen = []
+    live_run = app_module._live_run
+    monkeypatch.setattr(app_module, "_live_run", lambda r: seen.append(live_run(r)) or seen[0])
+    record_failed = app_module._record_failed
+
+    async def watched(record, live, exc, **kw):
+        await record_failed(record, live, exc, **kw)  # raises nothing
+        seen.append(str(exc))
+
+    monkeypatch.setattr(app_module, "_record_failed", watched)
+    await by_route(c, path)
+    async with asyncio.timeout(10):
+        await seen[0].finished.wait()
+    assert seen[1:] == [BOOM]
+    assert [k["error"] for k in memory.finished] == [BOOM]
+    assert [k["status"] for k in bridge.finished] == ["failed"]
+    logged = [caplog.handler.format(r) for r in caplog.records if "how run" in r.getMessage()]
+    assert [next(e for e in ("disk full", "memory is down", "bridge is down") if e in line)
+            for line in logged] == ["disk full", "memory is down", "bridge is down"]
+    assert app_module._active_runs == 0
+
+
+class Closing:
+    """A harness whose turn may already have its ending when it is asked to
+    stop, and that takes a while to close its process."""
+
+    name = "closing"
+
+    def __init__(self, settled: bool):
+        self.settled = settled
+        self.closing, self.closed = asyncio.Event(), asyncio.Event()
+
+    async def run(self, turn):
+        turn.partial.settled = self.settled
+        self.closing.set()
+        await self.closed.wait()
+        raise RuntimeError(BOOM)
+
+
+@pytest.mark.parametrize("settled, status, error, last", [
+    # Failed already: the stop came too late to end it.
+    (True, "failed", BOOM, {"type": "turn.failed", "error": {"message": BOOM}, "usage": None}),
+    (False, "abandoned", STOPPED_ERROR, {"type": "turn.cancelled", "usage": None}),
+])
+async def test_the_last_event_says_what_the_record_says(
+        world, monkeypatch, settled, status, error, last):
+    c, use = world
+    use()
+    harness = Closing(settled)
+    monkeypatch.setattr(app_module, "_harness", harness)
+    run_id = (await c.post("/run/async", json={"prompt": "go"})).json()["run_id"]
+    await harness.closing.wait()
+    stop = asyncio.create_task(c.post(f"/runs/{run_id}/abandon"))
+    async with asyncio.timeout(10):
+        while not app_module._run_store.get(run_id).cancel_requested_at:
+            await asyncio.sleep(0.01)
+    harness.closed.set()
+    record, events = await ending(c)
+    answer = await stop
+    assert (record.status, record.error) == (status, error)
+    assert {k: v for k, v in events[-1].items() if k in ("type", "error", "usage")} == last
+    assert answer.status_code == (409 if settled else 200)
 
 
 @pytest.mark.parametrize("steps, status", [
