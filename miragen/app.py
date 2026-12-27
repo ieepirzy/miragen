@@ -2707,6 +2707,8 @@ async def rotate_instance(name: str):
         info = await rotate(name)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"instance '{name}' has no session") from None
+    except InstanceBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"instance": name, **info}
 
 

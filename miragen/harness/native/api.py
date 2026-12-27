@@ -272,6 +272,8 @@ class Message:
 
 @dataclass(frozen=True, kw_only=True)
 class ModelRequest:
+    """To be read only: the messages of the next request are the same objects."""
+
     model: str  # spec.model without "native:"
     system: str
     tools: tuple[ToolSpec, ...]
@@ -400,11 +402,13 @@ class Registrar(ABC):
         5 s."""
 
     @abstractmethod
-    def hook(self, event: str, fn: Callable[[Any, Any], Any], *, kind: Kind = "observe",
+    def hook(self, event: str, fn: Callable[[Any, Any], Any], *, kind: Kind | None = None,
              match: str = "*", scope: Scope = "turn", state: str = "", order: int = 0,
              timeout_s: float = 5.0, on_failure: Literal["closed", "open"] = "closed") -> None:
         """Answer an event, by its full name.
 
+        `kind`: "observe" if not given. It has to be given for tool.starting and
+        turn.finishing, where a guard that only observes would guard nothing.
         `match`: a pattern for the whole name of the tool, with * ? and [abc].
         `state`: which of the plugin's states it has. Hooks and tools that name the
         same one, in the same scope, share it; "" is one like any other. Only one

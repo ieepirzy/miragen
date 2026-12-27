@@ -57,7 +57,7 @@ class Parts:
     facts: Facts
     effort: str | None = None  # the profile's
     plugins: list[Found] = field(default_factory=list)
-    settings: dict[str, Any] = field(default_factory=dict)  # name -> as the profile gave them
+    settings: dict[str, Any] = field(default_factory=dict)  # name -> as the profile's file has them
     model: Callable[..., Any] | None = None
     tools: dict[str, PluginTool] = field(default_factory=dict)
     prompts: list[tuple[int, str, str]] = field(default_factory=list)  # order, plugin, text
@@ -66,8 +66,8 @@ class Parts:
     closers: list[tuple[str, Callable[[], Any]]] = field(default_factory=list)
 
     def described(self) -> dict[str, Any]:
-        """The enabled plugins, for the log: another set, version or setting
-        starts a new cached prefix."""
+        """The enabled plugins, for the log. A setting is shown as it is written in
+        the profile: a `${KEY}` in it stays a name."""
         return {p.plugin.name: {"version": p.version, "settings": self.settings[p.plugin.name]}
                 for p in self.plugins}
 
@@ -126,11 +126,18 @@ def load(profile: AgentProfile, home: Path, *, builtins_only: bool = False) -> P
         bounded(lambda: found.plugin.register(registrar), f"plugin '{name}': registering it")
         registrar.closed = True
         parts.plugins.append(found)
-        parts.settings[name] = given
+        parts.settings[name] = _as_written(native, name, given)
     if not left_out:
         _check_complete(parts)
     parts.views.sort(key=lambda v: v[:2])
     return parts
+
+
+def _as_written(native: NativeSpec, name: str, given: Mapping[str, Any]) -> dict[str, Any]:
+    if native._written is None:  # not from a file, so nobody can say what may be shown
+        return {setting: "(not shown)" for setting in sorted(given)}
+    written = native._written.get(name)
+    return dict(written) if isinstance(written, dict) else {}
 
 
 def ungated(profile: AgentProfile, parts: Parts) -> list[str]:
@@ -208,13 +215,17 @@ class _Registrar(Registrar):
         self._add("view", fn)
         self._parts.views.append((self._ordered(order), self._plugin.name, fn))
 
-    def hook(self, event: str, fn: Callable[[Any, Any], Any], *, kind: str = "observe",
+    def hook(self, event: str, fn: Callable[[Any, Any], Any], *, kind: str | None = None,
              match: str = "*", scope: str = "turn", state: str = "", order: int = 0,
              timeout_s: float = 5.0, on_failure: str = "closed") -> None:
         self._add("hook", fn)
         if event not in EVENTS:
             raise self._error(f"there is no event '{event}'; there are {', '.join(EVENTS)}")
         about = EVENTS[event]
+        if kind is None and event in ("tool.starting", "turn.finishing"):
+            raise self._error(f"a hook on {event} has to say its kind: `decide` can refuse, "
+                              "`change` can alter the arguments, `observe` can do neither")
+        kind = kind or "observe"
         if kind not in KINDS:
             raise self._error(f"a hook's kind is one of {', '.join(KINDS)}")
         if kind != "observe" and allowed(about, kind) <= {"note"}:

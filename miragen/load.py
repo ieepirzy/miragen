@@ -335,6 +335,8 @@ def load_profile(
 
     # Validate + coerce via Pydantic
     profile = AgentProfile.model_validate(raw)
+    if profile.spec is not None and profile.spec.native is not None:
+        profile.spec.native._written = uninterpolated["spec"]["native"].get("plugins") or {}
 
     # Eagerly resolve capabilities so we catch unknown names at load time
     # rather than at agent construction time (model tier only — executor

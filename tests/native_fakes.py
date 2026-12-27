@@ -14,12 +14,15 @@ import types
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from miragen.factory import register_approval_handler
 from miragen.harness import build_model_harness, check_profile
 from miragen.harness.base import HarnessResult, HarnessTurn
 from miragen.harness.native.api import (
     API, CallUsage, ModelReply, ModelRequest, Plugin, Registrar, ToolCall,
 )
+from miragen.load import load_profile
 from miragen.models import AgentProfile, ApprovalResponse
 
 INSTALLED = types.SimpleNamespace()  # what the entry points point at
@@ -84,19 +87,25 @@ class Agent:
         if on:
             self.plugins[plugin_name] = {}
 
-    def hook(self, event: str, fn: Any, *, name: str = "guard", **how: Any) -> None:
+    def hook(self, event: str, fn: Any, *, name: str = "guard", kind: str = "observe",
+             **how: Any) -> None:
+        how["kind"] = kind
         self.plugin(name, lambda r: r.hook(event, fn, **how))
 
     def tool(self, fn: Any, *, name: str = "kit") -> None:
         self.plugin(name, lambda r: r.tool(fn))
 
     @property
+    def document(self) -> dict[str, Any]:
+        """The profile as its file has it."""
+        return {"name": "n", "mode": "interactive", "triggers": [{"type": "http"}],
+                "spec": {"model": "native:lab:scripted", "instructions": "Be brief.",
+                         "native": {"plugins": self.plugins, **self.native}, **self.spec},
+                **self.over}
+
+    @property
     def profile(self) -> AgentProfile:
-        return AgentProfile.model_validate({
-            "name": "n", "mode": "interactive", "triggers": [{"type": "http"}],
-            "spec": {"model": "native:lab:scripted", "instructions": "Be brief.",
-                     "native": {"plugins": self.plugins, **self.native}, **self.spec},
-            **self.over})
+        return load_profile(self.root / "agent.yaml", source=yaml.safe_dump(self.document))
 
     def check(self) -> None:
         check_profile(self.profile, self.root)

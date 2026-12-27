@@ -6,6 +6,7 @@ whole and then either taken over or refused; the log itself never changes.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from typing import Any
@@ -18,13 +19,13 @@ class BadEdit(ValueError):
     """An edit of the view that cannot be used, and why."""
 
 
-# How a note looks to the model. The mark is defused where a plugin or a tool
-# writes it, so that neither can fake a note or close one.
+# How a note looks to the model. The mark is defused in what a plugin, a tool or
+# the user writes, so that nobody can fake a note or close one.
 _MARK = "miragen-note"
 
 
 def _defused(text: str) -> str:
-    return text.replace(f"<{_MARK}", f"<_{_MARK}").replace(f"</{_MARK}", f"<_/{_MARK}")
+    return re.sub(rf"<(?=\s*/?\s*{_MARK})", "<_", text, flags=re.IGNORECASE)
 
 
 def _as_note(entry: Entry) -> str:
@@ -65,7 +66,7 @@ def _add(out: list[Message], log: Story, ids: Iterable[int]) -> None:
             out.append(Message(role="tool", text=_defused(e.text), tool=e.tool, ok=e.ok,
                                call_id=given.get(e.call_id, e.call_id)))
         else:
-            out.append(Message(role="user", text=e.text))
+            out.append(Message(role="user", text=_defused(e.text)))
 
 
 def apply_edit(log: Log, items: Any, *, task: int, by: str) -> bool:

@@ -15,7 +15,7 @@ from miragen.profile_contract import format_api_version, parse_api_version
 # only the *_API_KEY family miragend forwards, never an arbitrary daemon
 # variable such as MIRAGEN_INTERNAL_TOKEN or CLAUDE_CODE_OAUTH_TOKEN.
 GRANTABLE_CREDENTIAL_PATTERN = r"^[A-Z][A-Z0-9_]*_API_KEY$"
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, PrivateAttr, field_validator, model_validator
 
 
 # ── Approval flow ────────────────────────────────────────────────────────────
@@ -1388,6 +1388,8 @@ class NativeSpec(_ProfileModel):
     )
     effort: Optional[Literal["low", "medium", "high", "xhigh"]] = Field(
         default=None, description="Reasoning effort, unless the run asks for another.")
+    # `plugins` before ${VAR} was filled in, from load_profile: what may be logged.
+    _written: Optional[dict[str, Any]] = PrivateAttr(default=None)
 
     @field_validator("plugins", mode="before")
     @classmethod
