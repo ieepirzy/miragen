@@ -79,6 +79,7 @@ from miragen.runs import (
     tokens_used_since,
 )
 from miragen.run_control import (
+    ENDING_UNKNOWN,
     STOP_WAIT_S,
     STOPPED_ERROR,
     STOPPED_EXIT_REASON,
@@ -2371,6 +2372,10 @@ async def _launch_run(
 
     existing = _run_store.find_by_idempotency_key(request.idempotency_key)
     if existing is not None:
+        if existing.status == "running" and existing.run_id not in _live_runs:
+            # Nothing of it runs; its ending could not be written. Raises while
+            # it still can't be: the key must not answer `running`.
+            existing = _run_store.finish(existing, status="interrupted", error=ENDING_UNKNOWN)
         response.status_code = 200
         return {
             "run_id": existing.run_id,
@@ -2447,7 +2452,7 @@ async def _launch_run(
         release()
         if record is not None:
             # Accepted and never started: it must not read as running.
-            with suppress(Exception):
+            with _logging_errors(record.run_id):
                 _finish_run(record, status="failed", error=str(e), exit_reason=EXIT_ERROR,
                             tool_call_count=0, tool_call_failures=0)
             _retire_run(record.run_id)

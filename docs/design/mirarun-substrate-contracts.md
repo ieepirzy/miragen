@@ -136,7 +136,9 @@ Idempotent, provenance-carrying launch of one executor run:
   `interrupted`; retrying the key then surfaces that run and its true
   status, and the caller decides (new key to relaunch, or resume if a
   thread exists). Durability without a queue, exactly as the mirarun plan
-  asks.
+  asks. The same goes for a run that is over but whose ending could not be
+  written (a full disk, say): retrying the key writes `interrupted` and
+  answers it, or answers 500 while it still can't be written.
 - **Trust-boundary re-resolution:** when an EDF is supplied, miragen
   resolves it *again* and refuses (409) on `expected_sha256` mismatch.
 - **Topology guard:** Stage 1 keeps the one-agent-per-service deployment, so
