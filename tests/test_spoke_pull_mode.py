@@ -246,6 +246,36 @@ def test_a_status_report_refused_even_bare_is_not_sent_every_tick(caplog):
     assert list(world.timeline).count(("hub", "observations")) == sent
     errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert len(errors) == 1 and name in errors[0]
+    # The hub never heard the ending: the Job stays until its TTL ends.
+    assert name in world.k8s.objects["jobs"] and world.spoke.workloads
+    del world.k8s.objects["jobs"][name]
+    world.spoke.tick()
+    assert world.hub.reports[-1][1]["phase"] == "absent" and not world.spoke.workloads
+
+
+def test_a_job_whose_ending_the_hub_took_is_deleted_whatever_was_refused_before():
+    world = World()
+    world.hub.fail["observations"] = [422, 422]
+    name = _ended_job(world)
+    world.spoke.tick()
+    assert world.hub.reports[-1][1]["phase"] == "failed"
+    assert name not in world.k8s.objects["jobs"]
+
+
+def test_a_running_agents_refused_status_is_not_sent_again_but_the_next_one_is():
+    world = World()
+    intent = world.offer(workload_class="persistent", deadline_at=None)
+    world.spoke.tick()
+    unit = world.k8s.objects["statefulsets"][workload_name(UUID(intent["intent_id"]))]
+    unit["status"] = {"readyReplicas": 1}
+    world.hub.fail["observations"] = [422, 422]
+    before = list(world.timeline).count(("hub", "observations"))
+    for _ in range(3):
+        world.spoke.tick()
+    assert list(world.timeline).count(("hub", "observations")) == before + 2
+    unit["status"] = {}
+    world.spoke.tick()
+    assert list(world.timeline).count(("hub", "observations")) == before + 3
 
 
 def test_a_deleted_intent_removes_everything_including_the_volume():
@@ -334,24 +364,38 @@ def test_a_turn_result_too_large_for_the_hub_goes_up_reduced():
     assert [body["result"] for _, body in world.hub.results] == [{
         "run_id": "turn-1", "status": "succeeded", "output": "the reply", "error": "e" * 4_000,
         "usage": {"requests": 2, "input_tokens": 10, "output_tokens": 5},
-        "truncated": True, "omitted": ["prompt", "timings", "tool_calls", "usage.calls"]}]
+        "truncated": True,
+        "omitted": ["error", "prompt", "timings", "tool_calls", "usage.calls"]}]
     assert world.spoke.pending_results == {}
 
 
-@pytest.mark.parametrize("size", [300 * 1024, 2 * 1024 * 1024])  # the hub: 422, then 413
-def test_a_reply_too_large_for_the_hub_is_left_out_and_said_so(size):
+@pytest.mark.parametrize("reply", [
+    "x" * 300 * 1024, "x" * 2 * 1024 * 1024,  # the hub: 422, then 413
+    "\u6f22" * 50_000, "\U0001f600" * 30_000])  # few characters, six or twelve bytes each
+def test_a_reply_too_large_for_the_hub_is_cut_to_fit_and_said_so(reply):
     world = World()
-    _finished_turn(world, output="x" * size)
+    _finished_turn(world, output=reply)
     world.spoke.tick()
     result = world.hub.results[0][1]["result"]
+    kept = result.pop("output")
     assert result == {"run_id": "turn-1", "status": "succeeded", "truncated": True,
                       "omitted": ["output"]}
+    assert reply.startswith(kept) and len(json.dumps(kept)) > 190 * 1024
     assert world.spoke.pending_results == {}
+
+
+def test_a_refused_turn_result_with_nothing_to_leave_out_is_not_sent_twice():
+    world = World()
+    _finished_turn(world)
+    world.hub.fail["result"] = 422
+    world.spoke.tick()
+    assert world.spoke.pending_results == {} and world.hub.results == []
+    assert list(world.timeline).count(("hub", "result")) == 1
 
 
 def test_a_turn_result_refused_even_reduced_is_dropped_with_an_error(caplog):
     world = World()
-    _, delivery = _finished_turn(world)
+    _, delivery = _finished_turn(world, prompt="p")
     world.hub.fail["result"] = [422, 422]
     world.spoke.tick()
     assert world.spoke.pending_results == {}
@@ -364,7 +408,7 @@ def test_a_turn_result_refused_even_reduced_is_dropped_with_an_error(caplog):
 
 def test_a_refused_turn_result_does_not_hold_up_a_later_one():
     world = World()
-    intent, _ = _finished_turn(world)
+    intent, _ = _finished_turn(world, prompt="p")
     later = world.deliver(intent)
     world.hub.fail["result"] = [422, 422]
     world.spoke.tick()
@@ -376,7 +420,7 @@ def test_a_refused_turn_result_does_not_hold_up_a_later_one():
 
 def test_the_reduced_turn_result_is_retried_when_the_hub_is_away():
     world = World()
-    _finished_turn(world)
+    _finished_turn(world, prompt="p")
     world.hub.fail["result"] = [422, 503]
     with pytest.raises(HubUnavailable):
         world.spoke.tick()
@@ -606,92 +650,6 @@ def test_an_oversized_event_goes_up_as_its_envelope():
     # The hub's envelope needs seq, schema, type and ts; all survive.
     assert event == {"seq": 1, "schema": "run-event/1", "type": "tool.output", "ts": "t",
                      "truncated": True}
-
-
-def _relayed(world):
-    return [e for _, body in world.hub.pages for e in body["events"]["events"]]
-
-
-def _tick(world, times):
-    for _ in range(times):
-        world.spoke.tick()
-
-
-def test_an_event_the_hub_cannot_read_goes_up_as_its_envelope_and_the_rest_whole():
-    world = World()
-    world.deliver(world.running(), kind="launch")
-    world.spoke.tick()
-    world.agent.events = [{"seq": n, "schema": "s", "type": "e", "ts": "t", "text": "whole"}
-                          for n in range(1, 6)]
-    world.hub.refuse_page = lambda run, page: any(
-        e["seq"] == 3 and "text" in e for e in page["events"])
-    _tick(world, 10)  # one halving a tick, 200 down to 1
-    assert [e["seq"] for e in _relayed(world)] == [1, 2, 3, 4, 5]
-    assert [e["seq"] for e in _relayed(world) if "text" not in e] == [3]
-    assert not any(body["run"].get("truncated") for _, body in world.hub.pages[-1:])
-    run = next(iter(world.spoke.runs.values()))
-    assert run.page_limit == 200 and not run.reduce_record
-
-
-def test_an_event_refused_even_as_its_envelope_is_skipped_with_an_error(caplog):
-    world = World()
-    world.hub.replays = "skip"
-    world.deliver(world.running(), kind="launch")
-    world.spoke.tick()
-    world.agent.events = [{"seq": n, "schema": "s", "type": "e", "ts": "t"} for n in range(1, 4)]
-    world.hub.refuse_page = lambda run, page: any(e["seq"] == 2 for e in page["events"])
-    world.agent.status = "succeeded"
-    _tick(world, 11)
-    assert [e["seq"] for e in _relayed(world)] == [1, 3]
-    assert world.hub.pages[-1][1]["run"]["status"] == "succeeded"
-    assert world.spoke.runs == {}
-    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-    assert len(errors) == 1 and "turn-1" in errors[0] and "event 2" in errors[0]
-
-
-def test_a_run_record_too_large_to_send_goes_up_reduced_with_its_events_whole():
-    world = World()
-    intent = world.running()
-    world.deliver(intent, kind="launch")
-    world.spoke.tick()
-    world.agent.run_record = {"tool_calls": ["x" * 2000] * 600}  # over the hub's 1 MiB body
-    world.agent.events = [{"seq": n, "type": "e", "text": "whole"} for n in range(1, 4)]
-    world.agent.status = "succeeded"
-    other = world.deliver(intent)
-    _tick(world, 11)
-    assert [(e["seq"], e.get("text")) for e in _relayed(world)] == [
-        (1, "whole"), (2, "whole"), (3, "whole")]
-    last = world.hub.pages[-1][1]["run"]
-    assert last == {"run_id": "turn-1", "status": "succeeded", "truncated": True,
-                    "omitted": ["tool_calls"]}
-    assert world.spoke.runs == {}
-    assert other["delivery_id"] in world.hub.settled  # and it held up nothing else
-
-
-def test_a_final_run_record_too_large_to_send_goes_up_reduced():
-    world = World()
-    world.deliver(world.running(), kind="launch")
-    world.agent.events = [{"seq": 1, "type": "e"}]
-    world.spoke.tick()
-    world.agent.run_record = {"tool_calls": ["x" * 2000] * 600}
-    world.agent.status = "failed"
-    world.spoke.tick()
-    body = world.hub.pages[-1][1]
-    assert body["events"]["events"] == []
-    assert body["run"]["status"] == "failed" and body["run"]["truncated"]
-    assert world.spoke.runs == {}
-
-
-def test_a_final_run_record_refused_even_reduced_ends_the_relay_with_an_error(caplog):
-    world = World()
-    world.deliver(world.running(), kind="launch")
-    world.spoke.tick()
-    world.hub.refuse_page = lambda run, page: run["status"] == "succeeded"
-    world.agent.status = "succeeded"
-    world.spoke.tick()
-    assert world.spoke.runs == {}
-    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-    assert len(errors) == 1 and "turn-1" in errors[0]
 
 
 def test_a_resumed_run_is_relayed_again():

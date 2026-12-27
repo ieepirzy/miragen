@@ -252,12 +252,6 @@ def test_a_record_too_large_for_the_hub_is_accepted_reduced(world, tmp_path):
     turn = conversations.parse_turn_record(recorded)
     assert (turn.status, turn.output, turn.input_tokens) == ("succeeded", "the reply", 7)
 
-    empty = {"run_id": record.run_id, "count": 0, "events": [], "next_after": 0,
-             "has_more": False}
-    hub.push_events(uuid4(), _reduced(full), empty)
-    pushed = next(kw for kind, kw in service.calls if kind == "events")["run"]
-    assert (pushed.status, pushed.input_tokens) == ("succeeded", 7)
-
 
 def test_open_runs_are_read_with_their_cursors(world):
     service, hub = world

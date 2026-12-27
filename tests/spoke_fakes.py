@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,7 +21,7 @@ import jsonschema
 
 SPEC = json.loads((Path(__file__).parent / "contracts" / "spoke-api.openapi.json").read_text())
 DELIVERY_SETTLED = ("accepted", "rejected", "uncertain")
-# The published hub's limits: a turn result's JSON, and any pushed body.
+# The published hub's limits on a turn result: its JSON, and the whole body.
 MAX_RESULT_BYTES = 256 * 1024
 MAX_BODY_BYTES = 1024 * 1024
 NOW = datetime(2026, 10, 23, 12, 0, tzinfo=UTC)
@@ -96,8 +95,6 @@ class StrictHub:
         self.now = NOW
         # "reject": refuse a replayed page (stricter); "skip": the published hub.
         self.replays = "reject"
-        # (run, page) -> True for what this hub cannot read (422).
-        self.refuse_page: Callable[[dict, dict], bool] | None = None
 
     def _injected(self, kind: str) -> int | None:
         planned = self.fail.get(kind)
@@ -124,8 +121,6 @@ class StrictHub:
         injected = self._injected(kind)
         if injected is not None:
             return _refuse(injected, "injected")
-        if kind in ("events", "result") and len(request.content) > MAX_BODY_BYTES:
-            return _refuse(413, "body exceeds the size limit")
         body = json.loads(request.content) if request.content else None
         try:
             validate_request(request.method, full, body)
@@ -204,7 +199,10 @@ class StrictHub:
         settled = self.settled.get(delivery_id)
         if settled is None or settled["status"] != "accepted":
             return _refuse(404, "not found")
-        if len(json.dumps(body["result"], separators=(",", ":"))) > MAX_RESULT_BYTES:
+        size = len(json.dumps(body["result"], separators=(",", ":")))
+        if size > MAX_BODY_BYTES:
+            return _refuse(413, "body exceeds the size limit")
+        if size > MAX_RESULT_BYTES:
             return _refuse(422, f"payload is larger than {MAX_RESULT_BYTES} bytes")
         previous = self.turn_results.get(delivery_id)
         if previous is not None and previous != body["result"]:
@@ -215,8 +213,6 @@ class StrictHub:
 
     def _events(self, run_intent_id: str, body: dict, path: str) -> httpx.Response:
         page, run = body["events"], body["run"]
-        if self.refuse_page is not None and self.refuse_page(run, page):
-            return _refuse(422, "invalid MiraGen event page")
         if page.get("run_id") != run.get("run_id"):
             return _refuse(422, "page and record name different runs")
         events = page.get("events") or []
@@ -231,8 +227,7 @@ class StrictHub:
             # follows the cursor never replays, so it passes either way.
             return _refuse(422, f"replayed events (cursor {cursor})")
         fresh = [s for s in seqs if s > cursor]
-        if self.replays == "reject" and fresh and fresh[0] != cursor + 1:
-            # Stricter too: the published hub takes a gap.
+        if fresh and fresh[0] != cursor + 1:
             return _refuse(422, f"gap after {cursor}")
         if fresh:
             self.cursors[run_intent_id] = fresh[-1]
@@ -247,8 +242,7 @@ class FakeAgent:
         self.timeline = timeline
         self.turns: dict[str, str] = {}
         self.turn_status: dict[str, str] = {}
-        self.turn_record: dict[str, Any] = {}    # more fields of every turn's record
-        self.run_record: dict[str, Any] = {}     # and of every run's
+        self.turn_record: dict[str, Any] = {}  # more fields of every turn's record
         self.forwarded: list[tuple[str, str]] = []
         self.events: list[dict] = []
         self.status = "running"
@@ -301,8 +295,7 @@ class FakeAgent:
                 "next_after": events[-1]["seq"] if events else after,
                 "has_more": len(pending) > limit})
         if request.method == "GET" and path.startswith("/runs/"):
-            return httpx.Response(200, json={"run_id": path.split("/")[2], "status": self.status,
-                                             **self.run_record})
+            return httpx.Response(200, json={"run_id": path.split("/")[2], "status": self.status})
         raise AssertionError(path)
 
 

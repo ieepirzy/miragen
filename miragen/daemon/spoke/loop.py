@@ -10,8 +10,7 @@ One tick:
    Applying is idempotent, so a lease offered again is safe.
 2. **Watch.** Report each tracked workload's phase when it changes. An
    ephemeral workload that has ended is deleted only after the hub has taken
-   its final report (204), or refused it for good, and its runs' events have
-   been relayed.
+   its final report (204) and its runs' events have been relayed.
 3. **Deliveries.** Forward each claimed delivery to its agent in-cluster
    and settle it:
    - `launch`, `turn`, `answer` are turns, idempotent by the delivery's
@@ -26,11 +25,12 @@ One tick:
    has stopped and nothing is left to read, its final record goes up once
    more, so the hub sees the terminal status even with no new event.
 
-A record the hub refuses as invalid or too large (422, 413) will not become
-valid by being sent again (miragen#275). A turn result, a run's event page or
-final record, and a workload's status report are then sent once more reduced
-to what the hub needs to know how it ended, marked `truncated`. If that is
-refused too, it is dropped, with an error in the log that names it.
+A turn result or status report the hub refuses as invalid or too large (422,
+413) will not become valid by being sent again (miragen#275). It is sent once
+more, reduced to what the hub needs to know how it ended. If that is refused
+too, it is not sent again, and an error in the log names it. Nothing is
+deleted on the strength of a refusal: such a workload's Job goes when its TTL
+ends.
 
 Claims long-poll. With nothing to relay, the delivery claim waits up to
 `poll.wait_seconds` for work, and the intent claim waits a fifth of that,
@@ -68,6 +68,7 @@ import random
 import re
 import secrets
 import time
+from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -124,14 +125,14 @@ _MAX_EVENT_BYTES = 256 * 1024
 _ENVELOPE_KEYS = ("seq", "schema", "type", "ts", "target", "run_id")
 # The hub's answers to a record it will never take as it is.
 _UNFIT = frozenset({413, 422})
-# What a refused run or turn record keeps. The rest (prompt, tool calls,
-# timings) is what makes a record too large for the hub.
+# What a refused turn record keeps. The rest (prompt, tool calls, timings) is
+# what makes a record too large for the hub.
 _RECORD_KEYS = (
     "run_id", "agent_name", "trigger", "status", "started_at", "finished_at", "exit_reason",
     "instance", "executor", "model", "resume_count", "duration_s", "active_s", "blocked_s",
     "setup_s", "tool_call_count", "tool_call_failures",
 )
-# The reply stays in a reduced record while it fits: the hub takes 256 KiB
+# How much of the reply a reduced record keeps: the hub takes 256 KiB of JSON
 # per turn result.
 _MAX_REDUCED_OUTPUT_BYTES = 192 * 1024
 _MAX_REDUCED_ERROR_CHARS = 4_000
@@ -161,6 +162,8 @@ class TrackedWorkload:
     generation: int
     attempt: int
     last_phase: str | None = None
+    # The hub refused the report of that phase for good.
+    refused: bool = False
     # The workload's model token (ADR-045 §5): when the one the agent holds
     # expires, when a refresh may next be tried, and a minted token the agent
     # has not taken yet (pushed again without minting another).
@@ -175,11 +178,8 @@ class TrackedRun:
     intent_id: UUID
     agent_run_id: str
     after: int = 0
-    # Halved when the hub refuses a page (413, 422), down to one event.
+    # Halved on a 413 from the hub, down to one event per page.
     page_limit: int = _DEFAULT_PAGE_LIMIT
-    # The hub refused this run's full record: its pages go up with the
-    # reduced one.
-    reduce_record: bool = False
 
 
 @dataclass
@@ -549,10 +549,12 @@ class Spoke:
             pod_uid=status.pod_uid,
         )
         bare = Observation(tracked.generation, tracked.attempt, status.phase)
+        tracked.refused = False
         try:
             _first_accepted(f"the status of {tracked.name}", self._observe,
                             [(tracked, full), (tracked, bare)])
         except _RefusedForGood as exc:
+            tracked.refused = True
             logger.error("workload %s: the hub refused its status %s even reduced: %s",
                          tracked.name, status.phase, exc)
         tracked.last_phase = status.phase
@@ -574,10 +576,10 @@ class Spoke:
                 continue
             if tracked.last_phase == "absent":
                 self.workloads.pop(intent_id, None)
-            elif ended and tracked.workload_class == "ephemeral":
-                # The hub has the final report, or will never take it (the
-                # call above returned), so the Job can go. Its backstop TTL
-                # covers a spoke that dies between the two.
+            elif ended and tracked.workload_class == "ephemeral" and not tracked.refused:
+                # The hub has the final report (the call above returned), so
+                # the Job can go. Its backstop TTL covers a spoke that dies
+                # between the two, and a report the hub refused for good.
                 self._drain_runs(intent_id)
                 try:
                     self.driver.delete(tracked.namespace, tracked.name, "ephemeral")
@@ -797,15 +799,7 @@ class Spoke:
         # goes up once more with an empty page, so the hub sees the terminal
         # status even when the run's last event came before it.
         if self._relay(endpoint, token, run):
-            page = _empty_page(record, run.after)
-            try:
-                _first_accepted(f"the final record of run {run.agent_run_id}",
-                                self._sink().push_events, [
-                    (run.run_intent_id, record, page),
-                    (run.run_intent_id, _reduced(record), page)])
-            except _RefusedForGood as exc:
-                logger.error("run %s ended %s, but the hub refused its record even reduced: %s",
-                             run.agent_run_id, record.get("status"), exc)
+            self._sink().push_events(run.run_intent_id, record, _empty_page(record, run.after))
             self.runs.pop(key, None)
 
     def _sink(self) -> EventSink:
@@ -819,9 +813,8 @@ class Spoke:
 
         The cursor follows the hub's answer (`last_event_sequence`): the hub
         skips events it already has, so the spoke resumes from the hub's
-        position rather than its own. A refused page (413, 422) halves the
-        page size, down to one event (`_push_alone`); an event too big to
-        send goes up as its envelope."""
+        position rather than its own. A 413 halves the page size, down to one
+        event; an event too big to send alone goes up as its envelope."""
         sink = self._sink()
         page: dict[str, Any] = {}
         for _ in range(_MAX_PAGES_PER_TICK):
@@ -833,16 +826,12 @@ class Spoke:
                 if record is None:
                     raise AgentRejected(404, "the agent has no record of the run")
                 try:
-                    cursor = sink.push_events(
-                        run.run_intent_id, _reduced(record) if run.reduce_record else record,
-                        _capped(page))
+                    cursor = sink.push_events(run.run_intent_id, record, _capped(page))
                 except HubRefused as exc:
-                    if exc.status_code not in _UNFIT:
-                        raise
-                    if run.page_limit > 1:
+                    if exc.status_code == 413 and run.page_limit > 1:
                         run.page_limit = max(1, run.page_limit // 2)
                         return False
-                    cursor = self._push_alone(run, record, page)
+                    raise
                 if cursor is not None:
                     run.after = cursor
                 elif isinstance(next_after, int):
@@ -852,28 +841,6 @@ class Spoke:
             if not page.get("has_more"):
                 break
         return not page.get("events") and not page.get("has_more")
-
-    def _push_alone(self, run: TrackedRun, record: dict[str, Any],
-                    page: dict[str, Any]) -> int | None:
-        """A page of one event that the hub refused as invalid or too large:
-        send it with the run's record reduced, then the event as its envelope
-        too. Refused again, the event is skipped: the events after it, and
-        the run's ending, must still reach the hub."""
-        reduced = _reduced(record)
-        try:
-            taken, cursor = _first_accepted(
-                f"event {page.get('next_after')} of run {run.agent_run_id}",
-                self._sink().push_events, [
-                    (run.run_intent_id, reduced, _capped(page)),
-                    (run.run_intent_id, reduced, _capped(page, limit=0))])
-        except _RefusedForGood as exc:
-            logger.error("run %s: the hub refused event %s even reduced; skipped: %s",
-                         run.agent_run_id, page.get("next_after"), exc)
-            return None
-        run.page_limit = _DEFAULT_PAGE_LIMIT
-        if taken == 0:  # it was the record the hub refused, not the event
-            run.reduce_record = True
-        return cursor
 
     def pump_events(self) -> None:
         for key, run in list(self.runs.items()):
@@ -948,8 +915,8 @@ class Spoke:
         """Post each finished turn's record. A turn still running stays; one
         the agent or the hub no longer knows (404, 409) is dropped. A record
         the hub refuses as invalid or too large goes up once more, reduced,
-        so the caller learns how the turn ended; refused again, it is
-        dropped."""
+        so the caller learns how the turn ended; refused again, or with
+        nothing to leave out, it is dropped."""
         for delivery_id, pending in list(self.pending_results.items()):
             tracked = self.workloads.get(pending.intent_id)
             if tracked is None:
@@ -968,16 +935,18 @@ class Spoke:
                     continue
                 if record.get("status") == "running":
                     continue
+                reduced = _reduced(record)
                 _first_accepted(f"the result of turn {pending.turn_id}",
                                 self.hub.post_turn_result,
-                                [(delivery_id, record), (delivery_id, _reduced(record))])
+                                [(delivery_id, record)]
+                                + [(delivery_id, reduced)] * bool(reduced["omitted"]))
                 self.pending_results.pop(delivery_id, None)
             except HubUnavailable:
                 raise
             except _RefusedForGood as exc:
                 self.pending_results.pop(delivery_id, None)
                 logger.error("turn %s of instance %s (delivery %s) has ended, but the hub "
-                             "refused its result even reduced: %s", pending.turn_id,
+                             "refused its result for good: %s", pending.turn_id,
                              pending.instance, delivery_id, exc)
             except HubRefused as exc:
                 if exc.status_code in (404, 409):
@@ -1022,15 +991,15 @@ class _RefusedForGood(Exception):
     """The hub refused a record as invalid or too large, also reduced."""
 
 
-def _first_accepted[T](what: str, send: Callable[..., T],
-                       attempts: list[tuple[Any, ...]]) -> tuple[int, T]:
-    """`send` each attempt's arguments until the hub takes one: which one, and
-    its answer. Only a 413 or 422 moves on to the next: any other refusal is
-    not about the record."""
+def _first_accepted(what: str, send: Callable[..., Any],
+                    attempts: list[tuple[Any, ...]]) -> None:
+    """`send` each attempt's arguments until the hub takes one. Only a 413 or
+    422 moves on to the next: any other refusal is not about the record."""
     refusal: HubRefused | None = None
-    for index, attempt in enumerate(attempts):
+    for attempt in attempts:
         try:
-            return index, send(*attempt)
+            send(*attempt)
+            return
         except HubRefused as exc:
             if exc.status_code not in _UNFIT:
                 raise
@@ -1040,32 +1009,38 @@ def _first_accepted[T](what: str, send: Callable[..., T],
 
 
 def _reduced(record: dict[str, Any]) -> dict[str, Any]:
-    """A run or turn record cut down to how it ended and what it cost. Keeps
-    the reply while it fits. `truncated` marks it, as on an event, and
-    `omitted` names what was left out."""
+    """A turn's record cut down to how it ended, what it cost and as much of
+    the reply as fits. `truncated` marks it, as on an event, and `omitted`
+    names every field that was left out or cut."""
     out = {key: record[key] for key in _RECORD_KEYS if key in record}
-    omitted = []
+    if isinstance(error := record.get("error"), str):
+        out["error"] = error[:_MAX_REDUCED_ERROR_CHARS]
+    if isinstance(output := record.get("output"), str):
+        out["output"] = _cut(output, _MAX_REDUCED_OUTPUT_BYTES)
+    omitted = [key for key, value in record.items()
+               if value and key != "usage" and out.get(key) != value]
     if isinstance(usage := record.get("usage"), dict):
         out["usage"] = {k: v for k, v in usage.items() if k != "calls"}
         if usage.get("calls"):
             omitted.append("usage.calls")
-    if isinstance(error := record.get("error"), str):
-        out["error"] = error[:_MAX_REDUCED_ERROR_CHARS]
-    output = record.get("output")
-    if output is not None and len(json.dumps(output, default=str)) <= _MAX_REDUCED_OUTPUT_BYTES:
-        out["output"] = output
-    omitted += [key for key, value in record.items() if key not in out and value]
     return {**out, "truncated": True, "omitted": sorted(omitted)}
 
 
-def _capped(page: dict[str, Any], limit: int = _MAX_EVENT_BYTES) -> dict[str, Any]:
+def _cut(text: str, limit: int) -> str:
+    """The longest start of `text` that is at most `limit` bytes the way the
+    hub counts them: as JSON, where one character can take twelve."""
+    return text[:bisect_right(range(1, len(text) + 1), limit,
+                              key=lambda n: len(json.dumps(text[:n])))]
+
+
+def _capped(page: dict[str, Any]) -> dict[str, Any]:
     """The page, with any single event too big to send replaced by its
     envelope and `truncated: true`."""
     events = page.get("events") or []
     capped = []
     changed = False
     for event in events:
-        if isinstance(event, dict) and len(json.dumps(event, default=str)) > limit:
+        if isinstance(event, dict) and len(json.dumps(event, default=str)) > _MAX_EVENT_BYTES:
             changed = True
             capped.append({**{k: event[k] for k in _ENVELOPE_KEYS if k in event},
                            "truncated": True})

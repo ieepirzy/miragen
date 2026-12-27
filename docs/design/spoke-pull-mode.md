@@ -75,17 +75,14 @@ listed in §6, which the spoke's own driver does not have.
    duplicate}`: the agent's turn id is the run the hub's queued launch maps
    to.
 
-A record the hub refuses as invalid or too large (422, 413) will not become
-valid by being sent again, so none is retried as it is:
+A turn's result or a workload's status that the hub refuses as invalid or too large
+(422, 413) will not become valid by being sent again, so it is not retried as it is:
 
-- a turn's result, a run's record and a workload's status go up once more,
-  reduced: status, times, usage, error, and the reply while it fits. The
-  reduced record says `truncated: true` and names what it left out in
-  `omitted`;
-- a refused event page is halved down to one event, which then goes up with
-  the reduced run record, and if that is not enough as its envelope only;
-- what is refused even then is dropped, with an error in the log that names
-  the turn, run or workload.
+- it goes up once more, reduced. A turn's result keeps its status, times, usage, and
+  as much of the error and the reply as fits; it says `truncated: true` and names every
+  field it left out or cut in `omitted`. A status keeps its phase;
+- if that is refused too, it is not sent again. An error in the log names the turn or
+  workload. A Job whose ending the hub refused is not deleted; it goes when its TTL ends.
 
 A hub that is unreachable means exponential backoff with jitter, capped at
 `poll.max_backoff_seconds`. Claims long-poll (`wait_seconds`, at most 25):
