@@ -60,9 +60,10 @@ is the first thing to measure once the plugin exists.
 
 **One loop is worth having**: the same call for each item of a list (`each`),
 because "read every file the search found" is the most common reason for a script.
-It is bounded: 16 calls. A read-only node runs the first 16 and says how many
-were left out. A node that changes something refuses, because half a change is
-not what was asked for. **One condition is worth having**: run when something
+It is bounded: 16 calls. A longer list is refused and nothing of it is run, also
+if the calls only read: a deployment that needs "check every file" must not
+follow a check of the first 16. The refusal says how to ask for the first ones,
+if those are meant. **One condition is worth having**: run when something
 failed, or always (`when`). Everything else is for the next turn.
 
 ## What the model writes
@@ -73,12 +74,12 @@ failed, or always (`when`). Everything else is for the next turn.
 | `needs` | nodes that must be over first. Nodes referred to are needed anyway |
 | `each` | a list or a node: one call for each item, with `{{item}}` in `args` |
 | `when` | `ok` (default), `failed` or `always` |
-| `filter` | `grep`, `head`, `tail`, `json`, in order, on the output of **each call** that succeeded, before outputs are put together |
+| `filter` | `grep`, `head`, `tail`, `json`, in order, on the output of **each call** that succeeded, before outputs are put together. `head` and `tail` count lines, or the items of a list that `json` gave |
 | `show` | whether the output is in the result. Default: yes, unless another node uses it |
 | `timeout_s` | for the whole node, from its first call, up to the host's limit |
 
-The tool's description names every one of these. It is about 230 tokens and the
-schema about 130 (`o200k_base`), without the list of tools that the MCP server
+The tool's description names every one of these. It is 250 tokens and the
+schema about 120 (`o200k_base`), without the list of tools that the MCP server
 adds.
 
 ## Order
@@ -103,10 +104,12 @@ ahead on a guess, and nothing is retried.
 They came out of the review, where most mistakes were a case of one of them.
 
 1. **A reference gives all of an output or nothing.** If a part is missing (it was
-   longer than a million characters, some items were not run, a call was cut off,
-   a filter did not fit, structured content did not arrive), the node that refers
-   to it does not run, and the result says why. An empty value is not filled in
-   either: `rm -r build/{{dir}}` with an empty `dir` must not run.
+   longer than a million characters, an item failed or was not run, a call was cut
+   off, a filter did not fit, structured content did not arrive), the node that
+   refers to it does not run, and the result says why. What a single failed call
+   said can be used, with `when`: it is whole, and often the reason to go on. An
+   empty value is not filled in either, and neither are `null` and `[]`:
+   `rm -r build/{{dir}}` must not run without a `dir`.
 2. **A node's status is what its call said.** If a filter does not fit the output
    of a successful call, the call stays successful, the output is shown as it was,
    and the reason stands with it. Otherwise `when: failed` would repeat a change
@@ -156,8 +159,9 @@ FAILED tests/test_run.py::test_stop
   or ran out of time are skipped, with the reason. The others go on. What there
   is, is always returned.
 - There is a time limit for a node and one for the graph. If the host's own time
-  or number of calls runs out first, the graph stops shortly before that, so that
-  its result still arrives.
+  runs out first, the graph stops shortly before that, so that its result still
+  arrives. If a node needs more calls than the host has left, none of them is made
+  and nothing more starts. What runs may finish, within the same limits.
 - Cancelling stops the calls that run, waits until they have ended, and starts
   nothing more. A changing call that was cut off is reported as "it may have
   taken effect".
@@ -180,8 +184,10 @@ Checking the graph when it arrives is a help for the model. It approves nothing.
   final arguments. The model then makes that call by itself, and the person sees
   one call with its reason.
 - **A broken gate means no.** Some harnesses let a write through when their
-  permission hook crashed ([arXiv 2612.16477][gate]). An error in the host's
-  dispatcher is a failed call here.
+  permission hook crashed ([arXiv 2612.16477][gate]). Here the host has to answer
+  `denied` then, as for any other refusal. An error that it lets through to the
+  engine is a failed call: it never counts as done, but `when: failed` reacts to
+  it.
 - **Text from one call can end up in the arguments of the next.** That is the
   point of a graph, and also the way for an injected instruction to travel. The
   gate sees the final text. For arguments that are run as code (a shell command,
@@ -193,9 +199,9 @@ Here the host sees **one** call, whatever is in it. Its permission rules, hooks
 and log do not see the calls inside. A rule such as "never read `.env`" does not
 apply to them. So the server is careful by itself:
 
-- by default it only reads: files, folders, a search, and git commands that read,
-  each with a list of allowed flags. It writes nothing but its own spill files and
-  the operator's log;
+- by default it only reads: files, folders and a search. Git comes later, in a way
+  that never uses the repository's own settings, because those can name programs
+  to run. The server writes nothing but its own spill files and the operator's log;
 - paths are confined to the folders it was started for, with symbolic links
   resolved, and names that often hold secrets are refused;
 - it runs a command only if the operator has put that command, and the arguments
@@ -223,7 +229,7 @@ with the text. A test in the package runs the engine behind a copy of that API.
 | one gated call | `call.dispatch(tool, args)`, 8 at once |
 | the whole output, and values with their types | `Result.text`, `structured` and `cut` |
 | to tell a refusal from a failure | `status`: `not_run` or `failed`, with the reason |
-| to know when the turn is nearly over | `time_left` and `dispatches_left` |
+| to know, when it starts, what is left of the turn | `time_left` and `dispatches_left` |
 | no call left behind, also for a node with its own limit | one call can be called off alone; each ends in the log with an outcome |
 | a place for long outputs | the plugin's folder in the session, which moves with it |
 
@@ -254,7 +260,7 @@ accepted; and how often the model reads a spilled file again, which would mean
 that the cap is too low. The comparison has to be with a model that already sends
 independent calls side by side. In a scripted example, with no model, a graph
 saves one request of three against that, and nine of eleven against one call at
-a time (see the package's README). If the tool does not pay for its own
+a time (numbers in #311). If the tool does not pay for its own
 description, it stays off by default.
 
 [scripts]: https://arxiv.org/abs/2612.13801
