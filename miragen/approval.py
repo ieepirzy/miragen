@@ -120,15 +120,19 @@ async def decide_approval(
     except ApprovalDenied:
         raise
     except asyncio.CancelledError:
-        if asyncio.current_task().cancelling():
-            raise  # the run is being stopped
-        # Only what the gate waited for was cancelled (a handler's own future).
-        # Passed on, it would end the run without anybody recording an ending.
+        # Unless this is a stop (below), only what the gate waited for was
+        # cancelled, a handler's own future say. Passed on, it would end the
+        # run without anybody recording an ending.
         response = _NoAnswer(f"the {source} was cancelled")
     except Exception as exc:
         if handler_fn is not None:  # the operator's own code: the log gets the details
             logger.warning("[%s] the %s failed", profile.name, source, exc_info=True)
         response = _NoAnswer(f"the {source} failed ({type(exc).__name__})")
+    finally:
+        # The run is being stopped, whatever the handler made of it: it may
+        # have caught the cancellation and raised or answered something else.
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
 
     if not isinstance(response, (ApprovalResponse, _NoAnswer)):
         response = _NoAnswer(f"the {source}'s answer was not an ApprovalResponse "
@@ -163,11 +167,12 @@ async def _ask_webhook(url: str, request: ApprovalRequest) -> ApprovalResponse |
     asked = request.model_dump()
     try:
         httpx.Request("POST", url, json=asked)  # only to see that it can be made
+        client = httpx.AsyncClient()
     except Exception as exc:
         return _NoAnswer("nobody was asked: the request to the approval webhook could not be made "
                          f"({type(exc).__name__})")
     try:
-        async with httpx.AsyncClient() as http:
+        async with client as http:
             answer = await http.post(url, json=asked)
     except _NOT_SENT as exc:
         return _NoAnswer("nobody was asked: the approval webhook could not be reached "

@@ -9,12 +9,14 @@ import asyncio
 import functools
 import json
 import logging
+from contextlib import suppress
 from types import SimpleNamespace
 
+import anyio
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
-from pydantic_ai import UnexpectedModelBehavior
+from pydantic_ai import Agent, UnexpectedModelBehavior
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ModelResponse, RetryPromptPart, TextPart, ToolCallPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
@@ -98,6 +100,30 @@ async def cancelled_inside(_request):
     waiting = asyncio.get_running_loop().create_future()
     waiting.cancel()
     await waiting
+
+
+# What a handler can make of being cancelled.
+def lets_go():
+    raise asyncio.CancelledError
+
+
+def raises_its_own():
+    raise RuntimeError("the chat closed")
+
+
+def refuses():
+    raise ModelRetry("the chat closed")
+
+
+def waits(waiting: asyncio.Event, on_cancel):
+    """A handler that never gets an answer."""
+    async def handler(_request):
+        waiting.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return on_cancel()
+    return handler
 
 
 def cancelled_webhook(_request):
@@ -288,6 +314,33 @@ async def test_only_true_is_a_yes(path, model):
     assert sent == [] and "was not approved" in told and call.ok is False
 
 
+@PATHS
+async def test_a_handlers_own_time_limits_are_not_a_stop(path, model):
+    """They cancel the task too, and take it back."""
+    async def asks_twice(_request):
+        with anyio.move_on_after(0.01):
+            await asyncio.Event().wait()
+        with suppress(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await asyncio.Event().wait()
+        return ApprovalResponse(approved=False, prompt="nobody was in")
+
+    register_approval_handler(asks_twice)
+    told, (call,), sent = await path(profile(model))
+    assert sent == [] and "nobody was in" in told and call.reason is None
+
+
+async def test_a_client_that_cannot_be_built_asked_nobody(monkeypatch):
+    def broken(**_kw):
+        raise OSError(SECRET)
+
+    monkeypatch.setattr("miragen.approval.httpx.AsyncClient", broken)
+    with pytest.raises(ApprovalFailed) as err:
+        await decide_approval(profile(approval_webhook=WEBHOOK), "send", {"text": "x"})
+    assert err.value.reason == ("nobody was asked: the request to the approval webhook could not "
+                                "be made (OSError)")
+
+
 async def test_a_request_that_cannot_be_made_asked_nobody(webhook):
     asked = []
     webhook(lambda r: asked.append(r) or httpx.Response(200, json={"approved": True}))
@@ -341,14 +394,19 @@ async def test_a_failed_approval_is_only_on_its_own_run():
 
 @pytest.fixture
 async def app(tmp_path, monkeypatch):
-    """`POST path` on an agent with the gated tool: (record, its events)."""
-    async def post(path: str, tries: int):
+    """`POST path` on an agent with the gated tool: (record, its events).
+    `until`: stop the run once this is set."""
+    async def post(path: str, tries: int, until: asyncio.Event | None = None):
         prof = profile("test")
         harness = api_harness(prof, Sender(), Persistent(tries))
         monkeypatch.setattr(app_module, "_profile", prof)
         monkeypatch.setattr(app_module, "_harness", harness)
         async with asyncio.timeout(10):
-            await client.post(path, json={"prompt": "go"})
+            asked = asyncio.create_task(client.post(path, json={"prompt": "go"}))
+            if until is not None:
+                await until.wait()
+                await client.post(f"/runs/{app_module._run_store.list()[0].run_id}/abandon")
+            await asked
             while (run := app_module._run_store.list()[0]).status == "running":
                 await asyncio.sleep(0.01)
         lines = events_path(app_module._run_store.root, run.run_id).read_text().splitlines()
@@ -370,6 +428,21 @@ async def test_a_cancelled_handler_does_not_leave_the_run_running(app, path):
     assert (events[0]["item"]["outcome"], events[0]["item"]["reason"]) == (call.outcome, call.reason)
 
 
+@pytest.mark.parametrize("path", ["/run", "/run/stream"])
+@pytest.mark.parametrize("on_cancel", [raises_its_own, refuses], ids=["raises", "refuses"])
+async def test_a_stopped_run_ends_as_stopped_whatever_the_handler_makes_of_it(
+        app, path, on_cancel):
+    """With tools called one by one, it went on and ended `succeeded`."""
+    waiting = asyncio.Event()
+    register_approval_handler(waits(waiting, on_cancel))
+    with Agent.parallel_tool_call_execution_mode("sequential"):
+        record, events = await app(path, tries=1, until=waiting)
+    assert (record.status, record.exit_reason) == ("abandoned", "cancelled")
+    (call,) = record.tool_calls
+    assert (call.ok, call.outcome, call.reason) == (False, "not_run", None)
+    assert events[-1]["type"] == "turn.cancelled"
+
+
 async def test_the_record_of_a_run_out_of_retries_says_what_was_missing(app):
     register_approval_handler(crash)
     record, _events = await app("/run", tries=9)
@@ -389,15 +462,14 @@ async def test_the_failure_is_a_denial_to_callers_and_hides_its_cause(webhook):
 
 
 @PATHS
-async def test_a_cancellation_while_waiting_stays_a_cancellation(path, model):
+@pytest.mark.parametrize("on_cancel", [
+    lets_go, raises_its_own, refuses, lambda: None,
+    lambda: ApprovalResponse(approved=False), lambda: ApprovalResponse(approved=True),
+], ids=["passes-on", "raises", "refuses", "none", "says-no", "says-yes"])
+async def test_a_stop_while_waiting_stays_a_stop(path, model, on_cancel):
+    """Whatever the handler makes of being cancelled."""
     waiting = asyncio.Event()
-
-    async def never(_request):
-        waiting.set()
-        await asyncio.Event().wait()
-        return ApprovalResponse(approved=True)
-
-    register_approval_handler(never)
+    register_approval_handler(waits(waiting, on_cancel))
     task = asyncio.create_task(path(profile(model)))
     async with asyncio.timeout(10):
         await waiting.wait()
