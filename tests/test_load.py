@@ -206,28 +206,43 @@ class TestLoadProfile:
         assert given == [yaml.safe_load(config), yaml.safe_load(other)]
         assert None not in found and found[0] != found[1]
 
-    @pytest.mark.parametrize("config", ['{x: "\\ud800"}', "{x: 0x" + "f" * 5000 + "}"])
+    @pytest.mark.parametrize("config,kind", [
+        ('{x: "\\ud800"}', "UnicodeEncodeError"), ("{x: 0x" + "f" * 5000 + "}", "ValueError")])
     def test_a_profile_that_cannot_be_hashed_still_loads(
-            self, tmp_path, monkeypatch, caplog, config):
+            self, tmp_path, monkeypatch, caplog, config, kind):
         given = []
         monkeypatch.setitem(_CAPABILITY_REGISTRY, "Custom", given.append)
         with caplog.at_level(logging.WARNING, logger="miragen.load"):
             profile = load_profile(self._with_config(tmp_path, config))
         assert given == [yaml.safe_load(config)]
         assert profile.canonical_sha256 is None
-        [line] = caplog.messages
-        assert "'test'" in line and "\n" not in line
+        assert caplog.messages == [f"Agent 'test': no hash of this profile ({kind} in spec)"]
 
-    def test_a_missing_voice_file_is_left_to_the_start_of_the_agent(self, tmp_path, caplog):
+    @pytest.mark.parametrize("content,kind", [
+        (None, "FileNotFoundError"), (b"", "ValueError"), (b"\xff\xfe", "UnicodeDecodeError")])
+    def test_a_bad_voice_file_is_left_to_the_start_of_the_agent(
+            self, tmp_path, monkeypatch, caplog, content, kind):
+        """The log does not say what the variable holds."""
+        monkeypatch.setenv("VOICE_DIR", str(tmp_path / "private"))
+        (tmp_path / "private").mkdir()
+        if content is not None:
+            (tmp_path / "private" / "speak.md").write_bytes(content)
         path = self._write(tmp_path, self._valid_data(voice={
-            "url": "http://127.0.0.1:9/", "instructions_file": "speak.md"}))
+            "url": "http://127.0.0.1:9/", "instructions_file": "${VOICE_DIR}/speak.md"}))
         assert load_profile(path).canonical_sha256 is None
-        assert "speak.md" in caplog.text
+        assert caplog.messages == [
+            f"Agent 'test': no hash of this profile ({kind} in voice.instructions_file)"]
+        assert "private" not in caplog.text
 
-    def test_a_set_hashes_the_same_in_every_process(self, tmp_path):
+    @pytest.mark.parametrize("change", [
+        lambda text: text + "tools: !!set {a, b, c, d, e, f}\n",
+        lambda text: text.replace("spec:\n", "spec:\n  capabilities:\n  - WebSearch: "
+                                  "{x: !!omap [y: !!set {a, b, c, d, e, f}]}\n"),
+    ])
+    def test_a_set_hashes_the_same_in_every_process(self, tmp_path, change):
         """The order of a set of text depends on the seed of the process."""
         path = tmp_path / "agent.yaml"
-        path.write_text(yaml.dump(self._valid_data()) + "tools: !!set {a, b, c, d, e, f}\n")
+        path.write_text(change(yaml.dump(self._valid_data())))
         script = ("import sys; from miragen.load import load_profile; "
                   "print(load_profile(sys.argv[1]).canonical_sha256)")
         found = {
