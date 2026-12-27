@@ -1,6 +1,7 @@
 # Running a graph of tool calls
 
-Status: proposed. The engine is `packages/graph-exec` (#291).
+Status: proposed. The engine is `packages/graph-exec` (#291), the MCP server is
+part of the same package (#311). The plugin for the native harness is not written.
 
 ## What it is
 
@@ -19,36 +20,39 @@ runs them and returns one short text. There is one engine and two front ends:
 ## A graph, not a script
 
 The other way to do this is to let the model write a program that calls tools.
-It is the better known one, and it works: MiniMax Code reports 23% fewer tokens
-and 28% fewer requests on 150 coding tasks, with the score unchanged within the
-error of the measurement ([arXiv 2612.13801][minimax]). It can also be safe: there,
-every call from a script passes the same validation, hooks and approvals as a
-call by the model.
+It is the better known one, and it works. The authors of one harness report 23%
+fewer tokens and 28% fewer requests on their 150 coding tasks; the score went from
+49.1 to 51.1 (95% interval of the change: −0.2 to +4.7). On a second benchmark
+they saved more, 44% and 36%, but the score moved by −1.7 (−4.6 to +0.7), and they
+do not claim that as a gain ([arXiv 2612.13801][scripts]). It can also be gated:
+every call from a script passes the same validation, hooks and approvals there as
+a call by the model.
 
 | | Declared graph | Script |
 |---|---|---|
-| Known before it starts | every call, its order, the largest number of calls | nothing |
-| A mistake in it | is found before anything has run | is found half way, after some calls |
-| What a person or a rule sees | the plan | code |
+| Known before it starts | the tools, the order, the largest number of calls, and every argument that does not come from another call | nothing |
+| A wrong name, argument or order | is found before anything has run | is found half way, after some calls |
+| What the gate sees | each call, when it is about to run | the same |
 | To run it, one needs | a scheduler | a sandbox with limits on time, memory and output |
 | Loops, conditions, arithmetic | only what is built in | everything |
 | Writing it | a format the model must be told | a language it knows |
 
-We take the graph for the first four rows. The agents that need this most have
-no shell and no sandbox, and an unattended agent should not find out in the
-middle that its plan was wrong. An agent that has a shell already has scripts.
+We take the graph for the first two rows and the fourth. The agents that need this
+most have no shell and no sandbox, and an unattended agent should not find out in
+the middle that its plan was wrong. An agent that has a shell already has scripts.
 
 The last two rows are real costs. LLMCompiler, a well-known declared format, did
-badly when others tried it with their models: 357 of 384 runs failed, 342 of
-them because the model did not keep to the format ([arXiv 2612.04925][shadow]).
-From that follows:
+badly when others tried it: 357 of 384 runs failed, 342 of them because the model
+did not keep to the format ([arXiv 2612.04925][shadow]). That was one open model,
+in a paper that proposes something else, so it shows that this can happen and not
+how often it does. From that follows:
 
 - **The format is small**: nine fields for a node, two of them required, no
   expressions. A value from another node is `{{id}}` or `{{id.path[0]}}`. (`$1`
   and `${id}` already mean something in a shell command.)
 - **All mistakes come back at once, each with what to write instead**, before
   anything has run: a wrong field, tool or argument with the nearest right name,
-  a value the tool's schema refuses, a cycle, a limit.
+  a value the tool's schema refuses, a wrong pattern, a cycle, a limit.
 - **It is offered, not required.** Single calls stay as they are.
 
 How often real models get it right the first time has **not been measured**. That
@@ -61,19 +65,54 @@ were left out. A node that changes something refuses, because half a change is
 not what was asked for. **One condition is worth having**: run when something
 failed, or always (`when`). Everything else is for the next turn.
 
+## What the model writes
+
+| Field | |
+|---|---|
+| `id`, `tool`, `args` | the call. A reference is all of a node's output, or a value in it if the output is JSON. `\{{` is a literal `{{` |
+| `needs` | nodes that must be over first. Nodes referred to are needed anyway |
+| `each` | a list or a node: one call for each item, with `{{item}}` in `args` |
+| `when` | `ok` (default), `failed` or `always` |
+| `filter` | `grep`, `head`, `tail`, `json`, in order, on the output of **each call** that succeeded, before outputs are put together |
+| `show` | whether the output is in the result. Default: yes, unless another node uses it |
+| `timeout_s` | for the whole node, from its first call, up to the host's limit |
+
+The tool's description names every one of these. It is about 230 tokens and the
+schema about 130 (`o200k_base`), without the list of tools that the MCP server
+adds.
+
 ## Order
 
 The rule is: **the outcome is the one the same calls would have, one at a time,
-in the order written.**
+in order.** The order is the one they are written in, except that what a node needs
+comes before it, wherever it is written.
 
-- A node that may change something runs alone. Nothing passes it: what is written
-  before it is done, and what is written after it waits.
+- A node that may change something runs alone. What comes before it is over when it
+  starts, and what comes after it waits.
 - Read-only nodes between two such nodes run side by side, 8 at once.
-- `needs` and references can move a node back, never past a change.
+- A node that needs a later one moves back to after it, also past a change that is
+  written between the two. A read that has to see the state before a change is
+  written before it and needs nothing after it.
 
 Whether a tool only reads comes from the host's registry. The model cannot claim
 it, and a tool the registry says nothing about counts as changing. Nothing runs
 ahead on a guess, and nothing is retried.
+
+## Three rules for outputs
+
+They came out of the review, where most mistakes were a case of one of them.
+
+1. **A reference gives all of an output or nothing.** If a part is missing (it was
+   longer than a million characters, some items were not run, a call was cut off,
+   a filter did not fit, structured content did not arrive), the node that refers
+   to it does not run, and the result says why. An empty value is not filled in
+   either: `rm -r build/{{dir}}` with an empty `dir` must not run.
+2. **A node's status is what its call said.** If a filter does not fit the output
+   of a successful call, the call stays successful, the output is shown as it was,
+   and the reason stands with it. Otherwise `when: failed` would repeat a change
+   that was made.
+3. **Filters run only on calls that succeeded.** What a failed call said is shown
+   as it is, because the filter was written for another text.
 
 ## What the model gets back
 
@@ -90,32 +129,38 @@ ac09acc Send the token as Bearer
 FAILED tests/test_run.py::test_stop
 ```
 
-- **Every node has a status**, before any output, so that an output which imitates
-  a status line cannot pass for one.
+- **Every node has a status**, before any output. A line of an output that looks
+  like the start of another one is moved in by a space, so that an output cannot
+  pass for a different one.
 - **Only what is needed is shown.** An output that another node uses is hidden
-  unless `show` is set. What a failed call said is always shown. Filters (`grep`,
-  `head`, `tail`, `json`, `count`) run before that, and none of them runs code.
-- **About 2,000 tokens for everything.** Long outputs share the room, each keeps
-  its start and its end, and the whole of it is in a file whose path is in the
-  text. A cap of this size made runs 14% and 26% cheaper with two models, with no
-  loss that could be shown ([arXiv 2612.05657][tax]). That cap threw the middle
-  away for good. We keep it.
+  unless `show` is set. What a failed call said is always shown.
+- **8,000 characters, about 2,000 tokens, for the whole graph.** Long outputs share
+  the room, each keeps its start and its end, and the rest is in a file whose path
+  is in the text.
+
+  This number is a guess. The evidence for a cap is about something else: one of
+  2,000 tokens for **each** output made runs 26% (95% interval 12 to 36) and 14%
+  (6 to 21) cheaper with two models on 30 tasks. Success moved by −1.1 points (−7.8
+  to +5.6) and −5.6 points (−14.4 to +2.2), so a loss is neither shown nor ruled
+  out ([arXiv 2612.05657][tax]). That cap threw the middle away for good. We keep
+  it, but whether a model goes back for it has to be seen.
+- **An agent that cannot open the file gets more**: 40,000 characters, as with the
+  native harness's own cap. The host sets it, because it knows which one it has.
 - **The same results give the same bytes**, whichever call finished first. Times,
   ids and digests of the arguments are in a record for the host. A change early
   in a prompt means paying for all that follows ([arXiv 2612.25352][frames]).
 
 ## When something goes wrong
 
-- Only a clear `ok` counts. The nodes that need a call which failed, was refused,
-  ran out of time or waits for approval are skipped, with the reason. The others
-  go on, or nothing more starts if the graph says `stop_on_error`. What there is,
-  is always returned.
-- **An empty value is not filled in.** `rm -r build/{{dir}}` with an empty `dir`
-  must not run. The node is skipped. An output of which a part is missing is not
-  passed on either.
-- There is a time limit for a node and for the graph. Cancelling stops the calls
-  that run, waits until they have ended, and starts nothing more. A changing call
-  that was cut off is reported as "it may have taken effect".
+- Only a clear `ok` counts. The nodes that need a call which failed, was refused
+  or ran out of time are skipped, with the reason. The others go on. What there
+  is, is always returned.
+- There is a time limit for a node and one for the graph. If the host's own time
+  or number of calls runs out first, the graph stops shortly before that, so that
+  its result still arrives.
+- Cancelling stops the calls that run, waits until they have ended, and starts
+  nothing more. A changing call that was cut off is reported as "it may have
+  taken effect".
 - A call that does not stop when it is told to ends the graph: nothing may run
   next to it.
 
@@ -126,11 +171,14 @@ It gives each call to the host when it is about to run, with every reference
 filled in, and the host does what it does for a single call: hooks, gate, audit.
 Checking the graph when it arrives is a help for the model. It approves nothing.
 
-- **A refusal is an answer.** `when: failed` does not react to it, so a graph
-  cannot hold a plan for getting past a "no".
-- **An approval in the middle** holds back that node and what may not pass it.
-  The clocks stand still. A host that gives the answer only after the turn
-  reports the call as pending, which is not a success.
+- **A refusal is not a failure.** `when: failed` does not react to it. A model can
+  still write a second call that needs nothing or runs `always`. That is no way
+  past the gate, because that call is gated by itself like any other. A gate has
+  to refuse what it must not let through, not only the first attempt at it.
+- **A call that needs a person's approval does not run in a graph.** It ends as
+  denied, "needs approval, call it directly", and the result names it with its
+  final arguments. The model then makes that call by itself, and the person sees
+  one call with its reason.
 - **A broken gate means no.** Some harnesses let a write through when their
   permission hook crashed ([arXiv 2612.16477][gate]). An error in the host's
   dispatcher is a failed call here.
@@ -146,7 +194,8 @@ and log do not see the calls inside. A rule such as "never read `.env`" does not
 apply to them. So the server is careful by itself:
 
 - by default it only reads: files, folders, a search, and git commands that read,
-  each with a list of allowed flags. It writes nothing but its own spill files;
+  each with a list of allowed flags. It writes nothing but its own spill files and
+  the operator's log;
 - paths are confined to the folders it was started for, with symbolic links
   resolved, and names that often hold secrets are refused;
 - it runs a command only if the operator has put that command, and the arguments
@@ -158,36 +207,33 @@ apply to them. So the server is careful by itself:
 Someone who relies on their harness's own rules to keep files from the agent
 should repeat those rules in the server's configuration, or not use it.
 
+The server's time limit has to be below what the harness gives an MCP call.
+Otherwise the harness gives up first, and what the graph had is lost.
+
 ## What the native plugin needs from the harness
 
-Checked against [the harness's API](native-harness.md) as reviewed (#284).
+Checked against [the harness's design](native-harness.md) as it stands in #284
+(783f8c6a). Its first code (#307) cannot dispatch yet, so this is a comparison
+with the text. A test in the package runs the engine behind a copy of that API.
 
-| The engine needs | The API has |
+| The engine needs | The design has |
 |---|---|
 | to know the tools and their arguments | `call.tools()` with the JSON schemas: checked before anything runs |
-| one gated call | `call.dispatch(tool, args)`, several at once |
+| to know which tools only read | a flag with each schema, which the profile can overrule |
+| one gated call | `call.dispatch(tool, args)`, 8 at once |
 | the whole output, and values with their types | `Result.text`, `structured` and `cut` |
-| to tell a refusal from a failure | `status`: `not_run` or `failed`, with the reason as text |
-| no call left behind | cancelling the graph cancels its calls; each ends in the log with an outcome |
-| a place for long outputs | `call.dir`, which moves with the session |
+| to tell a refusal from a failure | `status`: `not_run` or `failed`, with the reason |
+| to know when the turn is nearly over | `time_left` and `dispatches_left` |
+| no call left behind, also for a node with its own limit | one call can be called off alone; each ends in the log with an outcome |
+| a place for long outputs | the plugin's folder in the session, which moves with it |
 
-The bridge is about 15 lines and loses nothing. A test in the package runs the
-engine behind a copy of that API. The graph tool cannot be a node of a graph: the
+The bridge is about 20 lines. The graph tool cannot be a node of a graph: the
 harness allows one level, and the engine says so before anything runs.
 
-Two things are missing in the API. Neither stops the plugin.
-
-1. **Which tools only read.** Without it every node runs alone, in order: correct,
-   but not faster. Until the API has it, the plugin takes a list of read-only
-   tools in its settings, so that the operator says it. Better would be a fact
-   given with the tool: `r.tool(fn, read_only=True)`. What an MCP server says about
-   its own tools (`readOnlyHint`) is a claim by that server. It should count only
-   if the profile says that this server is trusted.
-2. **When a dispatched call waits for a person.** The clock of the turn stands
-   still then, but the plugin is not told, so a limit for one node would run out
-   during the wait. The plugin therefore switches the engine's clocks off and
-   leaves the time to the turn; `timeout_s` is not offered. A `timeout_s` for
-   `dispatch`, kept by the core, would bring it back.
+**One thing is missing**: `call.tools()` should also say which tools give
+structured content. A hook that changes a text makes the harness drop the
+structured content that went with it. The engine then has to know that something
+is missing, or it would read the changed text as the value.
 
 ## Left out
 
@@ -196,6 +242,8 @@ Two things are missing in the API. Neither stops the plugin.
 - **Joining identical calls**: rare within one graph, and then the log would not
   show one line for each call.
 - **Retrying**: the host knows whether that is safe.
+- **Stopping at the first failure**: `needs` says it for the nodes it is true for.
+- **Waiting for a person** in the middle of a graph, with stopped clocks.
 - **Graphs in graphs.**
 
 ## How we will judge it
@@ -203,10 +251,13 @@ Two things are missing in the API. Neither stops the plugin.
 With the same tasks, model and tools, with and without the graph tool: solved
 tasks first, then requests, tokens and time; how often the first graph was
 accepted; and how often the model reads a spilled file again, which would mean
-that the cap is too low. If the tool does not pay for its own description, it
-stays off by default.
+that the cap is too low. The comparison has to be with a model that already sends
+independent calls side by side. In a scripted example, with no model, a graph
+saves one request of three against that, and nine of eleven against one call at
+a time (see the package's README). If the tool does not pay for its own
+description, it stays off by default.
 
-[minimax]: https://arxiv.org/abs/2612.13801
+[scripts]: https://arxiv.org/abs/2612.13801
 [shadow]: https://arxiv.org/abs/2612.04925
 [tax]: https://arxiv.org/abs/2612.05657
 [frames]: https://arxiv.org/abs/2612.25352
