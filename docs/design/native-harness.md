@@ -54,7 +54,7 @@ until the model replies without a tool call and turn.finishing agrees:
     ask the model, with the current view of the conversation
     record the reply
     for each tool call, in order:
-        record that it was asked for
+        read its arguments the way the tool does; record that it was asked for
         tool.starting            hooks may change its arguments, or deny it
         the tool gateway         approval, credentials, run record
         record that it starts, and run it
@@ -136,9 +136,9 @@ folder in the session, and
 | `turn.finished` | how the turn ended | | | |
 | `<plugin>.<name>` | what the plugin says | | | `deny` |
 
-An `outcome` is `ok`, `failed`, `denied` (it never ran: a hook, the gate or the
-check of its arguments refused it), `cancelled` (called off before it ran) or
-`unknown` (called off while it ran).
+An `outcome` is `ok`, `failed`, `denied` (it never ran: a hook or the gate refused
+it, or a hook's change made its arguments unfit), `cancelled` (called off before
+it ran) or `unknown` (called off while it ran).
 
 ### Writing one
 
@@ -242,9 +242,18 @@ not disappear. The other hooks of its plugin go on. A *tool* or *command* that
 reaches its own time limit is an ordinary result, and the next call is made as
 usual.
 
+**Of what a plugin raises, only the type and the line it came from are written
+down**, never the text: a hook that is to remove a secret may fail over just that
+secret, and quote it. Three kinds are for saying something, and their text stays:
+`PluginError` while the plugin loads, `ModelError` of the model part, and what a
+tool raises, which is the call's result and goes through the hooks like any
+other.
+
 A plugin that blocks a thread for ever keeps that thread: containment in one
 process ends there. Running plugins in their own process is the answer to that,
-and it is left to #250.
+and it is left to #250. **A tool written as a plain function runs in a thread, and
+neither the turn's time limit nor a cancellation can end it**: the turn waits
+until it returns. A tool that can hang should be an async function.
 
 ### Limits
 
@@ -255,7 +264,7 @@ and it is left to #250.
 | a view | 5 s | 5 s |
 | importing and registering a plugin | 10 s each | |
 | a command | 120 s | the `timeout_max_s` of `shell` (3,600 s), and what is left of the turn |
-| any other tool | what is left of the turn | |
+| any other tool, if it is async | what is left of the turn | |
 | all hooks after a turn has ended | 15 s together | |
 | a result, for the model | 8,000 or 40,000 characters (`output-cap`) | 100,000 |
 | a result, for the tool that dispatched it | | 1,000,000 characters |
@@ -369,13 +378,12 @@ each scope, which its hooks and tools share, and can have more by name.
 has to remember more keeps files in its `dir`. A state that contains one of the
 run's secret values is a failed hook.
 
-**Versions.** A state carries the plugin's `state_version`. An older one goes
-through the plugin's `migrate`. One that is *newer* than the plugin, after a
-downgrade, is not guessed at: if the plugin only observes, it starts empty and
-the log says so; if it decides or changes things, the turn is refused. An
-operator then has two ways out: install the newer version again, or rotate the
-session, which starts a new conversation with empty states and keeps the old
-log.
+**Versions.** A state carries the plugin's `state_version`. One of another version
+is not guessed at: if the plugin only observes, it starts empty and the log says
+so; if it decides or changes things, the turn is refused. An operator then has
+two ways out: install the other version again, or rotate the session, which starts
+a new conversation with empty states and keeps the old log. Because the number is
+in the log, a way to carry old states over can be added when a plugin needs one.
 
 **Never run twice.** An answer is stored once and never computed again. A hook
 may therefore ask a service or run the tests: the next request holds the stored
@@ -410,10 +418,21 @@ first seen, never anything already sent. The model's own reply stays as it wrote
 it. When arguments were changed, the result says so, and the log has both
 versions.
 
+**One form of the arguments.** A model may write a list as a string, and the tool
+gets the list. A guard that sees the string would let through what it refuses in
+the list. So the core reads the arguments first, exactly as the tool will. The
+hooks, the approval gate, the log and the tool all get that form, and it is read
+once more after a hook has changed it. What does not fit is refused before anybody
+is asked. An argument the model left out is not in it, so a rule can tell "left
+out" from "given". For a tool of an MCP server the core cannot do this: only the
+server knows how it reads what it is sent.
+
 **Structured content goes the same way as text.** A tool can give both, and a hook
 that cleans only the text would leave a secret in the other. So the event
 carries both, and structured content is dropped unless every `change` hook that
-is asked about the call gives it back.
+is asked about the call gives it back. Only a tool that
+[dispatched the call](#calling-tools-from-a-tool) ever gets it, so for a call of
+the model itself the field is empty.
 
 When a hook changes a result, the core keeps the original beside it, so the
 record stays complete. That is wrong for a hook that removes a secret, so a
@@ -425,7 +444,8 @@ what the hook would have removed.
 A redacting hook that sets `discard` can promise that what it removes does not
 reach the model, the provider, the log, the saved outputs, the run record or a
 tool that dispatched the call. What a hook before it answered is in the log only
-as a length, for the same reason. It cannot promise more. The arguments of the call
+as a length, for the same reason. If it fails, its error does not repeat what it
+was working on ([above](#when-a-plugin-fails)). It cannot promise more. The arguments of the call
 are logged as the model wrote them, a hook that runs before it has seen the
 original, and the command itself may have written the secret to a file.
 
@@ -640,7 +660,8 @@ bring the original back.
 A changed entry is a new line in the log that names the one it replaces, and
 the new list of numbers is logged too. Every request can therefore be rebuilt
 from the log, and an auditor sees both what happened and what the model was
-looking at.
+looking at. A changed reply is sent without the provider's own form of it: that
+still says what the edit took out. Signed reasoning goes with it.
 
 The core checks an edit as a whole, whoever made it. It must use known entries,
 keep each call next to its results, and leave the user's words alone: they can
@@ -688,7 +709,7 @@ needs to hear how it ended. So the log has a line at each stage of a call:
 
 | Line | Written |
 |---|---|
-| `asked` | before any hook sees it |
+| `asked` | before any hook sees it; with the arguments as the tool will read them |
 | `started` | after the gate said yes, right before it runs; with the arguments as they are then. Synced to disk |
 | `ended` | with its outcome, before the `tool.finished` hooks |
 | a hook's answer, or its failure | after each hook that said something |
@@ -707,7 +728,9 @@ is open. It runs nothing again:
 Then it tells the hooks what they have missed ([the promise](#reserving)).
 
 A process that dies while it writes can leave half a line at the end. That line
-is dropped: nothing it says has taken effect. Other lines are written but not
+is dropped: nothing it says has taken effect. A line that cannot be written, on a
+full disk for example, is taken back at once. The turn ends as `log_unwritable`,
+and the next one works again when there is room. Other lines are written but not
 synced one by one, so a power failure can cost the last few. A killed process
 loses none.
 
@@ -782,18 +805,29 @@ takes the place of this rule.
 
 ## How a turn ends
 
-| Reason | When | Run record |
+The run record has a few words that all harnesses share (#306). The session's log
+has the exact one, and the error message on the run record starts with it.
+
+| Reason in the log | When | Run record |
 |---|---|---|
-| answer | a complete reply without a tool call that no hook sends back | `succeeded` |
-| `budget`, `max_steps`, `turn_timeout` | a hard limit | `failed`, with the reason as `exit_reason` |
-| a hook's own word | a hook's stop | the same |
+| `answer` | a complete reply without a tool call that no hook sends back | `succeeded` |
+| `budget`, `max_steps` | a hard limit | `failed`, `usage_limit` |
+| `turn_timeout` | the turn took too long | `failed`, `timeout` |
+| a hook's own word | a hook's stop | `failed`, `error` |
 | `not_accepted`, `hook_failed`, `plugin_failed` | see above | the same |
 | `refused` | the provider or the model declined to answer | the same |
 | `cut_off`, `no_answer` | the reply hit the output limit, or was empty, three times in a row | the same |
 | `context_full`, `model_error` | the provider did not take the request, or failed | the same |
 | `in_use`, `taken_over`, `closed`, `log_changed` | see [one writer](#one-writer-at-a-time) | the same |
-| `log_format` | another version of MiraGen wrote the log | the same |
-| cancelled | run-cancel/v1 | `abandoned`, `cancelled` |
+| `log_format`, `log_unwritable` | another version of MiraGen wrote the log; the disk is full | the same |
+| `cancelled` | run-cancel/v1 | `abandoned`, `cancelled` |
+
+A hook that stops a turn gives a word of its own, like `out_of_samples`. The words
+of the harness are reserved: a hook that says `budget` has failed, so nobody
+reading the log takes its decision for the harness's.
+
+**An answer stays an answer.** Once it is accepted, a cancellation comes too late:
+the turn ends as a success, and the hooks hear so.
 
 **A cut-off or refused reply is never a success**, although it has no tool call
 either. The model part has to say why a reply ended. A call that was being
@@ -810,6 +844,10 @@ Putting those on the record of a failed run is a change to all harnesses and
 comes separately (#306). **Until it is merged, a run that was stopped for
 `budget` counts as 0 against `tokens_per_day`.** `exit_reason` is
 recorded already.
+
+Every call the model made is on the run record exactly once, also when it is cut
+off at any point: the gateway records the calls it knows the end of, and the core
+adds the ones it did not.
 
 ## Where safety lives
 
