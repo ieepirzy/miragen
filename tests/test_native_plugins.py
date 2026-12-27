@@ -1,0 +1,256 @@
+"""Finding, trusting and registering plugins of the native harness."""
+
+from __future__ import annotations
+
+import ast
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from miragen import plugins as plugins_module
+from miragen.credentials import credential_plan
+from miragen.daemon.core import ValidationFailed, validate_profile_text
+from miragen.factory import register_approval_handler
+from miragen.harness import HARNESSES, forget_inactive_harnesses
+from miragen.harness.native import builtin, parts
+from miragen.harness.native.api import (
+    BaseModel, Call, Plugin, PluginError, cut_middle,
+)
+from miragen.load import load_profile
+from miragen.models import AgentProfile
+from tests.native_fakes import Agent, call, install, registering, reply
+
+
+@pytest.fixture
+def agent(tmp_path, monkeypatch):
+    yield Agent(tmp_path, monkeypatch)
+    register_approval_handler(None)
+
+
+def refuses(agent, match, error=PluginError):
+    with pytest.raises(error, match=match):
+        agent.check()
+
+
+def nothing(r):
+    pass
+
+
+# ── trust ────────────────────────────────────────────────────────────────────
+
+def test_a_plugin_must_be_installed_and_named(agent):
+    agent.plugins["lab-bench"] = {}
+    refuses(agent, "'lab-bench' is not installed.*A profile cannot install one")
+    del agent.plugins["lab-bench"]
+    (agent.site / "unwanted.py").write_text("raise SystemExit('imported')")
+    info = agent.site / "unwanted-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: unwanted\nVersion: 1.0\n")
+    (info / "entry_points.txt").write_text("[miragen.native]\nunwanted = unwanted:plugin\n")
+    agent.check()
+    assert "unwanted" not in sys.modules
+    agent.plugins["unwanted"] = {}
+    refuses(agent, "plugin 'unwanted': loading it failed: SystemExit")
+
+
+def test_a_name_has_one_owner(agent):
+    agent.plugin("twice", nothing)
+    install(agent.site, "twice", Plugin("twice", 1, nothing), package="other")
+    refuses(agent, "more than one package: other, twice")
+    del agent.plugins["twice"]
+    install(agent.site, "basics", Plugin("basics", 1, nothing), package="impostor")
+    refuses(agent, "claims the name of a built-in")
+
+
+@pytest.mark.parametrize("name, plugin, why", [
+    ("x", {"not": "a plugin"}, "its entry point is a dict"),
+    ("x", Plugin("y", 1, nothing), "calls itself 'y'"),
+    ("x", Plugin("x", 2, nothing), "written for plugin API 2; this miragen speaks 1"),
+    ("x", Plugin("x", 1, lambda r: 1 / 0), "registering it failed: ZeroDivisionError"),
+    ("x", Plugin("x", 1, nothing, needs=frozenset({"run_code"})), "posture: engineer"),
+    ("harness", Plugin("harness", 1, nothing), "not a name a plugin can have"),
+    ("x", Plugin("x", 1, registering(("hook", ("tool.start", nothing), {}))),
+     "there is no event 'tool.start'"),
+    ("x", Plugin("x", 1, registering(("model", (nothing,), {}))),
+     "already provides the `model`"),
+])
+def test_what_cannot_be_used_refuses_the_profile(agent, name, plugin, why):
+    install(agent.site, name, plugin)
+    agent.plugins[name] = {}
+    refuses(agent, why)
+
+
+def test_a_plugin_that_does_not_finish_loading_is_refused(agent, monkeypatch):
+    monkeypatch.setattr(plugins_module, "LOAD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(plugins_module.bounded, "__defaults__", (0.05,))
+    release = __import__("threading").Event()
+    agent.plugin("stuck", lambda r: release.wait(5))
+    try:
+        refuses(agent, "registering it did not finish within 0.05 s")
+    finally:
+        release.set()
+
+
+def test_two_plugins_cannot_have_one_tool_name(agent):
+    def survey() -> str:
+        """Survey."""
+    agent.tool(survey, name="one")
+    agent.tool(survey, name="two")
+    refuses(agent, "survey")
+
+
+class Settings(BaseModel, extra="forbid"):
+    samples: int = 20
+
+
+def test_settings_are_checked_when_the_profile_loads(agent):
+    seen = []
+    agent.plugin("bench", lambda r: seen.append(r.settings.samples), settings=Settings)
+    agent.check()
+    agent.plugins["bench"] = {"samples": 3, "order": 7}
+    agent.check()
+    assert seen == [20, 3]
+    agent.plugins["bench"] = {"samples": "many"}
+    refuses(agent, "plugin 'bench': samples: Input should be a valid integer")
+    agent.plugins["bench"] = {"sample": 1}
+    refuses(agent, "sample: Extra inputs are not permitted")
+    agent.plugins["bench"] = {"order": "first"}
+    refuses(agent, "order must be a whole number")
+    agent.plugins["bench"] = False
+    refuses(agent, "only a built-in one is ever on")
+    agent.plugins = {"scripted": {"x": 1}}
+    refuses(agent, "takes no settings, got x")
+
+
+def test_a_model_is_needed(agent):
+    agent.plugins = {}
+    refuses(agent, "no enabled plugin provides a `model`")
+    agent.plugins, agent.spec = {"scripted": {}}, {"model": "native:"}
+    refuses(agent, "names no model")
+
+
+# ── the thin default ─────────────────────────────────────────────────────────
+
+async def test_what_is_not_switched_on_costs_nothing(agent):
+    agent.plugins = {"scripted": {}, "basics": False}
+    agent.plugin("idle", registering(("prompt", ("UNWANTED",), {})), on=False)
+    await agent.run(reply("ok"))
+    [request] = agent.requests
+    assert (request.system, request.tools, agent.sent()) == ("Be brief.", (), ["go"])
+    agent.plugins["idle"] = {}
+    agent.restart()
+    await agent.run(reply("ok"))
+    assert agent.requests[-1].system == "Be brief.\n\nUNWANTED"
+    assert len(agent.lines("setup")) == 2
+
+
+def test_the_built_ins_use_only_the_public_api():
+    """No back door: what they import of the native harness is `api`."""
+    for path in Path(builtin.__file__).parent.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = ([node.module] if isinstance(node, ast.ImportFrom) else
+                     [a.name for a in node.names] if isinstance(node, ast.Import) else [])
+            for name in names:
+                assert name == "miragen.harness.native.api" or not name.startswith((
+                    "miragen.harness", "miragen.plugins")), f"{path.name} imports {name}"
+    for name, where in parts.BUILTINS.items():
+        assert plugins_module.find(parts.GROUP, name, {name: where}).builtin
+
+
+# ── the profile around it ────────────────────────────────────────────────────
+
+def source(**over) -> str:
+    body = {"name": "n", "mode": "interactive", "triggers": [{"type": "http"}],
+            "spec": {"model": "native:openai-chat:m", "instructions": "hi"}}
+    body["spec"] |= over.pop("spec", {})
+    return yaml.safe_dump(body | over)
+
+
+def test_the_daemon_checks_the_built_ins_and_leaves_the_rest_to_the_agent(tmp_path):
+    ours = {"spec": {"native": {"plugins": {"basics": {"tone": "dry"}}}}}
+    theirs = {"spec": {"native": {"plugins": {"lab-bench": {"samples": 3}}}}}
+    assert validate_profile_text(source(**theirs))["name"] == "n"
+    with pytest.raises(ValidationFailed, match="takes no settings, got tone"):
+        validate_profile_text(source(**ours))
+    path = tmp_path / "agent.yaml"
+    path.write_text(source(**theirs))
+    with pytest.raises(PluginError, match="not installed"):
+        load_profile(path)
+
+
+@pytest.mark.parametrize("over, why", [
+    ({"approval_required": ["x"]}, "approves every call nobody is there to judge"),
+    ({"approval_required": ["x"], "approval_mode": "strict", "approval_delivery": "async"},
+     "after the turn"),
+    ({"spec": {"harness": {"posture": "engineer", "subagent_depth": 2}}}, "subagent_depth"),
+    ({"spec": {"model": "anthropic:x", "native": {}}}, "needs a native:"),
+    ({"spec": {"skills": [{"name": "s"}]}}, "skills"),
+    ({"agent_type": "external"}, "external"),
+])
+def test_profiles_the_harness_cannot_honour_do_not_load(tmp_path, over, why):
+    path = tmp_path / "agent.yaml"
+    path.write_text(source(**over))
+    with pytest.raises(ValueError, match=why):
+        load_profile(path, allowed_providers="openai-chat,native", allowed_hosts="")
+
+
+def test_a_plugins_key_is_granted_by_the_name_in_its_settings():
+    spec = {"model": "native:lab:m", "native": {"plugins": {"lab": {"api_key_env": "LAB_API_KEY"}}}}
+    profile = AgentProfile.model_validate(yaml.safe_load(source(spec=spec)))
+    assert credential_plan(profile).api_keys == {"LAB_API_KEY"}
+
+
+def test_a_deleted_instance_is_forgotten_by_a_harness_that_is_not_running(tmp_path):
+    folder = tmp_path / "harness/native/sessions/a"
+    folder.mkdir(parents=True)
+    assert "native:session" in forget_inactive_harnesses("a", active="codex", runs_root=tmp_path)
+    assert not folder.exists() and "native" in HARNESSES
+
+
+async def test_tools_no_approval_rule_matches_are_reported(agent, caplog):
+    def mail_send() -> str:
+        """Send."""
+
+    def send_mail() -> str:
+        """Send."""
+    agent.tool(mail_send, name="mail")
+    agent.tool(send_mail, name="post")
+    agent.over = {"approval_required": ["send_*"], "approval_mode": "strict"}
+    agent.harness
+    assert "mail_send" in caplog.text and "send_mail" not in caplog.text
+
+
+async def test_on_close_is_called_once_and_cannot_hold_up_the_others(agent):
+    closed = []
+    agent.plugin("broken", lambda r: r.on_close(lambda: 1 / 0))
+    agent.plugin("store", lambda r: r.on_close(lambda: closed.append("store")))
+    await agent.run(reply("ok"))
+    await agent.harness.aclose()
+    assert closed == ["store"]
+
+
+# ── a tool and its plugin ────────────────────────────────────────────────────
+
+async def test_a_tool_and_a_hook_share_a_state_by_its_name(agent):
+    async def add(call: Call) -> str:
+        """Add."""
+        await call.update("turn", lambda state: "mine")
+        return str(await call.update("session", lambda state: (state or 0) + 1, state="sum"))
+    seen = []
+    agent.plugin("kit", registering(
+        ("tool", (add,), {}),
+        ("hook", ("tool.finished", lambda s, e: seen.append(s)), {"scope": "session", "state": "sum"}),
+        ("hook", ("tool.finished", lambda s, e: seen.append(s)), {"scope": "session"}),
+        ("hook", ("tool.finished", lambda s, e: seen.append(s)), {})))
+    await agent.run(reply("", call("add"), call("add", "c2")), reply("done"))
+    assert seen == [1, None, "mine", 2, None, "mine"]
+    assert agent.harness.session_info("a")["plugins"] == {"kit/sum": 2}
+
+
+def test_cutting_keeps_the_start_and_the_end():
+    assert cut_middle("short", 10, "x") == "short"
+    text = cut_middle("a" * 500 + "\n" * 10 + "b" * 500, 100, "All in f")
+    assert text.startswith("a" * 40 + "\n[... 910 characters, 10 lines left out. All in f]\n")
+    assert text.endswith("b" * 60)

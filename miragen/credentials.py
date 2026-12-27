@@ -89,8 +89,8 @@ PROVIDER_CREDENTIAL_ENV: dict[str, tuple[str, ...]] = {
 CLAUDE_CODE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 CLAUDE_CODE_MODEL_PREFIX = "claude-code:"
 
-# Model strings that name a subscription harness, not a pydantic-ai provider.
-_HARNESS_MODEL_PREFIXES = ("claude-code:", "codex:", "grok-build:")
+# Model strings that name a harness, not a pydantic-ai provider.
+_HARNESS_MODEL_PREFIXES = ("claude-code:", "codex:", "grok-build:", "native:")
 
 # Same grammar as the loader's ${VAR} / ${VAR:-default}; $${ is an escape.
 _ENV_REF_RE = re.compile(r"\$\$\{|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}")

@@ -10,7 +10,8 @@ itself goes through this interface.
 Selection is by model prefix, mirroring the ``claude-code:<model>`` selector
 convention: ``spec.model: grok-build:grok-4.6`` picks the Grok Build
 harness, ``claude-code:sonnet`` the Claude Code harness, ``codex:gpt-5.5`` the
-Codex harness; any other string is a pydantic-ai model string.
+Codex harness, ``native:<provider>:<model>`` miragen's own
+(docs/design/native-harness.md); any other string is a pydantic-ai model string.
 
 (The retired executor tier, one-off worker jobs with a workspace, diff
 harvest and resumable threads, never went through here.)
@@ -35,6 +36,7 @@ HARNESS_PREFIXES: dict[str, str] = {
     "grok-build:": "grok-build",
     "claude-code:": "claude-code",
     "codex:": "codex",
+    "native:": "native",
 }
 
 
@@ -98,6 +100,16 @@ class HarnessResult:
     # "context_overflow"), or None; lands on RunRecord.session_rotated. A
     # failed turn's exception carries it as an attribute of the same name.
     session_rotated: str | None = None
+
+
+class TurnStopped(RuntimeError):
+    """A turn that ended without an answer, for a reason the harness can name.
+    What it did until then is in `HarnessTurn.partial`."""
+
+    def __init__(self, exit_reason: str, message: str, *, timings: dict | None = None):
+        super().__init__(message)
+        self.exit_reason = exit_reason  # lands on RunRecord.exit_reason
+        self.timings = timings
 
 
 def usage_so_far(responses: list[dict], **extra) -> RunUsage | None:

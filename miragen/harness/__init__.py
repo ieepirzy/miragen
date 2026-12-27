@@ -4,18 +4,26 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from miragen.harness.base import (
     PYDANTIC_AI, Effort, Harness, HarnessResult, HarnessStream, HarnessTurn, InstanceBusyError,
     TaskStream, parse_harness_model,
 )
+from miragen.harness.gateway import ToolGateway
+from miragen.harness.native import harness as native
+from miragen.harness.native import parts
 from miragen.harness.pydantic_ai import PydanticAIHarness
+from miragen.harness.served import ServedLedger
 from miragen.models import AgentProfile
 
 __all__ = [
     "PYDANTIC_AI", "Effort", "Harness", "HarnessResult", "HarnessStream", "HarnessTurn",
-    "InstanceBusyError", "PydanticAIHarness", "TaskStream", "build_model_harness", "forget_inactive_harnesses",
+    "InstanceBusyError", "PydanticAIHarness", "TaskStream", "build_model_harness", "check_profile",
+    "forget_inactive_harnesses",
     "parse_harness_model", "profile_harness", "pydantic_ai_model",
 ]
 
@@ -40,6 +48,48 @@ def pydantic_ai_model(profile: AgentProfile) -> str | None:
     return profile.spec.model
 
 
+def _build_native(profile: AgentProfile, *, runs_root: Path, runtime_tools, registered_tools,
+                  bind_context, system_guidance, session_key_for, profile_dir: Path | None):
+    gateway = ToolGateway(profile, runtime_tools=runtime_tools, registered_tools=registered_tools,
+                          bind_context=bind_context, session_key_for=session_key_for)
+    return native.NativeHarness(
+        profile, gateway, native.NativeSettings.from_env(runs_root=runs_root),
+        profile_dir=profile_dir, system_guidance=system_guidance,
+        served=ServedLedger(runs_root / "harness" / "served.json")), gateway
+
+
+def _check_native(profile: AgentProfile, home: Path, *, builtin_plugins_only: bool) -> None:
+    parts.load(profile, home, builtins_only=builtin_plugins_only)
+
+
+def _purge_native(instance: str, runs_root: Path) -> list[str]:
+    return native.purge_instance(native.NativeSettings.from_env(runs_root=runs_root), instance)
+
+
+@dataclass(frozen=True)
+class HarnessEntry:
+    """A harness as data (#250): how to check a profile for it, how to build
+    it, and how to delete what it keeps of an instance when another harness is
+    running."""
+
+    check: Callable[..., None]
+    build: Callable[..., tuple[Any, ToolGateway]]
+    purge: Callable[[str, Path], list[str]]
+
+
+HARNESSES: dict[str, HarnessEntry] = {
+    native.NAME: HarnessEntry(check=_check_native, build=_build_native, purge=_purge_native),
+}
+
+
+def check_profile(profile: AgentProfile, home: Path, *, builtin_plugins_only: bool = False) -> None:
+    """What the profile's harness wants to check when it is loaded. `home`:
+    the profile's folder. Raises ValueError."""
+    entry = HARNESSES.get(profile_harness(profile))
+    if entry is not None:
+        entry.check(profile, home, builtin_plugins_only=builtin_plugins_only)
+
+
 def build_model_harness(
     profile: AgentProfile,
     *,
@@ -50,15 +100,19 @@ def build_model_harness(
     gateway_url: str | None = None,
     system_guidance: str | None = None,
     session_key_for=None,
+    profile_dir: Path | None = None,
 ):
     """A long-lived non-PydanticAI harness for this profile, plus the tool
     gateway it acts through: (harness, gateway)."""
     name = profile_harness(profile)
+    if name in HARNESSES:
+        return HARNESSES[name].build(
+            profile, runs_root=runs_root, runtime_tools=runtime_tools,
+            registered_tools=registered_tools, bind_context=bind_context,
+            system_guidance=system_guidance, session_key_for=session_key_for,
+            profile_dir=profile_dir)
     if name not in ("grok-build", "claude-code", "codex"):
         raise ValueError(f"harness '{name}' is not available in this build")
-    from miragen.harness.gateway import ToolGateway
-    from miragen.harness.served import ServedLedger
-
     if name == "grok-build":
         from miragen.harness.grok import GrokHarness as cls, GrokSettings as settings_cls
     elif name == "claude-code":
@@ -118,9 +172,11 @@ def forget_inactive_harnesses(instance: str, *, active: str | None, runs_root: P
     instance from the shared served-by ledger, so nothing reports a switch
     from a conversation that no longer exists."""
     from miragen.harness import claude_code
-    from miragen.harness.served import ServedLedger
 
     removed: list[str] = []
+    for name, entry in HARNESSES.items():
+        if active != name:
+            removed += [f"{name}:{item}" for item in entry.purge(instance, runs_root)]
     if active != claude_code.NAME:
         removed += [f"{claude_code.NAME}:{item}" for item in claude_code.purge_instance(
             claude_code.ClaudeCodeSettings.from_env(gateway_url=""), instance)]

@@ -809,6 +809,7 @@ async def _run_live(
     except Exception as e:
         if record is not None and _run_store is not None:
             _finish_run(record, status="failed", error=str(e),
+                        exit_reason=getattr(e, "exit_reason", None),
                         timings=getattr(e, "timings", None),
                         session_rotated=getattr(e, "session_rotated", None))
             _write_model_run_events(record.run_id, error=str(e))
@@ -1305,6 +1306,7 @@ async def lifespan(app: FastAPI):
             bind_context=_bind_run_context,
             system_guidance=_speak_guidance,
             session_key_for=_bridge_memory.session_key if _bridge_memory is not None else None,
+            profile_dir=Path(profile_path).resolve().parent,
         )
         _gateway_mount.inner = _gateway.asgi
         if _profile.watch:
@@ -2916,6 +2918,7 @@ async def run_stream(request: RunRequest):
                     if record is not None and _run_store is not None:
                         _finish_run(record, status="failed", error=str(e),
                                     output="".join(chunks) or None,
+                                    exit_reason=getattr(e, "exit_reason", None),
                                     timings=getattr(e, "timings", None),
                                     session_rotated=getattr(e, "session_rotated", None))
                         _write_model_run_events(record.run_id, error=str(e))

@@ -142,6 +142,11 @@ class TurnLog:
     # name. In memory only, never in repr, cleared when the turn ends.
     secret_env: dict[str, str] | None = field(default=None, repr=False)
     stopped: bool = False  # the run was stopped: no call may start
+    # Set by a harness that runs its loop in this process: told, in the task of
+    # the call, that the call is about to run, with the approver's note. Raising
+    # keeps it from running. Such a harness tells the model the note and the time
+    # itself, so its results come back as the tool gave them.
+    on_start: Callable[[str | None], None] | None = None
 
 
 def _capability_entries(profile: AgentProfile) -> list[tuple[str, dict]]:
@@ -542,6 +547,8 @@ class ToolGateway:
                 logger.warning("gateway: %s approved after its turn ended; not executed", name)
                 return self._record(log, name, arguments, ok=False, result=_error(
                     f"'{name}' was approved only after this turn had ended; it was not run"))
+        if log.on_start is not None:
+            log.on_start(response.prompt if response is not None else None)
         call.running = True
         timing: dict = {"tool": name, "upstream": target.name if kind == "upstream" else None,
                         "start": time.monotonic()}
@@ -559,7 +566,7 @@ class ToolGateway:
             timing.update(end=time.monotonic(), ok=False)
             return self._record(log, name, arguments, ok=False, result=_error(f"{type(exc).__name__}: {exc}"))
         timing.update(end=time.monotonic(), ok=not result.isError)
-        if response is not None and response.prompt:
+        if response is not None and response.prompt and log.on_start is None:
             result = result.model_copy(update={"content": [
                 types.TextContent(type="text", text=with_approver_note(response, "").rstrip())
             ] + list(result.content)})
@@ -677,7 +684,7 @@ class ToolGateway:
             log.calls.append(ToolCallRecord(
                 tool_name=name, args=_args_json(arguments), ok=ok,
                 result_status=_result_status(result)))
-        if self._tz is not None:
+        if self._tz is not None and log.on_start is None:
             result = with_local_time(result, datetime.now(self._tz))
         return result
 
