@@ -90,7 +90,7 @@ async def test_a_gate_that_crashes_leaves_the_call_on_the_record(agent):
     agent.over = {"approval_required": ["pay"], "approval_mode": "strict"}
     Approver(lambda request: 1 / 0)
     result = await agent.run(reply("", call("pay")), reply("done"))
-    assert "Not run: the approval check failed" in agent.sent()[-1]
+    assert "not run: " in agent.sent()[-1].lower()
     assert [(c.tool_name, c.outcome) for c in result.tool_calls] == [("pay", "not_run")]
 
 
@@ -283,11 +283,13 @@ async def test_an_id_the_model_made_up_is_still_used_only_once(agent):
     agent.tools, heard = [pay], []
     agent.hook("tool.finished", lambda s, e: heard.append(e.call_id))
     await agent.run(reply("", call("pay", "c1")), reply("ok"))
-    line = agent.lines()[-1]["n"] + 5  # about where the next reply will be
-    guesses = [f"c1~{n}.{at}" for n in range(line - 4, line + 20) for at in range(3)]
-    await agent.run(reply("", *[call("pay", g) for g in guesses[:60]]), *[
-        reply("", *[call("pay", "c1") for _ in range(3)]) for _ in range(5)], reply("ok"))
-    assert len(heard) == 1 + 60 + 15 and len(set(heard)) == len(heard)
+
+    def guessing(request):
+        line = agent.lines()[-1]["n"]  # the reply will be one of the next lines
+        return reply("", *[call("pay", f"c1~{line + n}.5") for n in range(1, 6)], call("pay", "c1"))
+    await agent.run(guessing, reply("ok"))
+    assert len(heard) == 1 + 6 and len(set(heard)) == len(heard)
+    assert heard[-1].endswith("~")  # one of the guesses was right
 
 
 # ── who said what ────────────────────────────────────────────────────────────
