@@ -266,7 +266,7 @@ def _summary(path: Path) -> dict[str, Any]:
     size = path.stat().st_size
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
         known = json.loads((path.parent / "summary.json").read_text())
-        if (known["log"], known["size"]) == (path.name, size):
+        if (known["format"], known["log"], known["size"]) == (logs.FORMAT, path.name, size):
             return known["says"]
     try:
         return _summarize(path, size, logs.read(path))
@@ -280,7 +280,7 @@ def _summarize(path: Path, size: int, story: Story, **more: Any) -> dict[str, An
                 name: value for name, (_, value) in sorted(story.states.items())}, **more}
     with contextlib.suppress(OSError):
         (path.parent / "summary.json").write_text(
-            json.dumps({"log": path.name, "size": size, "says": says}))
+            json.dumps({"format": logs.FORMAT, "log": path.name, "size": size, "says": says}))
     return says
 
 

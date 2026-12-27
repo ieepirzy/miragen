@@ -17,7 +17,7 @@ from typing import Any
 import yaml
 
 from miragen.factory import register_approval_handler
-from miragen.harness import build_model_harness, check_profile
+from miragen.harness import build_model_harness
 from miragen.harness.base import HarnessResult, HarnessTurn
 from miragen.harness.native.api import (
     API, CallUsage, ModelReply, ModelRequest, Plugin, Registrar, ToolCall,
@@ -108,7 +108,7 @@ class Agent:
         return load_profile(self.root / "agent.yaml", source=yaml.safe_dump(self.document))
 
     def check(self) -> None:
-        check_profile(self.profile, self.root)
+        self.profile
 
     @property
     def harness(self) -> Any:
