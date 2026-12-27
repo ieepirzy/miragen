@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -77,6 +78,12 @@ class LocalTools:
         return self._traits.get(tool)
 
     async def call(self, call: ToolCall) -> ToolResult:
+        try:
+            self._write(call, "started")
+        except OSError as exc:
+            # An operator who asked for a record is to have one of everything.
+            return ToolResult("denied", reason="nothing is run while the operator's log cannot be "
+                                               f"written ({exc.strerror or type(exc).__name__})")
         began, outcome = time.monotonic(), "unknown"
         try:
             try:
@@ -92,7 +99,13 @@ class LocalTools:
             outcome = result.status
             return result
         finally:
-            self._write(call, outcome, time.monotonic() - began)
+            try:
+                self._write(call, outcome, ms=round((time.monotonic() - began) * 1000))
+            except OSError as exc:
+                # Too late to refuse it, and what was done stays done: a call
+                # that counts as failed might be made again.
+                print(f"graph-exec-mcp: the end of {call.call_id} is not in the log: {exc}",
+                      file=sys.stderr)
 
     async def _run(self, tool: str, args: Mapping[str, Any]) -> ToolResult:
         keep = self.limits.output_chars
@@ -119,14 +132,14 @@ class LocalTools:
         return ToolResult("ok" if done.code == 0 else "failed", done.out, cut=done.cut,
                           reason="" if done.code == 0 else f"exit {done.code}")
 
-    def _write(self, call: ToolCall, outcome: str, took: float) -> None:
-        """One line for each call. If it cannot be written, the call counts as
-        failed: an operator who asked for a record is to have one."""
+    def _write(self, call: ToolCall, event: str, **more: int) -> None:
+        """A line when a call starts, and one with its outcome."""
         if self._log is None:
             return
         line = json.dumps({
             "at": datetime.now(UTC).isoformat(timespec="milliseconds"), "call": call.call_id,
-            "tool": call.tool, "args": call.args, "outcome": outcome, "ms": round(took * 1000),
+            "tool": call.tool, "event": event, **more,
+            **({"args": call.args} if event == "started" else {}),
         }, ensure_ascii=False)
         fd = os.open(self._log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as out:

@@ -9,7 +9,8 @@ can run side by side, waits where something depends on something else, and
 returns one filtered text.
 
 The package has no dependencies and knows no particular agent. The host gives it
-a `Dispatcher` that runs one call. Why it is built this way:
+a `Dispatcher` that runs one call. An [MCP server](#mcp-server) is included for
+harnesses that cannot be a host. Why it is built this way:
 [docs/design/graph-exec.md](https://github.com/ieepirzy/miragen/blob/main/docs/design/graph-exec.md).
 
 ## A graph
@@ -113,10 +114,92 @@ What only the host can get right:
 schema for the tool the model sees. `GraphRun` has `cancel()`, for a host that
 wants to stop a graph and keep what there is.
 
+## MCP server
+
+For a harness that cannot run a graph itself (Claude Code, Codex, Grok Build, ...)
+there is an MCP server with one tool, `run_graph`. It cannot call the harness's
+own tools. It brings its own, and **they only read**: `read`, `list`, `search`
+(needs ripgrep) and `git` (`log`, `show`, `diff`, `blame`, `status`, `ls-files`,
+`branch`, with a fixed list of flags).
+
+```bash
+pip install "graph-exec[mcp] @ git+https://github.com/ieepirzy/miragen#subdirectory=packages/graph-exec"
+```
+
+```json
+{"mcpServers": {"graph-exec": {"command": "graph-exec-mcp", "args": ["--root", "/path/to/project"]}}}
+```
+
+**The harness sees one call.** Its permission rules, its hooks and its log see
+`run_graph` and the graph as text, never the calls inside. A rule like "do not
+read `secrets/`" does not reach them. What is allowed is decided here:
+
+- Only files below the given folders, links followed first. Files that usually
+  hold secrets (`.env`, `*.pem`, `id_rsa*`, `.aws`, ...) are refused by name, in
+  `git` output too. Copy your harness's own read rules into `refuse`.
+- A command runs only if you put it in the configuration file. That file cannot
+  be inside a folder the agent works in, if it allows commands.
+- `log` gets a line when a call starts (the tool, its arguments) and one when it
+  ends (how, and how long it took). While it cannot be written, nothing is run.
+
+```toml
+# graph-exec-mcp --config ~/.config/graph-exec.toml
+roots = ["/path/to/project"]
+refuse = ["*.sqlite", "customers"]     # names, on top of the built-in ones
+log = "/path/to/graph-exec.jsonl"
+time_limit_s = 50                      # below what your harness gives an MCP call
+result_chars = 8000
+
+[commands.tests]                       # now the tool may change things, and says so
+argv = ["pytest", "-q"]
+args = ["tests/[\\w/]+\\.py"]          # every further argument has to match one, whole
+```
+
+A command that is allowed runs what the repository says: `pytest` runs its
+`conftest.py`. So allowing one means that whoever can write in the repository
+can run code here. `read_only = true` lets a command run beside others; say it
+only of one that changes nothing.
+
+`--http 127.0.0.1:8765` serves streamable HTTP at `/mcp` instead of stdio, for one
+user. It needs a token of 24 characters or more in `GRAPH_EXEC_TOKEN`
+(`Authorization: Bearer ...`), and has no TLS.
+
+Known limits:
+
+- Secrets are recognised by the name of a file, not by what is in it.
+- A repository's `.git` folder is trusted to say where its objects are. Do not
+  point a root at a repository made by someone you do not trust.
+- When the server is stopped or a call is cancelled, it ends what it started. If
+  the server itself is killed (`kill -9`), a command can go on. A client that only
+  drops its HTTP connection does not cancel its graph; the time limit does.
+
+### What it costs and saves
+
+The definition of `run_graph` is 506 tokens (535 with title and annotations; one more
+line for each command). Counted with `o200k_base` on compact JSON; another
+provider's tokenizer gives other numbers.
+
+`benchmarks/orient.py` counts one scripted task, getting to know a repository:
+a listing, two files, the log, the status, a search, and the start of the four
+files it found. Run on this repository:
+
+| | requests | definitions | written by the model | results | input sent, all requests |
+|---|---|---|---|---|---|
+| one call at a time | 11 | 290 | 184 | 2,460 | 17,182 |
+| side by side, then the reads | 3 | 290 | 184 | 2,460 | 4,830 |
+| one graph, nothing cut | 2 | 506 | 170 | 2,417 | 3,599 |
+| one graph, as shipped | 2 | 506 | 170 | 2,104 | 3,286 |
+
+No model took part. The numbers say what a graph saves **if** the model writes
+it, and correctly at the first attempt; how often models do was not measured.
+Input that a provider has cached costs less than these totals suggest. Compared
+with a model that already sends independent calls side by side, a graph saves
+one request here, not nine.
+
 ## Tests
 
 ```bash
-pip install -e ./packages/graph-exec pytest pytest-asyncio
+pip install -e "./packages/graph-exec[mcp]" pytest pytest-asyncio
 pytest packages/graph-exec/tests
 ```
 

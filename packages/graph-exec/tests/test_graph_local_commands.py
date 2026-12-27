@@ -195,10 +195,26 @@ async def test_the_operators_record(tmp_path):
                        {"id": "b", "tool": "read", "args": {"path": "../calls.jsonl"}}]}
     await run_graph(graph, tools, graph_id="G")
     lines = sorted((json.loads(line) for line in log.read_text().splitlines()), key=lambda x: x["call"])
-    assert [(x["call"], x["tool"], x["args"], x["outcome"]) for x in lines] == [
-        ("G:a", "read", {"path": "a"}, "ok"), ("G:b", "read", {"path": "../calls.jsonl"}, "denied")]
+    assert [(x["call"], x["tool"], x["event"], x.get("args")) for x in lines] == [
+        ("G:a", "read", "started", {"path": "a"}), ("G:a", "read", "ok", None),
+        ("G:b", "read", "started", {"path": "../calls.jsonl"}), ("G:b", "read", "denied", None)]
     assert log.stat().st_mode & 0o777 == 0o600
 
     tools = LocalTools(Config(roots=(tmp_path / "project",), log=tmp_path / "no/such/folder"))
     result = await run_graph(graph, tools)
-    assert [node.status for node in result.run.nodes] == ["failed", "failed"]
+    assert [node.status for node in result.run.nodes] == ["denied", "denied"]
+    assert "the operator's log cannot be written" in result.text
+
+
+async def test_a_change_counts_as_made_when_only_its_end_cannot_be_logged(tmp_path, capsys):
+    (tmp_path / "project").mkdir()
+    # The command takes the log's folder away: its own change is made, and
+    # after that nothing can be written.
+    (tmp_path / "logs").mkdir()
+    code = f"import shutil; shutil.rmtree({str(tmp_path / 'logs')!r}); print('made')"
+    command = Command("make", (sys.executable, "-c", code))
+    tools = LocalTools(Config(roots=(tmp_path / "project",), commands=(command,), log=tmp_path / "logs/a.jsonl"))
+    result = await run_graph({"nodes": [{"id": "a", "tool": "make"},
+                                        {"id": "again", "tool": "make", "needs": ["a"], "when": "failed"}]}, tools)
+    assert [node.status for node in result.run.nodes] == ["ok", "skipped"]
+    assert "is not in the log" in capsys.readouterr().err
