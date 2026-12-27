@@ -3,12 +3,14 @@ turns end, and what is left behind (docs/design/native-harness.md)."""
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from pydantic import BaseModel, field_validator
 
 import miragen.app as app_module
 from miragen.broker import get_broker
@@ -18,6 +20,8 @@ from miragen.harness.native import loop
 from miragen.harness.native.api import (
     Answer, ContextFull, RequestRejected, ToolCall, Unavailable, View,
 )
+from miragen.harness.native.harness import EXIT_REASONS
+from miragen.harness.native.log import REASONS
 from miragen.models import ApprovalResponse
 from miragen.runs import RunStore
 from tests.native_fakes import Agent, Approver, call, reply
@@ -38,7 +42,7 @@ def shout(text: str) -> str:
 async def stops(agent: Agent, reason: str, *script, **over) -> TurnStopped:
     with pytest.raises(TurnStopped) as caught:
         await agent.run(*script, **over)
-    assert caught.value.exit_reason == reason, caught.value
+    assert caught.value.reason == reason, caught.value
     assert agent.lines("end")[-1]["reason"] == reason
     return caught.value
 
@@ -286,6 +290,22 @@ async def test_a_malformed_edit_is_refused_and_the_view_stays(agent, edit, why):
     assert why in agent.sent()[2] and not agent.lines("view")
 
 
+async def test_an_edited_reply_no_longer_has_the_providers_own_form(agent):
+    """It still says what the edit took out."""
+    agent.tools = [shout]
+    agent.plugin("shorten", lambda r: r.view(lambda view: [
+        {"id": e.id, "text": "short"} if e.text == "a long story" else {"id": e.id}
+        for e in view.entries]))
+    raw = {"content": "a long story"}
+    await agent.run(reply("a long story", call("shout", text="a"), raw=raw, raw_kind="x/1"),
+                    reply("another", call("shout", "c2", text="b"), raw=raw, raw_kind="x/1"),
+                    reply("done"))
+    said = [m for m in agent.requests[-1].messages if m.role == "assistant"]
+    assert [(m.text, m.raw, m.raw_kind) for m in said] == [
+        ("short", None, ""), ("another", raw, "x/1")]
+    assert [c.name for c in said[0].calls] == ["shout"]
+
+
 async def test_an_edit_the_provider_refuses_is_undone(agent):
     agent.tools = [shout]
     agent.plugin("shorten", lambda r: r.view(lambda view: [
@@ -332,14 +352,91 @@ async def test_a_gated_call_runs_only_when_approved(gated):
     assert [line["id"] for line in gated.lines("started")] == ["c1"]
 
 
-async def test_nobody_is_asked_about_a_call_whose_arguments_do_not_fit(gated):
-    """For a plugin's tool. The gateway checks those of the profile itself."""
-    gated.tools = []
-    gated.tool(shout)
+@pytest.mark.parametrize("own", [False, True])
+async def test_nobody_is_asked_about_a_call_whose_arguments_do_not_fit(gated, own):
+    heard = []
+    if own:
+        gated.tools = []
+        gated.tool(shout)
+    gated.hook("tool.starting", lambda s, e: heard.append(e), kind="decide")
     approver = Approver(True)
     result = await gated.run(reply("", call("shout", loud="yes")), reply("done"))
-    assert "Not run: its arguments do not fit" in gated.sent()[-1]
-    assert approver.asked == [] and [c.outcome for c in result.tool_calls] == ["not_run"]
+    assert gated.sent()[-1] == "Not run: its arguments do not fit: text: Field required."
+    assert approver.asked == heard == [] and [c.outcome for c in result.tool_calls] == ["not_run"]
+
+
+@pytest.mark.parametrize("own", [False, True])
+async def test_hooks_and_the_gate_judge_the_arguments_the_tool_gets(agent, own):
+    """A model may write a list as a string, and the tool reads the list."""
+    got, judged = [], []
+
+    def remove(paths: list[str], n: int = 0, force: dict | None = None) -> str:
+        """Remove."""
+        got.append((paths, n, force))
+        return "gone"
+
+    def guard(state, event):
+        judged.append(event.args)
+        if any(path.startswith("/etc") for path in event.args["paths"]):
+            return Answer(deny="not there")
+    if own:
+        agent.tool(remove)
+    else:
+        agent.tools = [remove]
+    agent.hook("tool.starting", guard, kind="decide")
+    agent.over = {"approval_required": ["remove"], "approval_mode": "strict"}
+    approver = Approver(True)
+    result = await agent.run(reply(
+        "", call("remove", "c1", paths='["/etc/passwd"]'),
+        call("remove", "c2", paths='["/tmp/a"]', n="7", force='{"now": true}', extra=1)),
+        reply("done"))
+    read = {"paths": ["/tmp/a"], "n": 7, "force": {"now": True}}
+    assert judged == [{"paths": ["/etc/passwd"]}, read] and got == [tuple(read.values())]
+    assert [request.tool_args for request in approver.asked] == [read]
+    assert [line["args"] for line in agent.lines("started")] == [read]
+    assert json.loads(result.tool_calls[-1].args) == read
+    assert "not there" in agent.sent()[2]
+
+
+async def test_what_a_hook_makes_of_the_arguments_is_read_again(agent):
+    got, judged = [], []
+
+    def remove(paths: list[str]) -> str:
+        """Remove."""
+        got.append(paths)
+        return "gone"
+
+    def change(state, event):
+        return Answer(args={"paths": '["/tmp/a"]' if event.call_id == "c1" else {"token": "s3cret"}})
+    agent.tools = [remove]
+    agent.over = {"approval_required": ["remove"], "approval_mode": "strict"}
+    approver = Approver(True)
+    agent.hook("tool.starting", change, name="change", kind="change")
+    agent.hook("tool.finished", lambda s, e: judged.append(e.args))
+    await agent.run(reply("", call("remove", paths=["b"]), call("remove", "c2", paths=["b"])),
+                    reply("done"))
+    assert got == [["/tmp/a"]] and judged[0] == {"paths": ["/tmp/a"]}
+    assert [request.tool_args for request in approver.asked] == [{"paths": ["/tmp/a"]}]
+    assert "as changed by 'change', do not fit: paths: Input should be a valid list" in (
+        agent.sent()[-1]) and "s3cret" not in agent.sent()[-1]
+
+
+class Growing(BaseModel):
+    n: int
+
+    @field_validator("n")
+    @classmethod
+    def more(cls, n):
+        return n + 1
+
+
+async def test_arguments_that_are_never_read_the_same_way_are_refused(agent):
+    def grow(what: Growing) -> str:
+        """Grow."""
+        agent.ran.append(what)
+    agent.tools = [grow]
+    await agent.run(reply("", call("grow", what={"n": 1})), reply("done"))
+    assert agent.ran == [] and "do not mean the same" in agent.sent()[-1]
 
 
 async def test_a_gate_that_crashes_denies(gated):
@@ -409,6 +506,95 @@ async def test_cancelling_a_call_that_waits_for_a_person_means_it_never_ran(agen
     assert agent.lines("ended")[0]["outcome"] == "cancelled" and not agent.lines("started")
 
 
+@pytest.mark.parametrize("told_first", [False, True])
+async def test_whenever_a_turn_is_cancelled_every_call_is_recorded_once(agent, told_first):
+    """Cancelled after each step of the event loop in turn. `told_first`: the
+    gateway is told to stop the run before the turn is, as the app does."""
+    async def measure(sample: str) -> str:
+        """Measure."""
+        await asyncio.sleep(0)
+        return sample
+
+    async def nod(state, event):
+        await asyncio.sleep(0)
+
+    async def approve(request):
+        await asyncio.sleep(0)
+        return request.tool_args["sample"] != "refused"
+    agent.tools = [measure]
+    agent.over = {"approval_required": ["measure"], "approval_mode": "strict"}
+    agent.hook("tool.starting", nod, name="before", kind="decide")
+    agent.hook("tool.finished", nod, name="after")
+    Approver(approve)
+    await agent.run(reply("hello"))
+    outcomes = set()
+    for steps in range(1000):
+        turn = agent.turn()
+        agent.script = [reply("", call("measure", sample="a"), call("measure", "c2", sample="refused"),
+                              call("measure", "c3", sample="b")), reply("done")]
+        task = asyncio.create_task(agent.harness.run(turn))
+        while not turn.partial.result and not agent.lines("turn")[-1]["run_id"] == turn.run_id:
+            await asyncio.sleep(0)
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        if finished := task.done():
+            break
+        if told_first:
+            agent.gateway.cut_run(turn.run_id)
+        task.cancel()
+        await asyncio.wait({task})
+        lines = agent.lines()
+        first = next(at for at, r in enumerate(lines) if r.get("run_id") == turn.run_id)
+        asked = [r["args"]["sample"] for r in lines[first:] if r["k"] == "asked"]
+        recorded = [(json.loads(c.args)["sample"], c.outcome)
+                    for c in turn.partial.result.tool_calls]
+        assert [sample for sample, _ in recorded] == asked, (steps, recorded)
+        outcomes.update(recorded)
+    assert finished and outcomes >= {
+        ("a", None), ("a", "unknown"), ("a", "not_run"), ("refused", None), ("refused", "not_run"),
+        ("b", None), ("b", "unknown"), ("b", "not_run")}
+
+
+async def test_a_call_cut_off_by_the_time_limit_is_recorded_once(agent):
+    async def wait() -> str:
+        """Wait."""
+        await asyncio.sleep(60)
+    agent.tools = [wait]
+    agent.harness._limits = loop.Limits(turn_s=0.3)
+    turn = agent.turn()
+    error = await stops(agent, "turn_timeout", reply("", call("wait")), turn=turn)
+    assert error.exit_reason == "timeout"
+    assert [(c.tool_name, c.outcome) for c in turn.partial.result.tool_calls] == [
+        ("wait", "unknown")]
+
+
+async def test_an_answer_that_is_there_is_not_cancelled(agent):
+    ending, heard = asyncio.Event(), []
+
+    async def slow(state, event):
+        ending.set()
+        await asyncio.sleep(0.2)
+        heard.append(event.reason)
+    agent.hook("turn.finished", slow)
+    agent.script, turn = [reply("done")], agent.turn()
+    task = asyncio.create_task(agent.harness.run(turn))
+    await ending.wait()
+    assert turn.partial.settled
+    task.cancel()
+    assert (await task).output == "done" and heard == ["answer"]
+
+
+async def test_a_message_is_in_the_log_before_any_hook_has_it(agent):
+    hearing = asyncio.Event()
+
+    async def recall(state, event):
+        hearing.set()
+        await asyncio.sleep(60)
+    agent.hook("input.received", recall, timeout_s=20)
+    await cancelled(agent, until=hearing)
+    assert agent.lines("turn")[0]["text"] == "go"
+
+
 async def test_cancelling_while_the_model_thinks(agent):
     thinking = asyncio.Event()
 
@@ -424,7 +610,7 @@ async def test_cancelling_while_the_model_thinks(agent):
 
 async def test_a_call_nobody_can_run_is_answered(agent):
     result = await agent.run(
-        reply("", call("nope", "c1"), ToolCall("c2", "shout", None, '{"text": ')), reply("done"))
+        reply("", call("nope", "c1"), ToolCall(id="c2", name="shout", args=None, written='{"text": ')), reply("done"))
     assert agent.sent()[-2] == "Not run: there is no such tool."
     assert agent.sent()[-1] == "Not run: its arguments are not a JSON object."
     assert [c.outcome for c in result.tool_calls] == ["not_run", "not_run"]
@@ -435,10 +621,9 @@ async def test_a_tool_that_fails_is_an_ordinary_result(agent):
         """Break."""
         raise ValueError("no paper")
     agent.tools = [broken]
-    await agent.run(reply("", call("broken", text="a")), reply("", call("broken", "c2")),
-                    reply("done"))
-    assert "no paper" in agent.sent()[2] and "text" in agent.sent()[4]
-    assert [line["outcome"] for line in agent.lines("ended")] == ["failed", "failed"]
+    await agent.run(reply("", call("broken", text="a")), reply("done"))
+    assert "no paper" in agent.sent()[2]
+    assert [line["outcome"] for line in agent.lines("ended")] == ["failed"]
 
 
 async def test_half_a_surrogate_pair_does_not_end_the_session(agent):
@@ -507,7 +692,9 @@ async def test_in_the_app_a_stopped_run_says_why(tmp_path, monkeypatch):
 
         agent.script = [reply("", finish="refused")]
         record = await ended(client, await launch("k1"))
-        assert (record["status"], record["exit_reason"]) == ("failed", "refused")
+        assert (record["status"], record["exit_reason"]) == ("failed", "error")
+
+        assert record["error"].startswith("refused: the model declined")
 
         agent.script = [reply("", call("shout", text="a"))]
         run_id = await launch("k2")
@@ -524,6 +711,21 @@ async def test_in_the_app_a_stopped_run_says_why(tmp_path, monkeypatch):
         assert (await client.get("/instances/a/session")).json()["turns"] == 3
         assert (await client.delete("/instances/a")).status_code == 200
     assert not agent.folder.exists()
+
+
+@pytest.mark.parametrize("reason, recorded", [
+    ("budget", "usage_limit"), ("max_steps", "usage_limit"), ("turn_timeout", "timeout"),
+    ("refused", "error"), ("out_of_samples", "error")])
+def test_the_run_record_has_the_words_all_harnesses_share(reason, recorded):
+    assert EXIT_REASONS.get(reason, "error") == recorded
+
+
+def test_the_words_of_the_harness_are_all_reserved():
+    used = {node.args[0].value for path in Path(loop.__file__).parent.glob("*.py")
+            for node in ast.walk(ast.parse(path.read_text()))
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "Stopped"
+            and isinstance(node.args[0], ast.Constant)}
+    assert "budget" in used and used <= REASONS
 
 
 def test_the_loop_can_be_read_in_one_sitting():

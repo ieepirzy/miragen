@@ -2733,9 +2733,12 @@ async def delete_instance(name: str):
         # spec.model can swap harnesses, each keeping its own conversation:
         # the ones not running now hold state for this instance too, and
         # swapping back must not resume a deleted conversation.
-        deleted += await asyncio.to_thread(
-            forget_inactive_harnesses, name, active=getattr(_harness, "name", None),
-            runs_root=_run_store.root)
+        try:
+            deleted += await asyncio.to_thread(
+                forget_inactive_harnesses, name, active=getattr(_harness, "name", None),
+                runs_root=_run_store.root)
+        except InstanceBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     for path in (_history_file(name), _history_sidecar(name)):
         if path.exists():
             path.unlink()

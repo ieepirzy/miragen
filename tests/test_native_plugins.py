@@ -8,18 +8,22 @@ from pathlib import Path
 
 import pytest
 import yaml
+from httpx import ASGITransport, AsyncClient
 
+import miragen.app as app_module
 from miragen import plugins as plugins_module
 from miragen.credentials import credential_plan
 from miragen.daemon.core import ValidationFailed, validate_profile_text
 from miragen.factory import register_approval_handler
-from miragen.harness import HARNESSES, forget_inactive_harnesses
+from miragen.harness import forget_inactive_harnesses
 from miragen.harness.native import builtin, parts
+from miragen.harness.native import log as logs
 from miragen.harness.native.api import (
     BaseModel, Call, Plugin, PluginError, cut_middle,
 )
 from miragen.load import load_profile
 from miragen.models import AgentProfile
+from miragen.runs import RunStore
 from tests.native_fakes import Agent, call, install, registering, reply
 
 
@@ -32,6 +36,10 @@ def agent(tmp_path, monkeypatch):
 def refuses(agent, match, error=PluginError):
     with pytest.raises(error, match=match):
         agent.check()
+
+
+def plug(name, api, register, **more):
+    return Plugin(name=name, api=api, register=register, **more)
 
 
 def nothing(r):
@@ -57,23 +65,23 @@ def test_a_plugin_must_be_installed_and_named(agent):
 
 def test_a_name_has_one_owner(agent):
     agent.plugin("twice", nothing)
-    install(agent.site, "twice", Plugin("twice", 1, nothing), package="other")
+    install(agent.site, "twice", plug("twice", 1, nothing), package="other")
     refuses(agent, "more than one package: other, twice")
     del agent.plugins["twice"]
-    install(agent.site, "basics", Plugin("basics", 1, nothing), package="impostor")
+    install(agent.site, "basics", plug("basics", 1, nothing), package="impostor")
     refuses(agent, "claims the name of a built-in")
 
 
 @pytest.mark.parametrize("name, plugin, why", [
     ("x", {"not": "a plugin"}, "its entry point is a dict"),
-    ("x", Plugin("y", 1, nothing), "calls itself 'y'"),
-    ("x", Plugin("x", 2, nothing), "written for plugin API 2; this miragen speaks 1"),
-    ("x", Plugin("x", 1, lambda r: 1 / 0), "registering it failed: ZeroDivisionError"),
-    ("x", Plugin("x", 1, nothing, needs=frozenset({"run_code"})), "posture: engineer"),
-    ("harness", Plugin("harness", 1, nothing), "not a name a plugin can have"),
-    ("x", Plugin("x", 1, registering(("hook", ("tool.start", nothing), {}))),
+    ("x", plug("y", 1, nothing), "calls itself 'y'"),
+    ("x", plug("x", 2, nothing), "written for plugin API 2; this miragen speaks 1"),
+    ("x", plug("x", 1, lambda r: 1 / 0), "registering it failed: ZeroDivisionError at tests/test_native_plugins.py"),
+    ("x", plug("x", 1, nothing, needs=frozenset({"run_code"})), "posture: engineer"),
+    ("harness", plug("harness", 1, nothing), "not a name a plugin can have"),
+    ("x", plug("x", 1, registering(("hook", ("tool.start", nothing), {}))),
      "there is no event 'tool.start'"),
-    ("x", Plugin("x", 1, registering(("model", (nothing,), {}))),
+    ("x", plug("x", 1, registering(("model", (nothing,), {}))),
      "already provides the `model`"),
 ])
 def test_what_cannot_be_used_refuses_the_profile(agent, name, plugin, why):
@@ -206,7 +214,21 @@ def test_a_deleted_instance_is_forgotten_by_a_harness_that_is_not_running(tmp_pa
     folder = tmp_path / "harness/native/sessions/a"
     folder.mkdir(parents=True)
     assert "native:session" in forget_inactive_harnesses("a", active="codex", runs_root=tmp_path)
-    assert not folder.exists() and "native" in HARNESSES
+    assert not folder.exists()
+
+
+async def test_an_instance_another_process_works_on_is_not_deleted(tmp_path, monkeypatch):
+    folder = tmp_path / "harness/native/sessions/a"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(app_module, "_harness", None)
+    monkeypatch.setattr(app_module, "_run_store", RunStore(tmp_path))
+    monkeypatch.setattr(app_module, "_profile", AgentProfile.model_validate(
+        yaml.safe_load(source(spec={"model": "openai:m"}))))
+    async with AsyncClient(transport=ASGITransport(app=app_module.app), base_url="http://t") as http:
+        with logs.locked(folder):
+            answer = await http.delete("/instances/a")
+        assert answer.status_code == 409 and "another process" in answer.json()["detail"]
+        assert (await http.delete("/instances/a")).json()["deleted"] == ["native:session"]
 
 
 async def test_tools_no_approval_rule_matches_are_reported(agent, caplog):

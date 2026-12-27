@@ -18,6 +18,12 @@ unless it was registered with ``on_failure="open"``: the call does not run, the
 result is withheld, the turn does not go on or does not end as a success. A
 hook that did not answer in time counts as failed for the rest of the turn.
 
+**Exceptions.** Of what a plugin raises, only the type and the line it came from
+are written down, never the text, which may hold what the plugin was to remove.
+Three kinds are for saying something, and their text is kept: ``PluginError``
+while the plugin loads, ``ModelError`` of the model, and whatever a tool raises,
+which is the result of the call and goes through the hooks like any other.
+
 **Limits.** A state: 32 KB as JSON. Notes that come together: 20,000 characters.
 """
 
@@ -36,7 +42,8 @@ from miragen.plugins import API, Plugin, PluginError
 
 __all__ = [
     "API", "Answer", "BaseModel", "Call", "CallUsage", "ContextFull", "Entry", "Event",
-    "Facts", "InputReceived", "Kind", "Message", "ModelReply", "ModelRequest", "Outcome",
+    "Facts", "InputReceived", "Kind", "Message", "ModelError", "ModelReply", "ModelRequest",
+    "Outcome",
     "Plugin", "PluginError", "Registrar", "RequestRejected", "Scope",
     "StepCall", "StepFinished", "ToolCall", "ToolFinished", "ToolSpec", "ToolStarting",
     "TurnFinished", "TurnFinishing", "UNCHANGED", "Unavailable", "View", "cut_middle",
@@ -103,6 +110,13 @@ class ToolStarting(Event):
     comes after the hooks and judges the arguments as they left them. The first
     refusal ends the row, so not every hook sees every call.
 
+    `args` is what the tool gets, not the text the model wrote: a list that came
+    as a string is a list here, and an argument the tool does not have is gone. One
+    that is not in it was left out, and the tool uses its default. A call whose
+    arguments do not fit never comes this far. **For a tool of an MCP server only
+    the server knows how it reads its arguments**: `args` is then what is sent to
+    it. Refuse there what you do not recognise.
+
     The place to reserve something limited, in a "session" state. Keep the ids of
     the calls, not a number: see ToolFinished."""
 
@@ -113,6 +127,7 @@ class ToolStarting(Event):
     call_id: str
     tool: str
     args: dict[str, Any]
+    parent_id: str | None = None  # the call that made this one. Reserved: always None now
 
 
 Outcome = Literal["ok", "failed", "denied", "cancelled", "unknown"]
@@ -130,23 +145,27 @@ class ToolFinished(Event):
 
     A "change" hook may alter the `text`, ask to `keep` the text it was given in
     `file`, or, when it removes something that must not be stored, to `discard`
-    the original."""
+    the original. It has to give `structured` back, changed or not, or nobody gets
+    it: a hook that cleans only the text cannot leave a secret in the other."""
 
     name: ClassVar[str] = "tool.finished"
     notes: ClassVar[bool] = True
-    changes: ClassVar[frozenset[str]] = frozenset({"text", "keep", "discard"})
+    changes: ClassVar[frozenset[str]] = frozenset({"text", "structured", "keep", "discard"})
 
     call_id: str
     tool: str
     args: dict[str, Any]
-    # "denied" never ran: a hook, the gate, or its own check of the arguments
-    # refused it. "cancelled" never ran: it was called off before. "unknown" was
-    # called off while it ran, and may have taken effect.
+    # "denied" never ran: a hook or the gate refused it, or its arguments no longer
+    # fitted after a hook had changed them. "cancelled" never ran: it was called off
+    # before. "unknown" was called off while it ran, and may have taken effect.
     outcome: Outcome
     text: str  # in full, as the hooks before this one left it
     # Where `keep` puts the text, for the model to find. Empty when the event comes
     # later, with only a sentence as `text`: nothing is left to keep or change.
     file: str
+    parent_id: str | None = None  # see ToolStarting
+    # The result as data, for the call that made this one. Reserved: always None now.
+    structured: Any = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -160,8 +179,9 @@ class StepCall:
 
 @dataclass(frozen=True, kw_only=True)
 class StepFinished(Event):
-    """Every call of one reply is done. A deciding hook may `stop` the turn,
-    giving a one-word reason for the run record."""
+    """Every call of one reply is done. A deciding hook may `stop` the turn, with a
+    one-word reason of its own. The words of the harness are taken: answer, budget,
+    error and the like."""
 
     name: ClassVar[str] = "step.finished"
     notes: ClassVar[bool] = True
@@ -212,6 +232,7 @@ class Answer:
     note: str | None = None  # for the model, wrapped with the plugin's name
     args: dict[str, Any] | None = None  # tool.starting, change: all of them, not only the changed
     text: str | None = None  # tool.finished, change
+    structured: Any = None  # tool.finished, change: JSON
     keep: bool = False  # with `text`: store the text the hook was given in `file`
     discard: bool = False  # with `text`: store it nowhere
     deny: str | None = None  # decide: no, and why; the model reads it
@@ -220,14 +241,14 @@ class Answer:
 
 # ── the model ────────────────────────────────────────────────────────────────
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ToolSpec:
     name: str
     description: str
     parameters: dict[str, Any]  # JSON schema
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ToolCall:
     id: str
     name: str
@@ -243,8 +264,10 @@ class Message:
     call_id: str = ""  # tool
     tool: str = ""  # tool
     ok: bool = True  # tool
-    raw: Any = None  # assistant: ModelReply.raw ...
-    raw_kind: str = ""  # ... and who can read it. Others use text and calls
+    # assistant: ModelReply.raw, and who can read it. Others use text and calls. A
+    # reply that was edited has none: what the provider said is no longer what is sent.
+    raw: Any = None
+    raw_kind: str = ""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -267,12 +290,18 @@ class ModelReply:
     raw_kind: str = ""  # ... in a form this names
 
 
-class Unavailable(Exception):
+class ModelError(Exception):
+    """The request failed, and asking again would not help: a wrong key, say. The
+    text of this and of the three below is written down and shown to people: no key
+    may be in it."""
+
+
+class Unavailable(ModelError):
     """The provider could not answer now: overloaded, 5xx, connection lost.
     The harness tries again."""
 
 
-class RequestRejected(Exception):
+class RequestRejected(ModelError):
     """The provider refused the request itself."""
 
 
@@ -321,12 +350,13 @@ class Call(ABC):
     async def update(self, scope: Scope, fn: Callable[[Any], Any], *, state: str = "") -> Any:
         """Change a state of the plugin (see Registrar.hook) to `fn(state)`, in one
         step with regard to its hooks and other calls. `fn` is a plain function.
-        Returns the new state; if `fn` raises, nothing has changed."""
+        Returns the new state; if `fn` raises, nothing has changed. Refused once the
+        call has ended, so a task that the tool left behind cannot use it."""
 
 
 # ── registering ──────────────────────────────────────────────────────────────
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Facts:
     """What a plugin may know about the agent while it registers."""
 
@@ -350,7 +380,11 @@ class Registrar(ABC):
     @abstractmethod
     def tool(self, fn: Callable[..., Any], *, name: str | None = None) -> None:
         """Give the model a tool. Its name, docstring and parameters are what the
-        model sees. It returns text, or a dict, which the model gets as JSON."""
+        model sees. It returns text, or a dict, which the model gets as JSON.
+
+        Make it an async function if it can hang. A plain one runs in a thread, and
+        a thread cannot be ended: neither the time limit of the turn nor a
+        cancellation gets through before it returns."""
 
     @abstractmethod
     def prompt(self, text: str, *, order: int = 0) -> None:

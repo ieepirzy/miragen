@@ -18,7 +18,7 @@ Lines are {"n": number, "at": unix seconds, "k": kind, ...}:
              the how manieth owner it is (generation)
     closed   reserved (#177): the session has moved away, no turn may follow
     setup    system text, tools, plugins with their versions
-    turn     a message arrived: run id, MiraRun's ids when it gave some
+    turn     a message arrived: its text, run id, MiraRun's ids when it gave some
     entry    one item of the conversation: role, text, ... It joins the view
              unless "joins" is false
     asked    a call, before any hook or gate has seen it
@@ -40,7 +40,7 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -50,10 +50,16 @@ from miragen.harness.native.api import Entry, ToolCall
 FORMAT = 1
 TURN = ""  # where a call id would be, for what concerns the whole turn
 LAST_WORDS = ("tool.finished", "turn.finished")  # events a hook hears at least once
+# How a turn can end, in the harness's own words. A hook's `stop` needs another one.
+REASONS = frozenset({
+    "answer", "budget", "cancelled", "closed", "context_full", "cut_off", "error", "hook_failed",
+    "in_use", "interrupted", "log_changed", "log_format", "log_unwritable", "max_steps",
+    "model_error", "no_answer", "not_accepted", "plugin_failed", "refused", "taken_over",
+    "turn_timeout", "timeout", "usage_limit"})
 
 
 class Stopped(Exception):
-    """The turn ends without an answer. `reason` is the run's exit_reason."""
+    """The turn ends without an answer, for a reason in one word."""
 
     def __init__(self, reason: str, message: str):
         super().__init__(message)
@@ -98,7 +104,6 @@ class Story:
         self.mirarun: dict[str, str] | None = None  # MiraRun's ids, as last given
         self.entries: dict[int, Entry] = {}
         self.raws: dict[int, tuple[Any, str]] = {}
-        self.said: dict[int, tuple[float, str | None]] = {}  # entry -> when, in which run
         self.view: list[int] = []
         # The view before an edit no request has gone through with yet, and
         # what joined since: what to go back to if the provider refuses it.
@@ -169,14 +174,14 @@ class Story:
             self.owed[self.n] = Owed(event, about, hooks)
 
     def _entry(self, r: dict[str, Any]) -> None:
-        calls = tuple(ToolCall(c["id"], c["name"], c.get("args"), c.get("written", ""))
+        calls = tuple(ToolCall(id=c["id"], name=c["name"], args=c.get("args"),
+                               written=c.get("written", ""))
                       for c in r.get("calls", ()))
         self.entries[self.n] = Entry(
             id=self.n, role=r["role"], text=r["text"], calls=calls, call_id=r.get("call_id", ""),
             tool=r.get("tool", ""), ok=r.get("ok", True), source=r.get("source", ""))
         self.ids.update(c.id for c in calls)
         self.given.update((c["id"], c["given"]) for c in r.get("calls", ()) if "given" in c)
-        self.said[self.n] = (r["at"], self.run_id)
         if r.get("raw") is not None:
             self.raws[self.n] = (r["raw"], r["raw_kind"])
         if usage := r.get("usage"):
@@ -215,13 +220,10 @@ def lines(data: bytes, name: str) -> list[dict[str, Any]]:
     return out
 
 
-def read(path: Path, stop: Callable[[Story, dict[str, Any]], bool] = lambda s, r: False) -> Story:
-    """A log read back, up to the first line for which `stop` holds (that line
-    not included). Takes no lock and changes nothing."""
+def read(path: Path) -> Story:
+    """A log read back. Takes no lock and changes nothing."""
     story = Story()
     for record in lines(path.read_bytes(), path.name):
-        if stop(story, record):
-            break
         _apply(story, record)
     return story
 
@@ -247,6 +249,7 @@ class Log(Story):
         `close` returned the last time, if it had the session before."""
         super().__init__()
         self.folder = folder
+        self._usable = True  # not after `close`, nor with half a line that cannot be cut off
         for part in ("files", "plugins"):
             (folder / part).mkdir(parents=True, exist_ok=True, mode=0o700)
         self._held = contextlib.ExitStack()
@@ -273,12 +276,12 @@ class Log(Story):
         _may_work(self, start)
         if (self.folder / "changed").exists():
             raise _changed("found in an earlier turn")
-        if digest is not None and hashlib.sha256(data).hexdigest() != digest:
+        self.size = data.rfind(b"\n") + 1
+        self._hash = hashlib.sha256(data[:self.size])
+        if digest is not None and self._hash.hexdigest() != digest:
             raise _changed("it is not as it was after the last turn")
-        self._size = data.rfind(b"\n") + 1
-        if self._size != len(data):
-            os.ftruncate(self._fd, self._size)
-        self._hash = hashlib.sha256(data[:self._size])
+        if self.size != len(data):
+            os.ftruncate(self._fd, self.size)
         if not self.n:
             self.append("open", format=FORMAT)
         if self.start != start:
@@ -286,28 +289,46 @@ class Log(Story):
 
     def append(self, kind: str, **fields: Any) -> int:
         """Write one line; what it means takes effect with it."""
+        if not self._usable:
+            raise Stopped("log_unwritable", "the session's log is not open for writing any more")
         here = os.fstat(self._fd)
         try:
             there = os.stat(self.path, follow_symlinks=False)
         except OSError:
             there = None
-        if there is None or (there.st_ino, there.st_size) != (here.st_ino, self._size):
+        if there is None or (there.st_ino, there.st_size) != (here.st_ino, self.size):
             (self.folder / "changed").touch()
             raise _changed("while a turn was running")
         line = (dumps({"n": self.n + 1, "at": round(time.time(), 3), "k": kind, **{
             k: v for k, v in fields.items() if v is not None or k == "value"}}) + "\n").encode(
                 errors="replace")  # half a surrogate pair has no bytes
-        rest = memoryview(line)
-        while rest:
-            rest = rest[os.write(self._fd, rest):]
-        if kind in ("started", "owner", "closed"):  # must not be forgotten
-            os.fdatasync(self._fd)
-        self._size += len(line)
+        try:
+            rest = memoryview(line)
+            while rest:
+                rest = rest[os.write(self._fd, rest):]
+            if kind in ("started", "owner", "closed"):  # must not be forgotten
+                os.fdatasync(self._fd)
+        except BaseException as exc:
+            self._take_back()
+            if isinstance(exc, OSError):  # a full disk, say
+                raise Stopped("log_unwritable", "the session's log cannot be written: "
+                                                f"{exc.strerror}") from exc
+            raise
+        self.size += len(line)
         self._hash.update(line)
         self.apply(json.loads(line))
         return self.n
 
+    def _take_back(self) -> None:
+        """Cut off what was written of a line. If that fails too, nothing more is
+        written: the next one to open the log cuts it off."""
+        try:
+            os.ftruncate(self._fd, self.size)
+        except OSError:
+            self._usable = False
+
     def close(self) -> str:
+        self._usable = False
         self._held.close()
         return self._hash.hexdigest()
 
@@ -325,10 +346,10 @@ class Log(Story):
         return self.append("entry", role=role, text=text, **fields)
 
     def edited(self, original: int, text: str, by: str) -> int:
-        """Another version of an entry, as an entry of its own."""
+        """Another version of an entry, as an entry of its own. Without the
+        provider's own form of it, which still says what was changed."""
         old = self.entries[original]
-        raw, raw_kind = self.raws.get(original, (None, None))
-        fields: dict[str, Any] = {"raw": raw, "raw_kind": raw_kind, "source": old.source or None}
+        fields: dict[str, Any] = {"source": old.source or None}
         if old.role == "tool":
             fields |= {"call_id": old.call_id, "tool": old.tool, "ok": old.ok}
         return self.entry(old.role, text, calls=old.calls, replaces=original, by=by, joins=False,
@@ -346,6 +367,7 @@ def locked(folder: Path) -> Iterator[None]:
             raise Stopped("in_use", "another process is working on this session") from None
         yield
     finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)  # a process that was forked meanwhile has it open too
         os.close(fd)
 
 
@@ -392,12 +414,16 @@ def rotate(folder: Path, start: int) -> int:
             generation, mirarun = story.generation, story.mirarun
         fresh = folder / f"log-{number(old) + 1:04d}.jsonl"
         now = round(time.time(), 3)
-        with os.fdopen(os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        # Written under another name: half a log would be taken for the new one.
+        half = folder / "log.new"
+        half.unlink(missing_ok=True)
+        with os.fdopen(os.open(half, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
             file.write(dumps({"n": 1, "at": now, "k": "open", "format": FORMAT,
                               **({"mirarun": mirarun} if mirarun else {})}) + "\n")
             file.write(dumps({"n": 2, "at": now, "k": "owner", "generation": generation + 1,
                               "start": start}) + "\n")
             file.flush()
             os.fsync(file.fileno())
+        half.rename(fresh)
         (folder / "changed").unlink(missing_ok=True)
         return number(fresh)

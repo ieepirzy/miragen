@@ -38,7 +38,7 @@ def install(site: Path, name: str, plugin: Any, *, package: str | None = None) -
 
 
 def call(name: str, call_id: str = "c1", /, **args: Any) -> ToolCall:
-    return ToolCall(call_id, name, args)
+    return ToolCall(id=call_id, name=name, args=args)
 
 
 def reply(text: str = "", *calls: ToolCall, tokens: int = 100, **over: Any) -> ModelReply:

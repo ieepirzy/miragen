@@ -31,10 +31,24 @@ def _as_note(entry: Entry) -> str:
     return f'<{_MARK} from="{entry.source}">\n{_defused(entry.text)}\n</{_MARK}>'
 
 
-def messages(log: Story, ids: Iterable[int]) -> tuple[Message, ...]:
-    """The entries as messages. A note after a tool result travels as part of
-    that result, any other as a user message."""
-    out: list[Message] = []
+class Conversation:
+    """The view as messages. Made once and then added to, until it is edited."""
+
+    def __init__(self) -> None:
+        self._ids: list[int] = []
+        self._messages: list[Message] = []
+
+    def of(self, log: Story) -> tuple[Message, ...]:
+        if log.view[:len(self._ids)] != self._ids:
+            self._ids, self._messages = [], []
+        _add(self._messages, log, log.view[len(self._ids):])
+        self._ids = list(log.view)
+        return tuple(self._messages)
+
+
+def _add(out: list[Message], log: Story, ids: Iterable[int]) -> None:
+    """The entries as messages, after those that are there. A note after a tool
+    result travels as part of that result, any other as a user message."""
     given = log.given
     for entry_id in ids:
         e = log.entries[entry_id]
@@ -52,7 +66,6 @@ def messages(log: Story, ids: Iterable[int]) -> tuple[Message, ...]:
                                call_id=given.get(e.call_id, e.call_id)))
         else:
             out.append(Message(role="user", text=e.text))
-    return tuple(out)
 
 
 def apply_edit(log: Log, items: Any, *, task: int, by: str) -> bool:
@@ -92,10 +105,10 @@ def _checked(log: Log, items: Any, task: int) -> list[dict[str, Any]]:
             plan.append({"text": text})
             kept.append(None)
             continue
-        entry = log.entries.get(item["id"]) if type(item["id"]) is int else None
-        if entry is None or set(item) - {"id", "text"}:
-            raise BadEdit(f"item {at}: no entry {item['id']!r}" if entry is None else
-                          f"item {at}: only `id` and `text` can be given")
+        if type(item["id"]) is not int or set(item) - {"id", "text"}:
+            raise BadEdit(f"item {at}: only an `id`, which is a number, and `text` can be given")
+        if (entry := log.entries.get(item["id"])) is None:
+            raise BadEdit(f"item {at}: no entry {item['id']}")
         if entry.id in used:
             raise BadEdit(f"entry {entry.id} is in it twice")
         used.add(entry.id)
