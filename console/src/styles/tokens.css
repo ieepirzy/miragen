@@ -1,0 +1,173 @@
+/*
+ * Console tokens. The visual language is the Avora hub's (glass over a landscape, concentric
+ * radii, Inter, a natural palette), applied to an operator tool: the overview is a calm shell,
+ * Tail and Fleet are dense tool surfaces ([data-mode='tool']).
+ *
+ * Three layers: primitives, semantic tokens, context overrides ([data-theme], [data-mode],
+ * reduced transparency and motion).
+ */
+
+:root {
+  /* 4 pt grid */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* Concentric radii: inner = outer - padding between them. */
+  --radius-window: 34px;
+  --pad-window: 14px;
+  --radius-tile: calc(var(--radius-window) - var(--pad-window));
+  --pad-tile: 18px;
+  --radius-control: 12px;
+  --radius-inset: calc(var(--radius-tile) - 8px);
+  --radius-pill: 999px;
+
+  --font-sans: 'Inter Variable', 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace;
+  --text-display: 300 clamp(32px, 2.6vw + 12px, 48px) / 1.06 var(--font-sans);
+  --text-title: 500 21px / 28px var(--font-sans);
+  --text-headline: 600 15px / 21px var(--font-sans);
+  --text-body: 400 14px / 21px var(--font-sans);
+  --text-callout: 400 13px / 19px var(--font-sans);
+  --text-caption: 500 11.5px / 15px var(--font-sans);
+  --text-numeral: 250 40px / 1 var(--font-sans);
+  --tracking-display: -0.025em;
+
+  /* Natural palette */
+  --c-snow: #f7f6f2;
+  --c-birch: #ebe7df;
+  --c-lichen: #c9cbbd;
+  --c-stone: #8a8c84;
+  --c-slate: #4a4d48;
+  --c-spruce: #1f2a24;
+  --c-night: #121513;
+  --c-moss: #6f8a5b;
+  --c-lake: #557a8c;
+  --c-cloudberry: #d9973a;
+  --c-lingonberry: #b5473f;
+  --c-heather: #8a6f8f;
+
+  /* From the wallpaper */
+  --wp-tint: #9aa5a8;
+  --wp-accent: #6c93a6;
+  --wp-glass-strength: 1;
+
+  /* Light theme */
+  --text-primary: rgb(22 26 22 / 0.92);
+  --text-secondary: rgb(22 26 22 / 0.62);
+  --text-tertiary: rgb(22 26 22 / 0.42);
+  --text-on-accent: #fff;
+  --separator: rgb(22 26 22 / 0.09);
+  --fill-control: rgb(255 255 255 / 0.55);
+  --fill-control-hover: rgb(255 255 255 / 0.75);
+  --fill-control-pressed: rgb(255 255 255 / 0.9);
+  --fill-selected: rgb(255 255 255 / 0.92);
+  --fill-quiet: rgb(22 26 22 / 0.05);
+
+  --glass-base: 250 249 245;
+  --glass-highlight: rgb(255 255 255 / 0.55);
+  --glass-edge: rgb(255 255 255 / 0.35);
+  --glass-shadow: 0 1px 1px rgb(0 0 0 / 0.04), 0 8px 24px -6px rgb(30 40 30 / 0.16),
+    0 24px 64px -24px rgb(30 40 30 / 0.22);
+  --mat-ultrathin-alpha: 0.16;
+  --mat-thin-alpha: 0.3;
+  --mat-regular-alpha: 0.46;
+  --mat-thick-alpha: 0.8;
+  --mat-ultrathin-blur: 14px;
+  --mat-thin-blur: 22px;
+  --mat-regular-blur: 30px;
+  --mat-thick-blur: 40px;
+  --mat-saturate: 1.5;
+
+  --accent: var(--wp-accent);
+  --state-attention: var(--c-cloudberry);
+  --state-positive: var(--c-moss);
+  --state-critical: var(--c-lingonberry);
+  --state-info: var(--c-lake);
+
+  /* Phases: colour carries meaning (blocked is attention, done is quiet). */
+  --phase-explore: var(--c-lake);
+  --phase-change: var(--c-moss);
+  --phase-verify: var(--c-heather);
+  --phase-coordinate: var(--c-stone);
+  --phase-blocked: var(--c-cloudberry);
+  --phase-done: var(--c-slate);
+
+  --focus-ring: 0 0 0 2px rgb(255 255 255 / 0.9), 0 0 0 4px var(--accent);
+
+  --ease-snappy: cubic-bezier(0.2, 0.9, 0.25, 1);
+  --ease-gentle: cubic-bezier(0.25, 0.8, 0.25, 1);
+  --dur-snappy: 280ms;
+  --dur-gentle: 460ms;
+  --dur-fade: 180ms;
+  --motion-scale: 1;
+
+  --sidebar-width: 76px;
+  --tool-glass: rgb(236 236 234 / 0.8);
+  --tool-header-glass: rgb(226 226 224 / 0.9);
+  --row-height: 48px;
+  --control-height: 36px;
+
+  color-scheme: light;
+}
+
+[data-theme='dark'] {
+  --wp-tint: #6b7a88;
+  --wp-accent: #d69a72;
+  --text-primary: rgb(246 246 240 / 0.95);
+  --text-secondary: rgb(246 246 240 / 0.64);
+  --text-tertiary: rgb(246 246 240 / 0.42);
+  --separator: rgb(255 255 255 / 0.1);
+  --fill-control: rgb(255 255 255 / 0.08);
+  --fill-control-hover: rgb(255 255 255 / 0.14);
+  --fill-control-pressed: rgb(255 255 255 / 0.2);
+  --fill-selected: rgb(255 255 255 / 0.2);
+  --fill-quiet: rgb(255 255 255 / 0.05);
+  --glass-base: 24 29 34;
+  --glass-highlight: rgb(255 255 255 / 0.14);
+  --glass-edge: rgb(255 255 255 / 0.12);
+  --glass-shadow: 0 1px 1px rgb(0 0 0 / 0.2), 0 10px 30px -8px rgb(0 0 0 / 0.45),
+    0 30px 80px -30px rgb(0 0 0 / 0.55);
+  --mat-ultrathin-alpha: 0.22;
+  --mat-thin-alpha: 0.36;
+  --mat-regular-alpha: 0.5;
+  --mat-thick-alpha: 0.84;
+  --phase-done: var(--c-lichen);
+  --phase-coordinate: var(--c-lichen);
+  --focus-ring: 0 0 0 2px rgb(0 0 0 / 0.6), 0 0 0 4px var(--accent);
+  --tool-glass: rgb(12 14 17 / 0.6);
+  --tool-header-glass: rgb(20 23 27 / 0.84);
+  color-scheme: dark;
+}
+
+/* Tool surfaces: denser, more opaque, half-speed. */
+[data-mode='tool'] {
+  --text-body: 400 13px / 18px var(--font-sans);
+  --text-callout: 400 12.5px / 17px var(--font-sans);
+  --text-headline: 600 13.5px / 19px var(--font-sans);
+  --row-height: 34px;
+  --control-height: 30px;
+  --pad-tile: 12px;
+  --mat-regular-alpha: 0.82;
+  --motion-scale: 0.5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-scale: 0;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --mat-ultrathin-alpha: 0.96;
+    --mat-thin-alpha: 0.97;
+    --mat-regular-alpha: 0.98;
+    --mat-thick-alpha: 1;
+  }
+}
