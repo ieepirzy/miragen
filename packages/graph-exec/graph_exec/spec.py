@@ -29,8 +29,8 @@ Run several tool calls in one turn. A node runs when all it refers to or lists i
 read-only nodes run in parallel, others alone, in the order written.
 - "{{id}}" in args: all of that node's output; "{{id.a[0].b}}": a value in its JSON output; \\{{ is a literal {{.
 - each: a list, or an id: one call per item or line, "{{item}}" in args (max %(max_each)d).
-- filter: {"grep":"regex"} {"head":n} {"tail":n} {"json":"a[*].b"}, in order, on each call that succeeded; \
-head and tail count lines, or the items of a list json gave.
+- filter: {"grep":"regex"} {"head":n} {"tail":n} {"json":"a[*].b"}, in order, on each call that succeeded. \
+grep, head and tail take lines, or after json the items of its list: for a JSON output, json comes first.
 - when: ok (default: all needs succeeded), failed (one of them failed or timed out), always.
 - show: by default outputs that other nodes use are hidden.
 - timeout_s: for the node.

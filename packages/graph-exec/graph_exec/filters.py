@@ -3,13 +3,16 @@
     {"grep": "regex"}  keep the lines that match
     {"head": 20}       the first 20 lines
     {"tail": 20}       the last 20 lines
-    {"json": "a.b[*].c"}  that value of a JSON output; if it is a list, `head`
-                       and `tail` right after it take its items
+    {"json": "a.b[*].c"}  that value of a JSON output; if it is a list, the
+                       filters after it take its items, not lines
 
 They run in order, on each call's output by itself, and only if the call
 succeeded. What is left is what the model sees and what `{{id}}` gives to
 other nodes. A filter never changes whether a call succeeded: one that does
 not fit is reported next to the whole output.
+
+The lines of a JSON text are not its items: a list written on one line is one
+line. Filters count them all the same, to look at, but nothing is passed on.
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ import json
 import re
 import sys
 from collections.abc import Iterable
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from graph_exec import refs
 
@@ -112,12 +115,21 @@ def _dotted(path: str) -> str:
     return path if path.startswith(("[", ".")) else f".{path}"
 
 
+class Output(NamedTuple):
+    text: str
+    data: Any = None  # the value, if there is one
+    cut: Cut = ""
+    # What the last filter counted: "lines", "json" for the lines of a JSON
+    # text (they are not its items), or "" for anything else.
+    counted: Literal["", "lines", "json"] = ""
+
+
 async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None, *,
-                missing: bool = False, cut: Cut = "") -> tuple[str, Any, Cut]:
-    """(text, parsed value or None, what is missing) after every filter.
-    `missing`: there should be a value and there is none, so the text must not
-    pass for it."""
+                missing: bool = False, cut: Cut = "") -> Output:
+    """What is left after every filter. `missing`: there should be a value and
+    there is none, so the text must not pass for it."""
     picked = False  # `data` is what a json filter gave
+    counted: Literal["", "lines", "json"] = ""
     for spec in filters:
         (name, value), = spec.items()
         if name == "json":
@@ -126,14 +138,22 @@ async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None
             if data is None and cut:
                 raise FilterError("the output was too long and part of it is missing, so it "
                                   "cannot be read as JSON")
+            if counted == "json":
+                raise FilterError("the output is JSON, and the filters before this one counted its "
+                                  f"lines, not its items: put {refs.dumps(spec)} first")
             data, picked = refs.walk(parsed(text, data), _dotted(value)), True
-            text = _written(data)
+            text, counted = _written(data), ""
             cut = "" if cut == "end" else cut  # the value was whole beside the cut text
             continue
-        if picked and isinstance(data, list) and name in ("head", "tail"):
-            data = data[:value] if name == "head" else data[-value:]
+        if picked and isinstance(data, list):
+            if name == "grep":
+                data = [data[i] for i in await _grep(value, [
+                    item if isinstance(item, str) else refs.dumps(item) for item in data])]
+            else:
+                data = data[:value] if name == "head" else data[-value:]
             text = _written(data)
             continue
+        counted = counted or ("json" if _is_json(text) else "lines")
         kept = lines(text)
         if name == "head":
             if cut == "end" and text.count("\n") >= value:
@@ -145,9 +165,20 @@ async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None
                                   "last lines cannot be picked")
             kept = kept[-value:]
         else:
-            kept = await _grep(value, kept)
+            kept = [kept[i] for i in await _grep(value, kept)]
         text, data, picked = "\n".join(kept), None, False
-    return text, data, cut
+    return Output(text, data, cut, counted)
+
+
+def _is_json(text: str) -> bool:
+    """Whether the whole text is a JSON list or object."""
+    if text.lstrip()[:1] not in ("[", "{"):
+        return False
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 
 def _written(value: Any) -> str:
@@ -180,9 +211,19 @@ def parsed(text: str, data: Any = None) -> Any:
         raise FilterError(f"the output is not JSON (it starts: {text[:40]!r})") from None
 
 
+# A whole output that says there is nothing. It must not be used as a name.
+_NOTHING = re.compile(r"\s*(?:null|\[\s*\]|\{\s*\})?\s*")
+
+
+def nothing(text: str) -> bool:
+    return _NOTHING.fullmatch(text) is not None
+
+
 def items(text: str, data: Any = None) -> list[Any]:
     """What `each` goes over: the items of a list, an object as one item, else
     the lines that are not blank."""
+    if data is None and nothing(text):
+        return []
     if data is None and text.lstrip()[:1] in ("[", "{"):
         try:
             data = json.loads(text)
@@ -191,7 +232,7 @@ def items(text: str, data: Any = None) -> list[Any]:
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
-        return [data]
+        return [data] if data else []
     return lines_of(text)
 
 
@@ -199,9 +240,10 @@ def lines_of(text: str) -> list[Any]:
     return [line for line in lines(text) if line.strip()]
 
 
-async def _grep(pattern: str, kept: list[str]) -> list[str]:
+async def _grep(pattern: str, kept: list[str]) -> list[int]:
+    """Which of `kept` match."""
     if _PLAIN.fullmatch(pattern):
-        return [line for line in kept if pattern in line]
+        return [i for i, line in enumerate(kept) if pattern in line]
     try:
         answer, = await _ask_child([pattern], kept)
     except TimeoutError:
@@ -209,7 +251,7 @@ async def _grep(pattern: str, kept: list[str]) -> list[str]:
                           "pattern") from None
     if isinstance(answer, str):
         raise FilterError(f"grep {pattern!r}: {answer}")
-    return [kept[i] for i in answer]
+    return answer
 
 
 async def _ask_child(patterns: list[str], among: list[str]) -> list[str | list[int]]:

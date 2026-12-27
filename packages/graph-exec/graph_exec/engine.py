@@ -57,6 +57,7 @@ class CallRun:
     cut: bool = False  # part of the output is missing from `text`
     misfit: str = ""  # why the filters could not be applied; `text` is unfiltered
     missing: bool = False  # it should have a value (`data`) and has none
+    counted: str = ""  # what its last filter counted, see filters.Output
     started: float | None = None
     ended: float | None = None
 
@@ -168,7 +169,7 @@ class GraphRun:
         self._running: dict[asyncio.Task[None], NodeRun] = {}
         self._stopping: dict[asyncio.Task[None], _Stopping] = {}
         left = left or Left()
-        self._calls_left = left.calls
+        self._calls_left = None if left.calls is None else max(0, left.calls)
         self._ends = float("inf")
         self._ends_because = ""
         if left.seconds is not None:
@@ -418,12 +419,22 @@ class GraphRun:
         if len(value) > (most := self.limits.max_each):
             # Not the first ones only: what needs this node would take a part
             # of the work for all of it.
-            as_lines = not path and value == filters.lines_of(self._by_id[name].text)
-            pick = "" if as_lines else f'{{"json": "{path.removeprefix(".") or "[*]"}"}}, '
             raise _Stop("failed", f"{name}{path} has {len(value)} items and at most {most} can be run, "
-                        f'so none was. To take the first: "filter": [{pick}{{"head": {most}}}] in {name}'
-                        + (f', and "each": "{name}"' if path else ""))
+                        f"so none was. To take the first: {self._first(name, path, value)}")
         return value
+
+    def _first(self, name: str, path: str, value: list[Any]) -> str:
+        """What to write for the first items of `value`, which are too many."""
+        source, most = self._by_id[name], self.limits.max_each
+        add: list[dict[str, Any]] = [{"head": max(1, most // len(source.calls))}]
+        if path or value != filters.lines_of(source.text):
+            add.insert(0, {"json": path.removeprefix(".") or "[*]"})
+        said = refs.dumps(add)
+        said = f"add {said[1:-1]} at the end of the filter of {name}" if source.node.filters \
+            else f'"filter": {said} in {name}'
+        if source.node.each is not None:
+            said += f" (it counts for each of its {len(source.calls)} calls)"
+        return said + (f', and "each": "{name}"' if path else "")
 
     def _prepare(self, node: Node, index: int | None, item: Any) -> CallRun:
         def lookup(name: str, path: str) -> Any:
@@ -478,11 +489,16 @@ class GraphRun:
             if call.misfit or call.status != "ok" and source.node.filters:
                 raise refs.RefError(f"the output of {which} is not what its filter was to leave: "
                                     + ("the filter did not fit" if call.misfit else "the call failed"))
+            if call.counted == "json":
+                raise refs.RefError(f"the output of {which} is JSON, and its filter counts lines, not "
+                                    'items: put {"json":"[*]"}, or the path of what you need, first')
         return source
 
     def _lookup(self, name: str, path: str) -> Any:
         source = self._source(name)
         if not path:
+            if all(filters.nothing(call.text) for call in source.calls):
+                return ""
             return source.text.removesuffix("\n")
         if source.node.each is not None:
             raise refs.RefError(f"{name} made one call per item, so its output has no '{path}'")
@@ -534,7 +550,7 @@ class GraphRun:
             return  # a filter is written for the good case: it would hide the error
         call.misfit = "there was no time for it"
         try:
-            call.text, call.data, cut = await filters.apply(
+            call.text, call.data, cut, call.counted = await filters.apply(
                 node.filters, text[:most], call.data, missing=call.missing, cut=cut)
         except (filters.FilterError, refs.RefError) as exc:
             call.misfit = one_line(str(exc))
@@ -582,7 +598,13 @@ def _items_of(source: NodeRun) -> list[Any]:
     for call in source.calls:
         if call.missing and not source.node.filters:
             raise refs.RefError(f"{call_name(source, call)}: {filters.MISSING}")
-        found += filters.lines_of(call.text) if call.missing else filters.items(call.text, call.data)
+        items = filters.lines_of(call.text) if call.missing else filters.items(call.text, call.data)
+        if call.counted == "lines" and call.text.lstrip()[:1] == "[" \
+                and items != filters.lines_of(call.text):
+            raise refs.RefError(f"the filter of {source.node.id} counts lines, and what it left of "
+                                f"{call_name(source, call)} is a JSON list: to go over its items, add "
+                                '{"json":"[*]"} at the end of the filter')
+        found += items
     return found
 
 
