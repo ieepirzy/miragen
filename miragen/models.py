@@ -53,7 +53,8 @@ class ToolCallRecord(BaseModel):
     # `unknown`: it was running when the run was stopped, so it may or may
     # not have taken effect; nothing was undone. `not_run`: it was still
     # waiting for approval and never ran.
-    # Also `not_run`: asking for the call's approval failed (`reason` says how).
+    # `not_run` with a `reason`, on any run: asking for the call's approval
+    # failed, so it was refused without anybody's decision.
     outcome: Literal["unknown", "not_run"] | None = None
     # What kind of failure stopped the call, in miragen's own words: never the
     # failure's own text, which can hold a secret.

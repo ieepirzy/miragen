@@ -233,7 +233,8 @@ def write_model_turn_events(
                     "name": call.tool_name,
                     "args": call.args,
                     "status": "completed" if call.ok else "failed",
-                    # A call a stop left without a result (ToolCallRecord.outcome).
+                    # A call without a result, or whose approval failed
+                    # (ToolCallRecord.outcome).
                     **({"outcome": call.outcome} if call.outcome else {}),
                     **({"reason": call.reason} if call.reason else {}),
                 },

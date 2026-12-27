@@ -9,19 +9,26 @@ import asyncio
 import functools
 import json
 import logging
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from httpx import ASGITransport, AsyncClient
+from pydantic_ai import UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ModelResponse, RetryPromptPart, TextPart, ToolCallPart
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
+import miragen.app as app_module
 import miragen.factory as factory_module
 from miragen.approval import ApprovalDenied, ApprovalFailed, decide_approval
-from miragen.events import write_model_turn_events
+from miragen.events import events_path, write_model_turn_events
 from miragen.factory import build_agent, register_approval_handler
+from miragen.harness.base import HarnessTurn
 from miragen.harness.gateway import ToolGateway
+from miragen.harness.pydantic_ai import PydanticAIHarness
 from miragen.models import AgentProfile, ApprovalResponse
-from miragen.runs import extract_run_details
+from miragen.runs import RunStore
 
 SECRET = "s3cr3t-token"
 WEBHOOK = f"https://approvals.example.com/hook/{SECRET}"
@@ -78,12 +85,29 @@ async def answers_nothing(_request):
     return None
 
 
-def refuse_connection(request):
-    raise httpx.ConnectError(f"cannot connect to {request.url}")
+async def answers_something_like_it(_request):
+    return SimpleNamespace(approved=True, prompt=None)
 
 
-def too_slow(request):
-    raise httpx.ReadTimeout(f"timed out reading {request.url}")
+async def answers_a_yes_of_its_own(_request):
+    return ApprovalResponse.model_construct(approved="yes", prompt=None)
+
+
+async def cancelled_inside(_request):
+    """What the handler waits for is cancelled, not the run."""
+    waiting = asyncio.get_running_loop().create_future()
+    waiting.cancel()
+    await waiting
+
+
+def cancelled_webhook(_request):
+    raise asyncio.CancelledError(SECRET)
+
+
+def fails_with(error):
+    def answer(request):
+        raise error(f"{request.url}: {SECRET}")
+    return answer
 
 
 # What goes wrong, and what the model and the record are told about it.
@@ -94,17 +118,32 @@ HANDLERS = [
                  id="true"),
     pytest.param(answers_nothing,
                  "the approval handler's answer was not an ApprovalResponse (NoneType)", id="none"),
+    pytest.param(answers_something_like_it,
+                 "the approval handler's answer was not an ApprovalResponse (SimpleNamespace)",
+                 id="look-alike"),
+    pytest.param(cancelled_inside, "the approval handler was cancelled", id="cancelled"),
 ]
 NOT_AN_ANSWER = "the approval webhook's answer was not a valid approval"
+NOT_REACHED = "nobody was asked: the approval webhook could not be reached"
 WEBHOOKS = [
-    pytest.param(refuse_connection, "the approval webhook could not be reached (ConnectError)",
-                 id="down"),
-    pytest.param(too_slow, "the approval webhook could not be reached (ReadTimeout)", id="timeout"),
+    pytest.param(fails_with(httpx.ConnectError), f"{NOT_REACHED} (ConnectError)", id="down"),
+    pytest.param(fails_with(httpx.ConnectTimeout), f"{NOT_REACHED} (ConnectTimeout)",
+                 id="connect-timeout"),
+    # From here on a person may be answering the request: no "nobody was asked".
+    pytest.param(fails_with(httpx.ReadTimeout),
+                 "the approval webhook did not answer in time (ReadTimeout)", id="read-timeout"),
+    pytest.param(fails_with(httpx.ReadError),
+                 "the approval webhook gave no readable answer (ReadError)", id="breaks-off"),
+    pytest.param(fails_with(ValueError),
+                 "the approval webhook gave no readable answer (ValueError)", id="odd-error"),
+    pytest.param(cancelled_webhook, "the approval webhook was cancelled", id="cancelled"),
     pytest.param(lambda r: httpx.Response(500, text=SECRET),
                  "the approval webhook answered HTTP 500", id="500"),
     pytest.param(lambda r: httpx.Response(302, headers={"location": WEBHOOK}),
                  "the approval webhook answered HTTP 302", id="redirect"),
     pytest.param(lambda r: httpx.Response(200, text=f"<html>{SECRET}"), NOT_AN_ANSWER, id="html"),
+    pytest.param(lambda r: httpx.Response(200, content=b"\xff\xfe" + SECRET.encode()),
+                 NOT_AN_ANSWER, id="not-utf8"),
     pytest.param(lambda r: httpx.Response(200, json=[SECRET]), NOT_AN_ANSWER, id="list"),
     pytest.param(lambda r: httpx.Response(200, json={"approved": SECRET}), NOT_AN_ANSWER,
                  id="nonsense"),
@@ -122,39 +161,73 @@ async def through_the_gateway(prof: AgentProfile):
     return "".join(c.text for c in result.content), log.calls, sender.sent
 
 
-def _model(seen: list):
-    def answer(messages, _info):
-        seen.extend(p for p in messages[-1].parts if isinstance(p, RetryPromptPart))
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart("send", {"text": SECRET})])
-        return ModelResponse(parts=[TextPart("carried on")])
-    return FunctionModel(answer)
+class Persistent:
+    """Calls the gated tool `tries` times, then carries on without it. Keeps
+    what the model was told."""
+
+    def __init__(self, tries: int = 1):
+        self.tries = tries
+        self.told: list[str] = []
+
+    def _next(self, messages) -> ToolCallPart | TextPart:
+        self.told += [str(p.content) for p in messages[-1].parts if isinstance(p, RetryPromptPart)]
+        done = sum(m.kind == "response" for m in messages)
+        if done < self.tries:
+            return ToolCallPart("send", {"text": SECRET}, tool_call_id=f"c{done}")
+        return TextPart("carried on")
+
+    def answer(self, messages, _info):
+        return ModelResponse(parts=[self._next(messages)])
+
+    async def stream(self, messages, _info):
+        part = self._next(messages)
+        if isinstance(part, TextPart):
+            yield part.content
+        else:
+            yield {1: DeltaToolCall(part.tool_name, json.dumps(part.args),
+                                    tool_call_id=part.tool_call_id)}
+
+
+def api_harness(prof: AgentProfile, sender: Sender, model: Persistent) -> PydanticAIHarness:
+    agent, limits = build_agent(prof, extra_tools=[sender.tool()])
+    agent.model = FunctionModel(model.answer, stream_function=model.stream)
+    return PydanticAIHarness(agent, limits, build_run_agent=lambda *_: (agent, limits),
+                             load_history=lambda _i: [], save_history=lambda *_: None)
+
+
+def turn() -> HarnessTurn:
+    return HarnessTurn(prompt="go", instance="inst", use_history=False, run_id="r")
 
 
 async def through_an_api_model(prof: AgentProfile):
-    sender = Sender()
-    told: list[RetryPromptPart] = []
-    agent, _limits = build_agent(prof, extra_tools=[sender.tool()])
-    result = await agent.run("go", model=_model(told))
+    sender, model = Sender(), Persistent()
+    result = await api_harness(prof, sender, model).run(turn())
     assert result.output == "carried on"  # the run went on without the call
-    _usage, calls = extract_run_details(result)
-    return "".join(str(p.content) for p in told), calls, sender.sent
+    return "".join(model.told), result.tool_calls, sender.sent
+
+
+async def through_a_streaming_api_model(prof: AgentProfile):
+    sender, model = Sender(), Persistent()
+    async with api_harness(prof, sender, model).stream(turn()) as stream:
+        async for _ in stream:
+            pass
+    return "".join(model.told), stream.result.tool_calls, sender.sent
 
 
 GATEWAY = (through_the_gateway, "grok-build:grok-4.6")
 API_MODEL = (through_an_api_model, "test")
 PATHS = pytest.mark.parametrize("path, model", [
-    pytest.param(*GATEWAY, id="gateway"), pytest.param(*API_MODEL, id="api-model")])
+    pytest.param(*GATEWAY, id="gateway"), pytest.param(*API_MODEL, id="api-model"),
+    pytest.param(through_a_streaming_api_model, "test", id="api-model-stream")])
 
 
-def check(told, calls, sent, reason, caplog, *, recorded_reason):
+def check(told, calls, sent, reason, caplog):
     assert sent == []  # fail closed
     assert "Tool call 'send' was not run" in told and reason in told
     assert SECRET not in told and "approvals.example.com" not in told
     (call,) = calls
     assert (call.tool_name, call.ok) == ("send", False)
-    if recorded_reason:
-        assert (call.outcome, call.reason) == ("not_run", reason)
+    assert (call.outcome, call.reason) == ("not_run", reason)
     # An operator can find it.
     assert any(r.name == "miragen.approval" and reason in r.getMessage()
                for r in caplog.records if r.levelno >= logging.WARNING)
@@ -165,7 +238,7 @@ def check(told, calls, sent, reason, caplog, *, recorded_reason):
 async def test_a_handler_that_fails_is_a_call_that_did_not_run(path, model, handler, reason, caplog):
     register_approval_handler(handler)
     told, calls, sent = await path(profile(model))
-    check(told, calls, sent, reason, caplog, recorded_reason=path is through_the_gateway)
+    check(told, calls, sent, reason, caplog)
 
 
 @PATHS
@@ -174,7 +247,7 @@ async def test_a_webhook_that_fails_is_a_call_that_did_not_run(
         path, model, answer, reason, webhook, caplog):
     webhook(answer)
     told, calls, sent = await path(profile(model, approval_webhook=WEBHOOK))
-    check(told, calls, sent, reason, caplog, recorded_reason=path is through_the_gateway)
+    check(told, calls, sent, reason, caplog)
     logged = [caplog.handler.format(r) for r in caplog.records if r.name.startswith("miragen")]
     assert not any(SECRET in line for line in logged)
 
@@ -188,23 +261,131 @@ async def test_the_runs_events_say_why_as_well(tmp_path):
         "failed", "not_run", "the approval handler failed (KeyError)")
 
 
-async def test_a_refusal_is_still_a_refusal(webhook):
+@PATHS
+async def test_a_refusal_is_still_a_refusal(path, model, webhook):
     """A person's no keeps its own words and is not reported as a failure."""
     webhook(lambda r: httpx.Response(200, json={"approved": False, "prompt": "not today"}))
-    told, (call,), sent = await through_the_gateway(profile(approval_webhook=WEBHOOK))
+    told, (call,), sent = await path(profile(model, approval_webhook=WEBHOOK))
     assert sent == [] and "was not approved" in told and "not today" in told
-    assert call.ok is False and call.reason is None
+    assert (call.ok, call.outcome, call.reason) == (False, None, None)
+
+
+@PATHS
+async def test_a_handler_can_refuse_with_a_model_retry(path, model):
+    async def refuse(_request):
+        raise ModelRetry("ask again on Monday")
+
+    register_approval_handler(refuse)
+    told, (call,), sent = await path(profile(model))
+    assert sent == [] and "ask again on Monday" in told and "no approval was received" not in told
+    assert (call.ok, call.outcome, call.reason) == (False, None, None)
+
+
+@PATHS
+async def test_only_true_is_a_yes(path, model):
+    register_approval_handler(answers_a_yes_of_its_own)
+    told, (call,), sent = await path(profile(model))
+    assert sent == [] and "was not approved" in told and call.ok is False
+
+
+async def test_a_request_that_cannot_be_made_asked_nobody(webhook):
+    asked = []
+    webhook(lambda r: asked.append(r) or httpx.Response(200, json={"approved": True}))
+    with pytest.raises(ApprovalFailed) as err:  # JSON has no NaN
+        await decide_approval(profile(approval_webhook=WEBHOOK), "send", {"text": float("nan")})
+    assert asked == []
+    assert err.value.reason == ("nobody was asked: the request to the approval webhook could not "
+                                "be made (ValueError)")
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_a_run_that_ran_out_of_retries_says_what_was_missing(streaming):
+    register_approval_handler(crash)
+    sender = Sender()
+    harness = api_harness(profile("test"), sender, Persistent(tries=9))
+    with pytest.raises(UnexpectedModelBehavior) as err:
+        if streaming:
+            async with harness.stream(turn()):
+                pass
+        else:
+            await harness.run(turn())
+    assert "exceeded max retries" in str(err.value) and sender.sent == []
+    assert "no approval was received (the approval handler failed (KeyError))" in str(err.value)
+    assert SECRET not in str(err.value)
+
+
+async def test_a_refusal_that_ran_out_of_retries_is_no_failed_approval():
+    async def refuse(_request):
+        return ApprovalResponse(approved=False)
+
+    register_approval_handler(refuse)
+    with pytest.raises(UnexpectedModelBehavior) as err:
+        await api_harness(profile("test"), Sender(), Persistent(tries=9)).run(turn())
+    assert "no approval was received" not in str(err.value)
+
+
+async def test_a_failed_approval_is_only_on_its_own_run():
+    """The reasons of one turn are gone in the next, whatever its call ids."""
+    register_approval_handler(crash)
+    harness = api_harness(profile("test"), sender := Sender(), Persistent())
+    (failed,) = (await harness._run(turn())).tool_calls
+
+    async def approve(_request):
+        return ApprovalResponse(approved=True)
+
+    register_approval_handler(approve)
+    (ran,) = (await harness._run(turn())).tool_calls
+    assert failed.outcome == "not_run" and sender.sent == [SECRET]
+    assert (ran.ok, ran.outcome, ran.reason) == (True, None, None)
+
+
+@pytest.fixture
+async def app(tmp_path, monkeypatch):
+    """`POST path` on an agent with the gated tool: (record, its events)."""
+    async def post(path: str, tries: int):
+        prof = profile("test")
+        harness = api_harness(prof, Sender(), Persistent(tries))
+        monkeypatch.setattr(app_module, "_profile", prof)
+        monkeypatch.setattr(app_module, "_harness", harness)
+        async with asyncio.timeout(10):
+            await client.post(path, json={"prompt": "go"})
+            while (run := app_module._run_store.list()[0]).status == "running":
+                await asyncio.sleep(0.01)
+        lines = events_path(app_module._run_store.root, run.run_id).read_text().splitlines()
+        return app_module._run_store.get(run.run_id), [json.loads(line) for line in lines]
+
+    monkeypatch.setattr(app_module, "_run_store", RunStore(root=tmp_path / "runs"))
+    async with AsyncClient(transport=ASGITransport(app=app_module.app, raise_app_exceptions=False),
+                           base_url="http://t") as client:
+        yield post
+
+
+@pytest.mark.parametrize("path", ["/run", "/run/async", "/run/stream"])
+async def test_a_cancelled_handler_does_not_leave_the_run_running(app, path):
+    register_approval_handler(cancelled_inside)
+    record, events = await app(path, tries=1)
+    assert (record.status, record.output) == ("succeeded", "carried on")
+    (call,) = record.tool_calls
+    assert (call.outcome, call.reason) == ("not_run", "the approval handler was cancelled")
+    assert (events[0]["item"]["outcome"], events[0]["item"]["reason"]) == (call.outcome, call.reason)
+
+
+async def test_the_record_of_a_run_out_of_retries_says_what_was_missing(app):
+    register_approval_handler(crash)
+    record, _events = await app("/run", tries=9)
+    assert record.status == "failed"
+    assert "the approval handler failed (KeyError)" in record.error
 
 
 async def test_the_failure_is_a_denial_to_callers_and_hides_its_cause(webhook):
     """Everything that catches ApprovalDenied fails closed on it as well, and
     a traceback of it (a log line, a trace span) leaves out the cause."""
-    webhook(refuse_connection)
+    webhook(fails_with(httpx.ConnectError))
     with pytest.raises(ApprovalDenied) as err:
         await decide_approval(profile(approval_webhook=WEBHOOK), "send", {"text": "x"})
     assert isinstance(err.value, ApprovalFailed)
-    assert err.value.reason == "the approval webhook could not be reached (ConnectError)"
-    assert err.value.__suppress_context__ and err.value.__cause__ is None
+    assert err.value.reason == f"{NOT_REACHED} (ConnectError)"
+    assert err.value.__context__ is None and err.value.__cause__ is None
 
 
 @PATHS

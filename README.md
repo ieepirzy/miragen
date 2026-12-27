@@ -808,7 +808,7 @@ approval_webhook: https://my-approval-service.com/review
 
 If `prompt` is set in the response, it is folded back into the agent's context before execution resumes (approved) or is included in the denial message (denied). A registered handler always takes precedence over `approval_webhook`.
 
-If the handler or the webhook fails instead of answering (it raises, cannot be reached, answers an HTTP error or something that is not an `ApprovalResponse`), the call does not run. The model is told that asking for approval failed and what kind of failure it was, never the failure's own text, which can hold a secret; the details of a handler that crashed are in the agent's log.
+If the handler or the webhook fails instead of answering (it raises, cannot be reached, answers an HTTP error or something that is not an `ApprovalResponse`), the call does not run. The model is told that no approval was received and what kind of failure it was, never the failure's own text, which can hold a secret; the details of a handler that crashed are in the agent's log. The run goes on, as after a refusal, and can end `succeeded`: its record and events show the call with `outcome: "not_run"` and the same `reason`. If the model keeps trying until its retries run out, the run fails and its `error` ends with that reason.
 
 ### approval_mode: what happens with no handler or webhook
 

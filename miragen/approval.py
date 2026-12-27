@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import fnmatch
 import logging
 import uuid
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -12,6 +14,7 @@ from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import ModelRetry
 
 from miragen.models import AgentProfile, ApprovalRequest, ApprovalResponse
+from miragen.runs import approval_failures
 
 logger = logging.getLogger(__name__)
 
@@ -24,15 +27,22 @@ class ApprovalDenied(Exception):
 
 class ApprovalFailed(ApprovalDenied):
     """The gate itself failed (the handler crashed, the webhook is down, the
-    answer is not one), so nobody decided. The call does not run, as for any
-    refusal. `reason` names the kind of failure and never repeats its text:
-    that can hold the webhook's address or what the tool was called with."""
+    answer is not one). The call does not run, as for any refusal. `reason`
+    names the kind of failure and never repeats its text: that can hold the
+    webhook's address or what the tool was called with."""
 
     def __init__(self, tool_name: str, reason: str) -> None:
-        super().__init__(
-            f"Tool call '{tool_name}' was not run: asking for its approval failed ({reason}). "
-            "Nobody approved or refused it.")
+        super().__init__(f"Tool call '{tool_name}' was not run: no approval was received ({reason}).")
         self.reason = reason
+
+
+@dataclass
+class _NoAnswer:
+    """The gate failed: why, in words that repeat nothing of the failure.
+    Returned, not raised, so that the error the caller sees is raised outside
+    an `except` block and does not hold the failure as its context."""
+
+    reason: str
 
 
 def parse_approval_rule(rule: str) -> tuple[str, str | None, bool, list[str]]:
@@ -87,7 +97,7 @@ async def decide_approval(
     approved response may carry an approver note (`prompt`); a denial raises
     ApprovalDenied with the reason the model should see. A gate that fails
     instead of answering raises ApprovalFailed, which is a denial too. A
-    cancellation passes through."""
+    stop of the run passes through."""
     # Lazy import to avoid circular dependency at module load time
     from miragen.factory import get_approval_handler
 
@@ -99,35 +109,36 @@ async def decide_approval(
     )
 
     handler_fn = get_approval_handler()
-
+    if handler_fn is not None:
+        source, asking = "approval handler", _ask_handler(handler_fn, request)
+    elif profile.approval_webhook is not None:
+        source, asking = "approval webhook", _ask_webhook(str(profile.approval_webhook), request)
+    else:
+        source, asking = "approval gate", _unconfigured_gate_response(profile, tool_name, request)
     try:
-        if handler_fn is not None:
-            response: ApprovalResponse = await handler_fn(request)
-        elif profile.approval_webhook is not None:
-            async with httpx.AsyncClient() as http:
-                resp = await http.post(
-                    str(profile.approval_webhook),
-                    json=request.model_dump(),
-                )
-                resp.raise_for_status()
-                response = ApprovalResponse.model_validate(resp.json())
-        else:
-            response = await _unconfigured_gate_response(profile, tool_name, request)
+        response = await asking
     except ApprovalDenied:
         raise
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():
+            raise  # the run is being stopped
+        # Only what the gate waited for was cancelled (a handler's own future).
+        # Passed on, it would end the run without anybody recording an ending.
+        response = _NoAnswer(f"the {source} was cancelled")
     except Exception as exc:
-        # Not chained: a traceback would carry the text left out of `reason`.
-        # The handler is the operator's own code, so its log gets the details.
-        in_handler = handler_fn is not None
-        reason = (f"the approval handler failed ({type(exc).__name__})" if in_handler
-                  else _webhook_failure(exc) if profile.approval_webhook is not None
-                  else f"the approval request failed ({type(exc).__name__})")
-        raise _failed(profile, tool_name, reason, exc_info=in_handler) from None
-    if not isinstance(response, ApprovalResponse):
-        raise _failed(profile, tool_name, "the approval handler's answer was not an "
-                      f"ApprovalResponse ({type(response).__name__})")
+        if handler_fn is not None:  # the operator's own code: the log gets the details
+            logger.warning("[%s] the %s failed", profile.name, source, exc_info=True)
+        response = _NoAnswer(f"the {source} failed ({type(exc).__name__})")
 
-    if not response.approved:
+    if not isinstance(response, (ApprovalResponse, _NoAnswer)):
+        response = _NoAnswer(f"the {source}'s answer was not an ApprovalResponse "
+                             f"({type(response).__name__})")
+    if isinstance(response, _NoAnswer):
+        logger.warning("[%s] Tool '%s' was not run: no approval was received: %s",
+                       profile.name, tool_name, response.reason)
+        raise ApprovalFailed(tool_name, response.reason)
+
+    if response.approved is not True:
         raise ApprovalDenied(
             f"Tool call '{tool_name}' was not approved."
             + (f" Reason: {response.prompt}" if response.prompt else "")
@@ -135,21 +146,42 @@ async def decide_approval(
     return response
 
 
-def _webhook_failure(exc: Exception) -> str:
-    if isinstance(exc, httpx.HTTPStatusError):
-        return f"the approval webhook answered HTTP {exc.response.status_code}"
-    if isinstance(exc, httpx.RequestError):
-        return f"the approval webhook could not be reached ({type(exc).__name__})"
-    if isinstance(exc, ValueError):  # not JSON, or not an ApprovalResponse
-        return "the approval webhook's answer was not a valid approval"
-    return f"the approval webhook failed ({type(exc).__name__})"
+async def _ask_handler(handler_fn: Any, request: ApprovalRequest) -> Any:
+    try:
+        return await handler_fn(request)
+    except ModelRetry as exc:  # its own way to refuse, with its own words
+        raise ApprovalDenied(exc.message) from exc
 
 
-def _failed(profile: AgentProfile, tool_name: str, reason: str, *,
-            exc_info: bool = False) -> ApprovalFailed:
-    logger.warning("[%s] Tool '%s' was not run: asking for its approval failed: %s",
-                   profile.name, tool_name, reason, exc_info=exc_info)
-    return ApprovalFailed(tool_name, reason)
+# Raised before anything was sent. After any other error the webhook may have
+# the request, and a person may be answering it.
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
+
+
+async def _ask_webhook(url: str, request: ApprovalRequest) -> ApprovalResponse | _NoAnswer:
+    """The webhook's answer. A failure is blamed on the step it happened in."""
+    asked = request.model_dump()
+    try:
+        httpx.Request("POST", url, json=asked)  # only to see that it can be made
+    except Exception as exc:
+        return _NoAnswer("nobody was asked: the request to the approval webhook could not be made "
+                         f"({type(exc).__name__})")
+    try:
+        async with httpx.AsyncClient() as http:
+            answer = await http.post(url, json=asked)
+    except _NOT_SENT as exc:
+        return _NoAnswer("nobody was asked: the approval webhook could not be reached "
+                         f"({type(exc).__name__})")
+    except httpx.TimeoutException as exc:
+        return _NoAnswer(f"the approval webhook did not answer in time ({type(exc).__name__})")
+    except Exception as exc:
+        return _NoAnswer(f"the approval webhook gave no readable answer ({type(exc).__name__})")
+    if not answer.is_success:
+        return _NoAnswer(f"the approval webhook answered HTTP {answer.status_code}")
+    try:
+        return ApprovalResponse.model_validate(answer.json())
+    except Exception:  # not JSON, or not an ApprovalResponse
+        return _NoAnswer("the approval webhook's answer was not a valid approval")
 
 
 def with_approver_note(response: ApprovalResponse, result: Any) -> Any:
@@ -188,6 +220,9 @@ async def _run_approval_gate(
         if waiting is not None:
             waiting.discard(call_id)
     except ApprovalDenied as exc:
+        failures = approval_failures.get()
+        if isinstance(exc, ApprovalFailed) and failures is not None and call_id:
+            failures[call_id] = exc.reason
         raise ModelRetry(str(exc)) from exc
     return with_approver_note(response, await handler(args))
 
