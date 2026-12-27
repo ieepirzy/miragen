@@ -122,6 +122,7 @@ def waits(waiting: asyncio.Event, on_cancel):
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
+            waiting.clear()
             return on_cancel()
     return handler
 
@@ -183,7 +184,7 @@ async def through_the_gateway(prof: AgentProfile):
     gw = ToolGateway(prof, runtime_tools=[sender.tool()])
     with gw.turn("inst", "r") as log:
         result = await gw.call_tool("send", {"text": SECRET}, instance="inst")
-    assert result.isError
+    assert result.isError is not log.calls[0].ok
     return "".join(c.text for c in result.content), log.calls, sender.sent
 
 
@@ -328,6 +329,47 @@ async def test_a_handlers_own_time_limits_are_not_a_stop(path, model):
     register_approval_handler(asks_twice)
     told, (call,), sent = await path(profile(model))
     assert sent == [] and "nobody was in" in told and call.reason is None
+
+
+async def runs_out_of_time():
+    """Some libraries cancel the task for a time limit of their own and never
+    take it back."""
+    asyncio.current_task().cancel()
+    with suppress(asyncio.CancelledError):
+        await asyncio.Event().wait()
+
+
+@PATHS
+@pytest.mark.parametrize("approved", [True, False])
+async def test_an_answer_after_such_a_limit_counts(path, model, approved):
+    async def handler(_request):
+        await runs_out_of_time()
+        return ApprovalResponse(approved=approved, prompt="asked again")
+
+    register_approval_handler(handler)
+    told, (call,), sent = await path(profile(model))
+    assert sent == ([SECRET] if approved else [])
+    assert call.ok is approved and call.reason is None
+    assert approved or "asked again" in told
+
+
+@PATHS
+async def test_a_stop_after_such_a_limit_is_still_a_stop(path, model):
+    waiting = asyncio.Event()
+    waits_for_an_answer = waits(waiting, lambda: ApprovalResponse(approved=True))
+
+    async def handler(request):
+        await runs_out_of_time()
+        return await waits_for_an_answer(request)
+
+    register_approval_handler(handler)
+    task = asyncio.create_task(path(profile(model)))
+    async with asyncio.timeout(10):
+        await waiting.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not waiting.is_set()  # the handler was told
 
 
 async def test_a_client_that_cannot_be_built_asked_nobody(monkeypatch):
@@ -476,3 +518,4 @@ async def test_a_stop_while_waiting_stays_a_stop(path, model, on_cancel):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+    assert not waiting.is_set()  # the handler was told

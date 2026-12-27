@@ -116,7 +116,9 @@ async def decide_approval(
     else:
         source, asking = "approval gate", _unconfigured_gate_response(profile, tool_name, request)
     try:
-        response = await asking
+        # In a task of its own: a library there may cancel it for a time limit
+        # and never take that back. A stop of the run still reaches it.
+        response = await asyncio.ensure_future(asking)
     except ApprovalDenied:
         raise
     except asyncio.CancelledError:
