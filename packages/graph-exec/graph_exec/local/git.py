@@ -89,6 +89,9 @@ _CONFIG = {
     "core.fsmonitor": "false", "core.hooksPath": os.devnull, "core.pager": "cat",
     "status.submoduleSummary": "false",
     "safe.bareRepository": "explicit", "color.ui": "false", "core.quotePath": "false",
+    # Else `git diff` writes the index when a file has a new time and the same
+    # content, whatever GIT_OPTIONAL_LOCKS says, and may be in the way of a commit.
+    "diff.autoRefreshIndex": "false",
 }
 _PROGRAMS = r"^(filter\..*\.(clean|smudge|process|required)|diff\.(.*\.)?(command|textconv|external))$"
 

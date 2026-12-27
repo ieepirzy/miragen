@@ -173,7 +173,8 @@ EVERY = [
     ["log", "-3", "--stat"], ["log", "--format=%H %an"], ["show", "HEAD~1"], ["diff"],
     ["diff", "HEAD~2", "HEAD"], ["diff", "--cached"], ["blame", "a.py"], ["status"], ["status", "-s"],
     ["ls-files", "-m"], ["ls-files", "--others", "--exclude-standard"], ["branch", "-vv"],
-    ["show", "HEAD:a.py"], ["diff", "--stat"], ["diff", "--word-diff"],
+    ["show", "HEAD:a.py"], ["diff", "--stat"], ["diff", "--word-diff"], ["diff", "HEAD"],
+    ["diff", "--name-only"],
 ]
 
 
@@ -258,11 +259,14 @@ async def test_a_submodules_configuration_is_not_used(repo, tmp_path):
 
 
 async def test_nothing_is_written(tools, repo):
-    (repo / "a.py").touch()  # now `status` would like to refresh the index
+    # `status` and `diff` would like to write the file's new time to the index.
+    # Not touch(): git may look at whole seconds only.
+    os.utime(repo / "a.py", (1, 1))
     before = {path: path.stat().st_mtime_ns for path in repo.rglob("*")}
     for args in EVERY:
         await ok(tools, *args)
-    assert {path: path.stat().st_mtime_ns for path in repo.rglob("*")} == before
+        assert {path: path.stat().st_mtime_ns for path in repo.rglob("*")} == before, args
+    assert await ok(tools, "diff") == ""
 
 
 async def test_a_repository_above_the_root_is_not_used(repo):

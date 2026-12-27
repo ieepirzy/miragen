@@ -167,6 +167,9 @@ user. It needs a token of 24 characters or more in `GRAPH_EXEC_TOKEN`
 Known limits:
 
 - Secrets are recognised by the name of a file, not by what is in it.
+- `git diff --name-only` and `--name-status` also list files of which only the
+  time changed. git finds that out by writing to its index, and this server does
+  not write.
 - A repository's `.git` folder is trusted to say where its objects are. Do not
   point a root at a repository made by someone you do not trust.
 - When the server is stopped or a call is cancelled, it ends what it started. If
