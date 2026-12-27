@@ -111,6 +111,8 @@ _MAX_PAGES_PER_TICK = 10
 # this is the spoke's own guard).
 _SENT_ONCE_MEMORY = 10_000
 _DEFAULT_PAGE_LIMIT = 200
+# How long a workload that is about to go waits for its runs' last events.
+_DRAIN_SECONDS = 30.0
 # One event bigger than this is relayed as its envelope only, marked
 # `truncated`: the hub caps an event push at 1 MiB.
 _MAX_EVENT_BYTES = 256 * 1024
@@ -513,6 +515,13 @@ class Spoke:
         status = self.driver.status(tracked.namespace, tracked.name, tracked.workload_class)
         if status.phase == tracked.last_phase:
             return status.terminal
+        if status.terminal and tracked.workload_class == "ephemeral":
+            # Before the report: on it the hub ends every run still open here
+            # as `interrupted`, one that has finished included. A Job past its
+            # deadline counts as failed while its pod is still shutting down,
+            # so the agent may yet answer. Once the pod is gone nothing can be
+            # read any more, and `interrupted` is all that can be said.
+            self._drain_runs(tracked.intent_id)
         self._observe(tracked, Observation(
             generation=tracked.generation,
             attempt=tracked.attempt,
@@ -545,10 +554,9 @@ class Spoke:
             if tracked.last_phase == "absent":
                 self.workloads.pop(intent_id, None)
             elif ended and tracked.workload_class == "ephemeral":
-                # The hub has the final report (the call above returned), so
-                # the Job can go. Its backstop TTL covers a spoke that dies
-                # between the two.
-                self._drain_runs(intent_id)
+                # The hub has the runs' last events and the final report (the
+                # call above returned), so the Job can go. Its backstop TTL
+                # covers a spoke that dies between the two.
                 try:
                     self.driver.delete(tracked.namespace, tracked.name, "ephemeral")
                 except SpawnOperationFailed as exc:
@@ -746,29 +754,32 @@ class Spoke:
 
     # -- events -----------------------------------------------------------------
 
-    def _pump(self, key: str, run: TrackedRun) -> None:
+    def _pump(self, key: str, run: TrackedRun) -> bool:
+        """Relay a bounded part of a run. True when more may be waiting."""
         tracked = self.workloads.get(run.intent_id)
         if tracked is None:
             self.runs.pop(key, None)
-            return
+            return False
         endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
         token = self.driver.internal_token(tracked.namespace, tracked.name,
                                            tracked.workload_class)
         if endpoint is None or token is None:
-            return
+            return False
         if not self._relay(endpoint, token, run):
-            return
+            return True
         record = self.agents.run_record(endpoint, token, run.agent_run_id)
         if record is None or record.get("status") not in STOPPED_RUN_STATUSES:
-            return
+            return False
         # The run may have written its last events between the empty page
         # above and the status read: read once more, after seeing it stopped,
         # and only let go when that read is empty too. Then the stopped record
         # goes up once more with an empty page, so the hub sees the terminal
         # status even when the run's last event came before it.
-        if self._relay(endpoint, token, run):
-            self._sink().push_events(run.run_intent_id, record, _empty_page(record, run.after))
-            self.runs.pop(key, None)
+        if not self._relay(endpoint, token, run):
+            return True
+        self._sink().push_events(run.run_intent_id, record, _empty_page(record, run.after))
+        self.runs.pop(key, None)
+        return False
 
     def _sink(self) -> EventSink:
         if self.events is None:
@@ -915,14 +926,29 @@ class Spoke:
                 logger.warning("reading turn %s failed: %s", pending.turn_id, exc)
 
     def _drain_runs(self, intent_id: UUID) -> None:
-        """Before a workload goes, relay what its runs still have."""
+        """Before a workload goes, relay what its runs still have: nothing can
+        read it afterwards. All of it, unless that takes longer than
+        `_DRAIN_SECONDS` for the workload; a page the hub finds too large is
+        sent again in smaller ones (`_relay`)."""
+        deadline = self.monotonic() + _DRAIN_SECONDS
         for key, run in list(self.runs.items()):
             if run.intent_id != intent_id:
                 continue
             try:
-                self._pump(key, run)
+                position = None
+                # A hub whose cursor stands still would be asked for good.
+                while position != (run.after, run.page_limit):
+                    position = (run.after, run.page_limit)
+                    if not self._pump(key, run):
+                        break
+                    if self.monotonic() >= deadline:
+                        logger.warning("draining events of %s: stopped after %.0fs at event %s",
+                                       run.agent_run_id, _DRAIN_SECONDS, run.after)
+                        break
             except HubRefused as exc:
-                if exc.status_code not in _ITEM_REFUSALS:
+                # 413: one event is too large even alone. Raised, it would
+                # keep this workload from ever being reported ended.
+                if exc.status_code not in _ITEM_REFUSALS | {413}:
                     raise
                 logger.warning("draining events of %s: %s", run.agent_run_id, exc)
             except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,

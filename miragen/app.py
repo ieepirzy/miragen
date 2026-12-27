@@ -1761,7 +1761,8 @@ async def run(request: RunRequest):
             output = await run_agent(
                 prompt, use_history=request.use_history, record=record, instance=instance
             )
-            return RunResponse(output=output, run_id=record.run_id if record else None)
+            return RunResponse(output=run_events.well_formed(output),
+                               run_id=record.run_id if record else None)
         except RunCancelled as e:
             raise _stopped_409(e) from None
         except Exception as e:
