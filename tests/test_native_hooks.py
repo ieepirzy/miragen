@@ -10,7 +10,7 @@ import time
 import pytest
 
 from miragen.harness.base import TurnStopped
-from miragen.harness.native.api import UNCHANGED, Answer
+from miragen.harness.native.api import UNCHANGED, Answer, Call
 from tests.native_fakes import Agent, call, registering, reply
 
 
@@ -84,7 +84,7 @@ async def test_the_end_of_a_turn_can_be_sent_back(agent):
     assert result.output == "done and tested" and "run the tests first" in agent.sent()[-1]
     with pytest.raises(TurnStopped, match="run the tests first") as stopped:
         await agent.run(*[reply("done")] * 8)
-    assert stopped.value.exit_reason == "not_accepted"
+    assert stopped.value.reason == "not_accepted"
 
 
 async def test_a_step_can_stop_the_turn_and_leave_a_note(agent):
@@ -92,7 +92,7 @@ async def test_a_step_can_stop_the_turn_and_leave_a_note(agent):
                kind="decide")
     with pytest.raises(TurnStopped) as stopped:
         await agent.run(*one_call())
-    assert stopped.value.exit_reason == "out_of_samples"
+    assert stopped.value.reason == "out_of_samples"
     await agent.run(reply("ok"))
     assert "No more." in agent.sent()[2]
 
@@ -177,8 +177,8 @@ async def test_a_state_is_written_only_when_it_changes_and_a_copy_changes_nothin
 
 
 @pytest.mark.parametrize("state, why", [
-    ("x" * 40_000, "larger than 32 KB"), ({1, 2}, "not JSON serializable"),
-    (float("nan"), "not JSON compliant"), ({"key": "s3cret-value"}, "secret")])
+    ("x" * 40_000, "larger than 32 KB"), ({1, 2}, "not JSON"),
+    (float("nan"), "not JSON"), ({"key": "s3cret-value"}, "secret")])
 async def test_a_state_that_cannot_be_kept_is_a_failed_hook(agent, state, why):
     agent.hook("tool.starting", lambda s, e: Answer(state=state), kind="decide")
     await agent.run(*one_call(), turn=agent.turn(secret_env={"LAB_TOKEN": "s3cret-value"}))
@@ -187,7 +187,7 @@ async def test_a_state_that_cannot_be_kept_is_a_failed_hook(agent, state, why):
     assert "s3cret" not in "".join(map(json.dumps, agent.lines()))
 
 
-async def test_an_older_state_is_migrated_and_a_newer_one_is_not_guessed_at(agent):
+async def test_a_state_of_another_version_is_not_guessed_at(agent):
     seen = []
 
     def register(r):
@@ -198,25 +198,20 @@ async def test_an_older_state_is_migrated_and_a_newer_one_is_not_guessed_at(agen
         register(r)
         r.hook("tool.starting", lambda s, e: None, kind="decide")
 
-    def version(number, register, **how):
-        agent.plugin("keeper", register, state_version=number, **how)
+    def version(number, register):
+        agent.plugin("keeper", register, state_version=number)
         agent.restart()
 
-    version(1, register)
-    await agent.run(reply("ok"))
     version(2, register)
-    with pytest.raises(TurnStopped, match="no `migrate`"):
-        await agent.run(reply("ok"))
-    version(2, register, migrate=lambda version, state: {"was": state, "in": version})
     await agent.run(reply("ok"))
-    assert seen[-1] == {"was": [1], "in": 1}
-    version(1, deciding)
-    with pytest.raises(TurnStopped, match="Install the newer one again") as stopped:
-        await agent.run(reply("ok"))
-    assert stopped.value.exit_reason == "plugin_failed"
+    for other in (1, 3):
+        version(other, deciding)
+        with pytest.raises(TurnStopped, match="Install the other one again") as stopped:
+            await agent.run(reply("ok"))
+        assert stopped.value.reason == "plugin_failed"
     version(1, register)  # it only observes: it starts over
     await agent.run(reply("ok"))
-    assert seen[-1] is None and agent.lines("state")[-1]["read_version"] == 2
+    assert seen == [None, None] and agent.lines("state")[-1]["read_version"] == 2
 
 
 # ── failing ──────────────────────────────────────────────────────────────────
@@ -286,7 +281,7 @@ async def test_a_failed_decision_about_the_turn_ends_it_without_success(agent, e
     agent.hook(event, crash, kind="decide")
     with pytest.raises(TurnStopped) as stopped:
         await agent.run(*one_call())
-    assert stopped.value.exit_reason == reason
+    assert stopped.value.reason == reason
 
 
 @pytest.mark.parametrize("event, kind, answer", [
@@ -299,15 +294,77 @@ async def test_a_failed_decision_about_the_turn_ends_it_without_success(agent, e
     ("tool.starting", "decide", Answer(deny=True)),
     ("tool.finished", "change", Answer(discard=True)),
     ("tool.finished", "change", Answer(text="x", keep=True, discard=True)),
+    ("tool.finished", "change", Answer(structured={1, 2})),
+    ("step.finished", "decide", Answer(stop="budget")),
+    ("step.finished", "decide", Answer(stop="answer")),
     ("step.finished", "decide", Answer(stop="Not One Word"))])
 async def test_an_answer_that_its_kind_may_not_give_is_a_failure(agent, event, kind, answer):
     agent.hook(event, lambda s, e: answer, kind=kind)
     try:
         await agent.run(*one_call())
     except TurnStopped as exc:
-        assert exc.exit_reason == "hook_failed"
+        assert exc.reason == "hook_failed"
     assert "Junk" in agent.lines("failed")[0]["error"]
     assert agent.ran == (["a"] if kind == "observe" or event != "tool.starting" else [])
+
+
+async def test_what_a_plugin_raises_is_not_repeated(agent, caplog):
+    """A hook that is to remove a secret may fail over it. Its text is then in the
+    exception, and so nowhere else."""
+    secret = "-".join(("not", "for", "the", "log"))
+
+    def fetch() -> str:
+        """Fetch."""
+        return secret
+
+    async def redact(state, event):
+        raise ValueError(f"cannot read {event.text!r}")
+
+    def look(state, event):
+        raise SystemExit(event.text)
+
+    def shorten(view):
+        raise LookupError(view.entries[-1].text, secret)
+
+    def close():
+        raise OSError(secret)
+    agent.tool(fetch, name="fetching")
+    agent.hook("tool.finished", redact, name="redact", kind="change")
+    agent.hook("tool.finished", look, name="look", order=-1)
+    agent.plugin("shorten", registering(("view", (shorten,), {}), ("on_close", (close,), {})))
+    agent.tools = []
+    await agent.run(reply("", call("fetch")), reply("done"))
+    with pytest.raises(TurnStopped) as stopped:
+        await agent.run(RuntimeError(secret))
+    await agent.harness.aclose()
+    here = "tests/test_native_hooks.py:"
+    errors = [r["error"].partition(here)[0] for r in agent.lines("failed")]
+    assert {"ValueError at ", "RuntimeError at ", "LookupError at "} == set(errors)
+    assert "RuntimeError at tests/native_fakes.py:" in str(stopped.value)
+    assert "OSError at " + here in caplog.text
+    everything = "".join(p.read_text() for p in agent.root.rglob("*") if p.is_file())
+    assert secret not in everything + caplog.text + str(stopped.value) + "".join(agent.sent())
+
+
+async def test_the_failure_of_a_tool_is_its_result_and_can_be_cleaned(agent, caplog):
+    def fetch() -> str:
+        """Fetch."""
+        raise ValueError("TOKEN-123")
+    agent.tool(fetch, name="fetching")
+    agent.hook("tool.finished", redact, name="redact", kind="change")
+    await agent.run(reply("", call("fetch")), reply("done"))
+    assert agent.sent()[-1] == "ValueError: [removed]"
+    assert agent.lines("ended")[0]["outcome"] == "failed"
+    everything = "".join(p.read_text() for p in agent.folder.rglob("*") if p.is_file())
+    assert "TOKEN" not in everything + caplog.text
+
+
+async def test_a_hook_that_fails_at_an_end_keeps_it_from_nobody(agent):
+    heard = []
+    agent.hook("tool.finished", crash, name="a", kind="change")
+    agent.hook("tool.finished", lambda s, e: heard.append(e.run_id), name="b")
+    await agent.run(*one_call())
+    assert heard == ["r1"]
 
 
 # ── results that must not be stored ──────────────────────────────────────────
@@ -340,6 +397,13 @@ async def test_what_a_redacting_hook_removes_is_stored_nowhere(agent):
     assert agent.sent()[-1] == kept.read_text()[:50]
     [hook] = [r for r in agent.lines("hook") if r["plugin"] == "redact"]
     assert hook["answer"]["discard"] is True
+
+
+async def test_a_hook_can_answer_with_data_and_the_log_does_not_hold_it(agent):
+    agent.hook("tool.finished", lambda s, e: Answer(structured={"was": e.structured}),
+               kind="change")
+    await agent.run(*one_call())
+    assert agent.lines("hook")[0]["answer"] == {"structured": "12 characters"}
 
 
 async def test_without_discard_the_original_is_kept(agent):
@@ -389,3 +453,23 @@ async def test_a_reservation_is_given_back_when_the_call_never_ran(agent):
     assert agent.ran == ["x", "y"]
     assert agent.harness.session_info("a")["plugins"] == {"lab-bench": {"used": ["2x", "3y"]}}
     assert "budget is used up" in agent.sent()[-1]
+
+
+async def test_a_state_has_the_same_types_in_both_scopes(agent):
+    seen = []
+    for scope in ("turn", "session"):
+        agent.hook("tool.starting", lambda s, e: seen.append(s) or Answer(state={1: ("a", None)}),
+                   name=scope, scope=scope)
+    await agent.run(reply("", call("shout", text="a"), call("shout", "c2", text="b")),
+                    reply("done"))
+    assert seen == [None, None, {"1": ["a", None]}, {"1": ["a", None]}]
+
+
+async def test_changes_of_a_state_that_overlap_are_all_kept(agent):
+    async def count(call: Call) -> str:
+        """Count."""
+        await asyncio.gather(*(call.update("session", lambda n: (n or 0) + 1) for _ in range(9)))
+        return str(await call.update("session", lambda n: n))
+    agent.tool(count)
+    await agent.run(reply("", call("count")), reply("done"))
+    assert agent.sent()[-1] == "9"

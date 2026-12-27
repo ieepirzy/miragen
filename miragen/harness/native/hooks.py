@@ -14,6 +14,7 @@ import contextvars
 import copy
 import fnmatch
 import inspect
+import json
 import logging
 import re
 import threading
@@ -26,8 +27,8 @@ from typing import Any
 
 from miragen.harness.native import api
 from miragen.harness.native.api import UNCHANGED, Answer, Event
-from miragen.harness.native.log import LAST_WORDS, Log, Stopped, dumps
-from miragen.plugins import Plugin
+from miragen.harness.native.log import LAST_WORDS, REASONS, Log, Stopped, dumps
+from miragen.plugins import Plugin, blame
 
 logger = logging.getLogger("miragen.native")
 
@@ -37,19 +38,24 @@ EVENTS: dict[str, type[Event]] = {e.name: e for e in (
 KINDS = ("change", "decide", "observe")
 STATE_MAX_BYTES = 32 * 1024
 _REASON = re.compile(r"[a-z][a-z0-9_]{0,39}")
-_FIELDS: dict[str, type] = {"note": str, "args": dict, "text": str, "keep": bool,
-                            "discard": bool, "deny": str, "stop": str}
+_FIELDS: dict[str, type] = {"note": str, "args": dict, "text": str, "structured": object,
+                            "keep": bool, "discard": bool, "deny": str, "stop": str}
 
 
 Notes = list[tuple[str, str]]  # who says it, what
 
 
 class Junk(TypeError):
-    """An answer this event, or this kind of hook, does not allow."""
+    """What a plugin's function gave back cannot be used. The text is ours."""
 
 
 class NoAnswer(TimeoutError):
     """A plugin's function did not return in time."""
+
+
+def fault(exc: BaseException) -> str:
+    """What went wrong in a plugin, without repeating what it raised."""
+    return f"{type(exc).__name__}: {exc}" if isinstance(exc, (Junk, NoAnswer)) else blame(exc)
 
 
 @dataclass(frozen=True)
@@ -102,10 +108,11 @@ async def call_plugin(fn: Callable[..., Any], *args: Any, timeout_s: float) -> A
                 return
             if error is None:
                 done.set_result(value)
-            else:  # StopIteration cannot be raised into a future
-                done.set_exception(error if isinstance(error, Exception)
-                                   and not isinstance(error, StopIteration)
-                                   else RuntimeError(repr(error)))
+            elif isinstance(error, Exception) and not isinstance(error, StopIteration):
+                done.set_exception(error)
+            else:  # these cannot be raised into a future
+                done.set_exception(RuntimeError(type(error).__name__).with_traceback(
+                    error.__traceback__))
 
         def work() -> None:
             value, error = None, None
@@ -146,31 +153,18 @@ class States:
         self._turn.clear()
 
     def prepare(self, plugin: Plugin, *, observes: bool) -> None:
-        """Bring the plugin's session states to the version it reads."""
-        for name, (version, value) in list(self.log.states.items()):
-            if name.partition("/")[0] == plugin.name and version != plugin.state_version:
-                self._convert(plugin, name, version, value, observes)
-
-    def _convert(self, plugin: Plugin, name: str, version: int, value: Any, observes: bool) -> None:
-        if version > plugin.state_version:
+        """A state of another version cannot be read. A plugin that only observes
+        starts anew. Any other stops the turn: the state may hold a limit."""
+        for name, (version, _) in list(self.log.states.items()):
+            if name.partition("/")[0] != plugin.name or version == plugin.state_version:
+                continue
             if not observes:
                 raise Stopped("plugin_failed", (
                     f"plugin '{plugin.name}' kept its state in version {version}, and the "
-                    f"installed one reads {plugin.state_version}. Install the newer one again, or "
+                    f"installed one reads {plugin.state_version}. Install the other one again, or "
                     "rotate the session to start without it"))
-            fresh = None
-        elif plugin.migrate is None:
-            raise Stopped("plugin_failed", f"plugin '{plugin.name}' has no `migrate` for its "
-                                           f"state of version {version}")
-        else:
-            try:
-                fresh = plugin.migrate(version, copy.deepcopy(value))
-                self._check(fresh)
-            except Exception as exc:
-                raise Stopped("plugin_failed", f"plugin '{plugin.name}': its `migrate` failed: "
-                                               f"{exc!r}") from exc
-        self.log.append("state", plugin=plugin.name, state=name, version=plugin.state_version,
-                        value=fresh, read_version=version)
+            self.log.append("state", plugin=plugin.name, state=name, version=plugin.state_version,
+                            value=None, read_version=version)
 
     def get(self, name: str, scope: str) -> Any:
         """A copy: nothing changes a state but `put`."""
@@ -186,18 +180,18 @@ class States:
             if text == dumps(self.get(name, scope)):
                 value = UNCHANGED
             elif scope == "turn":
-                self._turn[name] = copy.deepcopy(value)
+                self._turn[name] = json.loads(text)  # the same types as in a session
         logged = {} if value is UNCHANGED or scope == "turn" else {
             "state": name, "version": plugin.state_version, "value": value}
         if logged or said.get("answer"):
             self.log.append(line, plugin=plugin.name, **logged, **said)
 
     def _check(self, value: Any) -> str:
-        text = dumps(value)
-        if len(text.encode()) > STATE_MAX_BYTES:
-            raise ValueError(f"the state is larger than {STATE_MAX_BYTES // 1024} KB")
+        text = as_json(value, "the state")
+        if len(text.encode(errors="replace")) > STATE_MAX_BYTES:
+            raise Junk(f"the state is larger than {STATE_MAX_BYTES // 1024} KB")
         if any(dumps(secret)[1:-1] in text for secret in self._secrets):
-            raise ValueError("the state holds a secret of this run")
+            raise Junk("the state holds a secret of this run")
         return text
 
 
@@ -246,15 +240,15 @@ class Hooks:
                 answer = await self._answer(hook, name, out.event, until)
                 fields = {} if answer is None else check_answer(out.event, answer, hook.kind)
                 # What a later hook may still remove must not be in the log.
-                logged = {k: f"{len(v):,} characters" if k == "text" else v
-                          for k, v in fields.items()}
+                logged = {k: f"{len(v if k == 'text' else dumps(v)):,} characters"
+                          if k in ("text", "structured") else v for k, v in fields.items()}
                 self._states.put(hook.plugin, name, hook.scope,
                                  UNCHANGED if answer is None else answer.state, "hook",
                                  **said, answer=logged)
             except Stopped:
                 raise  # the log cannot be written
             except Exception as exc:
-                answer, error = None, f"{type(exc).__name__}: {exc}"[:500]
+                answer, error = None, fault(exc)
                 logger.warning("hook %s on %s failed: %s", hook.label, hook.event, error)
                 self._states.log.append("failed", plugin=hook.plugin.name, part="hook", error=error,
                                         **said)
@@ -262,6 +256,10 @@ class Hooks:
                     self._fail(hook, out)
                 if isinstance(exc, NoAnswer):
                     self.hung.add(hook.label)
+            finally:
+                if hook.kind == "change" and isinstance(out.event, api.ToolFinished):
+                    # It has seen it only if it gives it back.
+                    out.event = replace(out.event, structured=None)
         if answer is not None:
             self._take(hook, answer, out)
 
@@ -299,6 +297,8 @@ class Hooks:
         if answer.text is not None and answer.text != out.event.text:
             out.event = replace(out.event, text=answer.text)
             out.changed_by.append(hook.label)
+        if answer.structured is not None:
+            out.event = replace(out.event, structured=copy.deepcopy(answer.structured))
         if answer.discard:
             out.discard_by, out.keep = hook.label, None
 
@@ -329,14 +329,22 @@ def check_answer(event: Event | type[Event], answer: Any, kind: str) -> dict[str
         if name not in may:
             raise Junk(f"a hook that is there to {kind} cannot answer {event.name} with `{name}`")
         said[name] = value
-    if "stop" in said and not _REASON.fullmatch(said["stop"]):
-        raise Junk("`stop` is one word for the run record, like out_of_samples")
+    if "stop" in said and (said["stop"] in REASONS or not _REASON.fullmatch(said["stop"])):
+        raise Junk("`stop` is one word like out_of_samples, and not one of the harness's own")
     if ("keep" in said or "discard" in said) and "text" not in said:
         raise Junk("`keep` and `discard` go with a changed `text`")
     if "keep" in said and "discard" in said:
         raise Junk("`keep` and `discard` exclude each other")
-    dumps(said.get("args"))  # TypeError or ValueError: not JSON
+    for name in ("args", "structured"):
+        as_json(said.get(name), f"`{name}`")
     return said
+
+
+def as_json(value: Any, what: str) -> str:
+    try:
+        return dumps(value)
+    except (TypeError, ValueError, RecursionError):
+        raise Junk(f"{what} is not JSON") from None
 
 
 def allowed(event: Event | type[Event], kind: str) -> frozenset[str]:

@@ -14,13 +14,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mcp import types
+from pydantic import ValidationError
 
 from miragen.harness.gateway import ToolGateway
 from miragen.harness.native.api import Call, Scope
 from miragen.harness.native.hooks import Notes, plugin_dir, state_name
-from miragen.harness.native.log import Stopped
+from miragen.harness.native.log import Stopped, dumps
 from miragen.harness.native.parts import PluginTool, exposed
 from miragen.harness.threads import TOOL_THREADS
+from miragen.plugins import blame
 
 if TYPE_CHECKING:
     from miragen.harness.native.loop import Turn
@@ -30,6 +32,34 @@ FILE_MAX_BYTES = 8_000_000  # of one saved text
 # The call being served, for the gateway's "it starts" and for a plugin's tool:
 # the gateway runs a call in a task of its own, which inherits this.
 _serving: contextvars.ContextVar[ServedCall] = contextvars.ContextVar("miragen_native_call")
+
+
+def as_read(gateway: ToolGateway, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments as the tool will read them, for the hooks, the gate and the
+    log to judge: a model may write a list as a string, and the tool gets the list.
+    Raises ValueError when they do not fit. Those for a server's tool stay as they
+    are: how it reads them is not known here."""
+    try:
+        kind, target, _ = gateway._resolve(name)
+    except KeyError:
+        return args  # its server does not answer now; the gateway will say so
+    if kind != "local":
+        return args
+    reader = target.fn_tool.fn_metadata
+
+    def read(given: dict[str, Any]) -> Any:
+        return reader.arg_model.model_validate(reader.pre_parse_json(given))
+    try:
+        got = read(args)
+        plain = json.loads(dumps(got.model_dump(mode="json", by_alias=True, exclude_unset=True)))
+        if read(plain) == got:
+            return plain
+    except ValidationError as exc:  # without the values: a hook may have put in a secret
+        raise ValueError("; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors(
+            include_url=False, include_context=False, include_input=False))) from None
+    except Exception as exc:
+        raise ValueError(blame(exc)) from None
+    raise ValueError("they do not mean the same when they are read again")
 
 
 async def through_gateway(serving: ServedCall) -> tuple[str, str]:
@@ -45,6 +75,7 @@ async def through_gateway(serving: ServedCall) -> tuple[str, str]:
         # A tool's own error comes back as a result. This is the gate's.
         return "denied", f"Not run: the approval check failed ({type(exc).__name__})."
     finally:
+        serving.over = True
         _serving.reset(token)
     text = "\n".join(
         block.text if isinstance(block, types.TextContent) else f"[{block.type} not shown]"
@@ -73,6 +104,7 @@ class ServedCall(Call):
         self.instance, self.run_id = turn.instance, turn.served.run_id
         self.turn = turn
         self.started = False
+        self.over = False
         self.notes: Notes = []  # for the model, after the result
         self.tool: PluginTool | None = None  # set while a plugin's tool runs
 
@@ -90,6 +122,8 @@ class ServedCall(Call):
             raise TypeError("update takes a plain function: nothing can be waited for inside it")
         states, name = self.turn.states, state_name(self._plugin, state)
         async with states.locks[name, scope]:
+            if self.over:
+                raise RuntimeError("this call has ended, so it can change no state any more")
             fresh = fn(states.get(name, scope))
             states.put(self._plugin, name, scope, fresh, "state", call=self.id)
             return states.get(name, scope)
@@ -103,16 +137,22 @@ def serve(tool: PluginTool) -> Callable[..., Any]:
         call.tool = tool
         if tool.call_param is not None:
             kwargs[tool.call_param] = call
-        if inspect.iscoroutinefunction(tool.fn):
-            value = await tool.fn(**kwargs)
-        else:
-            # The pool the gateway watches: a stopped run waits for the thread.
-            context = contextvars.copy_context()
-            value = await asyncio.get_running_loop().run_in_executor(
-                TOOL_THREADS, lambda: context.run(tool.fn, **kwargs))
-        if not isinstance(value, dict):
+        try:
+            if inspect.iscoroutinefunction(tool.fn):
+                value = await tool.fn(**kwargs)
+            else:
+                # The pool the gateway watches: a stopped run waits for the thread.
+                context = contextvars.copy_context()
+                value = await asyncio.get_running_loop().run_in_executor(
+                    TOOL_THREADS, lambda: context.run(tool.fn, **kwargs))
+            text = json.dumps(value, ensure_ascii=False) if isinstance(value, dict) else None
+        except Exception as exc:
+            # A result like any other, for the hooks to clean. Raised, the gateway
+            # would write it into the process's own log.
+            return types.CallToolResult(isError=True, content=[
+                types.TextContent(type="text", text=f"{type(exc).__name__}: {exc}")])
+        if text is None:
             return value
-        text = json.dumps(value, ensure_ascii=False)
         return types.CallToolResult(content=[types.TextContent(type="text", text=text)],
                                     structuredContent=value)
 

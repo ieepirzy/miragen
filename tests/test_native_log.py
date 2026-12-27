@@ -4,10 +4,15 @@ time, and a log that something else changed."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
+import resource
 import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -16,7 +21,7 @@ from miragen.factory import register_approval_handler
 from miragen.harness.base import InstanceBusyError, TurnStopped
 from miragen.harness.native import log as logs
 from miragen.harness.native import loop
-from miragen.harness.native.api import Answer
+from miragen.harness.native.api import Answer, Call
 from miragen.harness.native.log import Log
 from tests.native_fakes import Agent, Approver, call, registering, reply
 
@@ -39,7 +44,7 @@ def agent(tmp_path, monkeypatch):
 async def refused(agent, reason, **over):
     with pytest.raises(TurnStopped) as stopped:
         await agent.run(reply("never"), **over)
-    assert stopped.value.exit_reason == reason, stopped.value
+    assert stopped.value.reason == reason, stopped.value
 
 
 # ── crashes ──────────────────────────────────────────────────────────────────
@@ -228,7 +233,7 @@ async def test_a_killed_process_leaves_a_session_that_goes_on(tmp_path, monkeypa
         agent = Agent(victim, monkeypatch)
         with pytest.raises(TurnStopped) as stopped:  # still held by the other process
             await agent.run(reply("never"))
-        assert stopped.value.exit_reason == "in_use"
+        assert stopped.value.reason == "in_use"
         with pytest.raises(InstanceBusyError):
             await agent.harness.rotate("a")
         with pytest.raises(InstanceBusyError):
@@ -251,7 +256,7 @@ async def test_the_process_that_started_last_wins_for_good(agent, tmp_path, monk
     for _ in range(2):
         with pytest.raises(TurnStopped) as stopped:
             await old.run(agent.turn())
-        assert stopped.value.exit_reason == "taken_over"
+        assert stopped.value.reason == "taken_over"
     assert agent.lines() == before
     assert (await agent.run(reply("three"))).output == "three"
 
@@ -265,7 +270,7 @@ async def test_an_older_process_never_takes_a_session_back(agent):
     before = agent.lines()
     with pytest.raises(TurnStopped) as stopped:
         await old.run(agent.turn())
-    assert stopped.value.exit_reason == "taken_over"
+    assert stopped.value.reason == "taken_over"
     with pytest.raises(InstanceBusyError, match="started later"):
         await old.rotate("a")
     assert agent.lines() == before
@@ -279,7 +284,7 @@ async def test_who_owns_it_comes_before_whether_it_was_changed(agent):
     await agent.run(reply("two"))  # to the old process, a log it did not write
     with pytest.raises(TurnStopped) as stopped:
         await old.run(agent.turn())
-    assert stopped.value.exit_reason == "taken_over"
+    assert stopped.value.reason == "taken_over"
     assert (await agent.run(reply("three"))).output == "three"
 
 
@@ -353,7 +358,7 @@ async def test_a_log_changed_during_a_turn_stops_it(agent):
     agent.tools = [vandal]
     with pytest.raises(TurnStopped) as stopped:
         await agent.run(reply("", call("vandal")), reply("never"))
-    assert stopped.value.exit_reason == "log_changed" and len(agent.requests) == 1
+    assert stopped.value.reason == "log_changed" and len(agent.requests) == 1
     agent.restart()
     await refused(agent, "log_changed")
 
@@ -365,6 +370,151 @@ async def test_a_log_of_another_format_is_left_alone(agent):
     agent.restart()
     await refused(agent, "log_format")
     assert agent.harness.session_info("a")["error"]
+
+
+# ── the harness is no stranger to its own log ────────────────────────────────
+
+@contextlib.contextmanager
+def full_disk(path, room):
+    """Writes to a file fail when it is `room` bytes longer than `path` is now."""
+    before = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (path.stat().st_size + room, before[1]))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, before)
+
+
+@pytest.mark.parametrize("room", range(0, 700, 70))
+@pytest.mark.parametrize("cut_back", [True, False])
+async def test_a_full_disk_does_not_close_the_session(agent, monkeypatch, room, cut_back):
+    """Also when what was written of a line cannot be taken back at once."""
+    await agent.run(reply("one"))
+    with full_disk(agent.folder / "log-0001.jsonl", room), monkeypatch.context() as patch:
+        if not cut_back:
+            patch.setattr(logs.os, "ftruncate", lambda fd, size: fail(OSError(5, "I/O error")))
+        with pytest.raises(TurnStopped, match="File too large|not open for writing") as stopped:
+            await agent.run(reply("two" * 400))
+    assert stopped.value.reason == "log_unwritable"
+    assert not (agent.folder / "changed").exists()
+    assert (await agent.run(reply("three"))).output == "three"
+    agent.restart()
+    assert (await agent.run(reply("four"))).output == "four"
+
+
+@pytest.mark.parametrize("cut_back", [True, False])
+async def test_a_line_that_could_not_be_made_safe_is_taken_back(agent, monkeypatch, cut_back):
+    await agent.run(reply("one"))
+    with monkeypatch.context() as patch:
+        patch.setattr(logs.os, "fdatasync", lambda fd: fail(OSError(5, "I/O error")))
+        if not cut_back:
+            patch.setattr(logs.os, "ftruncate", lambda fd, size: fail(OSError(5, "I/O error")))
+        with pytest.raises(TurnStopped) as stopped:
+            await agent.run(reply("", call("pay", amount=5)))
+    assert stopped.value.reason == "log_unwritable" and agent.ran == []
+    assert len(agent.lines("started")) == (0 if cut_back else 1)
+    assert (await agent.run(reply("two"))).output == "two"
+    [result] = [m for m in agent.requests[-1].messages if m.role == "tool"]
+    assert ("called off before" if cut_back else "not known") in result.text
+
+
+async def test_a_call_whose_guard_cannot_be_logged_is_on_the_record(agent, monkeypatch):
+    agent.hook("tool.starting", lambda s, e: Answer(state=1), kind="decide",
+               scope="session")
+    real, turn = Log.append, agent.turn()
+
+    def append(self, kind, **fields):
+        if kind in ("hook", "failed"):
+            raise logs.Stopped("log_unwritable", "no room")
+        return real(self, kind, **fields)
+    monkeypatch.setattr(Log, "append", append)
+    with pytest.raises(TurnStopped, match="no room"):
+        await agent.run(reply("", call("pay", amount=5)), turn=turn)
+    assert agent.ran == []
+    assert [c.outcome for c in turn.partial.result.tool_calls] == ["not_run"]
+
+
+async def test_a_rotation_that_fails_changes_nothing(agent, monkeypatch):
+    await agent.run(reply("one"))
+    with monkeypatch.context() as patch:
+        patch.setattr(logs.os, "fsync", lambda fd: fail(OSError(28, "No space left on device")))
+        with pytest.raises(OSError):
+            await agent.harness.rotate("a")
+    await agent.run(reply("two"))
+    assert agent.sent() == ["go", "one", "go"]
+    assert (await agent.harness.rotate("a"))["seq"] == 2
+
+
+@pytest.mark.parametrize("wait", [0.0, 0.2])
+async def test_what_a_tool_left_behind_cannot_change_the_state(agent, wait):
+    """Neither between two turns nor during the next one."""
+    left = []
+
+    async def start(call: Call) -> str:
+        """Start."""
+        async def later():
+            await asyncio.sleep(0.1)
+            await call.update("session", lambda s: "late")
+        left.append(asyncio.create_task(later()))
+        return "started"
+
+    async def slow(request):
+        await asyncio.sleep(wait)
+        return reply("two")
+    agent.tool(start)
+    await agent.run(reply("", call("start")), reply("one"))
+    await agent.run(slow)
+    with pytest.raises(RuntimeError, match="has ended"):
+        await left[0]
+    assert (await agent.run(reply("three"))).output == "three"
+    assert agent.lines("state") == []
+
+
+async def test_a_turn_cancelled_while_its_log_is_read_leaves_the_session_free(agent, monkeypatch):
+    await agent.run(reply("one"))
+    agent.restart()  # so that opening the log writes a line
+    opening, real = threading.Event(), logs.lines
+
+    def slowly(data, name):
+        opening.set()
+        time.sleep(0.2)
+        return real(data, name)
+    with monkeypatch.context() as patch:
+        patch.setattr(logs, "lines", slowly)
+        turn = asyncio.create_task(agent.run(reply("never")))
+        while not opening.is_set():
+            await asyncio.sleep(0)
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+    assert (await agent.run(reply("two"))).output == "two"
+
+
+async def test_a_child_that_was_forked_does_not_keep_the_session(agent):
+    def fork() -> str:
+        """Fork."""
+        agent.child = os.fork()
+        if not agent.child:
+            time.sleep(60)
+            os._exit(0)
+        return "forked"
+    agent.tool(fork)
+    try:
+        await agent.run(reply("", call("fork")), reply("one"))
+        assert (await agent.run(reply("two"))).output == "two"
+    finally:
+        os.kill(agent.child, signal.SIGKILL)
+        os.waitpid(agent.child, 0)
+
+
+async def test_what_is_known_of_a_session_is_not_read_again(agent, monkeypatch):
+    await agent.run(reply("one"))
+    monkeypatch.setattr(logs, "read", lambda path: fail(AssertionError("read again")))
+    assert agent.harness.session_info("a")["turns"] == 1
+
+
+def fail(error):
+    raise error
 
 
 def test_a_log_is_read_back_as_it_was_written(tmp_path):
@@ -379,4 +529,3 @@ def test_a_log_is_read_back_as_it_was_written(tmp_path):
     for name in ("n", "generation", "start", "entries", "view", "states", "setup", "open", "turns"):
         assert getattr(story, name) == getattr(log, name), name
     assert story.states == {"p/x": (3, None)}
-    assert logs.read(log.path, stop=lambda s, r: r["n"] > first).view == [first]

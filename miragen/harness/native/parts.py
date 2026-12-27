@@ -49,7 +49,6 @@ class PluginTool:
     name: str
     fn: Callable[..., Any]
     call_param: str | None  # the parameter that takes the Call
-    check: Callable[[dict[str, Any]], Any]  # raises when arguments do not fit
 
 
 @dataclass
@@ -199,10 +198,8 @@ class _Registrar(Registrar):
         if takes_call and not inspect.iscoroutinefunction(fn):
             raise self._error(f"tool '{name}' takes a Call, so it must be an async function")
         call_param = takes_call[0] if takes_call else None
-        meta = FnTool.from_function(exposed(fn, name, call_param, fn), name=name).fn_metadata
-        self._parts.tools[name] = PluginTool(
-            self._plugin, name, fn, call_param,
-            lambda args: meta.arg_model.model_validate(meta.pre_parse_json(args)))
+        FnTool.from_function(exposed(fn, name, call_param, fn), name=name)  # raises if it cannot be
+        self._parts.tools[name] = PluginTool(self._plugin, name, fn, call_param)
 
     def prompt(self, text: str, *, order: int = 0) -> None:
         if self.closed or not isinstance(text, str):

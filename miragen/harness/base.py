@@ -106,8 +106,10 @@ class TurnStopped(RuntimeError):
     """A turn that ended without an answer, for a reason the harness can name.
     What it did until then is in `HarnessTurn.partial`."""
 
-    def __init__(self, exit_reason: str, message: str, *, timings: dict | None = None):
-        super().__init__(message)
+    def __init__(self, reason: str, message: str, *, exit_reason: str,
+                 timings: dict | None = None):
+        super().__init__(f"{reason}: {message}")
+        self.reason = reason  # the harness's own word
         self.exit_reason = exit_reason  # lands on RunRecord.exit_reason
         self.timings = timings
 

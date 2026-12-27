@@ -13,7 +13,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Awaitable, Container
+from collections.abc import Awaitable, Callable, Container
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -22,12 +22,12 @@ from zoneinfo import ZoneInfo
 from miragen.harness.gateway import ToolGateway, TurnLog
 from miragen.harness.native import calls, view
 from miragen.harness.native.api import (
-    ContextFull, Event, InputReceived, ModelReply, ModelRequest, RequestRejected, StepCall,
+    ContextFull, Event, InputReceived, ModelError, ModelReply, ModelRequest, RequestRejected, StepCall,
     StepFinished, ToolCall, ToolFinished, ToolSpec, ToolStarting, TurnFinished, TurnFinishing,
     Unavailable, View, cut_middle,
 )
 from miragen.harness.native.hooks import (
-    EVENTS, Hooks, NoAnswer, Notes, Outcome, States, call_plugin, plugin_dir,
+    EVENTS, Hooks, NoAnswer, Notes, Outcome, States, call_plugin, fault, plugin_dir,
 )
 from miragen.harness.native.log import TURN, Log, Stopped
 from miragen.harness.native.parts import Parts
@@ -35,6 +35,7 @@ from miragen.harness.native.usage import usage_of
 from miragen.harness.procs import uncancelled
 from miragen.harness.timing import TurnTimer
 from miragen.models import AgentProfile, CallUsage, RunUsage, ToolCallRecord, budget_tokens
+from miragen.plugins import blame
 
 logger = logging.getLogger("miragen.native")
 
@@ -62,17 +63,19 @@ class Turn:
 
     def __init__(self, *, profile: AgentProfile, parts: Parts, system: str, log: Log,
                  gateway: ToolGateway, served: TurnLog, limits: Limits, instance: str,
-                 timer: TurnTimer, effort: str | None = None):
+                 timer: TurnTimer, effort: str | None = None,
+                 on_answer: Callable[[], None] = lambda: None):
         self.profile, self.parts, self.system, self.log = profile, parts, system, log
         self.gateway, self.served, self.limits = gateway, served, limits
         self.instance, self.model, self.timer = instance, parts.facts.model, timer
-        self.effort = effort or parts.effort
+        self.effort, self.on_answer = effort or parts.effort, on_answer
         self.states = States(log, (served.secret_env or {}).values())
         self.hooks = Hooks(parts.hooks, self.states)
         self.started = time.monotonic()
         self.step = 0
         self.usage: list[CallUsage] = []
         self.tools: tuple[ToolSpec, ...] = ()
+        self.conversation = view.Conversation()
         self.task = 0  # the entry this turn answers
         self.last_text = ""
         self.begun = False  # its line is in the log
@@ -80,11 +83,13 @@ class Turn:
     async def run(self, prompt: str, context: str | None,
                   mirarun: dict[str, str] | None = None) -> str:
         """The answer. Raises Stopped, or what cancelled it, once every open
-        call is closed and the plugins have heard how it ended."""
+        call is closed and the plugins have heard how it ended. `on_answer`: there
+        is an answer now, and only the ending is left."""
         reason = "error"
         try:
             text = await self._in_time(self._work(prompt, context, mirarun))
             reason = "answer"
+            self.on_answer()
             return text
         except Stopped as exc:
             reason = exc.reason
@@ -144,7 +149,7 @@ class Turn:
         if any(before.get(key) != value for key, value in setup.items()):
             self.log.append("setup", **setup)
         self.tools = tuple(ToolSpec(**t) for t in setup["tools"])
-        self.log.append("turn", run_id=self.served.run_id, mirarun=mirarun or None)
+        self.log.append("turn", run_id=self.served.run_id, text=prompt, mirarun=mirarun or None)
         self.begun = True
         out = await self.ask_hooks(InputReceived, text=prompt, context=context)
         self._notes(out.notes)
@@ -158,12 +163,12 @@ class Turn:
         while True:
             request = ModelRequest(
                 model=self.model, system=self.system, tools=self.tools,
-                messages=view.messages(self.log, self.log.view), effort=self.effort)
+                messages=self.conversation.of(self.log), effort=self.effort)
             try:
                 with self.timer.span("model_request", step=self.step):
                     reply = await self.parts.model(request)
                 if not isinstance(reply, ModelReply):
-                    raise TypeError(f"the model part returned a {type(reply).__name__}")
+                    raise ModelError(f"the model part returned a {type(reply).__name__}")
                 break
             except Unavailable as exc:
                 if (wait := next(waits, None)) is None:
@@ -181,16 +186,21 @@ class Turn:
                 self.log.append("view", ids=accepted, by="undo")
                 self._note("harness", "The provider refused the conversation as last edited, so "
                                       f"the edit was undone: {str(exc)[:500]}")
+            except ModelError as exc:
+                raise Stopped("model_error", f"the model request failed: {exc}") from exc
             except Exception as exc:
-                raise Stopped("model_error", f"the model request failed: {exc!r}") from exc
+                raise Stopped("model_error", f"the model request failed: {blame(exc)}") from None
         if reply.usage is not None:
             self.usage.append(reply.usage)
         self.last_text = reply.text or self.last_text
         said_something = reply.finish != "refused" and (reply.calls or reply.text.strip())
-        entry = self.log.entry(
-            "assistant", reply.text, calls=reply.calls, raw=reply.raw, raw_kind=reply.raw_kind,
-            finish=reply.finish, joins=None if said_something else False,
-            usage=reply.usage and reply.usage.model_dump(mode="json", exclude_none=True))
+        try:
+            entry = self.log.entry(
+                "assistant", reply.text, calls=reply.calls, raw=reply.raw, raw_kind=reply.raw_kind,
+                finish=reply.finish, joins=None if said_something else False,
+                usage=reply.usage and reply.usage.model_dump(mode="json", exclude_none=True))
+        except (TypeError, ValueError):
+            raise Stopped("model_error", "the model part returned what is not JSON") from None
         if reply.finish == "refused":
             raise Stopped("refused", f"the model declined: {reply.text[:500] or 'no reason given'}")
         return replace(reply, calls=self.log.entries[entry].calls)  # with ids of their own
@@ -227,23 +237,27 @@ class Turn:
             return self._not_asked(call, "its arguments are not a JSON object")
         if call.name not in {t.name for t in self.tools}:
             return self._not_asked(call, "there is no such tool")
-        self.log.append("asked", id=call.id, tool=call.name, args=call.args)
         try:
-            before = await self.ask_hooks(ToolStarting, call_id=call.id, tool=call.name,
-                                          args=call.args)
-        except asyncio.CancelledError:
-            self.record(call.name, call.args, "not_run")
+            args = calls.as_read(self.gateway, call.name, call.args)
+        except ValueError as exc:
+            return self._not_asked(call, f"its arguments do not fit: {str(exc)[:2000]}")
+        self.log.append("asked", id=call.id, tool=call.name, args=args)
+        try:
+            before = await self.ask_hooks(ToolStarting, call_id=call.id, tool=call.name, args=args)
+        except BaseException:  # cancelled, or the log cannot be written
+            self.record(call.name, args, "not_run")
             raise
         why, args = "", before.event.args
         if before.failed:
             why = f"hook '{before.by}' failed, and it has to agree"
         elif before.deny is not None:
             why = f"refused by '{before.by}': {before.deny}"
-        elif tool := self.parts.tools.get(call.name):
+        elif before.changed_by:
             try:
-                tool.check(args)
+                args = calls.as_read(self.gateway, call.name, args)
             except ValueError as exc:
-                why = f"its arguments do not fit: {str(exc)[:2000]}"
+                why = (f"its arguments, as changed by '{before.changed_by[-1]}', do not fit: "
+                       f"{str(exc)[:2000]}")
         if why:
             self.record(call.name, args, "not_run")
             return await self._ended(call, args, "denied", f"Not run: {why}.")
@@ -251,12 +265,13 @@ class Turn:
         if before.changed_by:
             serving.notes.append((before.changed_by[-1], "The arguments of this call were changed "
                                   f"to {json.dumps(args, ensure_ascii=False)[:2000]}"))
+        recorded = len(self.served.calls)
         try:
             outcome, text = await calls.through_gateway(serving)
-        except asyncio.CancelledError:
-            if not self.served.stopped:  # else the gateway has recorded it
+        finally:
+            # The gateway records the calls it knows the end of, and some of the others.
+            if len(self.served.calls) == recorded:
                 self.record(call.name, args, "unknown" if serving.started else "not_run")
-            raise
         ok, seen, notes = await self._ended(call, args, outcome, text)
         return ok, seen, [*serving.notes, *notes]
 
@@ -293,7 +308,7 @@ class Turn:
         self.log.entry("tool", text, call_id=call.id, tool=call.name, ok=ok)
 
     def record(self, tool: str, args: dict[str, Any], outcome: Any) -> None:
-        """A call the gateway did not see, or not to its end, on the run record."""
+        """A call that the gateway did not record, on the run record."""
         self.served.calls.append(ToolCallRecord(
             tool_name=tool, args=json.dumps(args, default=str)[:2000], ok=False, outcome=outcome))
 
@@ -319,7 +334,8 @@ class Turn:
             await self._close_open(until)
             await self._finish(reason, self.last_text, self.spent(), until=until)
         except Exception as exc:  # as above
-            logger.warning("ending a turn (%s): %s", reason, exc)
+            logger.warning("ending a turn (%s): %s", reason,
+                           exc if isinstance(exc, Stopped) else blame(exc))
 
     async def _finish(self, reason: str, text: str, spent: int, **how: Any) -> None:
         await self.ask_hooks(TurnFinished, reason=reason, text=text, spent_tokens=spent, **how)
@@ -338,7 +354,7 @@ class Turn:
     async def _close_call(self, call_id: str, until: float | None = None) -> Notes:
         """End a call that was cut off. Nothing is run again."""
         at = self.log.open[call_id]
-        call = ToolCall(call_id, at["tool"], at["args"])
+        call = ToolCall(id=call_id, name=at["tool"], args=at["args"])
         if at["k"] == "ended":  # not all its hooks have been told
             text = f"This call ended ({at['outcome']}), but its result is lost."
             out = await self.ask_hooks(
@@ -412,7 +428,8 @@ class Turn:
             except Stopped:
                 raise
             except Exception as exc:
-                self.log.append("failed", plugin=name, part="view", error=repr(exc)[:500])
+                self.log.append("failed", plugin=name, part="view", error=(
+                    str(exc) if isinstance(exc, view.BadEdit) else fault(exc)))
                 if isinstance(exc, view.BadEdit):
                     self._note(name, "The edit of the conversation was refused and nothing was "
                                      f"changed: {exc}.")

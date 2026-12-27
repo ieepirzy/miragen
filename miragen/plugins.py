@@ -9,15 +9,20 @@ AND the profile names it: nothing here downloads or installs, and an installed
 plugin that nobody names is listed but never imported. Anything wrong with a
 named plugin raises PluginError with its name in the message; nothing is
 skipped with a warning, because an unattended agent has nobody to read it.
+
+What a plugin wants to tell the operator it says in a PluginError. Of any other
+exception only the type and the place are written down (`blame`).
 """
 
 from __future__ import annotations
 
 import importlib
 import threading
+import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from importlib import metadata
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -33,7 +38,7 @@ class PluginError(ValueError):
     """A plugin the profile names cannot be used. Refuses the profile."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Plugin:
     name: str
     api: int
@@ -44,10 +49,9 @@ class Plugin:
     # What it cannot work without. There is one: the permission to start
     # programs, "run_code".
     needs: frozenset[str] = field(default_factory=frozenset)
-    # The version of the states it keeps in a session, and how to read one that an
-    # older version of the plugin wrote: migrate(version, state) -> state.
+    # The version of the states it keeps in a session. Raise it when an older
+    # state can no longer be read: sessions that have one must then be rotated.
     state_version: int = 1
-    migrate: Callable[[int, Any], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,23 @@ class Found:
     plugin: Plugin
     version: str  # of the package; "built-in" for miragen's own
     builtin: bool
+
+
+def blame(exc: BaseException) -> str:
+    """The type of a plugin's exception, and the line of the plugin it came from.
+    Never its text: a plugin that removes a secret may fail over just that, and
+    the secret is then in the text."""
+    at = [(frame.f_code.co_filename, line) for frame, line in traceback.walk_tb(exc.__traceback__)
+          if not _ours(frame.f_globals.get("__name__") or "")]
+    if not at:
+        return type(exc).__name__
+    file, line = [place for place in at if place[0] == at[0][0]][-1]
+    return f"{type(exc).__name__} at {'/'.join(Path(file).parts[-2:])}:{line}"
+
+
+def _ours(module: str) -> bool:
+    return module.partition(".")[0] in ("miragen", "importlib", "asyncio") and (
+        not module.startswith("miragen.harness.native.builtin."))
 
 
 def bounded(work: Callable[[], Any], what: str, timeout_s: float = LOAD_TIMEOUT_S) -> Any:
@@ -76,7 +97,7 @@ def bounded(work: Callable[[], Any], what: str, timeout_s: float = LOAD_TIMEOUT_
     if isinstance(error := out.get("error"), PluginError):
         raise error
     if error is not None:
-        raise PluginError(f"{what} failed: {type(error).__name__}: {error}") from error
+        raise PluginError(f"{what} failed: {blame(error)}") from None
     return out["value"]
 
 

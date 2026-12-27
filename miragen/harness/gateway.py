@@ -336,7 +336,7 @@ class ToolGateway:
         running took effect, and undoes nothing."""
         calls = [call for call in self._in_flight if call.log.run_id == run_id]
         for call in calls:
-            if call.log.stopped or call.task is None:
+            if call.log.stopped or call.task is None or call.task.done():  # recorded already
                 continue
             call.log.calls.append(ToolCallRecord(
                 tool_name=call.name, args=_args_json(call.arguments), ok=False,
