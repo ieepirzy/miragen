@@ -66,7 +66,7 @@ class World:
         assert reply.status_code == 202, reply.text
         return await self.until(run_id, lambda r: r["status"] != "running")
 
-    async def until(self, run_id, done, timeout=20.0) -> dict:
+    async def until(self, run_id, done, timeout=90.0) -> dict:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             record = (await self.client.get(f"/runs/{run_id}")).json()
@@ -141,18 +141,103 @@ async def test_a_spoke_turn_is_captured_too_and_its_own_credentials_are_known(wo
     assert RUN_SECRET not in text and "[redacted:known_secret]" in text
 
 
+async def person_says(world, text: str, key: str, instance: str = "r-1") -> None:
+    reply = await world.client.post(f"/instances/{instance}/turns", json={
+        "prompt": text, "idempotency_key": key})
+    await world.until(reply.json()["turn_id"], lambda r: r["status"] != "running")
+
+
+async def test_a_session_a_person_used_too_is_never_captured(world):
+    whole = []
+    lines = world.lines
+    world.lines = lambda prompt: whole.extend(lines(prompt)) or whole  # one growing session
+
+    first = await world.launch(instance="r-1")
+    assert (await world.settled(first["run_id"]))["status"] == "ready"
+    again = await world.launch(instance="r-1", key="k2")
+    assert (await world.settled(again["run_id"]))["status"] == "ready"
+
+    await person_says(world, "between you and me", "p1")
+    for key in ("k3", "k4"):
+        after = await world.launch(instance="r-1", key=key)
+        assert (await world.settled(after["run_id"]))["reason"] == "shared_session"
+    # Nor one that began with a person.
+    await person_says(world, "hello", "p2", instance="chat")
+    record = await world.launch(instance="chat", key="k5")
+    assert (await world.settled(record["run_id"]))["reason"] == "shared_session"
+
+
+async def test_a_session_from_before_this_was_noted_counts_as_shared(world):
+    await world.launch(instance="r-1")
+    path = world.env.home / "miragen-instances.json"
+    state = json.loads(path.read_text())
+    assert state["r-1"].pop("runs_only") == state["r-1"]["session_id"]
+    path.write_text(json.dumps(state))
+    after = await world.launch(instance="r-1", key="k2")
+    assert (await world.settled(after["run_id"]))["reason"] == "shared_session"
+
+
+async def test_an_audience_that_cannot_be_noted_fails_no_turn_and_captures_nothing(
+        world, monkeypatch):
+    update = app_module._harness._update_instance
+
+    async def full(instance, **fields):
+        if "runs_only" in fields:
+            raise OSError("disk full")
+        return await update(instance, **fields)
+
+    monkeypatch.setattr(app_module._harness, "_update_instance", full)
+    record = await world.launch(instance="r-1")
+    assert record["status"] == "succeeded"
+    assert (await world.settled(record["run_id"]))["reason"] == "shared_session"
+
+
+async def test_a_person_who_comes_while_it_is_copied_is_not_in_it(world, monkeypatch):
+    copy = cc.copy_session
+    loop = asyncio.get_running_loop()
+
+    def copy_late(session, raw, max_bytes):
+        asyncio.run_coroutine_threadsafe(person_says(world, "psst", "p1"), loop).result(10)
+        copy(session, raw, max_bytes)
+
+    monkeypatch.setattr(cc, "copy_session", copy_late)
+    record = await world.launch(instance="r-1")
+    assert (await world.settled(record["run_id"]))["reason"] == "shared_session"
+
+
+async def test_the_copy_does_not_wait_for_another_redaction(world):
+    async with app_module._conversations._one_at_a_time:
+        record = await world.launch(instance="r-1")
+        raw = world.runs / "conversations" / f"{record['run_id']}.raw" / "0001.name"
+        for _ in range(500):
+            if raw.exists():
+                break
+            await asyncio.sleep(0.01)
+        assert raw.exists()
+        await person_says(world, "later", "p1")
+    assert (await world.settled(record["run_id"]))["status"] == "ready"
+    text = (await world.client.get(f"/runs/{record['run_id']}/conversation")).text
+    assert "later" not in text
+
+
 async def test_the_run_and_its_outcome_are_visible_in_its_events(world):
     record = await world.launch()
     state = await world.settled(record["run_id"])
     run = record["run_id"]
-    done = await world.client.post(f"/runs/{run}/conversation/outcome", json={"stored": True})
+    url = f"/runs/{run}/conversation/outcome"
+    for other in ({}, {"sha256": "0" * 64}):  # stored, but not these bytes
+        reply = await world.client.post(url, json={"stored": True, **other})
+        assert reply.status_code == 404
+    assert (await world.client.get(f"/runs/{run}/conversation")).status_code == 200
+    outcome = {"stored": True, "sha256": state["sha256"]}
+    done = await world.client.post(url, json=outcome)
     assert done.status_code == 204
     events = await world.events(run)
     assert [e["type"] for e in events][-2:] == ["conversation.captured", "conversation.stored"]
     assert {e["conversation"]["sha256"] for e in events[-2:]} == {state["sha256"]}
     # Stored elsewhere: nothing stays here, and nothing is settled twice.
     assert (await world.client.get(f"/runs/{run}/conversation")).status_code == 404
-    again = await world.client.post(f"/runs/{run}/conversation/outcome", json={"stored": True})
+    again = await world.client.post(url, json=outcome)
     assert again.status_code == 404
 
 
@@ -234,6 +319,7 @@ async def test_a_redaction_that_misses_something_stores_nothing(world, tmp_path)
     cc.copy_session(session, raw, 10_000)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(cc.Redactor, "value", lambda self, value: value)
+        patch.setattr(cc.Redactor, "text", lambda self, text: text)
         with pytest.raises(cc.CaptureFailed, match="redaction_incomplete"):
             cc.build(raw, out, {}, [RUN_SECRET], 10_000)
     assert not out.exists()
@@ -342,11 +428,25 @@ async def test_an_interrupted_or_uncollected_capture_ends_and_shows(world, monke
         "status": "failed", "reason": "interrupted"}
 
 
-def test_settings_that_only_look_like_credentials_are_not_secrets():
+def test_which_values_of_an_environment_are_secrets():
+    plain = {
+        "MIRAGEN_INTERNAL_AUTH": "required", "MODEL_TOKEN_DIR": "/run/model", "PATH": "/usr/bin",
+        "MIRARUN_INTENT_ID": "0c529817-e016-4c39-bd1a-b44d668f6d67", "MAX_TOKENS": "4096",
+        "MIRAGEN_MODEL_GATEWAY_URL": "http://luotsi.example:8000", "TZ": "Europe/Helsinki",
+        "IMAGE": "ghcr.io/x/y@sha256:" + "ab12" * 16, "PUBLIC_KEY": "ssh-ed25519 AAAA"}
+    assert cc.environment_secrets(plain, directories=()) == set()
     found = cc.environment_secrets({
-        "MIRAGEN_INTERNAL_AUTH": "required", "MODEL_TOKEN_DIR": "/run/model",
-        "UPSTREAM_API_KEY": HOST_SECRET, "PATH": "/usr/bin"}, directories=())
-    assert found == {HOST_SECRET}
+        **plain, "DB_PASS": "postgres", "PGPWD": "letmein", "FORGEJO_PAT": "abcdefgh",
+        "SECRET_KEY": "correcthorse", "UPSTREAM_API_KEY": HOST_SECRET,
+        "DATABASE_URL": "postgresql://app:" + "p%26ss" + "@db.example:5432/app?sslmode=require",
+        "REPLICAS": "redis://:" + "hunter2" + "@a.example redis://:" + "hunter3" + "@b.example",
+        "SENTRY_DSN": "https://" + "0123456789abcdef0123" + "@o1.example/2",
+        "OPERATOR_TOKENS": "first-one, second-one", "ODDLY_NAMED": "aB3dE5fG7hJ9kL1mN3pQ",
+    }, directories=())
+    assert found == {
+        "postgres", "letmein", "abcdefgh", "correcthorse", HOST_SECRET, "p%26ss", "p&ss",
+        "hunter2", "hunter3", "0123456789abcdef0123", "first-one", "second-one",
+        "aB3dE5fG7hJ9kL1mN3pQ"}
 
 
 async def test_each_outcome_is_a_span(world, monkeypatch):

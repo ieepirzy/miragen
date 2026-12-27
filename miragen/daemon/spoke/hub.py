@@ -322,7 +322,8 @@ class HubClient:
         try:
             response = self._client.put(
                 CONVERSATION_ROUTE.format(run_intent_id=run_intent_id, sha256=sha256),
-                content=data, headers={"Content-Type": "application/x-ndjson"})
+                content=data, headers={"Content-Type": "application/x-ndjson"},
+                timeout=30.0)
         except httpx.HTTPError as exc:
             raise HubUnavailable(type(exc).__name__) from exc
         _checked(response, lease=False)

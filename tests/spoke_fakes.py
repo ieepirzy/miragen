@@ -293,6 +293,7 @@ class FakeAgent:
             return httpx.Response(200, content=self.conversation_bytes)
         if request.method == "POST" and path.endswith("/conversation/outcome"):
             outcome = json.loads(request.content)
+            assert not outcome["stored"] or outcome["sha256"] == self.conversation["sha256"]
             status = "stored" if outcome["stored"] else "not_stored"
             self.conversation = {**(self.conversation or {}), "status": status,
                                  "reason": outcome["reason"]}

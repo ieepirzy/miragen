@@ -2087,6 +2087,8 @@ async def get_run_events(run_id: str, limit: int = 200, after: Optional[int] = N
 
 class ConversationOutcome(BaseModel):
     stored: bool
+    # Which bytes this is about: required when they were stored.
+    sha256: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     # A word, never text from the conversation.
     reason: Optional[str] = Field(default=None, pattern=r"^[a-z0-9_]{1,64}$")
 
@@ -2109,7 +2111,8 @@ async def conversation_outcome(run_id: str, outcome: ConversationOutcome):
     local copy goes and the run's events say which."""
     record = _get_run_record(run_id)
     if _conversations is None or not _conversations.collected(
-            record.run_id, stored=outcome.stored, reason=outcome.reason):
+            record.run_id, stored=outcome.stored, reason=outcome.reason,
+            sha256=outcome.sha256):
         raise HTTPException(status_code=404, detail="no conversation is waiting for this run")
     return Response(status_code=204)
 

@@ -136,6 +136,9 @@ _MODEL_PUSH_RETRY = timedelta(seconds=15)
 _CONVERSATION_MAX_BYTES = 32 * 1024 * 1024
 _CONVERSATION_GIVE_UP_S = 900.0
 _CONVERSATION_RETRY_S = 30.0
+# What reading one from an agent may take in all. The copier has one thread,
+# and an agent must not be able to keep it.
+_CONVERSATION_READ_S = 120.0
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopped", "deleted"})
 
@@ -805,6 +808,13 @@ class Spoke:
             return True
         now = self.monotonic()
         waited = now - (run.ended_at if run.ended_at is not None else now)
+        if waited > _CONVERSATION_GIVE_UP_S:
+            if run.copying is not None:
+                run.copying.cancel()  # one still in the queue; a running one ends by itself
+                run.copying = None
+            self._conversation_outcome(endpoint, token, run, "timed_out")
+            # Told; should even that not have reached the agent, let go.
+            return waited > 2 * _CONVERSATION_GIVE_UP_S
         if run.copying is not None:
             if not run.copying.done():
                 return False
@@ -819,12 +829,8 @@ class Spoke:
                 self._conversation_outcome(endpoint, token, run, type(exc).__name__.lower()[:64])
                 return False
             else:
-                self._conversation_outcome(endpoint, token, run, reason)
+                self._conversation_outcome(endpoint, token, run, reason, str(state.get("sha256")))
                 return False
-        if waited > _CONVERSATION_GIVE_UP_S:
-            self._conversation_outcome(endpoint, token, run, "timed_out")
-            # Told; should even that not have reached the agent, let go.
-            return waited > 2 * _CONVERSATION_GIVE_UP_S
         if state["status"] == "ready" and now >= run.copy_after:
             run.copying = self.copier.submit(
                 self._copy_conversation, endpoint, token, run.run_intent_id, run.agent_run_id,
@@ -839,7 +845,8 @@ class Spoke:
             return "bad_hash"
         try:
             data = self.agents.conversation(endpoint, token, agent_run_id,
-                                            max_bytes=_CONVERSATION_MAX_BYTES)
+                                            max_bytes=_CONVERSATION_MAX_BYTES,
+                                            seconds=_CONVERSATION_READ_S)
             if hashlib.sha256(data).hexdigest() != sha256:
                 return "hash_mismatch"
             self.hub.store_conversation(run_intent_id, sha256, data)
@@ -852,11 +859,11 @@ class Spoke:
         return None
 
     def _conversation_outcome(self, endpoint: str, token: str, run: TrackedRun,
-                              reason: str | None) -> None:
+                              reason: str | None, sha256: str | None = None) -> None:
         if reason is not None:
             logger.warning("the conversation of %s was not stored: %s", run.agent_run_id, reason)
         self.agents.conversation_outcome(endpoint, token, run.agent_run_id,
-                                         stored=reason is None, reason=reason)
+                                         stored=reason is None, sha256=sha256, reason=reason)
 
     def _sink(self) -> EventSink:
         if self.events is None:

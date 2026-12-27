@@ -5,13 +5,16 @@ the hub always gets to see."""
 from __future__ import annotations
 
 import hashlib
+import socket
 import threading
+import time
 from concurrent.futures import Future
 from uuid import UUID
 
 import pytest
 
 from miragen.daemon.spoke import loop
+from miragen.daemon.spoke.agents import AgentClient, AgentOutcomeUnknown
 from tests.test_spoke_pull_mode import World
 
 DATA = b'{"schema":"miragen/conversation/v1"}\n{"file":0,"record":{}}\n'
@@ -150,6 +153,55 @@ def test_one_that_never_gets_ready_is_given_up_and_shows(world):
     ticks(world)
     assert world.agent.conversation["reason"] == "timed_out"
     assert relayed(world)[-1] == "conversation.failed" and world.spoke.runs == {}
+
+
+@pytest.mark.parametrize("sends", ["headers", "body"])
+def test_an_agent_that_never_finishes_cannot_keep_the_copier(sends):
+    """A byte now and then keeps every timeout of the client's own from ending
+    the request; the total does."""
+    server = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def trickle():
+        connection, _ = server.accept()
+        with connection:
+            connection.recv(65536)
+            connection.sendall(b"HTTP/1.1 200 OK\r\n" + (
+                b"content-length: 1000\r\n\r\n" if sends == "body" else b"x: "))
+            while not stop.wait(0.05):
+                try:
+                    connection.sendall(b"a")
+                except OSError:
+                    return
+
+    thread = threading.Thread(target=trickle, daemon=True)
+    thread.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(AgentOutcomeUnknown):
+            AgentClient().conversation(f"http://127.0.0.1:{server.getsockname()[1]}", "t", "r",
+                                       max_bytes=10_000, seconds=0.5)
+        assert time.monotonic() - started < 5
+    finally:
+        stop.set()
+        thread.join()
+        server.close()
+
+
+def test_a_copy_that_hangs_does_not_outlive_its_time(world):
+    class Never:
+        def submit(self, *_args):
+            return Future()
+
+    world.spoke.copier = Never()
+    ended(world, {"status": "ready", "sha256": SHA})
+    ticks(world, 3)
+    (run,) = world.spoke.runs.values()
+    copying = run.copying
+    world.now += loop._CONVERSATION_GIVE_UP_S + 1
+    ticks(world)
+    assert copying.cancelled() and world.spoke.runs == {}
+    assert world.agent.conversation["reason"] == "timed_out"
 
 
 def test_a_workload_removed_too_early_says_so_first(world):

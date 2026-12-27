@@ -86,7 +86,9 @@ class HarnessTurn:
     partial: TurnPartial = field(default_factory=TurnPartial, repr=False, compare=False)
     # Conversation capture (miragen/conversation_capture.py): called once as
     # the turn ends, however it ends, with the session file, by a harness that
-    # keeps one. `leaving=True`: the harness deletes the file right after.
+    # keeps one. `leaving=True`: the harness deletes the file right after;
+    # otherwise `shared` tells, whenever asked, whether anything but runs has
+    # used the session.
     on_transcript: Callable[..., None] | None = field(default=None, repr=False, compare=False)
 
 
