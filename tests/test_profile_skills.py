@@ -124,6 +124,15 @@ def test_the_loader_never_interpolates_skill_text(tmp_path):
     assert "SECRET-VALUE" not in prof.spec.skills[0].content
 
 
+def test_a_pinned_skill_is_in_the_hash_of_the_profile(tmp_path):
+    path = tmp_path / "agent.yaml"
+    found = []
+    for content in (DRAFTING, DRAFTING + "Be brief.\n"):
+        path.write_text(yaml.safe_dump(profile_doc(skills=[pinned("some-drafting", content)])))
+        found.append(load_profile(path).canonical_sha256)
+    assert None not in found and found[0] != found[1]
+
+
 def test_a_harness_without_skill_delivery_refuses_them(tmp_path):
     path = tmp_path / "agent.yaml"
     path.write_text(yaml.safe_dump(profile_doc(model="grok-build:grok-4.6")))

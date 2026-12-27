@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-import json
+import logging
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -27,6 +27,9 @@ from miragen.agent_type import (
 from miragen.edf import canonical_sha256
 from miragen.models import AgentProfile
 from miragen.peer import build_peer_capability
+from miragen.voice import load_speak_guidance
+
+logger = logging.getLogger(__name__)
 
 
 # ── Capability registry ──────────────────────────────────────────────────────
@@ -262,18 +265,35 @@ def interpolate_env(
 
 # ── Loader ───────────────────────────────────────────────────────────────────
 
-def _written_sha256(written: dict, loaded: dict) -> str:
+def _for_json(value: Any) -> Any:
+    """YAML has dates, sets and keys that are not text; JSON does not."""
+    if isinstance(value, dict):
+        return {str(key): _for_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_for_json(item) for item in value]
+    if isinstance(value, set):
+        # Its order is another one in every process.
+        return sorted(map(str, value))
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    return str(value)
+
+
+def _written_sha256(written: dict, profile: AgentProfile, path: Path) -> str:
     """Hash of the profile as its author wrote it, apart from comments and the
     order of keys. ${VAR} is not filled in: a secret is not in the hash, and a
-    new one doesn't make it another profile. An instructions file counts by
-    its text."""
-    spec = written.get("spec")
-    if isinstance(spec, dict) and spec.get("instructions_file"):
-        spec = {**spec, "instructions": loaded["spec"]["instructions"]}
-        del spec["instructions_file"]
-        written = {**written, "spec": spec}
-    # YAML has dates and keys that are not strings; JSON does not.
-    return canonical_sha256(json.loads(json.dumps(written, default=str)))
+    new one doesn't make it another profile.
+
+    An instructions file counts by its text, under the key that names the file:
+    the same text inline is another profile, because ${VAR} is filled in there."""
+    texts = {}
+    if profile.spec is not None and written["spec"].get("instructions_file"):
+        texts["spec"] = profile.spec.instructions
+    if profile.voice is not None and profile.voice.instructions_file:
+        texts["voice"] = load_speak_guidance(profile.voice, str(path))
+    counted = {section: {**written[section], "instructions_file": text}
+               for section, text in texts.items()}
+    return canonical_sha256(_for_json({**written, **counted}))
 
 
 def _resolve_instructions_file(raw: dict, profile_path: Path) -> None:
@@ -348,7 +368,11 @@ def load_profile(
 
     # Validate + coerce via Pydantic
     profile = AgentProfile.model_validate(raw)
-    profile._canonical_sha256 = _written_sha256(uninterpolated, raw)
+    try:
+        profile._canonical_sha256 = _written_sha256(uninterpolated, profile, path)
+    except Exception as exc:  # noqa: BLE001 — the hash says which profile it is, it never stops one
+        logger.warning("Agent '%s': its runs will not record which profile they had, "
+                       "the profile cannot be hashed: %s", profile.name, exc)
 
     # Eagerly resolve capabilities so we catch unknown names at load time
     # rather than at agent construction time (model tier only — executor

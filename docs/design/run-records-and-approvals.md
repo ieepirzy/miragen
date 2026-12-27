@@ -84,8 +84,11 @@ profile's model as written there, not the one a provider reports back (that is i
 `timing` and `usage.calls`). `profile_canonical_sha256` is the hash of the profile's
 canonical JSON, as its author wrote it: comments and the order of keys make no
 difference, `${VAR}` is not filled in, so it says nothing about a secret and does not
-change with one, and an `instructions_file` counts by its text. It covers the profile
-only, not skill files or the version of a tool. It is not the hash of the file.
+change with one. `spec.instructions_file` and `voice.instructions_file` count by their
+text; the same text written inline is another profile, because `${VAR}` is filled in
+there. The hash covers the profile only, not skill files or the version of a tool. It is
+not the hash of the file. A profile that cannot be hashed still loads: the log says so,
+and its runs have null.
 
 ### Storage: `RunStore` (new module `miragen/runs.py`)
 

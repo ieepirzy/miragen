@@ -1,4 +1,7 @@
-from datetime import date
+import logging
+import os
+import subprocess
+import sys
 
 import pytest
 import yaml
@@ -6,7 +9,6 @@ from unittest.mock import patch
 
 from miragen.load import (
     _CAPABILITY_REGISTRY,
-    _written_sha256,
     load_profile,
     register_capability,
     resolve_capabilities,
@@ -151,20 +153,89 @@ class TestLoadProfile:
             found[str(profile.on_complete.post_to)] = profile.canonical_sha256
         assert len(found) == 2 and len(set(found.values())) == 1
 
-    def test_an_instructions_file_counts_by_its_text(self, tmp_path):
-        inline = load_profile(self._write(tmp_path, self._valid_data()))
-        path = self._write(tmp_path, self._valid_data(spec={
-            "model": "anthropic:claude-haiku-4-5", "instructions_file": "words.md"}))
-        found = []
-        for text in ("Test.", "Other."):
-            (tmp_path / "words.md").write_text(text)
-            found.append(load_profile(path).canonical_sha256)
-        assert found[0] == inline.canonical_sha256 != found[1]
+    def test_an_instructions_file_counts_by_its_text(self, tmp_path, monkeypatch):
+        """The same words inline are another profile: there ${VAR} is filled in."""
+        monkeypatch.setenv("NAME", "Bob")
+        hashes, prompts = [], []
+        (tmp_path / "words.md").write_text("Hello ${NAME}")
+        for words in ({"instructions": "Hello ${NAME}"}, {"instructions_file": "words.md"}):
+            path = self._write(tmp_path, self._valid_data(
+                spec={"model": "anthropic:claude-haiku-4-5", **words}))
+            profile = load_profile(path)
+            hashes.append(profile.canonical_sha256)
+            prompts.append(profile.spec.instructions)
+        assert prompts == ["Hello Bob", "Hello ${NAME}"]
+        (tmp_path / "words.md").write_text("Other.")
+        hashes.append(load_profile(path).canonical_sha256)
+        (tmp_path / "words.md").rename(tmp_path / "moved.md")
+        path.write_text(path.read_text().replace("words.md", "moved.md"))
+        assert load_profile(path).canonical_sha256 == hashes[-1]
+        assert None not in hashes and len(set(hashes)) == 3
 
-    def test_yaml_that_json_does_not_know_can_be_hashed(self):
-        """A date in YAML is not a string."""
-        written = {"spec": {"since": date(2026, 1, 1), 3: "x", "y": 1}}
-        assert len(_written_sha256(written, written)) == 64
+    def test_a_voice_instructions_file_counts_by_its_text(self, tmp_path):
+        """It becomes a part of the system instructions."""
+        path = self._write(tmp_path, self._valid_data(voice={
+            "url": "http://127.0.0.1:9/", "instructions_file": "speak.md"}))
+        hashes = []
+        for text in ("Speak softly.", "Read every number out loud."):
+            (tmp_path / "speak.md").write_text(text)
+            hashes.append(load_profile(path).canonical_sha256)
+        assert None not in hashes and len(set(hashes)) == 2
+
+    def _with_config(self, tmp_path, config: str):
+        """A profile with a capability of the operator's own; `config` is YAML."""
+        path = tmp_path / "agent.yaml"
+        path.write_text(yaml.dump(self._valid_data()).replace(
+            "spec:\n", f"spec:\n  capabilities:\n  - Custom: {config}\n"))
+        return path
+
+    @pytest.mark.parametrize("config,other", [
+        ("{closed: {2026-12-24: Christmas Eve}}", "{closed: {2026-12-25: Christmas Eve}}"),
+        ("{since: 2026-12-24}", "{since: 2026-12-25}"),
+        ("{1: x, y: x}", "{2: x, y: x}"),
+        ("{? !!binary aGk= : x}", "{? !!binary aGo= : x}"),
+        ("{days: !!set {a, b}}", "{days: !!set {a, c}}"),
+        ("{days: !!omap [a: 2026-12-24]}", "{days: !!omap [a: 2026-12-25]}"),
+    ])
+    def test_yaml_that_json_does_not_know_is_in_the_hash(
+            self, tmp_path, monkeypatch, config, other):
+        given = []
+        monkeypatch.setitem(_CAPABILITY_REGISTRY, "Custom", given.append)
+        found = [load_profile(self._with_config(tmp_path, text)).canonical_sha256
+                 for text in (config, other)]
+        assert given == [yaml.safe_load(config), yaml.safe_load(other)]
+        assert None not in found and found[0] != found[1]
+
+    @pytest.mark.parametrize("config", ['{x: "\\ud800"}', "{x: 0x" + "f" * 5000 + "}"])
+    def test_a_profile_that_cannot_be_hashed_still_loads(
+            self, tmp_path, monkeypatch, caplog, config):
+        given = []
+        monkeypatch.setitem(_CAPABILITY_REGISTRY, "Custom", given.append)
+        with caplog.at_level(logging.WARNING, logger="miragen.load"):
+            profile = load_profile(self._with_config(tmp_path, config))
+        assert given == [yaml.safe_load(config)]
+        assert profile.canonical_sha256 is None
+        [line] = caplog.messages
+        assert "'test'" in line and "\n" not in line
+
+    def test_a_missing_voice_file_is_left_to_the_start_of_the_agent(self, tmp_path, caplog):
+        path = self._write(tmp_path, self._valid_data(voice={
+            "url": "http://127.0.0.1:9/", "instructions_file": "speak.md"}))
+        assert load_profile(path).canonical_sha256 is None
+        assert "speak.md" in caplog.text
+
+    def test_a_set_hashes_the_same_in_every_process(self, tmp_path):
+        """The order of a set of text depends on the seed of the process."""
+        path = tmp_path / "agent.yaml"
+        path.write_text(yaml.dump(self._valid_data()) + "tools: !!set {a, b, c, d, e, f}\n")
+        script = ("import sys; from miragen.load import load_profile; "
+                  "print(load_profile(sys.argv[1]).canonical_sha256)")
+        found = {
+            subprocess.run([sys.executable, "-c", script, str(path)], check=True,
+                           capture_output=True, text=True,
+                           env={**os.environ, "PYTHONHASHSEED": seed}).stdout.strip()
+            for seed in ("1", "2", "3")}
+        assert len(found) == 1 and len(found.pop()) == 64
 
     def test_accepts_string_path(self, tmp_path):
         path = self._write(tmp_path, self._valid_data())

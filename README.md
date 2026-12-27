@@ -498,6 +498,8 @@ A reported model is matched to a rates entry by, in order: the exact string (or 
 
 **With a source, budgets never undercount.** For a model the source doesn't list, or one rated at zero (flat-rate subscription harnesses, whose ratios mean nothing), cache reads and writes count in full. Each such model is logged once.
 
+**After a change of model**, the day's earlier runs keep the weight of the model they ran on, so an agent that is over `tokens_per_day` can stay blocked until midnight UTC. That includes earlier runs that count in full because their model was mistyped, is rated at zero, or has just been taken out of the rates. Raising `tokens_per_day` frees the agent sooner; so does listing the earlier model in the rates, when it is missing there.
+
 **Upgrading.** Nothing changes until you configure a source: with none, budgets count exactly as before (cache reads left out), and the agent logs one line at startup saying so. Once a source is configured, cache reads start counting (at the model's ratio, or in full for models it can't weight), so cache-heavy agents spend their budgets faster. Check `tokens_per_run` / `tokens_per_day` on those agents, and make sure the source lists every model they use, harness models included.
 
 MiraGen keeps no rates of its own (`tests/test_telemetry.py` guards against a rate table in the code). It reads them from one configured source:
