@@ -2834,6 +2834,7 @@ async def run_stream(request: RunRequest):
     """
     if not _model_ready():
         raise HTTPException(status_code=503, detail="Agent not ready")
+    _raise_if_daily_budget_exceeded()
 
     instance = request.effective_instance()
     # Held for the life of the stream: the generator below releases it, and
