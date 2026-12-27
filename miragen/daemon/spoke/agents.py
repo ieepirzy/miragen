@@ -11,11 +11,14 @@ The agent app's base-tier API (`miragen/app.py`), guarded by the agent's
 - `POST /runs/{id}/resume`, `POST /runs/{id}/abandon`: take no idempotency
   key, so the spoke forwards them at most once;
 - `GET /runs/{id}/events?after=N` and `GET /runs/{id}`: the run's event
-  pages and its record.
+  pages and its record;
+- `GET /runs/{id}/conversation` and `POST …/conversation/outcome`: a captured
+  conversation, and what became of it.
 """
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import httpx
@@ -48,6 +51,7 @@ class AgentOutcomeUnknown(Exception):
 class AgentClient:
     def __init__(self, *, timeout: float = 30.0, transport: httpx.BaseTransport | None = None):
         self._client = httpx.Client(timeout=timeout, transport=transport)
+        self._transport = transport  # a test's, which serves both kinds of client
 
     def close(self) -> None:
         self._client.close()
@@ -145,6 +149,47 @@ class AgentClient:
         if response.status_code != 200:
             raise AgentRejected(response.status_code, _detail(response))
         return _object(response)
+
+    def conversation(self, endpoint: str, token: str, run_id: str, *, max_bytes: int,
+                     seconds: float) -> bytes:
+        """The run's redacted conversation, refused past `max_bytes` and given
+        up after `seconds` in all: the agent's container is not trusted to
+        keep to a size, or to ever finish. In an event loop of its own, which
+        can end a request at any point; httpx's own timeouts start again with
+        every byte."""
+        async def read() -> bytes:
+            data = bytearray()
+            async with (
+                asyncio.timeout(seconds),
+                httpx.AsyncClient(timeout=seconds, transport=self._transport) as client,
+                client.stream(
+                    "GET", endpoint.rstrip("/") + f"/runs/{run_id}/conversation",
+                    headers={"X-Miragen-Token": token},
+                ) as response,
+            ):
+                if response.status_code >= 500:
+                    raise AgentOutcomeUnknown(f"agent answered {response.status_code}")
+                if response.status_code != 200:
+                    raise AgentRejected(response.status_code, "no conversation")
+                async for chunk in response.aiter_bytes():
+                    data += chunk
+                    if len(data) > max_bytes:
+                        raise AgentRejected(413, "the conversation is too large")
+            return bytes(data)
+
+        try:
+            return asyncio.run(read())
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise AgentOutcomeUnknown(type(exc).__name__) from exc
+
+    def conversation_outcome(
+        self, endpoint: str, token: str, run_id: str, *, stored: bool,
+        sha256: str | None = None, reason: str | None = None,
+    ) -> None:
+        response = self._send("POST", endpoint, f"/runs/{run_id}/conversation/outcome", token,
+                              json={"stored": stored, "sha256": sha256, "reason": reason})
+        if response.status_code not in (200, 204, 404):  # 404: already settled
+            raise AgentRejected(response.status_code, _detail(response))
 
 
 def _object(response: httpx.Response) -> dict[str, Any]:

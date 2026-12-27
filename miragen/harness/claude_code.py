@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -235,6 +236,8 @@ class _Agent:
     last_used: float = field(default_factory=time.monotonic)
     reserved: int = 0
     dead: bool = False
+    # Its session began with this process and has had no turn yet.
+    unused: bool = False
     # sha256 of the MiraDesign run token the plugin's MCP server last
     # connected with (None: no token), or _MCP_UNKNOWN.
     mcp_run_token: str | None = _MCP_UNKNOWN
@@ -353,6 +356,8 @@ class ClaudeCodeHarness(MiraRunEnv):
                            self.tool_timeout_s + 60)
             settings.turn_timeout_s = self.tool_timeout_s + 60
         self._agents: dict[str, _Agent] = {}
+        # Sessions whose audience (_note_audience) could not be written down.
+        self._unnoted: set[str] = set()
         # engineer: one turn per instance from before its token file is
         # written until it is removed, spawn and connect included, so
         # concurrent turns never overwrite or remove each other's file.
@@ -916,7 +921,28 @@ class ClaudeCodeHarness(MiraRunEnv):
                 await self._end(client, proc, instance)  # nobody else knows of it yet
                 raise
         return _Agent(instance=instance, client=client, proc=proc, session_id=session_id,
-                      ephemeral=ephemeral, stderr=stderr)
+                      ephemeral=ephemeral, stderr=stderr, unused=not known)
+
+    async def _note_audience(self, agent: _Agent, turn: HarnessTurn) -> None:
+        """Remember, before the turn writes anything, whether this session has
+        served runs only: a person's turns are never captured with a run's.
+        A session from before this was noted counts as shared."""
+        noted = (self._load_state().get(agent.instance) or {}).get("runs_only")
+        run = bool((turn.mirarun or {}).get("run_id"))
+        runs_only = agent.session_id if run and (
+            agent.unused or noted == agent.session_id) else None
+        agent.unused = False
+        if noted != runs_only:
+            try:
+                await self._update_instance(agent.instance, runs_only=runs_only)
+            except Exception as exc:
+                # Not a reason to fail a turn; the session is just not captured.
+                self._unnoted.add(agent.session_id)
+                logger.warning("claude-code harness: who used session %s could not be noted: %s",
+                               agent.session_id, type(exc).__name__)
+
+    def _shared(self, instance: str, session_id: str) -> bool:
+        return session_id in self._unnoted or (self._load_state().get(instance) or {}).get("runs_only") != session_id
 
     def _seq(self, instance: str, entry: dict) -> int:
         """The plane session number now (the same before and after a turn)."""
@@ -971,7 +997,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         await uncancelled(end_process(proc, client.disconnect(),
                                       self.gateway.credential(instance), seen=seen))
 
-    async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
+    async def _finish(self, agent: _Agent, *, ephemeral: bool,
+                      on_transcript: Callable[..., None] | None = None) -> None:
         """The end of a turn, for its process. The agent stays reserved until
         its process is gone, so nothing else drops it and calls it done."""
         try:
@@ -981,8 +1008,13 @@ class ClaudeCodeHarness(MiraRunEnv):
                 await self._end(agent.client, agent.proc, agent.instance, agent.seen)
         finally:
             agent.reserved -= 1
+        path = (self._session_file(agent.session_id)
+                if ephemeral or on_transcript is not None else None)
+        if on_transcript is not None and path is not None:
+            await asyncio.to_thread(
+                on_transcript, path, leaving=ephemeral,
+                shared=functools.partial(self._shared, agent.instance, agent.session_id))
         if ephemeral:  # nothing of a one-off run outlives it
-            path = self._session_file(agent.session_id)
             if path is not None:
                 path.unlink()
                 shutil.rmtree(path.with_suffix(""), ignore_errors=True)
@@ -1056,6 +1088,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         try:
             async with agent.lock:
                 agent.last_used = time.monotonic()
+                if not ephemeral:
+                    await self._note_audience(agent, turn)
                 if self.engineer:
                     await self._sync_mcp_run_token(agent, token)
                 with self.gateway.turn(instance, turn.run_id,
@@ -1131,7 +1165,8 @@ class ClaudeCodeHarness(MiraRunEnv):
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
-            await uncancelled(self._finish(agent, ephemeral=ephemeral))
+            await uncancelled(self._finish(agent, ephemeral=ephemeral,
+                                           on_transcript=turn.on_transcript))
         if result is None:
             raise ClaudeCodeHarnessError("claude ended the turn without a result")
         if not ephemeral:

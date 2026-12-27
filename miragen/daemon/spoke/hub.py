@@ -56,6 +56,7 @@ API_PREFIX = "/api/spoke/v1"
 # side lands separately and its name may still change.
 RUN_EVENTS_ROUTE = API_PREFIX + "/runs/{run_intent_id}/events"
 MAX_CLAIM_WAIT_SECONDS = 25
+CONVERSATION_ROUTE = API_PREFIX + "/runs/{run_intent_id}/conversations/{sha256}"
 TURN_RESULT_ROUTE = API_PREFIX + "/deliveries/{delivery_id}/result"
 OPEN_RUNS_ROUTE = API_PREFIX + "/runs/open"
 MODEL_TOKEN_ROUTE = API_PREFIX + "/workloads/{organization_id}/{intent_id}/token"
@@ -313,6 +314,19 @@ class HubClient:
         )
         cursor = _json(response).get("last_event_sequence")
         return cursor if isinstance(cursor, int) and cursor >= 0 else None
+
+    def store_conversation(self, run_intent_id: UUID, sha256: str, data: bytes) -> None:
+        """A run's redacted conversation, for the hub to store under its hash.
+        Safe to repeat. Called off the loop's thread, and a failure here says
+        nothing about the hub as a whole, so it does not count as one."""
+        try:
+            response = self._client.put(
+                CONVERSATION_ROUTE.format(run_intent_id=run_intent_id, sha256=sha256),
+                content=data, headers={"Content-Type": "application/x-ndjson"},
+                timeout=30.0)
+        except httpx.HTTPError as exc:
+            raise HubUnavailable(type(exc).__name__) from exc
+        _checked(response, lease=False)
 
     def post_turn_result(self, delivery_id: UUID, record: dict[str, Any]) -> None:
         """A finished turn's record, for a `turn` or `answer` already settled."""

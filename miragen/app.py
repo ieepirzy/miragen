@@ -23,7 +23,7 @@ from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger as APIntervalTrigger
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessagesTypeAdapter
@@ -66,7 +66,7 @@ from miragen.models import (
     StartupTrigger as ProfileStartupTrigger,
     budget_model,
 )
-from miragen import model_rates
+from miragen import conversation_capture, model_rates
 from miragen.runs import (
     AmbiguousRunIdError,
     RunStore,
@@ -132,6 +132,8 @@ _telemetry: MiragenTelemetry | None = None
 _voice: "VoiceBackend | None" = None
 _memory: "MemoryLifecycle | None" = None
 _scheduling: "SchedulingBackend | None" = None
+# Conversation capture, None unless a retention is set.
+_conversations: "conversation_capture.ConversationCaptures | None" = None
 
 # The run/instance a model-tier tool call belongs to (speak's artifact
 # storage, memory's state scope) — set around agent.run() so closures see
@@ -730,15 +732,71 @@ async def run_agent(
     # regenerated each run, never saved into history). Memory failures
     # degrade explicitly; they never fail the run.
     live = _live_run(record)
+    capture = _begin_capture(record, instance, use_history, mcp_secret_env)
     try:
         return await _run_live(
             live, prompt, use_history=use_history, record=record,
-            mcp_secret_env=mcp_secret_env, instance=instance, effort=effort)
+            mcp_secret_env=mcp_secret_env, instance=instance, effort=effort,
+            on_transcript=capture.take if capture is not None else None)
     finally:
+        if capture is not None:
+            # After the run's ending is written, and not awaited: the run is over.
+            _spawn_background(_conversations.settle(capture))
         # However it ended (its own ending is written by then, unless the
         # process is shutting down), nothing of it runs any more.
         if record is not None:
             _retire_run(record.run_id)
+
+
+def _begin_capture(
+    record: RunRecord | None, instance: str | None, use_history: bool,
+    secret_env: dict[str, str] | None,
+) -> "conversation_capture.RunCapture | None":
+    """Whether this run's conversation is to be kept (off by default).
+    Nothing that goes wrong here may reach the run."""
+    if _conversations is None or record is None:
+        return None
+    try:
+        secrets = set((secret_env or {}).values())
+        gateway = getattr(_harness, "gateway", None)
+        if gateway is not None:
+            secrets.add(gateway.credential(
+                (instance or DEFAULT_INSTANCE) if use_history else f"run-{record.run_id}"))
+        return _conversations.begin(
+            record, harness=getattr(_harness, "name", PYDANTIC_AI), secrets=secrets)
+    except Exception:
+        logger.exception("starting the conversation capture of run %s failed", record.run_id)
+        return None
+
+
+def _observe_capture(run_id: str, state: dict) -> None:
+    if _telemetry is None:
+        return
+    with _telemetry.run_span(
+        "conversation capture", run_id=run_id, tier="model",
+        **{"miragen.conversation.status": state.get("status"),
+           "miragen.conversation.reason": state.get("reason"),
+           "miragen.conversation.sha256": state.get("sha256"),
+           "miragen.conversation.bytes": state.get("bytes")},
+    ):
+        pass
+
+
+def _start_conversation_captures() -> "conversation_capture.ConversationCaptures | None":
+    settings = conversation_capture.settings_from_env()
+    captures = conversation_capture.ConversationCaptures(
+        _run_store, settings or conversation_capture.CaptureSettings(0, 0, "switched_off"),
+        emit=_append_run_event, observe=_observe_capture)
+    try:
+        if captures.root.exists():
+            captures.sweep()
+    except Exception:
+        logger.exception("sweeping captured conversations failed")
+    if settings is None:
+        return None
+    logger.info("Conversation capture is on: MiraRun-started runs, kept %d days",
+                settings.retention_days)
+    return captures
 
 
 async def _run_live(
@@ -750,6 +808,7 @@ async def _run_live(
     mcp_secret_env: dict[str, str] | None,
     instance: str | None,
     effort: Effort | None,
+    on_transcript: Callable[..., None] | None = None,
 ) -> str:
     """run_agent's turn, stoppable at every step."""
     try:
@@ -773,6 +832,7 @@ async def _run_live(
         extra_instructions=memory_text,
         mirarun=_mirarun_refs(record),
         effort=effort,
+        on_transcript=on_transcript,
     )
     live.turn = turn
     harness = _model_harness()
@@ -1222,7 +1282,7 @@ def _load_file_secrets() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _profile, _agent, _limits, _harness, _gateway, _inbox, _bridge_memory, _speak_guidance, _run_store, _schedule_store, \
-        _telemetry, _voice, _memory, _scheduling
+        _telemetry, _voice, _memory, _scheduling, _conversations
     procs.shutting_down = False
 
     _load_file_secrets()
@@ -1245,6 +1305,8 @@ async def lifespan(app: FastAPI):
     interrupted = _run_store.sweep_interrupted()
     if interrupted:
         logger.warning(f"Marked {interrupted} stale 'running' record(s) as interrupted")
+
+    _conversations = _start_conversation_captures()
 
     # Model rates weight cache tokens in budgets (miragen/model_rates.py).
     # A subdirectory: the runs root itself holds only run records.
@@ -1643,6 +1705,9 @@ CONTRACT_CAPABILITIES = [
     "turn-effort/v1",
     # POST /runs/{id}/abandon stops a running run (before: always 400).
     "run-cancel/v1",
+    # GET /runs/{id}/conversation and the record's `conversation`: a run's
+    # redacted conversation, when capture is configured.
+    "run-conversation/v1",
 ]
 
 
@@ -2018,6 +2083,38 @@ async def get_run_events(run_id: str, limit: int = 200, after: Optional[int] = N
         }
     events = run_events.read_events(path, limit=limit)
     return {"run_id": record.run_id, "count": len(events), "events": events}
+
+
+class ConversationOutcome(BaseModel):
+    stored: bool
+    # Which bytes this is about: required when they were stored.
+    sha256: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    # A word, never text from the conversation.
+    reason: Optional[str] = Field(default=None, pattern=r"^[a-z0-9_]{1,64}$")
+
+
+@app.get("/runs/{run_id}/conversation", dependencies=[_internal_auth])
+async def get_run_conversation(run_id: str):
+    """The run's redacted conversation (capability run-conversation/v1), from
+    the moment it is ready until its collector says what became of it. The
+    record's `conversation.sha256` is the hash of exactly these bytes."""
+    record = _get_run_record(run_id)
+    path = _conversations.path(record.run_id) if _conversations is not None else None
+    if path is None or (record.conversation or {}).get("status") != "ready" or not path.is_file():
+        raise HTTPException(status_code=404, detail="no conversation is waiting for this run")
+    return FileResponse(path, media_type="application/x-ndjson")
+
+
+@app.post("/runs/{run_id}/conversation/outcome", status_code=204, dependencies=[_internal_auth])
+async def conversation_outcome(run_id: str, outcome: ConversationOutcome):
+    """The collector stored the conversation, or could not. Either way the
+    local copy goes and the run's events say which."""
+    record = _get_run_record(run_id)
+    if _conversations is None or not _conversations.collected(
+            record.run_id, stored=outcome.stored, reason=outcome.reason,
+            sha256=outcome.sha256):
+        raise HTTPException(status_code=404, detail="no conversation is waiting for this run")
+    return Response(status_code=204)
 
 
 @app.get("/runs/{run_id}/snapshot", dependencies=[_internal_auth])

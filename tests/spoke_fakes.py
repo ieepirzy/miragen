@@ -8,6 +8,7 @@ against the real router."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import UTC, datetime, timedelta
@@ -92,6 +93,7 @@ class StrictHub:
         self.now = NOW
         # "reject": refuse a replayed page (stricter); "skip": the published hub.
         self.replays = "reject"
+        self.conversations: dict[str, bytes] = {}  # sha256 -> bytes
 
     def _injected(self, kind: str) -> int | None:
         planned = self.fail.get(kind)
@@ -111,6 +113,7 @@ class StrictHub:
         path = full.removeprefix("/api/spoke/v1/")
         parts = path.split("/")
         kind = "open" if path == "runs/open" else (
+            "conversation" if parts[2:3] == ["conversations"] else
             "events" if parts[0] == "runs" else parts[-1])
         if parts[0] == "workloads" and kind == "token":
             kind = "token"
@@ -118,6 +121,18 @@ class StrictHub:
         injected = self._injected(kind)
         if injected is not None:
             return _refuse(injected, "injected")
+        if request.method == "PUT" and parts[2:3] == ["conversations"]:
+            # Announced first, as the hub insists: the event before the bytes.
+            announced = [e.get("conversation", {}).get("sha256") for _, page in self.pages
+                         for e in page["events"]["events"]
+                         if e["type"] == "conversation.captured"]
+            if parts[3] not in announced:
+                return _refuse(404, "not announced")
+            if hashlib.sha256(request.content).hexdigest() != parts[3]:
+                return _refuse(422, "other bytes")
+            _operation(request.method, full)
+            self.conversations[parts[3]] = request.content
+            return httpx.Response(204)
         body = json.loads(request.content) if request.content else None
         try:
             validate_request(request.method, full, body)
@@ -240,6 +255,9 @@ class FakeAgent:
         self.raise_on: dict[str, type[Exception]] = {}
         self.limits: list[int] = []
         self.model_tokens: list[dict] = []
+        # The run's captured conversation: its record state and its bytes.
+        self.conversation: dict | None = None
+        self.conversation_bytes = b""
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -271,6 +289,18 @@ class FakeAgent:
         if request.method == "DELETE" and path.startswith("/instances/"):
             self.forwarded.append(("discard", path))
             return httpx.Response(200, json={})
+        if request.method == "GET" and path.endswith("/conversation"):
+            return httpx.Response(200, content=self.conversation_bytes)
+        if request.method == "POST" and path.endswith("/conversation/outcome"):
+            outcome = json.loads(request.content)
+            assert not outcome["stored"] or outcome["sha256"] == self.conversation["sha256"]
+            status = "stored" if outcome["stored"] else "not_stored"
+            self.conversation = {**(self.conversation or {}), "status": status,
+                                 "reason": outcome["reason"]}
+            self.events.append({
+                "seq": len(self.events) + 1, "conversation": self.conversation,
+                "type": f"conversation.{'stored' if outcome['stored'] else 'failed'}"})
+            return httpx.Response(204)
         if request.method == "POST" and path.endswith(("/resume", "/abandon")):
             run_id = path.split("/")[2]
             self.forwarded.append((path.rsplit("/", 1)[-1], run_id))
@@ -286,7 +316,9 @@ class FakeAgent:
                 "next_after": events[-1]["seq"] if events else after,
                 "has_more": len(pending) > limit})
         if request.method == "GET" and path.startswith("/runs/"):
-            return httpx.Response(200, json={"run_id": path.split("/")[2], "status": self.status})
+            return httpx.Response(200, json={
+                "run_id": path.split("/")[2], "status": self.status,
+                **({"conversation": self.conversation} if self.conversation else {})})
         raise AssertionError(path)
 
 

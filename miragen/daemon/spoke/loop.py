@@ -25,6 +25,12 @@ One tick:
    has stopped and nothing is left to read, its final record goes up once
    more, so the hub sees the terminal status even with no new event.
 
+5. **Conversations.** A run whose record says its conversation was captured
+   (miragen/conversation_capture.py) stays tracked after its final record has
+   gone up, until the hub has stored the bytes or it is given up. The copying
+   happens on its own thread: it never holds up a run or a delivery, and its
+   outcome is written to the run's events by the agent and relayed as usual.
+
 Claims long-poll. With nothing to relay, the delivery claim waits up to
 `poll.wait_seconds` for work, and the intent claim waits a fifth of that,
 so an idle spoke costs the hub one held request at a time. While runs are
@@ -55,6 +61,8 @@ Nothing here is pushed by the hub. Every call is the spoke's.
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import logging
 import random
@@ -63,6 +71,7 @@ import secrets
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -125,6 +134,17 @@ _ITEM_REFUSALS = frozenset({404, 409, 422})
 _MODEL_REFRESH_MARGIN = timedelta(minutes=5)
 _MODEL_MINT_INTERVAL = timedelta(seconds=60)
 _MODEL_PUSH_RETRY = timedelta(seconds=15)
+# A captured conversation: the most one may be, how long the hub may take to
+# accept it (from the run's end), and the pause between tries.
+_CONVERSATION_MAX_BYTES = 32 * 1024 * 1024
+_CONVERSATION_GIVE_UP_S = 900.0
+_CONVERSATION_RETRY_S = 30.0
+# What reading one from an agent may take in all. The copier has one thread,
+# and an agent must not be able to keep it.
+_CONVERSATION_READ_S = 120.0
+# How long after a run's end its ended Job is kept for a copy under way.
+_CONVERSATION_LAST_COPY_S = 300.0
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopped", "deleted"})
 
 
@@ -159,6 +179,10 @@ class TrackedRun:
     after: int = 0
     # Halved on a 413 from the hub, down to one event per page.
     page_limit: int = _DEFAULT_PAGE_LIMIT
+    # The hub has the run's final record; only its conversation is left.
+    ended_at: float | None = None
+    copying: Future[str | None] | None = None
+    copy_after: float = 0.0
 
 
 @dataclass
@@ -217,6 +241,8 @@ class Spoke:
     _next_resync: float = 0.0
     _open_runs_supported: bool = True
     sent_once: OrderedDict[UUID, tuple[str, str | None]] = field(default_factory=OrderedDict)
+    copier: Executor = field(default_factory=lambda: ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="conversation"))
 
     def __post_init__(self) -> None:
         if self.events is None:
@@ -433,6 +459,7 @@ class Spoke:
 
         if intent.desired_state == "deleted":
             self._drain_runs(intent.intent_id)
+            self._conversations_left(intent.intent_id, wait=False)
             self.driver.delete(intent.namespace, name, intent.workload_class, volumes=True)
             if self._ack(intent):
                 self._observe(intent, Observation(intent.generation, intent.attempt, "deleted",
@@ -449,6 +476,7 @@ class Spoke:
         running = intent.desired_state == "running" and intent.instance_count > 0
         if not running and intent.workload_class == "ephemeral":
             self._drain_runs(intent.intent_id)
+            self._conversations_left(intent.intent_id, wait=False)
         token = (
             self.driver.internal_token(intent.namespace, name, intent.workload_class)
             or self.new_token()
@@ -557,6 +585,8 @@ class Spoke:
                 # The hub has the runs' last events and the final report (the
                 # call above returned), so the Job can go. Its backstop TTL
                 # covers a spoke that dies between the two.
+                if self._conversations_left(intent_id, wait=True):
+                    continue
                 try:
                     self.driver.delete(tracked.namespace, tracked.name, "ephemeral")
                 except SpawnOperationFailed as exc:
@@ -746,11 +776,12 @@ class Spoke:
         if delivery.run_intent_id is None or not agent_run_id:
             return
         key = f"{delivery.intent_id}/{agent_run_id}"
-        self.runs.setdefault(key, TrackedRun(
+        run = self.runs.setdefault(key, TrackedRun(
             run_intent_id=delivery.run_intent_id,
             intent_id=delivery.intent_id,
             agent_run_id=agent_run_id,
         ))
+        run.ended_at = None  # resumed: its final record is still to come
 
     # -- events -----------------------------------------------------------------
 
@@ -777,9 +808,79 @@ class Spoke:
         # status even when the run's last event came before it.
         if not self._relay(endpoint, token, run):
             return True
-        self._sink().push_events(run.run_intent_id, record, _empty_page(record, run.after))
-        self.runs.pop(key, None)
+        if run.ended_at is None:
+            self._sink().push_events(run.run_intent_id, record, _empty_page(record, run.after))
+            run.ended_at = self.monotonic()
+        if self._conversation_settled(endpoint, token, run, record):
+            self.runs.pop(key, None)
         return False
+
+    def _conversation_settled(self, endpoint: str, token: str, run: TrackedRun,
+                              record: dict[str, Any]) -> bool:
+        """True when nothing more comes of the ended run's conversation. The
+        outcome is an event the agent writes, so after telling it the run is
+        relayed once more."""
+        state = record.get("conversation")
+        if not isinstance(state, dict) or state.get("status") not in ("pending", "ready"):
+            return True
+        now = self.monotonic()
+        waited = now - (run.ended_at if run.ended_at is not None else now)
+        if waited > _CONVERSATION_GIVE_UP_S:
+            if run.copying is not None:
+                run.copying.cancel()  # one still in the queue; a running one ends by itself
+                run.copying = None
+            self._conversation_outcome(endpoint, token, run, "timed_out")
+            # Told; should even that not have reached the agent, let go.
+            return waited > 2 * _CONVERSATION_GIVE_UP_S
+        if run.copying is not None:
+            if not run.copying.done():
+                return False
+            copying, run.copying = run.copying, None
+            try:
+                reason = copying.result()
+            except _TryAgain as exc:
+                logger.warning("storing the conversation of %s, will retry: %s",
+                               run.agent_run_id, exc)
+                run.copy_after = now + _CONVERSATION_RETRY_S
+            except Exception as exc:
+                self._conversation_outcome(endpoint, token, run, type(exc).__name__.lower()[:64])
+                return False
+            else:
+                self._conversation_outcome(endpoint, token, run, reason, str(state.get("sha256")))
+                return False
+        if state["status"] == "ready" and now >= run.copy_after:
+            run.copying = self.copier.submit(
+                self._copy_conversation, endpoint, token, run.run_intent_id, run.agent_run_id,
+                str(state.get("sha256")))
+        return False
+
+    def _copy_conversation(self, endpoint: str, token: str, run_intent_id: UUID,
+                           agent_run_id: str, sha256: str) -> str | None:
+        """Agent to hub, on the copier's thread. None when stored, else why
+        not; `_TryAgain` when it may work later."""
+        if not _SHA256.fullmatch(sha256):
+            return "bad_hash"
+        try:
+            data = self.agents.conversation(endpoint, token, agent_run_id,
+                                            max_bytes=_CONVERSATION_MAX_BYTES,
+                                            seconds=_CONVERSATION_READ_S)
+            if hashlib.sha256(data).hexdigest() != sha256:
+                return "hash_mismatch"
+            self.hub.store_conversation(run_intent_id, sha256, data)
+        except AgentRejected as exc:
+            return f"agent_refused_{exc.status_code}"
+        except HubRefused as exc:
+            return f"hub_refused_{exc.status_code}"
+        except (AgentUnreachable, AgentOutcomeUnknown, HubUnavailable) as exc:
+            raise _TryAgain(type(exc).__name__) from exc
+        return None
+
+    def _conversation_outcome(self, endpoint: str, token: str, run: TrackedRun,
+                              reason: str | None, sha256: str | None = None) -> None:
+        if reason is not None:
+            logger.warning("the conversation of %s was not stored: %s", run.agent_run_id, reason)
+        self.agents.conversation_outcome(endpoint, token, run.agent_run_id,
+                                         stored=reason is None, sha256=sha256, reason=reason)
 
     def _sink(self) -> EventSink:
         if self.events is None:
@@ -954,7 +1055,63 @@ class Spoke:
             except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
                     SpawnOperationFailed) as exc:
                 logger.warning("draining events of %s failed: %s", run.agent_run_id, exc)
+            if run.ended_at is None:
+                # One that has ended has only its conversation left, which
+                # does not hold up the workload's report: _conversations_left.
+                self.runs.pop(key, None)
+
+    def _conversations_left(self, intent_id: UUID, *, wait: bool) -> bool:
+        """Before a workload is deleted, after its end was reported: what
+        becomes of conversations not stored yet. With `wait`, True while one
+        is being copied, for a bounded time; the copy is on its own thread, so
+        this only says "not yet". Any other is given up, and the run says so."""
+        left = {key: run for key, run in self.runs.items()
+                if run.intent_id == intent_id and run.ended_at is not None}
+
+        def contained(run: TrackedRun, step: Callable[[], Any]) -> None:
+            try:
+                step()
+            except (HubRefused, HubUnavailable, AgentRejected, AgentUnreachable,
+                    AgentOutcomeUnknown, SpawnOperationFailed) as exc:
+                logger.warning("the conversation of %s, as its workload goes: %s",
+                               run.agent_run_id, exc)
+
+        for key, run in left.items():
+            # An outcome just told is relayed, and a copy that is due starts. A
+            # few steps: telling, relaying, seeing that nothing is left.
+            for _ in range(4):
+                if key in self.runs and (run.copying is None or run.copying.done()):
+                    contained(run, functools.partial(self._pump, key, run))
+        left = {key: run for key, run in left.items() if key in self.runs}
+        if wait and any(run.copying is not None
+                        and self.monotonic() - (run.ended_at or 0) < _CONVERSATION_LAST_COPY_S
+                        for run in left.values()):
+            return True
+        for key, run in left.items():
+            contained(run, functools.partial(self._abandon_conversation, run))
             self.runs.pop(key, None)
+        return False
+
+    def _abandon_conversation(self, run: TrackedRun) -> None:
+        """The workload goes before its conversation was stored: say so in the
+        run's events while the agent can still write them. One that is being
+        copied right now may still get there, so nothing is said of it."""
+        if run.copying is not None and not run.copying.cancel():
+            logger.warning("the workload of %s goes while its conversation is being copied",
+                           run.agent_run_id)
+            return
+        tracked = self.workloads.get(run.intent_id)
+        if tracked is None:
+            return
+        endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
+        token = self.driver.internal_token(tracked.namespace, tracked.name,
+                                           tracked.workload_class)
+        if endpoint is None or token is None:
+            logger.warning("the conversation of %s was not stored: workload_removed",
+                           run.agent_run_id)
+            return
+        self._conversation_outcome(endpoint, token, run, "workload_removed")
+        self._relay(endpoint, token, run)
 
 
 def _iso(value: str | None) -> str | None:
@@ -1028,6 +1185,10 @@ def _empty_page(record: dict[str, Any], after: int) -> dict[str, Any]:
         "next_after": after,
         "has_more": False,
     }
+
+
+class _TryAgain(Exception):
+    """A conversation could not be copied now; a later try may work."""
 
 
 class _Invalid(Exception):

@@ -677,6 +677,10 @@ class RunRecord(BaseModel):
     # annotated post-finish from the run's audio/ directory. None = no voice
     # activity (or a provider that played the audio itself and returned none).
     audio_artifacts: Optional[list[str]] = None
+    # What became of the run's conversation (miragen/conversation_capture.py):
+    # {status: pending|ready|stored|failed|not_stored, sha256?, bytes?,
+    # reason?, …}. Left out when capture is off or does not concern the run.
+    conversation: Optional[dict[str, Any]] = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class RunSummary(BaseModel):
