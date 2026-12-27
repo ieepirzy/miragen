@@ -364,9 +364,9 @@ async def test_a_log_changed_during_a_turn_stops_it(agent):
 
 
 async def test_a_log_of_another_format_is_left_alone(agent):
-    await agent.run(reply("one"))
-    path = agent.folder / "log-0001.jsonl"
-    path.write_text(path.read_text().replace('"format":1', '"format":22', 1))
+    with pytest.MonkeyPatch.context() as another_miragen:
+        another_miragen.setattr(logs, "FORMAT", 2)
+        await agent.run(reply("one"))
     agent.restart()
     await refused(agent, "log_format")
     assert agent.harness.session_info("a")["error"]
