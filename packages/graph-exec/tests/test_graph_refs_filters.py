@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
 import re
+import signal
+import subprocess
+import sys
 import time
 
 import pytest
 
-from graph_exec import filters, refs
+from graph_exec import Limits, filters, refs
 
 DATA = {"a": {"text": "hello\n", "items": [{"n": 1}, {"n": 2}], "zero": 0, "none": None, "no": "",
               "blank": " \n\t"}}
@@ -64,6 +68,10 @@ def test_text_brought_in_by_a_reference_is_not_read_again():
     ([{"json": "x[*].n"}], '{"x":[{"n":1},{"n":2}]}', "[1,2]"),
     ([{"json": "[0].n"}, {"head": 1}], '[{"n":"p\\nq"}]', "p"),
     ([{"head": 1}], "a\x0cb\nc", "a\x0cb"),
+    ([{"json": "x[*].n"}, {"head": 2}], '{"x":[{"n":1},{"n":2},{"n":3}]}', "[1,2]"),
+    ([{"json": "x"}, {"head": 3}, {"tail": 1}], '{"x":[1,2,3,4]}', "[3]"),
+    ([{"json": "x"}, {"grep": "2"}, {"head": 1}], '{"x":[1,2]}', "[1,2]"),
+    ([{"head": 1}], "[1,\n2]", "[1,"),
 ])
 async def test_filters(chain, text, want):
     assert all(filters.check(one) is None for one in chain)
@@ -107,6 +115,35 @@ async def test_a_file_in_the_working_folder_is_not_run_by_the_child(monkeypatch,
     (tmp_path / "json.py").write_text("raise SystemExit(1)")
     monkeypatch.chdir(tmp_path)
     assert (await filters.apply(({"grep": "a*"},), "a"))[0] == "a"
+
+
+# About 140 groups in each other: every step back needs a copy of them all.
+HUNGRY = "(" * 140 + "a|b" + ")" * 140 + "*c"
+
+
+async def test_a_pattern_cannot_take_all_the_memory(monkeypatch):
+    monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 60.0)
+    with pytest.raises(filters.FilterError, match="takes too much memory"):
+        await filters.apply(({"grep": HUNGRY},), "ab" * 500_000)
+
+
+async def test_the_longest_output_fits_into_the_childs_memory():
+    lines = Limits().output_chars // 2
+    text, _, _ = await filters.apply(({"grep": "."},), "\U0001f600\n" * lines)
+    assert text.count("\n") == lines - 1
+
+
+def test_the_child_ends_by_itself():
+    """Its parent may have been killed, and then nobody stops it."""
+    asked = json.dumps({"patterns": ["(a+)+$"], "lines": ["a" * 40 + "!"]})
+    done = subprocess.run([sys.executable, "-I", "-S", "-c", filters._CHILD, "0.5", str(filters.GREP_MEMORY)],
+                          input=asked, text=True, capture_output=True, timeout=30, check=False)
+    assert done.returncode == -signal.SIGALRM
+
+
+async def test_a_system_without_such_limits_can_still_grep(monkeypatch):
+    monkeypatch.setattr(filters, "GREP_MEMORY", "not a number here")
+    assert (await filters.apply(({"grep": "a*b"},), "ab\nc"))[0] == "ab"
 
 
 async def test_a_child_that_breaks_is_not_an_empty_answer(monkeypatch):
