@@ -39,7 +39,8 @@ listed in §6, which the spoke's own driver does not have.
    - An ephemeral Job that has ended is deleted only after the hub took its
      final report, with a 204 answer. Its runs' events are relayed before
      that report, because on it the hub ends every run still open there as
-     `interrupted`. If the pod is already gone, what it had not relayed is
+     `interrupted`. The relay goes on until nothing is left, for at most 30
+     seconds. If the pod is already gone, what it had not relayed is
      lost, and a run that had finished stays `interrupted` too.
      The Job's `ttlSecondsAfterFinished` is a backstop of days, for a spoke
      that dies in between.
