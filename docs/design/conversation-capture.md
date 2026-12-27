@@ -38,6 +38,11 @@ own session (`agent_session_id`, or no MiraRun reference) is never captured.
 The run has already ended for the hub at step 5, and the copying has its own
 thread, so it holds up no other run.
 
+When an ephemeral workload ends, its runs' last events and its end are reported
+first and wait for no conversation. A copy already under way then keeps the
+ended Job for up to five minutes. A conversation that is not ready by then is
+given up (`workload_removed`).
+
 ## Format: `miragen/conversation/v1`
 
 JSON lines, UTF-8. The first line is a header: schema, run id, MiraRun's

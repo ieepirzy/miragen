@@ -146,7 +146,7 @@ class RunStore:
             "session_rotated": session_rotated,
         })
         self._write(updated)
-        self._prune()
+        self._prune(keep=self._path_for(updated))
         return updated
 
     def save(self, record: RunRecord) -> None:
@@ -259,10 +259,19 @@ class RunStore:
         tmp.write_text(record.model_dump_json())
         os.replace(tmp, path)
 
-    def _prune(self) -> None:
+    def _prune(self, *, keep: Path) -> None:
+        """Drop the oldest records past `retention`, but never one still
+        running nor `keep`, the one that just finished: a long run can be the
+        oldest of all, and its record is how a retried launch finds it and
+        how its end is read. They go in a later prune."""
         files = sorted(self._existing_files())
         excess = len(files) - self.retention
         for path in files[:max(excess, 0)]:
+            if path == keep:
+                continue
+            record = _read_record(path)
+            if record is not None and record.status == "running":
+                continue
             path.unlink(missing_ok=True)
 
 

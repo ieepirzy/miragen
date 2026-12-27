@@ -11,6 +11,7 @@ import time
 from concurrent.futures import Future
 from uuid import UUID
 
+import httpx
 import pytest
 
 from miragen.daemon.spoke import loop
@@ -223,3 +224,73 @@ def test_a_resumed_run_ends_again_with_a_new_final_record(world):
     world.agent.status = "running"
     world.spoke.tick()
     assert UUID(delivery["run_intent_id"]) == run.run_intent_id and run.ended_at is None
+
+
+def job_ends(w) -> str:
+    """Past its deadline, with its pod still shutting down: the agent may yet
+    answer."""
+    name = loop.workload_name(UUID(w.intent["intent_id"]))
+    w.k8s.objects["jobs"][name]["status"] = {"failed": 1}
+    return name
+
+
+def in_flight(w) -> Future:
+    """A copy that has started and is not done."""
+    copying: Future = Future()
+    copying.set_running_or_notify_cancel()
+    w.spoke.copier = type("Slow", (), {"submit": lambda *_a: copying})()
+    return copying
+
+
+def test_a_copy_under_way_holds_up_the_deletion_but_not_the_report(world):
+    """The last relay and the final report come first and wait for nothing; the
+    Job stays until the copy is through."""
+    copying = in_flight(world)
+    ended(world, {"status": "ready", "sha256": SHA})
+    name = job_ends(world)
+    ticks(world, 1)
+    assert relayed(world) == ["turn.completed", "conversation.captured"]
+    assert world.hub.pages[-1][1]["run"]["status"] == "succeeded"
+    assert world.hub.reports[-1][1]["phase"] == "failed"
+    assert name in world.k8s.objects["jobs"]
+    ticks(world, 2)
+    assert name in world.k8s.objects["jobs"]
+
+    world.hub.conversations[SHA] = DATA
+    copying.set_result(None)
+    ticks(world, 4)
+    assert relayed(world)[-1] == "conversation.stored"
+    assert name not in world.k8s.objects["jobs"] and world.spoke.runs == {}
+
+
+def test_a_copy_that_never_ends_keeps_the_job_for_a_bounded_time(world):
+    in_flight(world)
+    ended(world, {"status": "ready", "sha256": SHA})
+    name = job_ends(world)
+    ticks(world, 2)
+    assert name in world.k8s.objects["jobs"]
+    world.now += loop._CONVERSATION_LAST_COPY_S
+    ticks(world, 1)
+    assert name not in world.k8s.objects["jobs"] and world.spoke.runs == {}
+    # It may still get there, so nobody said it did not.
+    assert world.agent.conversation == {"status": "ready", "sha256": SHA}
+
+
+def test_one_that_is_not_ready_when_its_job_ends_is_given_up_after_the_report(world):
+    ended(world, {"status": "pending"})
+    name = job_ends(world)
+    ticks(world, 1)
+    calls = [what for _, what in world.timeline if what == "observations" or "outcome" in what]
+    assert calls[-2] == "observations" and "outcome" in calls[-1]
+    assert world.agent.conversation["reason"] == "workload_removed"
+    assert relayed(world)[-1] == "conversation.failed"
+    assert name not in world.k8s.objects["jobs"] and world.spoke.runs == {}
+
+
+def test_an_agent_that_is_gone_does_not_keep_its_job(world):
+    ended(world, {"status": "pending"})
+    ticks(world, 2)
+    name = job_ends(world)
+    world.agent.raise_on = {"/runs/": httpx.ConnectError}
+    ticks(world, 1)
+    assert name not in world.k8s.objects["jobs"] and world.spoke.runs == {}
