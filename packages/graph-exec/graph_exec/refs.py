@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -31,7 +32,11 @@ class RefError(ValueError):
 
 
 class EmptyRef(RefError):
-    """What the reference names is empty."""
+    """What the reference names is empty, or only white space."""
+
+
+class TooLong(RefError):
+    """The references bring in more text than there is room for."""
 
 
 def dumps(value: Any) -> str:
@@ -41,7 +46,10 @@ def dumps(value: Any) -> str:
 def walk(value: Any, path: str) -> Any:
     """The value at `path`. `[*]` maps the rest of the path over a list."""
     steps = [(m.group(1), m.group(2)) for m in _STEP.finditer(path)]
-    return _walk(value, steps, "")
+    try:
+        return _walk(value, steps, "")
+    except RecursionError:
+        raise RefError("the path is too long") from None
 
 
 def _walk(value: Any, steps: list[tuple[str | None, str | None]], done: str) -> Any:
@@ -71,6 +79,28 @@ def _kind(value: Any) -> str:
         return "null"
     return {dict: "an object", list: "a list", str: "text", bool: "true/false"}.get(
         type(value), "a number")
+
+
+def too_deep(value: Any, most: int) -> bool:
+    """Whether lists and objects in `value` are nested over `most` levels.
+    Without recursion, so that everything after it may use it."""
+    level = [value]
+    for _ in range(most + 1):
+        level = [item for one in level if isinstance(one, (dict, list))
+                 for item in (one.values() if isinstance(one, dict) else one)]
+        if not level:
+            return False
+    return True
+
+
+def names_with_braces(value: Any) -> list[str]:
+    """Keys that hold `{{`: a reference is not filled in there."""
+    if isinstance(value, dict):
+        return [str(key) for key in value if "{{" in str(key)] + [
+            name for item in value.values() for name in names_with_braces(item)]
+    if isinstance(value, list):
+        return [name for item in value for name in names_with_braces(item)]
+    return []
 
 
 def _strings(value: Any) -> Iterator[str]:
@@ -116,18 +146,34 @@ def target(text: str) -> tuple[str, str] | None:
     return (match.group(1), match.group(2)) if match else None
 
 
-def fill(value: Any, lookup: Lookup) -> Any:
-    """`value` with every reference replaced, as a new value."""
+def fill(value: Any, lookup: Lookup, most: int = sys.maxsize) -> Any:
+    """`value` with every reference replaced, as a new value. It stops as soon
+    as the references have brought in more than `most` characters: a short
+    text can name a long output very often."""
+    left = most
+
+    def counted(name: str, path: str) -> Any:
+        nonlocal left
+        found = lookup(name, path)
+        left -= len(found if isinstance(found, str) else dumps(found))
+        if left < 0:
+            raise TooLong(f"over {most} characters")
+        return found
+
+    return _fill(value, counted)
+
+
+def _fill(value: Any, lookup: Lookup) -> Any:
     if isinstance(value, dict):
-        return {key: fill(item, lookup) for key, item in value.items()}
+        return {key: _fill(item, lookup) for key, item in value.items()}
     if isinstance(value, list):
-        return [fill(item, lookup) for item in value]
+        return [_fill(item, lookup) for item in value]
     if not isinstance(value, str):
         return value
     whole = _REF.fullmatch(value)
     if whole and not whole.group(1):
         found = lookup(whole.group(2), whole.group(3))
-        if found is None or found == "" or found == [] or found == {}:
+        if _empty(found) or found == [] or found == {}:
             raise EmptyRef(f"{whole.group(2)}{whole.group(3)}")
         return found
 
@@ -156,10 +202,14 @@ def _fill_text(value: str, lookup: Lookup) -> str:
     return "".join(out)
 
 
+def _empty(found: Any) -> bool:
+    return found is None or isinstance(found, str) and not found.strip()
+
+
 def _plain(found: Any, name: str) -> str:
     if isinstance(found, (dict, list)):
         raise RefError(f"{name} is {_kind(found)}: inside a longer text only a plain value fits; "
                        "use it as the whole argument, or name one field of it")
-    if found is None or found == "":
+    if _empty(found):
         raise EmptyRef(name)
     return found if isinstance(found, str) else dumps(found)

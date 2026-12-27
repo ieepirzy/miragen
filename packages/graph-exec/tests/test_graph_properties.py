@@ -38,17 +38,17 @@ def random_graph(rng: random.Random) -> dict:
         nodes.append(node)
     if rng.random() < 0.3:  # written in another order than they depend on each other
         rng.shuffle(nodes)
-    return {"nodes": nodes, "stop_on_error": rng.random() < 0.2}
+    return {"nodes": nodes}
 
 
 def make(seed: int):
     spec = random_graph(random.Random(seed))
-    return spec, parse(spec, World().traits, Limits(max_depth=99))
+    return spec, parse(spec, World().traits)
 
 
 async def run(graph, seed: int, **limits):
     world = World(seed)
-    result = render(await GraphRun(graph, world, Limits(max_depth=99, **limits), graph_id="g").run())
+    result = render(await GraphRun(graph, world, Limits(**limits), graph_id="g").run())
     return world, result
 
 
@@ -57,44 +57,60 @@ def outcome(result):
             for n in result.run.nodes]
 
 
-async def one_at_a_time(graph, world: World) -> dict[str, tuple[str, str]]:
-    """What a careful person would do by hand, written without the engine:
-    walk the nodes in order, one call at a time. id -> (status, output)."""
+def by_hand_order(nodes: list[dict]) -> list[dict]:
+    """The first one as written that can go, then the first of the others..."""
+    todo, order = list(nodes), []
+    while todo:
+        done = {n["id"] for n in order}
+        ready = next(n for n in todo if set(uses(n)) | set(n.get("needs", [])) <= done)
+        todo.remove(ready)
+        order.append(ready)
+    return order
+
+
+def uses(node: dict) -> list[str]:
+    """Nodes whose output it takes: in its arguments, and as its items."""
+    refs = [node["args"]["ref"].strip("<{}>")] if "ref" in node["args"] else []
+    return refs + ([node["each"]] if isinstance(node.get("each"), str) else [])
+
+
+async def one_at_a_time(nodes: list[dict], world: World) -> dict[str, tuple[str, str]]:
+    """What a careful person would do by hand, written without the engine and
+    its parser: one call at a time. id -> (status, output)."""
     done: dict[str, tuple[str, str]] = {}
-    stopped = False
-    for at in graph.order:
-        node = graph.nodes[at]
-        needs = [done[n][0] for n in node.needs]
-        wrong = [s for s in needs if s in ("failed", "timeout", "unknown")]
-        run_it = {"ok": all(s == "ok" for s in needs) and not (graph.stop_on_error and stopped),
-                  "failed": bool(wrong), "always": True}[node.when]
-        refs = [n for n in node.needs if f"{{{{{n}}}}}" in str(node.args)]
-        source = node.each[0] if isinstance(node.each, tuple) else None
-        sources = refs + ([source] if source else [])
+    whole: dict[str, bool] = {}  # every call it was to make was made and ended
+    for node in by_hand_order(nodes):
+        name, each = node["id"], node.get("each")
+        needs = [done[n][0] for n in {*node.get("needs", []), *uses(node)}]
+        run_it = {"ok": all(s == "ok" for s in needs),
+                  "failed": any(s in ("failed", "unknown") for s in needs),
+                  "always": True}[node.get("when", "ok")]
         if not run_it:
-            done[node.id] = ("skipped", "")
+            done[name], whole[name] = ("skipped", ""), False
             continue
-        if any(done[s][0] == "skipped" for s in sources):
-            done[node.id] = ("failed", "")
-            stopped = True
+        if not all(whole[s] for s in uses(node)):
+            done[name], whole[name] = ("failed", ""), False
             continue
-        items = [None] if node.each is None else (
-            node.each if source is None else [x for x in done[source][1].split("\n") if x])
-        if items and any(done[s][1] == "" for s in refs):
-            done[node.id] = ("skipped", "")
+        items = [None] if each is None else each if isinstance(each, list) else [
+            line for line in done[each][1].split("\n") if line]
+        ref = node["args"].get("ref", "").strip("<{}>")
+        if items and ref and done[ref][1] == "":
+            done[name], whole[name] = ("skipped", ""), False
             continue
         results = []
         for i, item in enumerate(items):
-            args = {k: v if not isinstance(v, str) else v.replace("{{item}}", str(item)) for k, v in node.args.items()}
-            for ref in refs:
-                args["ref"] = args["ref"].replace(f"{{{{{ref}}}}}", done[ref][1])
-            results.append(await _result(world, node.tool, args, node.id, i))
-            if results[-1][0] != "ok" and node.exclusive:
+            args = dict(node["args"])
+            if ref:
+                args["ref"] = f"<{done[ref][1]}>"
+            if each is not None:
+                args["item"] = item
+            results.append(await _result(world, node["tool"], args, name, i))
+            if results[-1][0] != "ok" and node["tool"] not in ("look", "miss"):
                 break
         bad = [s for s, _ in results if s != "ok"]
         status = "denied" if "denied" in bad else (bad[0] if bad else "ok")
-        stopped = stopped or status != "ok"
-        done[node.id] = (status, "\n".join(text for _, text in results if text))
+        done[name] = (status, "\n".join(text for _, text in results if text))
+        whole[name] = len(results) == len(items) and not {"denied", "unknown"} & set(bad)
     return done
 
 
@@ -108,9 +124,9 @@ async def _result(world: World, tool: str, args: dict, node_id: str, index: int)
 
 @pytest.mark.parametrize("seed", SEEDS)
 async def test_a_graph_does_what_the_calls_would_do_one_at_a_time(seed):
-    _, graph = make(seed)
+    spec, graph = make(seed)
     _, result = await run(graph, seed)
-    by_hand = await one_at_a_time(graph, World())
+    by_hand = await one_at_a_time(spec["nodes"], World())
     assert {n.node.id: (n.status, n.text) for n in result.run.nodes} == by_hand
 
 

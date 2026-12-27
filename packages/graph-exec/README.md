@@ -25,20 +25,17 @@ a `Dispatcher` that runs one call. Why it is built this way:
 
 | Field | |
 |---|---|
-| `id`, `tool`, `args` | the call. `{{id}}` in an argument is that node's output, `{{id.a[0].b}}` a value in its JSON output. A string that is only a reference keeps the value's type. `\{{` is a literal `{{` |
+| `id`, `tool`, `args` | the call. `{{id}}` in an argument is all of that node's output, `{{id.a[0].b}}` a value in its JSON output. A string that is only a reference keeps the value's type. `\{{` is a literal `{{` |
 | `needs` | nodes that must be over first. Nodes referred to are needed anyway |
 | `each` | a list, or a node id (`files`, `files.items`): one call for each item or line, with `{{item}}` in `args` |
-| `when` | `ok` (default): every needed node succeeded. `failed`: one of them failed or timed out. `always` |
-| `filter` | in order: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`, `{"count": true}` |
+| `when` | `ok` (default): every needed node succeeded. `failed`: one of them failed, timed out or was cut off; a denial is none of these. `always` |
+| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}` |
 | `show` | whether the output is in the result. Default: yes, unless another node uses it. What a call that went wrong said is always shown |
-| `timeout_s` | up to the host's limit |
+| `timeout_s` | for the whole node, from its first call, up to the host's limit |
 
-`stop_on_error: true` on the graph runs the nodes one at a time and starts
-nothing after the first that goes wrong, except nodes with `when: failed` or
-`always`.
-
-A graph is held against the tools' own JSON schemas before anything runs. All
-problems come back at once, each with what to write instead.
+A graph is held against the tools' own JSON schemas (names, simple types and
+choices) before anything runs. The problems come back together, each with what
+to write instead.
 
 ## What it promises
 
@@ -53,14 +50,28 @@ problems come back at once, each with what to write instead.
   nodes that need the call are skipped, with the reason. The others go on. What
   there is, is always returned, also when the host's time runs out: the graph
   stops shortly before that.
-- **Nothing is evaluated.** No expressions, no code. A pattern that could take
-  very long is matched in a child process with a time limit.
-- **Nothing is left out in silence.** The text has about 2,000 tokens for all
-  outputs. What does not fit is kept in a file, and the text says where.
+- **A node's status is what its call said.** A filter that does not fit leaves a
+  successful call successful, so `when: failed` never repeats a change that was
+  made. The result then shows the output as it was, and why the filter did not
+  fit. What a failed call said is not filtered.
+- **A reference gives all of an output or nothing.** If a part is missing (it was
+  too long, some items were not run, a call was cut off, a filter did not fit),
+  the node that refers to it does not run, and the result says why.
+- **Nothing is evaluated.** No expressions, no code. A pattern with special
+  characters is compiled and matched in a child process with a time limit and an
+  empty environment.
+- **Nothing is left out in silence.** The text has 8,000 characters for all
+  outputs, about 2,000 tokens. What does not fit is kept in a file, and the text
+  says where, and whether the file has all of it. If the model cannot open files,
+  give it more: `Limits(result_chars=40_000)`.
+- **An output cannot pass for another one.** The statuses come first, and every
+  output stands under a line `== id`. A line of an output that starts with `== ` or
+  `[... ` gets a space in front. A file with one output has it unchanged; a file
+  with several has the same lines and the same spaces.
 - **Same results, same bytes.** The text holds no times or run ids, so it does
   not disturb a prompt cache. `to_dict()` has the times, the digest of each call's
   arguments and what became of it: `ok`, `failed`, `denied`, `cancelled` (it never
-  ran) or `unknown` (cut off while it ran).
+  ran) or `unknown` (cut off while it ran). Nothing in it comes from an output.
 
 ## Use
 
@@ -94,8 +105,8 @@ What only the host can get right:
   arguments, so the model can make that call by itself.
 - If the turn has limits of its own, pass `left=lambda: Left(seconds=..., calls=...)`.
 - `ToolTraits(structured=True)` for a tool that gives structured content. If it is
-  missing once (a hook changed the output), a node that needs a value from it
-  fails; the text is not parsed in its place.
+  missing once (a hook changed the output), the text is not parsed in its place:
+  a node that needs a value from it does not run.
 - When `call()` is cancelled, end what it started before returning.
 
 `help_text(limits)` and `input_schema(tools)` give the description and the JSON

@@ -8,29 +8,36 @@ Everything that varies is in `to_dict()`.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from graph_exec import refs
-from graph_exec.engine import CallRun, GraphRun, NodeRun, one_line
+from graph_exec.engine import CallRun, GraphRun, NodeRun, call_name
 from graph_exec.protocol import Spill
 
 # The order the statuses are listed in: what needs attention first.
 _LISTED = ("failed", "timeout", "unknown", "denied", "cancelled", "skipped", "ok")
 _NAMES = {"unknown": "cut off while it ran"}
 MIN_SHARE = 400  # characters: a smaller piece of an output is not worth its header
+# A line of an output that starts like one of ours, after anything that may
+# read as the end of a line.
+_LIKE_OURS = re.compile(r"(^|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])(?=== |\[\.\.\. )")
 
 
 @dataclass(frozen=True)
 class GraphResult:
-    ok: bool  # every node succeeded, or was skipped because of its own condition
+    # Every node succeeded, with all its items, or was skipped because of its
+    # `when`.
+    ok: bool
     text: str
     run: GraphRun
-    spilled: dict[str, str]  # "node" or "node[2]" -> where its whole output is
+    spilled: dict[str, str]  # "node" or "node[2]" -> the file its output is in
 
     def to_dict(self) -> dict[str, Any]:
-        """For the host's records: times, digests, sizes. Arguments and
-        outputs are left out; the host's own record of each call has them."""
+        """For the host's records: times, digests, sizes. Nothing in it comes
+        from an argument, an output or a tool's own message; the host's own
+        record of each call has those."""
         run = self.run
         return {
             "graph_id": run.graph_id,
@@ -38,12 +45,12 @@ class GraphResult:
             "duration_ms": _ms(run.began, run.over),
             "nodes": [{
                 "id": node.node.id, "tool": node.node.tool, "status": node.status,
-                "reason": node.reason,
+                "reason": node.recorded_reason, "left_out": node.left_out,
                 "calls": [{
                     "index": call.index, "args_digest": call.args_digest, "status": call.status,
-                    "outcome": call.outcome,
+                    "outcome": call.outcome, "cut": call.cut, "filter_did_not_fit": bool(call.misfit),
                     "output_chars": call.output_chars, "kept_chars": len(call.text),
-                    "spilled": self.spilled.get(_name(node, call)),
+                    "spilled": self.spilled.get(call_name(node, call)),
                     "start_ms": _ms(run.began, call.started),
                     "duration_ms": _ms(call.started, call.ended),
                 } for call in node.calls],
@@ -55,26 +62,33 @@ def _ms(start: float | None, end: float | None) -> float | None:
     return None if start is None or end is None else round((end - start) * 1000, 1)
 
 
+@dataclass(frozen=True)
+class _Section:
+    name: str
+    frame: str  # its first line or two, ours
+    text: str  # as the tool gave it, or a filter left it
+    whole: bool  # nothing is missing from `text`
+
+
 def render(run: GraphRun, spill: Spill | None = None) -> GraphResult:
     most = run.limits.result_chars
     head = _summary(run.nodes, most // 2)
-    sections = [(_title(node, call), body, _name(node, call))
-                for node in run.nodes for call in node.calls
-                if (node.node.show or call.status != "ok") and (body := _said(call))]
+    sections = [_section(node, call, body) for node in run.nodes for call in node.calls
+                if (node.node.show or call.status != "ok" or call.misfit) and (body := _said(call))]
     spilled: dict[str, str] = {}
     body = _sections(sections, most - len(head), spill, spilled)
-    ok = run.stopped is None and all(node.status in ("ok", "skipped") for node in run.nodes)
+    ok = all(node.status == "ok" and not node.left_out or node.by_condition for node in run.nodes)
     # Half a surrogate pair (JSON can hold one) could not be sent as UTF-8.
     text = (head + body).encode("utf-8", "replace").decode("utf-8")
     return GraphResult(ok=ok, text=text, run=run, spilled=spilled)
 
 
-def _name(node: NodeRun, call: CallRun) -> str:
-    return node.node.id if call.index is None else f"{node.node.id}[{call.index}]"
-
-
-def _title(node: NodeRun, call: CallRun) -> str:
-    return f"{_name(node, call)}{' ' + call.label if call.label else ''}"
+def _section(node: NodeRun, call: CallRun, body: str) -> _Section:
+    name = call_name(node, call)
+    frame = f"\n== {name}{' ' + call.label if call.label else ''}\n"
+    if call.misfit:
+        frame += f"(the filter did not fit: {call.misfit})\n"
+    return _Section(name, frame, body, whole=not call.cut)
 
 
 def _said(call: CallRun) -> str:
@@ -91,8 +105,9 @@ def _said(call: CallRun) -> str:
 
 def _summary(nodes: list[NodeRun], most: int) -> str:
     """Every node's status. It comes before any output, so an output that
-    imitates it cannot pass for it. Reasons are shortened, then left out,
-    when there are too many of them; a status never is."""
+    imitates it cannot pass for it. When there is too little room, the reasons
+    are shortened, then left out. Statuses stay, and so does every word on
+    something that is missing."""
     for reason in (200, 80, 0):
         text = _statuses(nodes, reason)
         if len(text) <= most:
@@ -106,32 +121,53 @@ def _statuses(nodes: list[NodeRun], reason: int) -> str:
         found = [node for node in nodes if node.status == status]
         name = _NAMES.get(status, status)
         if reason and status != "ok":
-            for why in dict.fromkeys(node.reason for node in found):
-                ids = ", ".join(node.node.id for node in found if node.reason == why)
-                out.append(f"{name}: {ids}" + (f" ({one_line(why, reason)})" if why else ""))
+            whys = {id(node): "; ".join(filter(None, (node.why(reason), *_missing(node))))
+                    for node in found}
+            for why in dict.fromkeys(whys.values()):
+                ids = ", ".join(node.node.id for node in found if whys[id(node)] == why)
+                out.append(f"{name}: {ids}" + (f" ({why})" if why else ""))
         elif found:
-            out.append(f"{name}: "
-                       + ", ".join(node.node.id + (_note(node) if reason else "") for node in found))
+            notes = _notes if reason else _short_notes
+            out.append(f"{name}: " + ", ".join(
+                node.node.id + (f" ({', '.join(said)})" if (said := notes(node)) else "")
+                for node in found))
     return "\n".join(out) + "\n"
 
 
-def _note(node: NodeRun) -> str:
+def _missing(node: NodeRun) -> list[str]:
+    """What is not there although the status does not say so."""
     notes = []
-    if node.node.each is not None:
-        notes.append(f"{len(node.calls)} calls")
     if node.left_out:
         notes.append(f"{node.left_out} more items were NOT run")
     if any(call.cut for call in node.calls):
         notes.append("output cut")
-    if not node.text:
-        if node.calls:
-            notes.append("no output")
-    elif not node.node.show:
+    return notes
+
+
+def _short_notes(node: NodeRun) -> list[str]:
+    return ([f"{node.not_run} NOT run"] if node.not_run else []) + (
+        ["cut"] if any(call.cut for call in node.calls) else [])
+
+
+def _notes(node: NodeRun) -> list[str]:
+    """Beside an `ok`."""
+    notes = [f"{len(node.calls)} calls"] if node.node.each is not None else []
+    notes += _missing(node)
+    if any(call.misfit for call in node.calls):
+        notes.append("the filter did not fit")
+    elif node.text and not node.node.show:
         notes.append(f"{node.text.count(chr(10)) + 1} lines hidden")
-    return f" ({', '.join(notes)})" if notes else ""
+    if node.calls and not node.text:
+        notes.append("no output")
+    return notes
 
 
-def _sections(sections: list[tuple[str, str, str]], room: int, spill: Spill | None,
+def _safe(text: str) -> str:
+    """An output cannot look like one of our own lines."""
+    return _LIKE_OURS.sub(r"\1 ", text)
+
+
+def _sections(sections: list[_Section], room: int, spill: Spill | None,
               spilled: dict[str, str]) -> str:
     """The outputs, each cut to a fair share of `room`: a short one leaves
     what it does not use to the others."""
@@ -141,22 +177,24 @@ def _sections(sections: list[tuple[str, str, str]], room: int, spill: Spill | No
     left_out = ""
     if len(sections) > fits:
         rest = sections[fits:]
-        kept = _keep("\n".join(f"\n== {title}\n{text}" for title, text, _ in rest), spill)
+        # Several outputs in one file need our lines between them, there too.
+        kept = _keep("\n".join(one.frame + _safe(one.text) for one in rest), spill)
         if kept:
-            spilled.update((name, kept) for _, _, name in rest)
+            spilled.update((one.name, kept) for one in rest)
+        what = "all of them" if all(one.whole for one in rest) else "what there is of them"
         left_out = (f"\n== {len(rest)} more outputs do not fit; "
-                    + (f"all of them: {kept}\n" if kept else "they were not kept\n"))
+                    + (f"{what}: {kept}\n" if kept else "they were not kept\n"))
         sections = sections[:fits]
         room -= len(left_out)
-    framed = [f"\n== {title}\n" for title, _, _ in sections]
-    shares = _shares([len(frame) + len(text) + 1 for frame, (_, text, _)
-                      in zip(framed, sections, strict=True)], room)
+    texts = [_safe(one.text) for one in sections]
+    shares = _shares([len(one.frame) + len(text) + 1 for one, text
+                      in zip(sections, texts, strict=True)], room)
     out = []
-    for frame, share, (_, text, name) in zip(framed, shares, sections, strict=True):
+    for one, text, share in zip(sections, texts, shares, strict=True):
         body = text if text.endswith("\n") else text + "\n"
-        if len(frame) + len(body) > share:
-            body = _cut(text, share - len(frame), spill, spilled, name)
-        out.append(frame + body)
+        if len(one.frame) + len(body) > share:
+            body = _cut(one, text, share - len(one.frame), spill, spilled)
+        out.append(one.frame + body)
     return "".join(out) + left_out
 
 
@@ -175,15 +213,17 @@ def _keep(text: str, spill: Spill | None) -> str | None:
     return spill(text) if spill is not None else None
 
 
-def _cut(text: str, most: int, spill: Spill | None, spilled: dict[str, str], name: str) -> str:
-    """The start and the end of `text`, whole lines where possible, and
-    where the rest is."""
-    kept = _keep(text, spill)
+def _cut(one: _Section, text: str, most: int, spill: Spill | None, spilled: dict[str, str]) -> str:
+    """The start and the end of `text`, whole lines where possible, and where
+    the rest is. The file has the output as it was."""
+    kept = _keep(one.text, spill)
+    where = "the rest was not kept"
     if kept:
-        spilled[name] = kept
-    where = f"all of it: {kept}" if kept else "the rest was not kept"
+        spilled[one.name] = kept
+        where = (f"all of it: {kept}" if one.whole
+                 else f"not all of it, but {len(one.text):,} characters: {kept}")
     marker = f"[... {{}} characters cut; {where} ...]\n"
-    room = most - len(marker) - 12  # the number, two newlines
+    room = most - len(marker) - 16  # the number, two newlines, a space
     if room < 40:
         return (marker.format(f"{len(text):,}"))[:max(0, most)]
     front, back = text[:room - room // 2], text[-(room // 2):]
@@ -193,4 +233,4 @@ def _cut(text: str, most: int, spill: Spill | None, spilled: dict[str, str], nam
         back = back[at + 1:]
     gone = len(text) - len(front) - len(back)
     end = "" if back.endswith("\n") else "\n"
-    return f"{front}\n{marker.format(f'{gone:,}')}{back}{end}"
+    return f"{front}\n{marker.format(f'{gone:,}')}{_safe(back)}{end}"

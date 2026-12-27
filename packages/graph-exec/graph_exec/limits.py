@@ -8,18 +8,17 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class Limits:
     max_nodes: int = 32
-    max_depth: int = 8  # nodes on the longest chain
-    max_fan_out: int = 16  # nodes that wait on one node
     max_each: int = 16  # calls one `each` node may make
     max_calls: int = 128  # calls the whole graph could make
     max_parallel: int = 8
     args_chars: int = 20_000  # one node's arguments as written
     resolved_args_chars: int = 100_000  # the same, references filled in
-    # One call's output. The rest is dropped, and a node that refers to the
-    # output fails instead of working on part of it.
+    # One call's output. What is over it is dropped, and a node that refers to
+    # the output fails instead of working on part of it.
     output_chars: int = 1_000_000
-    # The whole result text: about 2,000 tokens at 4 characters a token. At
-    # least 2,000 characters, so that every node's status always fits.
+    # The whole result text: about 2,000 tokens at 4 characters a token. For a
+    # model that cannot open the files with the rest, set it higher. At least
+    # 2,000 characters, so that every node's status always fits.
     result_chars: int = 8_000
     node_timeout_s: float = 120.0
     max_node_timeout_s: float = 600.0

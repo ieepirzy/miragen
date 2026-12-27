@@ -54,8 +54,8 @@ class Outer:
         self.log: list[tuple[str, str]] = []  # (tool, outcome), in the harness's words
 
     def tools(self) -> tuple[ToolSpec, ...]:
-        text = {"type": "object", "properties": {"q": {"type": "string"}, "n": {
-            "anyOf": [{"type": "integer"}, {"type": "null"}]}}, "required": ["q"]}
+        text = {"type": "object", "properties": {
+            "q": {"type": "string"}, "n": {"type": ["integer", "null"]}}, "required": ["q"]}
         return tuple(ToolSpec(name, "", text, read_only=name in ("find", "read"),
                               structured=name == "find") for name in [*self._tools, "graph"])
 
@@ -154,7 +154,7 @@ async def test_the_graph_is_held_against_the_schemas_before_anything_runs(tmp_pa
                  {"id": "d", "tool": "graph", "args": {"q": "x"}})
     text = str(error.value)
     assert "node 'a': read's 'q' is of type string, not 3" in text
-    assert "node 'b': read's 'n' is none of the kinds it can be" in text
+    assert "node 'b': read's 'n' is of type integer or null" in text
     assert "node 'c': read has no argument 'query'" in text
     assert "node 'd': 'graph' cannot be a node: a graph cannot hold a graph" in text
     assert outer.log == []

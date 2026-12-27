@@ -7,6 +7,7 @@ import json
 import pytest
 
 from graph_exec import GraphError, Limits, ToolTraits, help_text, input_schema, parse
+from graph_exec import filters
 from graph_exec.spec import NODE_KEYS
 
 TOOLS = {
@@ -60,7 +61,11 @@ def node(id="a", tool="search", **more):
     ({"id": "a", "tool": "search", "filter": [{"head": "20"}]}, '"head" takes a number of lines'),
     ({"id": "a", "tool": "search", "filter": [{"head": True}]}, '"head" takes a number of lines'),
     ({"id": "a", "tool": "search", "filter": [{"head": 5, "grep": "x"}]}, "an object with one key"),
-    ({"id": "a", "tool": "search", "filter": [{"grep": "("}]}, "not a valid regular expression"),
+    ({"id": "a", "tool": "search", "filter": [{"grep": "a\0"}]}, "without NUL"),
+    ({"id": "a", "tool": "search", "filter": [{"grep": "a\ud800"}]}, "without NUL or half characters"),
+    ({"id": "a", "tool": "search", "filter": [{"grep": "a{{b}}"}]}, "for literal braces write \\{\\{"),
+    ({"id": "a", "tool": "search", "filter": [{"json": "{{b}}"}]}, '"json" cannot hold a reference'),
+    ({"id": "a", "tool": "search", "args": {"q": [{"{{b}}": 1}]}}, "a reference works only in a value"),
     ({"id": "a", "tool": "search", "filter": [{"json": "a[?(@.b)]"}]}, "takes a path like"),
     ({"id": "a", "tool": "search", "filter": "head"}, '"filter" is a list'),
     ({"id": "a", "tool": "search", "show": "no"}, '"show" is true or false'),
@@ -84,6 +89,18 @@ def test_every_problem_is_reported_at_once():
     assert "needs the argument 'path'" in text
     assert "did you mean 'needs'" in text
     assert "two nodes have the id 'b'" in text
+
+
+def test_arguments_that_are_too_deep_are_a_problem_of_the_graph():
+    value: dict = {}
+    for _ in range(3_000):
+        value = {"a": value}
+    assert "over 64 levels deep" in problems(node(args={"v": value}))
+
+
+def test_a_long_chain_and_many_readers_of_one_node_are_fine():
+    chain = [node(f"n{i}", needs=[f"n{i - 1}"] if i else []) for i in range(16)]
+    assert len(check(*chain, *[node(f"r{i}", needs=["n0"]) for i in range(16)]).order) == 32
 
 
 def test_a_long_list_of_problems_is_cut():
@@ -128,10 +145,6 @@ def test_a_reference_cannot_reach_an_argument_that_is_run_as_code():
 
 @pytest.mark.parametrize(("nodes", "limits", "says"), [
     ([node(f"n{i}") for i in range(4)], Limits(max_nodes=3), "4 nodes; the limit is 3"),
-    ([node("n0")] + [node(f"n{i}", needs=[f"n{i - 1}"]) for i in range(1, 4)], Limits(max_depth=3),
-     "the longest chain has 4 nodes; the limit is 3"),
-    ([node("n0")] + [node(f"n{i}", needs=["n0"]) for i in range(1, 5)], Limits(max_fan_out=3),
-     "4 nodes need 'n0'; the limit is 3"),
     ([node("a", args={"q": "{{item}}"}, each=list("abcd"))], Limits(max_each=3), "4 items; the limit is 3"),
     ([node("a"), node("b", args={"q": "{{item}}"}, each="a")], Limits(max_each=5, max_calls=5),
      "could make 6 calls"),
@@ -159,4 +172,8 @@ def test_the_schema_names_every_field_and_is_stable():
     assert tuple(items) == NODE_KEYS
     assert items["tool"]["enum"] == ["a", "b"]
     assert json.dumps(schema) == json.dumps(input_schema(["a", "b"]))
-    assert "max 16" in help_text(Limits())
+    about = help_text(Limits())
+    assert "max 16" in about and "2000 tokens" in about
+    # Everything a model can write is explained to it.
+    assert all(key in about for key in NODE_KEYS if key not in ("id", "tool"))
+    assert all(f'{{"{name}":' in about for name in filters.NAMES) and "\\{{" in about
