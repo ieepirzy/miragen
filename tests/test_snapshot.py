@@ -958,6 +958,13 @@ class TestProfileRevision:
         profile = talk.snapshot(Cut(run_id=run.run_id)).profile
         assert (profile.model, profile.snapshot_sha256) == (None, None)
 
+    async def test_a_reported_model_is_not_taken_for_the_one_in_the_profile(self, talk):
+        run = talk.start("hi")
+        run = talk.store.annotate(run, timing=RunTiming(turns=[
+            TurnTiming(turn_id="t", model="reported-1", effort="low")]))
+        profile = talk.snapshot(Cut(run_id=run.run_id)).profile
+        assert (profile.model, profile.effort) == (None, "low")
+
     async def test_the_hash_of_the_profile_once_a_record_has_it(self, talk):
         run = talk.start("hi").model_copy(update={"profile_canonical_sha256": "c" * 64})
         snapshot = take_snapshot([], [run], instance="default", cut=Cut(run_id=run.run_id))

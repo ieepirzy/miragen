@@ -166,7 +166,7 @@ Times decide only this, `at`, and which other runs had started by then.
 | `messages` | pydantic-ai's stored messages, except that joined requests are taken apart and an input from the run record is rebuilt (above) |
 | `turns` | `[{run_id, start, trigger, requested_by}]`: which run each part of `messages` belongs to, what started that run, and for whom, as its caller said. Null where it is not known. The last one is the run of the cut |
 | `held`, `missing_runs`, `other_runs`, `as_sent`, `left_out` | above |
-| `profile` | `agent`, `model`, `effort`, `harness`, `harness_revision`, `profile_canonical_sha256`, `environment_revision`, `snapshot_sha256`; null for what was not recorded |
+| `profile` | `agent`, `model`, `effort`, `harness`, `harness_revision`, `profile_canonical_sha256`, `environment_revision`, `snapshot_sha256`; null for what was not recorded. `model` is the profile's, not the one a provider reported back |
 | `workspace` | `{"captured": false}`: room for the files, which v1 never carries |
 
 Every field must be there, those inside `turns`, `other_runs`, `profile` and `workspace`

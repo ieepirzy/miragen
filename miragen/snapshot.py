@@ -105,6 +105,7 @@ class ProfileRevision(_Part):
     filled in from the profile the agent has now."""
 
     agent: str
+    # The profile's, not what a provider reported back.
     model: str | None
     effort: str | None
     harness: str | None
@@ -666,7 +667,7 @@ def _profile_revision(run: RunRecord) -> ProfileRevision:
     turn = run.timing.turns[-1] if run.timing and run.timing.turns else None
     return ProfileRevision(
         agent=run.agent_name,
-        model=run.model or (turn.model if turn else None),
+        model=run.model,
         effort=turn.effort if turn else None,
         harness=turn.harness if turn else None,
         harness_revision=turn.harness_revision if turn else None,
