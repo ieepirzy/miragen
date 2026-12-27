@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import re
 import time
 
 import pytest
 
 from graph_exec import filters, refs
 
-DATA = {"a": {"text": "hello\n", "items": [{"n": 1}, {"n": 2}], "zero": 0, "none": None, "no": ""}}
+DATA = {"a": {"text": "hello\n", "items": [{"n": 1}, {"n": 2}], "zero": 0, "none": None, "no": "",
+              "blank": " \n\t"}}
 
 
 def lookup(name, path):
@@ -41,7 +43,8 @@ def test_a_reference_that_does_not_fit_says_why(value, says):
         refs.fill(value, lookup)
 
 
-@pytest.mark.parametrize("value", ["{{a.no}}", "x{{a.no}}", "{{a.none}}", "x{{a.none}}"])
+@pytest.mark.parametrize("value", ["{{a.no}}", "x{{a.no}}", "{{a.none}}", "x{{a.none}}", "{{a.blank}}",
+                                   "build/{{a.blank}}"])
 def test_an_empty_value_is_never_put_into_arguments(value):
     with pytest.raises(refs.EmptyRef):
         refs.fill(value, lookup)
@@ -57,8 +60,6 @@ def test_text_brought_in_by_a_reference_is_not_read_again():
     ([{"grep": "b|c"}], "a\nb\nc\n", "b\nc"),
     ([{"grep": "^b+$"}], "a\nbbb\nbbc\n", "bbb"),
     ([{"grep": "z"}], "a\n", ""),
-    ([{"count": True}], "a\nb\n", "2"),
-    ([{"count": True}], "[1,2,3]", "3"),
     ([{"grep": "a"}, {"tail": 1}], "a1\nb\na2\n", "a2"),
     ([{"json": "x[*].n"}], '{"x":[{"n":1},{"n":2}]}', "[1,2]"),
     ([{"json": "[0].n"}, {"head": 1}], '[{"n":"p\\nq"}]', "p"),
@@ -77,9 +78,64 @@ async def test_a_pattern_that_never_ends_is_stopped(monkeypatch):
     assert time.monotonic() - began < 5
 
 
-@pytest.mark.parametrize("pattern", ["(a+)+$", "a*a*b", "a{2}", "(x)\\1", "ab?"])
-def test_patterns_that_could_take_long_never_run_in_this_process(pattern):
-    assert filters._CAN_BE_SLOW.search(pattern)
+async def test_a_pattern_is_neither_compiled_nor_run_in_this_process(monkeypatch):
+    def never(*args):
+        raise AssertionError("compiled here")
+
+    monkeypatch.setattr(re, "compile", never)
+    for pattern in (".", "a|b", "[ab]", "^a", "a$", "a*", "a?", "a+", "a{2}", "(a)", "\\x61", "(?i)A"):
+        assert filters.check({"grep": pattern}) is None
+        assert await filters.wrong_patterns([pattern]) == {}
+        assert (await filters.apply(({"grep": pattern},), "aa\nb"))[0]
+    assert (await filters.apply(({"grep": "a b"},), "a\na b\n"))[0] == "a b"
+
+
+async def test_the_child_gets_nothing_of_this_process(monkeypatch, tmp_path):
+    monkeypatch.setenv("SOME_API_KEY", "secret")
+    monkeypatch.setattr(filters, "_CHILD", """
+import json, os, sys
+sys.stdin.read()
+print(json.dumps([" ".join(os.environ)]))
+""")
+    with pytest.raises(filters.FilterError) as error:
+        await filters.apply(({"grep": "a*"},), "a")
+    assert "SOME_API_KEY" not in str(error.value) and "PATH" not in str(error.value)
+
+
+async def test_a_child_that_breaks_is_not_an_empty_answer(monkeypatch):
+    monkeypatch.setattr(filters, "_CHILD", "raise SystemExit(3)")
+    with pytest.raises(filters.FilterError, match="could not be run"):
+        await filters.apply(({"grep": "a*"},), "a")
+    assert await filters.wrong_patterns(["a*"]) == {}
+
+
+async def test_a_pattern_that_takes_long_to_compile_is_stopped(monkeypatch):
+    monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(filters, "_CHILD", "import time; time.sleep(30)")
+    began = time.monotonic()
+    assert "too long to read" in (await filters.wrong_patterns(["x", "a*"]))["a*"]
+    assert time.monotonic() - began < 5
+
+
+def test_the_size_is_counted_while_references_are_filled_in():
+    looked = []
+
+    def big(name, path):
+        looked.append(name)
+        return "x" * 60
+
+    with pytest.raises(refs.TooLong):
+        refs.fill({"a": "{{a}}" * 50, "b": ["{{a}}"] * 50}, big, 100)
+    assert len(looked) == 2
+    assert refs.fill("{{a}}", big, 60) == "x" * 60
+
+
+def test_how_deep_a_value_is():
+    value: list = []
+    for _ in range(5_000):
+        value = [value]
+    assert refs.too_deep(value, 64)
+    assert refs.too_deep([[[1]]], 2) and not refs.too_deep([[[1]]], 3)
 
 
 async def test_json_from_something_else_says_what_it_got():

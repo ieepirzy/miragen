@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 
 import pytest
@@ -15,8 +16,8 @@ def node(id, tool="look", **more):
     return {"id": id, "tool": tool, **more}
 
 
-async def go(world, *nodes, limits=Limits(), **graph):
-    return await run_graph({"nodes": list(nodes), **graph}, world, limits, graph_id="g")
+async def go(world, *nodes, limits=Limits()):
+    return await run_graph({"nodes": list(nodes)}, world, limits, graph_id="g")
 
 
 def statuses(result):
@@ -24,7 +25,7 @@ def statuses(result):
 
 
 def reasons(result):
-    return {n.node.id: n.reason for n in result.run.nodes}
+    return {n.node.id: n.why() for n in result.run.nodes}
 
 
 # ── what flows between nodes ─────────────────────────────────────────────
@@ -33,10 +34,10 @@ async def test_an_output_reaches_the_next_call_and_only_the_last_is_shown():
     world.add("list", fixed("a.py\nb.py\nc.txt\n"), read_only=True)
     world.add("echo", echo, read_only=True)
     result = await go(world, node("files", "list", filter=[{"grep": "py$"}]),
-                      node("n", "echo", args={"value": "{{files}}"}, filter=[{"count": True}]))
+                      node("n", "echo", args={"value": "{{files}}"}, filter=[{"tail": 1}]))
     assert world.calls[1].args == {"value": "a.py\nb.py"}
     assert result.ok
-    assert result.text == "ok: files (2 lines hidden), n\n\n== n {\"value\":\"a.py\\nb.py\"}\n2\n"
+    assert result.text == "ok: files (2 lines hidden), n\n\n== n {\"value\":\"a.py\\nb.py\"}\nb.py\n"
 
 
 async def test_each_makes_one_call_per_line_and_per_json_item():
@@ -150,14 +151,6 @@ async def test_a_denial_is_an_answer_not_a_failure_to_work_around():
     assert statuses(result) == {"a": "denied", "b": "skipped"}
 
 
-async def test_stop_on_error_starts_nothing_after_the_first_failure():
-    world = World()
-    result = await go(world, node("a"), node("b", "break"), node("c"), node("d", "change"),
-                      node("clean", "change", needs=["b"], when="always"), stop_on_error=True)
-    assert statuses(result) == {"a": "ok", "b": "failed", "c": "skipped", "d": "skipped", "clean": "ok"}
-    assert reasons(result)["c"] == "stopped after b failed"
-
-
 async def test_a_changing_each_stops_at_the_first_item_that_goes_wrong():
     world = World()
 
@@ -167,22 +160,8 @@ async def test_a_changing_each_stops_at_the_first_item_that_goes_wrong():
     world.add("apply", second_fails)
     result = await go(world, node("a", "apply", each=["x", "y", "z"], args={"v": "{{item}}"}))
     assert [c.index for c in world.calls] == [0, 1]
-    assert reasons(result)["a"] == "1 of 3 calls ok; a[1]: exit 2"
+    assert reasons(result)["a"] == "1 done, [1] failed: exit 2, 1 not run"
     assert [c.status for c in result.run.nodes[0].calls] == ["ok", "failed", "skipped"]
-
-
-async def test_a_filter_does_not_hide_an_error():
-    world = World()
-    world.add("test", fixed("Traceback: boom\n", "failed", reason="exit 1"))
-    result = await go(world, node("a", "test", filter=[{"grep": "passed"}]),
-                      node("b", "test", filter=[{"json": "x"}]))
-    assert result.text.count("Traceback: boom") == 2
-
-
-async def test_a_filter_that_does_not_fit_fails_the_node():
-    result = await go(World(), node("a", filter=[{"json": "x"}]))
-    assert statuses(result) == {"a": "failed"}
-    assert "not JSON" in reasons(result)["a"]
 
 
 # ── time ─────────────────────────────────────────────────────────────────
@@ -399,6 +378,7 @@ async def test_a_long_output_is_cut_in_the_middle_and_kept_whole(tmp_path):
     with open(path) as kept:
         assert kept.read() == long
     assert (tmp_path / "spill").stat().st_mode & 0o777 == 0o700
+    assert os.stat(path).st_mode & 0o777 == 0o600
     again = await run_graph(spec, world, limits, spill=DirSpill(tmp_path / "spill"))
     assert again.text == result.text
 
@@ -438,13 +418,17 @@ async def test_the_record_has_the_times_and_the_text_does_not():
 def test_old_spill_files_go(tmp_path):
     spill = DirSpill(tmp_path)
     paths = [spill(f"text {i}") for i in range(5)]
-    assert spill.prune(keep=3) == 2
+    crashed, written_now = tmp_path / ".ab12.txt.0f3c", tmp_path / ".cd34.txt.9a8b"
+    crashed.write_text("half")
+    written_now.write_text("half")
+    os.utime(crashed, (0, 0))
+    assert spill.prune(keep=3) == 3
     assert spill.prune(keep=3, max_age_s=-1) == 3
-    assert not list(tmp_path.iterdir()) and len(set(paths)) == 5
+    assert list(tmp_path.iterdir()) == [written_now] and len(set(paths)) == 5
 
 
 async def test_the_record_says_what_became_of_each_call():
-    """`outcome` is about the call; `status` also counts filters and limits."""
+    """`outcome` is about the call; `status` also counts limits."""
     world = World()
     world.add("lost", fixed("", status="unknown"))
     world.add("closing", fixed("", status="cancelled"))
@@ -456,7 +440,7 @@ async def test_the_record_says_what_became_of_each_call():
     record = {n["id"]: (n["status"], [c["outcome"] for c in n["calls"]])
               for n in result.to_dict()["nodes"]}
     assert record == {
-        "fine": ("failed", ["ok"]), "lost": ("unknown", ["unknown"]),
+        "fine": ("ok", ["ok"]), "lost": ("unknown", ["unknown"]),
         "closing": ("cancelled", ["cancelled"]), "plan_b": ("ok", ["ok"]),
         "hang": ("timeout", ["unknown"]), "each": ("failed", ["failed", "cancelled"])}
     assert "cut off while it ran: lost" in result.text
@@ -479,18 +463,21 @@ async def test_a_missing_value_is_not_read_from_the_text():
     world = World()
     world.add("rows", fixed('[{"n": 1}, {"n": 2}]'), **STRUCTURED)
     result = await go(world, node("json", "rows", filter=[{"json": "[0].n"}]),
-                      node("count", "rows", filter=[{"count": True}]), node("a", "rows"),
+                      node("later", "rows", filter=[{"grep": "n"}, {"json": "[0].n"}]), node("a", "rows"),
                       node("path", args={"q": "{{a[0].n}}"}), node("each", each="a", args={"q": "{{item}}"}),
-                      node("text", args={"q": "{{a}}"}), node("lines", "rows", filter=[{"grep": "n"}, {"count": True}]))
-    assert statuses(result) == {"json": "failed", "count": "failed", "a": "ok", "path": "failed",
-                                "each": "failed", "text": "ok", "lines": "ok"}
-    for name in ("json", "count", "path", "each"):
+                      node("text", args={"q": "{{a}}"}), node("lines", "rows", filter=[{"grep": "n"}]),
+                      node("line", each="lines", args={"q": "{{item}}"}),
+                      node("used", args={"q": "{{json}}"}))
+    assert statuses(result) == {"json": "ok", "later": "ok", "a": "ok", "path": "failed", "each": "failed",
+                                "text": "ok", "lines": "ok", "line": "ok", "used": "failed"}
+    for name in ("path", "each"):
         assert "structured content is missing" in reasons(result)[name]
+    assert result.text.count("(the filter did not fit: its structured content is missing") == 2
+    assert result.run.nodes[7].calls[0].args == {"q": '[{"n": 1}, {"n": 2}]'}
     world.add("rows", fixed("2 rows", structured=[{"n": 1}, {"n": 2}]), **STRUCTURED)
     result = await go(world, node("json", "rows", filter=[{"json": "[0].n"}]),
-                      node("count", "rows", filter=[{"count": True}]), node("a", "rows"),
-                      node("each", each="a", args={"q": "{{item.n}}"}))
-    assert result.ok and "== json\n1\n" in result.text and "== count\n2\n" in result.text
+                      node("a", "rows"), node("each", each="a", args={"q": "{{item.n}}"}))
+    assert result.ok and "== json\n1\n" in result.text
     # Null is a value too, but no list.
     world.add("rows", fixed("[1]", structured=None), read_only=True)
     assert "== json\n1\n" in (await go(world, node("json", "rows", filter=[{"json": "[0]"}]))).text

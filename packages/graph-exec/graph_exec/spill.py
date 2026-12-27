@@ -7,6 +7,7 @@ import hashlib
 import os
 import secrets
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 
@@ -37,17 +38,24 @@ class DirSpill:
         return str(path)
 
     def prune(self, *, keep: int = 500, max_age_s: float = 7 * 86_400) -> int:
-        """Delete files past the newest `keep` or older than `max_age_s`;
-        return how many. For the host to call when it starts."""
-        try:
-            found = sorted(((p.stat().st_mtime, p) for p in self.root.glob("*.txt")
-                            if p.is_file() and not p.is_symlink()), reverse=True)
-        except OSError:
-            return 0
-        oldest, gone = time.time() - max_age_s, 0
-        for at, (mtime, path) in enumerate(found):
-            if at >= keep or mtime < oldest:
-                with contextlib.suppress(OSError):
-                    path.unlink()
-                    gone += 1
+        """Delete files past the newest `keep` or older than `max_age_s`, and
+        what a crash left half written; return how many. For the host to call
+        when it starts."""
+        now = time.time()
+        kept = sorted(self._files("*.txt"), reverse=True)
+        old = [path for at, (mtime, path) in enumerate(kept)
+               if at >= keep or mtime < now - max_age_s]
+        # Another process may be writing one right now, but not for an hour.
+        old += [path for mtime, path in self._files(".*.txt.*") if mtime < now - 3_600]
+        gone = 0
+        for path in old:
+            with contextlib.suppress(OSError):
+                path.unlink()
+                gone += 1
         return gone
+
+    def _files(self, pattern: str) -> Iterator[tuple[float, Path]]:
+        for path in self.root.glob(pattern):
+            with contextlib.suppress(OSError):
+                if path.is_file() and not path.is_symlink():
+                    yield path.stat().st_mtime, path

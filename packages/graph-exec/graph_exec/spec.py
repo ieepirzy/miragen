@@ -17,21 +17,25 @@ from graph_exec.limits import DEFAULT, Limits
 from graph_exec.protocol import ToolTraits
 
 NODE_KEYS = ("id", "tool", "args", "needs", "each", "when", "filter", "show", "timeout_s")
-GRAPH_KEYS = ("nodes", "stop_on_error")
+GRAPH_KEYS = ("nodes",)
 WHEN = ("ok", "failed", "always")
 ITEM = "item"  # the reserved id: `{{item}}` in an `each` node
 MAX_PROBLEMS = 10
+MAX_NESTED = 64  # lists and objects inside each other
 
 # What a front end puts in its tool description, after its list of tools.
 HELP = """\
 Run several tool calls in one turn. A node runs when all it refers to or lists in needs is done; \
 read-only nodes run in parallel, others alone, in the order written.
-- "{{id}}" in args: that node's output; "{{id.a[0].b}}": a value in its JSON output.
+- "{{id}}" in args: all of that node's output; "{{id.a[0].b}}": a value in its JSON output; \\{{ is a literal {{.
 - each: a list, or an id: one call per item or line, "{{item}}" in args (max %(max_each)d).
-- filter, in order: {"grep":"regex"} {"head":n} {"tail":n} {"json":"a[*].b"} {"count":true}.
-- when: ok (default: all needs succeeded), failed, always.
+- filter: {"grep":"regex"} {"head":n} {"tail":n} {"json":"a[*].b"}, in order, on each call that succeeded.
+- when: ok (default: all needs succeeded), failed (one did not), always.
 - show: by default outputs that other nodes use are hidden.
-All outputs share about %(tokens)d tokens; filter to what you need."""
+- timeout_s: for the node.
+You get every node's status, then the outputs, each under "== id" (a line in an output that starts \
+with "== " or "[... " has a space put in front). They share about %(tokens)d tokens: filter to what \
+you need."""
 
 
 class GraphError(ValueError):
@@ -65,7 +69,6 @@ class Node:
 class Graph:
     nodes: tuple[Node, ...]  # as written
     order: tuple[int, ...]  # the order they would run in one at a time
-    stop_on_error: bool = False
 
 
 def help_text(limits: Limits) -> str:
@@ -94,7 +97,6 @@ def input_schema(tools: Iterable[str] = ()) -> dict[str, Any]:
         "properties": {
             "nodes": {"type": "array", "items": {
                 "type": "object", "properties": node, "required": ["id", "tool"]}},
-            "stop_on_error": {"type": "boolean"},
         },
         "required": ["nodes"],
     }
@@ -102,14 +104,15 @@ def input_schema(tools: Iterable[str] = ()) -> dict[str, Any]:
 
 def parse(spec: Any, traits: Callable[[str], ToolTraits | None],
           limits: Limits = DEFAULT) -> Graph:
-    """The checked graph, or GraphError with every problem."""
+    """The checked graph, or GraphError with every problem. Patterns are only
+    looked at from the outside; `run_graph` also has them compiled."""
     if not isinstance(spec, dict) or not isinstance(spec.get("nodes"), list) or not spec["nodes"]:
         raise GraphError(['send {"nodes": [{"id": "a", "tool": "...", "args": {...}}, ...]}'])
+    if refs.too_deep(spec, MAX_NESTED):
+        raise GraphError([f"it has lists and objects over {MAX_NESTED} levels deep: make it flatter"])
     raw = spec["nodes"]
     problems = [f'unknown field "{key}"{_meant(key, GRAPH_KEYS)}'
                 for key in spec if key not in GRAPH_KEYS]
-    if not isinstance(spec.get("stop_on_error", False), bool):
-        problems.append('"stop_on_error" is true or false')
     if len(raw) > limits.max_nodes:
         problems.append(f"{len(raw)} nodes; the limit is {limits.max_nodes}: send two graphs, "
                         'or use "each" for calls that differ in one value')
@@ -131,7 +134,7 @@ def parse(spec: Any, traits: Callable[[str], ToolTraits | None],
     used = {name for node in nodes for name in _referred(node)}
     shown = tuple(node if isinstance(raw[at].get("show"), bool)
                   else replace(node, show=node.id not in used) for at, node in enumerate(nodes))
-    return Graph(nodes=shown, order=order, stop_on_error=bool(spec.get("stop_on_error", False)))
+    return Graph(nodes=shown, order=order)
 
 
 def _referred(node: Node) -> set[str]:
@@ -171,6 +174,8 @@ def _node(at: int, raw: Any, ids: list[str], traits: Callable[[str], ToolTraits 
     for text in refs.malformed(args):
         bad(f"{text!r} is not a reference. Write {{{{id}}}} or {{{{id.path[0]}}}}, "
             "or \\{{ for a literal {{")
+    for key in refs.names_with_braces(args):
+        bad(f"{key!r} is the name of an argument, and a reference works only in a value")
 
     tool = raw.get("tool")
     known = traits(tool) if isinstance(tool, str) else None
@@ -248,9 +253,7 @@ def _check_args(args: dict[str, Any], tool: str, traits: ToolTraits,
             if key not in params and not others:
                 bad(f"{tool} has no argument '{key}'{_meant(key, params)}; "
                     f"it takes: {takes or 'none'}")
-            wrong = schema.problem(value, (traits.parameters.get("properties") or {}).get(key),
-                                   traits.parameters)
-            if wrong:
+            if wrong := schema.problem(value, (traits.parameters.get("properties") or {}).get(key)):
                 bad(f"{tool}'s '{key}' {wrong}")
         for key, required in params.items():
             if required and key not in args:
@@ -281,30 +284,22 @@ def _each(raw: Any, limits: Limits, bad: Callable[[str], None]) -> list[Any] | t
 
 
 def _order(nodes: list[Node], limits: Limits, problems: list[str]) -> tuple[int, ...]:
-    """The order as written, moved only as far as needs demand."""
+    """The order as written, moved only as far as needs demand: again and
+    again the first node whose needs are all done."""
     at = {node.id: i for i, node in enumerate(nodes)}
     waiting = {i: {at[n] for n in node.needs} for i, node in enumerate(nodes)}
-    depth: dict[int, int] = {}
     order: list[int] = []
     while waiting:
-        ready = next((i for i in sorted(waiting) if waiting[i] <= depth.keys()), None)
+        ready = next((i for i in sorted(waiting) if waiting[i].issubset(order)), None)
         if ready is None:
             problems.append(f"these nodes wait for each other: {_cycle(nodes, waiting)}")
             return ()
-        depth[ready] = 1 + max((depth[i] for i in waiting.pop(ready)), default=0)
+        del waiting[ready]
         order.append(ready)
     calls = sum(_most_calls(node, limits) for node in nodes)
     if calls > limits.max_calls:
         problems.append(f"it could make {calls} calls (an each over an output counts as "
                         f"{limits.max_each}); the limit is {limits.max_calls}: send two graphs")
-    if max(depth.values()) > limits.max_depth:
-        problems.append(f"the longest chain has {max(depth.values())} nodes; the limit is "
-                        f"{limits.max_depth}: look at a first result, then send the rest")
-    for node in nodes:
-        fans = sum(node.id in other.needs for other in nodes)
-        if fans > limits.max_fan_out:
-            problems.append(f"{fans} nodes need '{node.id}'; the limit is {limits.max_fan_out}: "
-                            'use one node with "each"')
     return tuple(order)
 
 
