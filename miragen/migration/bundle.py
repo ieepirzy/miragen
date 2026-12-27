@@ -1,6 +1,6 @@
 """What an instance travels in (docs/design/instance-migration.md, "The bundle").
 
-A plain tar: `manifest.json`, then the parts it names. It leaves a runtime only
+A plain tar: `manifest.json`, the parts it names, then file contents by hash. It leaves a runtime only
 encrypted for its target, which happens elsewhere. The bundle's id is the sha256 of the manifest, and the manifest has the sha256 of
 every part, so the id fixes all of it.
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Annotated, Any, BinaryIO, Literal
 
 from pydantic import (
@@ -27,6 +28,16 @@ from pydantic import (
 from miragen.migration.errors import CannotCarry, quoted
 from miragen.migration.records import check_records
 from miragen.migration.requirements import Few, Requirements, Runtime
+from miragen.migration.secrets import SecretScan
+from miragen.migration.streams import Hashing, Slice
+from miragen.migration.tree import (
+    MAX_ENTRIES,
+    Captured,
+    LeftOut,
+    Restore,
+    Tree,
+    capture,
+)
 from miragen.models import INSTANCE_NAME_PATTERN
 
 BUNDLE_FORMAT = "miragen/instance-bundle/v1"
@@ -36,9 +47,11 @@ MANIFEST = "manifest.json"
 HISTORY = "conversation/history.json"
 SAVES = "conversation/runs.jsonl"
 RUNS = "runs.json"
+STATE = "harness/state.json"  # what a harness keeps about the instance, as it wrote it
+FILES = "files.json"
 # The most bytes of each: a bundle is read into memory. A full store of run records,
 # 200 with 1,000 model calls each, is 33 MiB and two million values.
-_PARTS = {HISTORY: 64 << 20, SAVES: 16 << 20, RUNS: 64 << 20}
+_PARTS = {HISTORY: 64 << 20, SAVES: 16 << 20, RUNS: 64 << 20, STATE: 1 << 20, FILES: 64 << 20}
 _MAX_MANIFEST = 1 << 20
 # And the most values in one that is parsed: `[]` is two bytes here and sixty in memory.
 _MAX_VALUES = 4_000_000
@@ -78,7 +91,8 @@ class Environment(_Model):
 
 class Part(_Model):
     # Another part than these is one that this version would leave behind.
-    name: Literal["conversation/history.json", "conversation/runs.jsonl", "runs.json"]
+    name: Literal["conversation/history.json", "conversation/runs.jsonl", "runs.json",
+                  "harness/state.json", "files.json"]
     sha256: str = Field(pattern=_HEX64)
     size: int = Field(ge=0)
 
@@ -114,6 +128,13 @@ class Runs(_Model):
     environments: dict[str, Any]
 
 
+class Files(_Model):
+    """The instance's workspace: each path that travels, and each that does not."""
+
+    tree: Tree
+    left_out: Annotated[list[LeftOut], Field(max_length=MAX_ENTRIES), FailFast()]
+
+
 def encode(model: BaseModel) -> bytes:
     return model.model_dump_json().encode()
 
@@ -131,11 +152,20 @@ def part(name: str, data: bytes) -> Part:
 # ── Writing ───────────────────────────────────────────────────────────────────
 
 
-def write(out: BinaryIO, manifest: bytes, parts: Mapping[str, bytes]) -> None:
-    """`parts` in the manifest's order."""
+def write(out: BinaryIO, manifest: bytes, parts: Mapping[str, bytes],
+          files: Captured | None = None) -> None:
+    """`parts` in the manifest's order. `files`: what the part FILES lists."""
     _member(out, MANIFEST, manifest)
     for name, data in parts.items():
         _member(out, name, data)
+    for sha256, size in (files.tree.blobs() if files else {}).items():
+        out.write(_header(f"blobs/{sha256}", size))
+        with files.open[sha256]() as source:
+            reader = Hashing(source, limit=size, where=f"blobs/{sha256}")
+            reader.copy(out)
+        if (reader.hexdigest(), reader.size) != (sha256, size):
+            raise CannotCarry("a file changed while it was read; is something still running?")
+        out.write(_padding(size))
     out.write(_END)
 
 
@@ -164,7 +194,8 @@ def _header(name: str, size: int) -> bytes:
 
 
 class Bundle:
-    """A bundle, checked against the id somebody trusted gave for it."""
+    """A bundle, checked against the id somebody trusted gave for it. One with `files`
+    is read to its end, and checked to its end, by `restore`."""
 
     def __init__(self, source: BinaryIO, expected_id: str) -> None:
         self._source = source
@@ -179,6 +210,26 @@ class Bundle:
         self.parts = {listed.name: self._part(listed) for listed in manifest.parts}
         self.runs = _parse(Runs, self.parts[RUNS], RUNS)
         _check_runs(self.runs, manifest.instance.name)
+        self.files = _parse(Files, self.parts[FILES], FILES) if FILES in self.parts else None
+        if self.files is None:
+            self._finish()
+
+    def restore(self, directory: Path, private: Path) -> None:
+        """Makes the workspace in `directory`, which must not exist yet. `private` as
+        for tree.capture. After an error the directory is of no use."""
+        if self.files is None:
+            raise CannotCarry("this bundle has no workspace")
+        made = Restore(self.files.tree, directory)
+        for sha256, size in self.files.tree.blobs().items():
+            self._expect(_header(f"blobs/{sha256}", size))
+            made.blob(sha256, Slice(self._source, size))
+            self._expect(_padding(size))
+        made.finish()
+        self._finish()
+        if capture(directory, scan=SecretScan(), private=private).tree != self.files.tree:
+            raise CannotCarry("the workspace does not come out as it is listed")
+
+    def _finish(self) -> None:
         self._expect(_END)
         if self._source.read(1):
             raise CannotCarry("there is something after the end of the bundle")

@@ -15,8 +15,10 @@ import pytest
 from miragen.migration import bundle as b
 from miragen.migration.errors import CannotCarry
 from miragen.migration.requirements import Requirements, this_runtime
+from miragen.migration.tree import Tree
 from miragen.models import CALLS_CAP, CallUsage, RunUsage
 from miragen.runs import RunStore
+from tests.migration.workspace import capture, git, private, repository
 
 HISTORY = b'[ {"kept": "byte for byte"} ]'
 
@@ -143,7 +145,7 @@ def test_a_field_that_this_version_does_not_know_is_refused(records):
     head = json.loads(manifest({}))
     assert refusal(b.Manifest, json.dumps({**head, "surprise": 1}).encode()) == (
         "m: not valid at 'surprise'")
-    head["parts"] = [{"name": "files.json", "sha256": "d" * 64, "size": 1}]
+    head["parts"] = [{"name": "events.jsonl", "sha256": "d" * 64, "size": 1}]
     assert refusal(b.Manifest, json.dumps(head).encode()) == "m: not valid at 'parts.0.name'"
     loud = refusal(b.Manifest, json.dumps({**head, "\x1b[2J" + "x" * 500: 1}).encode())
     assert loud.isprintable() and len(loud) < 120
@@ -249,3 +251,82 @@ def test_the_id_is_the_hash_of_the_manifest(records):
     data, bid = packed(records)
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         assert hashlib.sha256(tar.extractfile(b.MANIFEST).read()).hexdigest() == bid
+
+
+# ── A workspace ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def work(tmp_path):
+    root = repository(tmp_path / "work")
+    (root / "new.txt").write_text("not committed\n")
+    (root / "same.txt").write_text("not committed\n")
+    (root / "x.log").write_text("ignored")
+    return root
+
+
+def packed_files(records, captured, files=None) -> tuple[bytes, str]:
+    files = files or b.Files(tree=captured.tree, left_out=captured.left_out)
+    parts = {b.RUNS: json.dumps({"records": records, "environments": {}}).encode(),
+             b.STATE: b'{"session": "x"}', b.FILES: b.encode(files)}
+    head = manifest(parts)
+    out = io.BytesIO()
+    b.write(out, head, parts, captured)
+    return out.getvalue(), b.bundle_id(head)
+
+
+def test_a_workspace_comes_back(records, work, tmp_path):
+    captured = capture(work)
+    data, bid = packed_files(records, captured)
+    assert packed_files(records, capture(work)) == (data, bid)
+    read = b.Bundle(io.BytesIO(data), bid)
+    assert read.parts[b.STATE] == b'{"session": "x"}'
+    assert {item.path for item in read.files.left_out} >= {"x.log", ".git/hooks"}
+    read.restore(tmp_path / "copy", private(work))
+    assert git(tmp_path / "copy", "status", "--porcelain") == git(work, "status", "--porcelain")
+    assert (tmp_path / "copy" / "same.txt").read_text() == "not committed\n"
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        blobs = [m.name for m in tar.getmembers() if m.name.startswith("blobs/")]
+    assert blobs == [f"blobs/{sha256}" for sha256 in captured.tree.blobs()]
+
+
+def test_no_byte_of_a_file_can_change(records, work, tmp_path):
+    data, bid = packed_files(records, capture(work))
+    start = data.index(b"blobs/")
+    for number, place in enumerate(range(start, len(data), 1009)):
+        changed = bytearray(data)
+        changed[place] ^= 1
+        with pytest.raises(CannotCarry):
+            b.Bundle(io.BytesIO(bytes(changed)), bid).restore(tmp_path / f"{number}", private(work))
+    for wrong in (data[:-1], data + b"\0"):
+        number += 1
+        with pytest.raises(CannotCarry):
+            b.Bundle(io.BytesIO(wrong), bid).restore(tmp_path / f"{number}", private(work))
+
+
+def test_a_file_that_changes_during_the_export_stops_it(records, work):
+    captured = capture(work)
+    (work / "new.txt").write_text("NOT committed\n")
+    (work / "same.txt").write_text("NOT committed\n")
+    with pytest.raises(CannotCarry, match="changed while it was read"):
+        packed_files(records, captured)
+
+
+def test_a_listing_that_the_target_reads_in_another_way_is_refused(records, work, tmp_path):
+    # Tracked at the source, says the listing. Its own .gitignore says otherwise.
+    captured = capture(work)
+    (work / "x.log").rename(work / "x.txt")
+    more = capture(work)
+    entries = [e.model_copy(update={"path": "x.log"}) if e.path == "x.txt" else e
+               for e in more.tree.entries]
+    files = b.Files(tree=Tree(entries=sorted(entries, key=lambda e: e.path.split("/"))),
+                    left_out=captured.left_out)
+    data, bid = packed_files(records, more, files)
+    with pytest.raises(CannotCarry, match="does not come out as it is listed"):
+        b.Bundle(io.BytesIO(data), bid).restore(tmp_path / "copy", private(work))
+
+
+def test_a_bundle_without_a_workspace_restores_none(records, tmp_path):
+    data, bid = packed(records)
+    with pytest.raises(CannotCarry, match="no workspace"):
+        b.Bundle(io.BytesIO(data), bid).restore(tmp_path / "copy", tmp_path)

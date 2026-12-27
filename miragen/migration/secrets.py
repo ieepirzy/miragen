@@ -16,7 +16,10 @@ import json
 import os
 import re
 from collections.abc import Iterable, Iterator, Mapping
+from copy import copy
 from dataclasses import dataclass, field
+from fnmatch import translate
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote
@@ -26,6 +29,32 @@ from pydantic import BaseModel, ConfigDict
 from miragen.migration.errors import CannotCarry
 from miragen.migration.streams import CHUNK, Readable
 from miragen.observability import TOKEN_SHAPES
+
+# Files that hold credentials, by name. Lower case, as they are compared.
+_NAMES = frozenset({
+    ".envrc", "auth.json", ".credentials.json", "credentials.json", ".netrc", "_netrc",
+    ".git-credentials", ".pgpass", ".pypirc", ".npmrc", ".htpasswd", "service-account.json",
+    "service_account.json", "kubeconfig", ".vault-token", ".dockercfg", ".my.cnf", ".s3cfg", ".boto",
+})
+_PATTERNS = (
+    ".env", ".env[.~-]*", "*.env", ".envrc.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks",
+    "*.keystore", "*.kdbx", "*.ppk", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+    "client_secret*.json",
+)
+# What a project commits to show which variables it wants, and public keys.
+_HARMLESS = (".env.example", ".env.sample", ".env.template", ".env.dist", "example.env",
+             "sample.env", "template.env", "id_*.pub")
+_BY_PATTERN, _NO_CREDENTIAL = (re.compile("|".join(map(translate, patterns)))
+                               for patterns in (_PATTERNS, _HARMLESS))
+_DIRECTORIES = frozenset({".ssh", ".aws", ".gnupg", ".azure", ".gcloud"})
+# Of these directories, files or whole trees below them.
+_PATHS = (
+    ".docker/config.json", ".kube/config", ".config/gh/hosts.yml", ".config/gcloud",
+    ".config/git/credentials", ".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials",
+    ".terraform.d/credentials.tfrc.json", ".m2/settings.xml",
+)
+
+_LAST = frozenset(path.rpartition("/")[2] for path in _PATHS)
 
 # Variables whose value is a secret. The short words only as a word of their own:
 # COMPAT is no PAT, and PWD is the working directory.
@@ -54,6 +83,8 @@ _CLEAR_SHAPES = {
 }
 _SHAPES = tuple((name, _CLEAR_SHAPES[name], shape) for name, shape, _ in TOKEN_SHAPES
                 if name in _CLEAR_SHAPES)
+_ADDRESSES = tuple((name, ("://",), shape) for name, shape, _ in TOKEN_SHAPES
+                   if name == "url_credentials")
 # A line break as JSON writes it, also in JSON inside JSON. Its letter would hide
 # where the next word starts. (?<!\\): a long run of backslashes is tried once.
 _ESCAPE = re.compile(r"(?<!\\)\\+(?:[nrtbf]|u[0-9a-fA-F]{4})")
@@ -68,7 +99,28 @@ class Finding(BaseModel):
 
     where: str
     kind: Literal["live_value", "looks_like"]
-    name: str  # of the variable that has this value, or of the kind of key
+    name: str  # of the variable that has this value, or of what it looks like
+
+
+def credential_file(where: str) -> Finding:
+    """Listed, not left out: git has this file, so without it the copy would differ."""
+    return Finding(where=where, kind="looks_like", name="credential_file")
+
+
+def is_credential_path(path: str) -> bool:
+    path = path.lower()
+    parts = path.split("/")
+    if _NO_CREDENTIAL.fullmatch(parts[-1]):
+        return False
+    return (parts[-1] in _NAMES or not _DIRECTORIES.isdisjoint(parts)
+            or _BY_PATTERN.fullmatch(parts[-1]) is not None
+            or any(f"/{below}/" in f"/{path}/" for below in _PATHS))
+
+
+@lru_cache(maxsize=1 << 16)  # a history has the same few names again and again
+def may_be_credential(name: str) -> bool:
+    """Whether a path that ends with `name` can be one, whatever comes before."""
+    return is_credential_path(name) or name.lower() in _LAST
 
 
 def refuse_live_values(findings: Iterable[Finding]) -> None:
@@ -143,9 +195,16 @@ class SecretScan:
     """Searches content for live values and for the shapes of well-known keys."""
 
     def __init__(self, live: LiveValues | None = None) -> None:
+        self._shapes = _SHAPES
         self._values = [(name, form) for name, values in (live or LiveValues()).searched.items()
                         for value in values for form in _forms(value)]
         self._overlap = max([_OVERLAP, *(len(form) for _, form in self._values)])
+
+    def with_addresses(self) -> SecretScan:
+        """The same, which also knows an address with a password in it."""
+        other = copy(self)
+        other._shapes = _SHAPES + _ADDRESSES
+        return other
 
     def stream(self, where: str, source: Readable) -> list[Finding]:
         """What `source` holds, read to its end."""
@@ -164,7 +223,7 @@ class SecretScan:
         yield from (("live_value", name) for name, form in self._values if form in data)
         text = data.translate(_ASCII).decode("ascii")
         lower = text.lower()
-        shapes = [(name, shape) for name, marks, shape in _SHAPES if any(mark in lower for mark in marks)]
+        shapes = [(name, shape) for name, marks, shape in self._shapes if any(mark in lower for mark in marks)]
         if not shapes:
             return
         text = _ESCAPE.sub(" ", text)
