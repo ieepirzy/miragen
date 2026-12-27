@@ -72,7 +72,7 @@ class ToolResult:
 
 @dataclass(frozen=True)
 class Left:
-    """What the host can still give the graph. None: no limit it knows of."""
+    """What the host can give the graph from now on. None: no limit it knows of."""
 
     seconds: float | None = None
     calls: int | None = None

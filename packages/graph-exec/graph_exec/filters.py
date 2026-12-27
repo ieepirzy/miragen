@@ -3,7 +3,8 @@
     {"grep": "regex"}  keep the lines that match
     {"head": 20}       the first 20 lines
     {"tail": 20}       the last 20 lines
-    {"json": "a.b[*].c"}  that value of a JSON output
+    {"json": "a.b[*].c"}  that value of a JSON output; if it is a list, `head`
+                       and `tail` right after it take its items
 
 They run in order, on each call's output by itself, and only if the call
 succeeded. What is left is what the model sees and what `{{id}}` gives to
@@ -27,6 +28,7 @@ MAX_FILTERS = 6
 MAX_PATTERN = 300
 MAX_LINES = 100_000
 GREP_TIMEOUT_S = 5.0
+GREP_MEMORY = 256 * 1024 * 1024  # bytes; the longest output takes about 100 MB
 
 # What is missing of an output: nothing, its end, or some part of it.
 Cut = Literal["", "end", "part"]
@@ -34,19 +36,29 @@ Cut = Literal["", "end", "part"]
 # Matching a pattern can take exponential time, and compiling one can take
 # long too; neither can be interrupted from inside the process. So a pattern
 # with any special character is only ever used in a child that can be killed.
+# The child also ends by itself, in case nobody is left to kill it, and may not
+# take all the memory there is (as far as the system can hold it to that).
 _PLAIN = re.compile(r"[^\\.^$*+?{}\[\]|()]*")
 
 _CHILD = """
 import json, re, sys
+try:
+    import resource, signal
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_REAL, float(sys.argv[1]))
+    resource.setrlimit(resource.RLIMIT_AS, (int(sys.argv[2]), int(sys.argv[2])))
+except (ImportError, AttributeError, ValueError, OSError):
+    pass
 asked = json.loads(sys.stdin.buffer.read())
 answers = []
 for pattern in asked["patterns"]:
     try:
         match = re.compile(pattern).search
+        answers.append([i for i, line in enumerate(asked["lines"]) if match(line)])
+    except MemoryError:
+        answers.append("it takes too much memory: use a simpler pattern")
     except Exception as exc:
         answers.append(str(exc) or type(exc).__name__)
-    else:
-        answers.append([i for i, line in enumerate(asked["lines"]) if match(line)])
 print(json.dumps(answers))
 """
 
@@ -105,6 +117,7 @@ async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None
     """(text, parsed value or None, what is missing) after every filter.
     `missing`: there should be a value and there is none, so the text must not
     pass for it."""
+    picked = False  # `data` is what a json filter gave
     for spec in filters:
         (name, value), = spec.items()
         if name == "json":
@@ -113,9 +126,13 @@ async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None
             if data is None and cut:
                 raise FilterError("the output was too long and part of it is missing, so it "
                                   "cannot be read as JSON")
-            data = refs.walk(parsed(text, data), _dotted(value))
-            text = data if isinstance(data, str) else refs.dumps(data)
+            data, picked = refs.walk(parsed(text, data), _dotted(value)), True
+            text = _written(data)
             cut = "" if cut == "end" else cut  # the value was whole beside the cut text
+            continue
+        if picked and isinstance(data, list) and name in ("head", "tail"):
+            data = data[:value] if name == "head" else data[-value:]
+            text = _written(data)
             continue
         kept = lines(text)
         if name == "head":
@@ -129,8 +146,16 @@ async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None
             kept = kept[-value:]
         else:
             kept = await _grep(value, kept)
-        text, data = "\n".join(kept), None
+        text, data, picked = "\n".join(kept), None, False
     return text, data, cut
+
+
+def _written(value: Any) -> str:
+    """A value as an output. One that holds nothing is an empty output, so that
+    it cannot be used as if it were a name ("null", "[]")."""
+    if value is None or value == [] or value == {}:
+        return ""
+    return value if isinstance(value, str) else refs.dumps(value)
 
 
 def lines(text: str) -> list[str]:
@@ -190,7 +215,7 @@ async def _grep(pattern: str, kept: list[str]) -> list[str]:
 async def _ask_child(patterns: list[str], among: list[str]) -> list[str | list[int]]:
     """For each pattern, which lines match, or what is wrong with it."""
     child = await asyncio.create_subprocess_exec(
-        sys.executable, "-I", "-S", "-c", _CHILD, env={},
+        sys.executable, "-I", "-S", "-c", _CHILD, str(GREP_TIMEOUT_S + 1), str(GREP_MEMORY), env={},
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL)
     try:

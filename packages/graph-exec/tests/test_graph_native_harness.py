@@ -97,7 +97,7 @@ class Bridge:
 async def go(outer: Outer, *nodes: dict[str, Any]):
     bridge = Bridge(outer)
     return await run_graph({"nodes": list(nodes)}, bridge, graph_id=outer.id,
-                           spill=DirSpill(outer.dir / "outputs"), left=bridge.left)
+                           spill=DirSpill(outer.dir / "outputs"), left=bridge.left())
 
 
 def answers(result: Result):
