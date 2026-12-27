@@ -353,6 +353,7 @@ def validate_profile_text(source: str, *, environ: Mapping[str, str] | None = No
             tmp,
             allowed_providers=allowed_providers_from_env(environ),
             allowed_hosts=allowed_hosts_from_env(environ),
+            builtin_plugins_only=True,  # others are in the agent's image, not here
         )
     except ValidationError as exc:
         raise ValidationFailed(format_validation_error(exc)) from exc
@@ -1057,6 +1058,7 @@ class LifecycleCore:
             allowed_providers=allowed_providers_from_env(self._environ),
             allowed_hosts=allowed_hosts_from_env(self._environ),
             environ=self._container_view(),
+            builtin_plugins_only=True,
         )
 
     def _credentials_for(self, name: str, text: str | None) -> CredentialPlan:

@@ -10,12 +10,14 @@ from miragen.harness.base import (
     PYDANTIC_AI, Effort, Harness, HarnessResult, HarnessStream, HarnessTurn, InstanceBusyError,
     TaskStream, parse_harness_model,
 )
+from miragen.harness.native import parts
 from miragen.harness.pydantic_ai import PydanticAIHarness
 from miragen.models import AgentProfile
 
 __all__ = [
     "PYDANTIC_AI", "Effort", "Harness", "HarnessResult", "HarnessStream", "HarnessTurn",
-    "InstanceBusyError", "PydanticAIHarness", "TaskStream", "build_model_harness", "forget_inactive_harnesses",
+    "InstanceBusyError", "PydanticAIHarness", "TaskStream", "build_model_harness", "check_profile",
+    "forget_inactive_harnesses",
     "parse_harness_model", "profile_harness", "pydantic_ai_model",
 ]
 
@@ -38,6 +40,13 @@ def pydantic_ai_model(profile: AgentProfile) -> str | None:
     if profile.spec is None or profile_harness(profile) != PYDANTIC_AI:
         return None
     return profile.spec.model
+
+
+def check_profile(profile: AgentProfile, home: Path, *, builtin_plugins_only: bool = False) -> None:
+    """What the profile's harness wants to check when it is loaded. `home`:
+    the profile's folder. Raises ValueError."""
+    if profile_harness(profile) == parts.NAME:
+        parts.load(profile, home, builtins_only=builtin_plugins_only)
 
 
 def build_model_harness(

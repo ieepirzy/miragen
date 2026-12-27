@@ -15,7 +15,7 @@ from miragen.profile_contract import format_api_version, parse_api_version
 # only the *_API_KEY family miragend forwards, never an arbitrary daemon
 # variable such as MIRAGEN_INTERNAL_TOKEN or CLAUDE_CODE_OAUTH_TOKEN.
 GRANTABLE_CREDENTIAL_PATTERN = r"^[A-Z][A-Z0-9_]*_API_KEY$"
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, PrivateAttr, field_validator, model_validator
 
 
 # ── Approval flow ────────────────────────────────────────────────────────────
@@ -1371,6 +1371,36 @@ class PinnedSkill(_ProfileModel):
         return self
 
 
+class NativeSpec(_ProfileModel):
+    """miragen's own harness (docs/design/native-harness.md)."""
+
+    plugins: dict[str, Literal[False] | dict[str, Any]] = Field(
+        default_factory=dict,
+        description=(
+            "Plugins by name, each with its settings, or false to switch a default one off. "
+            "One that is not built in must be installed in the image. `order` in any "
+            "plugin's settings moves its hooks and views. The order of the names means nothing."
+        ),
+    )
+    context_window_tokens: int = Field(
+        default=200_000, ge=1_000,
+        description="The model's context window, for plugins that shorten the conversation in time.",
+    )
+    effort: Optional[Literal["low", "medium", "high", "xhigh"]] = Field(
+        default=None, description="Reasoning effort, unless the run asks for another.")
+    # `plugins` before ${VAR} was filled in, from load_profile: what may be logged.
+    _written: Optional[dict[str, Any]] = PrivateAttr(default=None)
+
+    @field_validator("plugins", mode="before")
+    @classmethod
+    def _named_is_on(cls, value: Any) -> Any:
+        """`lab-bench:` and `lab-bench: true` say the same as `lab-bench: {}`."""
+        if not isinstance(value, dict):
+            return value
+        return {name: {} if given is None or given is True else given
+                for name, given in value.items()}
+
+
 class AgentSpec(_ProfileModel):
     model: str = Field(
         description="Any pydantic-ai model string, e.g. 'anthropic:claude-sonnet-4-6'.",
@@ -1422,8 +1452,17 @@ class AgentSpec(_ProfileModel):
         # without one dumps back to its original contract.
         exclude_if=lambda v: v is None,
         description=(
-            "Harness configuration (claude-code: models only): the session posture. "
+            "Harness configuration (claude-code: and native: models only): the session "
+            "posture. native: takes only posture, env_passthrough and turn_timeout_s. "
             "Declaring the block implies profile contract v4."
+        ),
+    )
+    native: Optional[NativeSpec] = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description=(
+            "Configuration of miragen's own harness (native: models only, "
+            "docs/design/native-harness.md): its plugins and limits."
         ),
     )
 
@@ -1784,10 +1823,21 @@ class AgentProfile(_ProfileModel):
         harness = self.spec.harness if self.spec is not None else None
         if harness is None:
             return self
-        if not self.spec.model.startswith("claude-code:"):
+        native = self.spec.model.startswith("native:")
+        if not native and not self.spec.model.startswith("claude-code:"):
             raise ValueError(
                 "spec.harness configures the Claude Code harness; it needs a "
                 "claude-code:<model> spec.model (dead config otherwise)")
+        if native:
+            # By value: a serialized block carries every default.
+            blank = HarnessSpec()
+            dead = sorted(name for name in HarnessSpec.model_fields
+                          if name not in ("posture", "env_passthrough", "turn_timeout_s")
+                          and getattr(harness, name) != getattr(blank, name))
+            if dead:
+                raise ValueError(
+                    f"spec.harness fields {dead} configure Claude Code; a native: model takes "
+                    "posture, env_passthrough and turn_timeout_s")
         if harness.posture == "engineer" and self.agent_type != "internal":
             raise ValueError(
                 "posture: engineer runs built-in tools with bypassPermissions; it is "
@@ -1799,6 +1849,27 @@ class AgentProfile(_ProfileModel):
             if harness.subagent_depth == 0:
                 raise ValueError(
                     "subagent_model: pin with subagent_depth: 0 is dead config (no subagents)")
+        return self
+
+    @model_validator(mode="after")
+    def validate_native(self) -> AgentProfile:
+        if self.spec is None:
+            return self
+        if not self.spec.model.startswith("native:"):
+            if self.spec.native is not None:
+                raise ValueError("spec.native configures miragen's own harness; it needs a "
+                                 "native:<provider>:<model> spec.model (dead config otherwise)")
+            return self
+        if self.approval_delivery == "async":
+            raise ValueError(
+                "approval_delivery: async runs an approved call after the turn, outside a native "
+                "session's log and hooks; use blocking. Waiting costs a native turn no time")
+        if self.approval_required and self.approval_mode == "open" and self.approval_webhook is None:
+            raise ValueError(
+                "approval_required with approval_mode: open and no approval_webhook approves "
+                "every call nobody is there to judge. With a native: model, write approval_mode: "
+                "queue or strict, or set approval_webhook (a registered handler comes before "
+                "the mode)")
         return self
 
     @model_validator(mode="before")

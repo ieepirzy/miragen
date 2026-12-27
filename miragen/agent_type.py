@@ -289,7 +289,8 @@ def check_agent_type(
         for prefix in HARNESS_PREFIXES:
             if value.startswith(prefix):
                 raise ValueError(
-                    f"{display}: {who} profiles may not use the subscription harness "
+                    f"{display}: {who} profiles may not use the "
+                    f"{'native' if prefix == 'native:' else 'subscription'} harness "
                     f"model {value!r}; use a pydantic-ai provider:model string"
                 )
         provider, sep, _ = value.partition(":")
