@@ -60,7 +60,8 @@ async def test_a_spent_budget_refuses_the_run_before_it_starts(world, path, body
     answer = await c.post(path, json={"prompt": "hi", **body})
     assert answer.status_code == 429
     assert answer.headers["content-type"] == "application/json"  # not an open stream
-    assert "200/100" in answer.json()["detail"] and "00:00 UTC" in answer.json()["detail"]
+    assert answer.json()["detail"] == (
+        "daily token budget exceeded (200/100 tokens), resets at 00:00 UTC")
     # No record, no model, and no slot that stays taken.
     assert len(store.list()) == 1 and asked == []
     assert app_module._active_runs == 0 and not app_module._busy_instances
@@ -74,24 +75,35 @@ async def test_a_stream_within_the_budget_goes_through(world):
     assert "data: hello" in answer.text and "[DONE]" in answer.text
 
 
-async def test_a_stream_is_refused_while_a_running_one_holds_the_rest_of_the_budget(
-        world, monkeypatch):
-    """As with /run/async: without tokens_per_run nobody knows how much the
+@pytest.mark.parametrize("per_run, at_once, held", [(None, 1, 985), (400, 3, 1200)])
+async def test_nothing_starts_while_running_streams_hold_the_rest_of_the_budget(
+        world, monkeypatch, per_run, at_once, held):
+    """As with /run/async. Without tokens_per_run nobody knows how much a
     running one will use, so all that is left is held for it."""
-    c, _store, _asked, _spend = world
-    started, go_on = asyncio.Event(), asyncio.Event()
+    c, store, _asked, spend = world
+    spend(15)
+    monkeypatch.setattr(app_module._profile.limits, "tokens_per_day", 1000)
+    monkeypatch.setattr(app_module._profile.limits, "tokens_per_run", per_run)
+    started, go_on = asyncio.Semaphore(0), asyncio.Event()
 
     async def stream(_messages, _info):
-        if not started.is_set():  # only the first one waits
-            started.set()
-            await go_on.wait()
+        started.release()
+        await go_on.wait()
         yield "hello"
 
     monkeypatch.setattr(app_module, "_agent", Agent(FunctionModel(stream_function=stream)))
-    first = asyncio.create_task(c.post("/run/stream", json={"prompt": "hi"}))
+    running = []
     async with asyncio.timeout(10):
-        await started.wait()
-    second = await c.post("/run/stream", json={"prompt": "hi"})
-    go_on.set()
-    assert (await first).status_code == 200
-    assert second.status_code == 429 and "100/100" in second.json()["detail"]
+        for _ in range(at_once):
+            running.append(asyncio.create_task(c.post("/run/stream", json={"prompt": "hi"})))
+            await started.acquire()
+        refused = await c.post("/run/stream", json={"prompt": "hi"})
+        await app_module.run_agent_scheduled("tick")
+        assert "cron" not in {run.trigger for run in store.list()}
+        go_on.set()
+        assert [(await r).status_code for r in running] == [200] * at_once
+    assert refused.status_code == 429
+    assert refused.json()["detail"] == (
+        f"daily token budget exceeded ({15 + held}/1000 tokens, {held} of them held for running "
+        "runs: a retry can work once one has ended), resets at 00:00 UTC")
+    assert (await c.post("/run/stream", json={"prompt": "hi"})).status_code == 200

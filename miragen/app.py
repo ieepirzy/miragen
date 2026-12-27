@@ -880,10 +880,10 @@ def _append_run_event(run_id: str, event: dict) -> None:
         logger.warning("Failed to write a run event", exc_info=True)
 
 
-def _daily_budget_status() -> tuple[int, int] | None:
-    """(used, limit) today (UTC) if profile.limits.tokens_per_day is configured, else None.
+def _daily_budget() -> tuple[int, int, int] | None:
+    """(spent, held, limit) today (UTC) if profile.limits.tokens_per_day is configured, else None.
 
-    `used` folds in a reservation for runs still `running`, not just usage
+    `held` is a reservation for runs still `running`, on top of the usage
     already recorded by `finish()` — otherwise concurrent run requests issued
     before any of them complete each see the same total and all pass. See
     reserved_tokens_in_flight and miragen#58."""
@@ -894,11 +894,19 @@ def _daily_budget_status() -> tuple[int, int] | None:
     midnight_utc = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     limit = _profile.limits.tokens_per_day
     model = budget_model(_profile)
-    used = tokens_used_since(_run_store, midnight_utc, model)
-    still_remaining = limit - used
-    used += reserved_tokens_in_flight(
-        _run_store, midnight_utc, _profile.limits.tokens_per_run, still_remaining, model)
-    return used, limit
+    spent = tokens_used_since(_run_store, midnight_utc, model)
+    held = reserved_tokens_in_flight(
+        _run_store, midnight_utc, _profile.limits.tokens_per_run, limit - spent, model)
+    return spent, held, limit
+
+
+def _daily_budget_status() -> tuple[int, int] | None:
+    """(used, limit) today: what is held for running runs counts as used."""
+    budget = _daily_budget()
+    if budget is None:
+        return None
+    spent, held, limit = budget
+    return spent + held, limit
 
 
 async def _notify_budget_exceeded(used: int, limit: int) -> None:
@@ -1721,13 +1729,21 @@ async def health():
 
 
 def _raise_if_daily_budget_exceeded() -> None:
-    budget = _daily_budget_status()
-    if budget is not None and budget[0] >= budget[1]:
-        used, limit = budget
-        raise HTTPException(
-            status_code=429,
-            detail=f"daily token budget exceeded ({used}/{limit} tokens), resets at 00:00 UTC",
-        )
+    budget = _daily_budget()
+    if budget is None:
+        return
+    spent, held, limit = budget
+    if spent + held < limit:
+        return
+    in_the_way = ""
+    if spent < limit:
+        in_the_way = (f", {held} of them held for running runs: "
+                      "a retry can work once one has ended")
+    raise HTTPException(
+        status_code=429,
+        detail=f"daily token budget exceeded ({spent + held}/{limit} tokens{in_the_way}), "
+        "resets at 00:00 UTC",
+    )
 
 
 @app.post("/run", response_model=RunResponse, dependencies=[_internal_auth])
