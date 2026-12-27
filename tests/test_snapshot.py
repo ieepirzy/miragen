@@ -1,90 +1,167 @@
 """The snapshot primitive (miragen/snapshot.py): where a conversation may be
-cut, and which run a cut belongs to. Histories are produced by real pydantic-ai
-runs, so a change in what it stores shows here."""
+cut, and which run a cut belongs to. The histories are what the app stores for
+real pydantic-ai runs, so a change in either shows here."""
 
+import asyncio
+import contextlib
 import json
+import sys
 from datetime import datetime, timedelta, timezone
+from typing import get_args
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
+    ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
-from miragen.models import RunProvenance, RunTiming, TurnTiming
+from miragen.app import app
+from miragen.models import AgentProfile, LoadedHistory, RunProvenance, RunTiming, TurnTiming
 from miragen.runs import PROMPT_MAX, RunStore
 from miragen.snapshot import (
+    PART_KINDS,
     SNAPSHOT_FORMAT,
     Cut,
     HistoryUnreadable,
     IncompleteStep,
     InstanceSnapshot,
     NoSuchCut,
+    Save,
+    TurnStart,
     boundaries,
     read_history,
+    read_saves,
     snapshot_of,
     take_snapshot,
     turns,
 )
 
+app_module = sys.modules["miragen.app"]
 T0 = datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc)
 
 
-def _looks_then_answers(messages, _info):
-    """Reads two files at once, then one more, then answers."""
+def _asked(messages):
+    """The last prompt, without the time the app puts before it."""
+    return [part.content for message in messages for part in message.parts
+            if isinstance(part, UserPromptPart)][-1].splitlines()[-1]
+
+
+async def _looks_then_answers(messages, _info):
+    """Reads two files at once, then one more, then answers. "fails" fails, and
+    "waits" goes on until it is cancelled."""
+    if _asked(messages) == "fails":
+        raise RuntimeError("no")
+    if _asked(messages) == "waits":
+        await asyncio.Event().wait()
     results = sum(isinstance(p, ToolReturnPart) for p in messages[-1].parts)
     if results == 2:
         return ModelResponse(parts=[ToolCallPart("read_file", {"path": "c"})])
     if results == 1:
-        return ModelResponse(parts=[TextPart("done")])
+        return ModelResponse(parts=[TextPart(f"answer to {_asked(messages)}")])
     return ModelResponse(parts=[ToolCallPart("read_file", {"path": "a"}),
                                 ToolCallPart("read_file", {"path": "b"})])
 
 
-class Talk:
-    """One instance's conversation, as the app tier stores it."""
+async def _answers_then_looks(messages, _info):
+    """Slowly. pydantic-ai takes the text for the answer and ends the turn
+    with a request of its own that says the call was not executed."""
+    yield f"answer to {_asked(messages)}"
+    await asyncio.sleep(0.1)
+    yield {1: DeltaToolCall(name="read_file", json_args='{"path": "a"}', tool_call_id="c")}
 
-    def __init__(self, root, cap=None):
-        self.cap = cap  # history_max_messages
-        self.saved: dict[str, int] = {}  # default.runs.jsonl
+
+class Talk:
+    """One instance's conversation, held through the app's own routes."""
+
+    def __init__(self, root, client):
+        self.client = client
         self.store = RunStore(root=root / "runs")
         self.path = root / "default.json"
-        self.agent = Agent(FunctionModel(_looks_then_answers))
+        self.agent = Agent(FunctionModel(_looks_then_answers, stream_function=_answers_then_looks))
         self.agent.tool_plain(self.read_file)
 
     @staticmethod
     def read_file(path: str) -> str:
         return f"contents of {path}"
 
+    def cap(self, messages):
+        app_module._profile = app_module._profile.model_copy(
+            update={"history_max_messages": messages})
+
     def start(self, prompt, **fields):
         return self.store.start(agent_name="a", trigger="http", prompt=prompt,
                                 **{"use_history": True, "instance": "default"} | fields)
 
-    async def turn(self, prompt, **fields):
-        record = self.start(prompt, **fields)
-        history = ModelMessagesTypeAdapter.validate_json(self.path.read_bytes()) \
-            if self.path.exists() else None
-        if history and self.cap:
-            history = history[-self.cap:]
-        result = await self.agent.run(prompt, message_history=history)
-        self.path.write_bytes(result.all_messages_json())
-        self.saved[record.run_id] = len(result.all_messages())
-        return self.store.finish(record, status="succeeded", output=result.output)
+    def elsewhere(self, prompt, status="succeeded"):
+        """A run of a harness that keeps the session itself."""
+        return self.store.finish(self.start(prompt), status=status)
 
-    def snapshot(self, cut=None, **more):
-        return take_snapshot(read_history(self.path), self.store.of_instance("default"),
-                             instance="default", cut=cut, **more)
+    async def failed(self):
+        with contextlib.suppress(RuntimeError):
+            await self.client.post("/run", json={"prompt": "fails", "use_history": True})
+        return self.runs[-1]
+
+    @contextlib.asynccontextmanager
+    async def going_on(self):
+        """A run that is waiting for its model."""
+        task = asyncio.create_task(self.turn("waits"))
+        while not (self.runs and self.runs[-1].status == "running"
+                   and self.runs[-1].loaded_history):
+            await asyncio.sleep(0.01)
+        yield self.runs[-1]
+        await self.client.post(f"/runs/{self.runs[-1].run_id}/abandon")
+        await task
+
+    async def turn(self, prompt):
+        response = await self.client.post("/run", json={"prompt": prompt, "use_history": True})
+        return self.store.get(response.json().get("run_id")) if response.is_success else None
+
+    async def streamed(self, prompt):
+        response = await self.client.post("/run/stream",
+                                          json={"prompt": prompt, "use_history": True})
+        assert "[DONE]" in response.text
+        return self.store.get(response.headers["X-Miragen-Run-Id"])
+
+    @property
+    def runs(self):
+        return self.store.of_instance("default")
+
+    @property
+    def saves(self):
+        return read_saves(self.path.with_name("default.runs.jsonl"))
+
+    def snapshot(self, cut=None):
+        return take_snapshot(read_history(self.path), self.runs, self.saves,
+                             instance="default", cut=cut)
 
 
 @pytest.fixture
-def talk(tmp_path):
-    return Talk(tmp_path)
+async def talk(tmp_path, monkeypatch):
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        talk = Talk(tmp_path, client)
+        monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
+        monkeypatch.setattr(app_module, "_run_store", talk.store)
+        monkeypatch.setattr(app_module, "_agent", talk.agent)
+        monkeypatch.setattr(app_module, "_profile", AgentProfile.model_validate({
+            "name": "a", "mode": "interactive", "triggers": [{"type": "http"}],
+            "spec": {"model": "anthropic:claude-haiku-4-5", "instructions": "Test."}}))
+        yield talk
+
+
+def _said(messages):
+    """What each message says, so that a test can name the messages it means."""
+    return [" ".join(str(part.get("content") or part["part_kind"]).splitlines()[-1]
+                     for part in message["parts"]) for message in messages]
 
 
 def _kinds(messages):
@@ -134,6 +211,24 @@ class TestBoundaries:
         assert boundaries([alone]) == []
         assert boundaries([paired]) == [1]
 
+    def test_a_provider_side_call_ends_when_the_model_is_asked_again(self):
+        """Its result can no longer come; it does not block every later cut."""
+        messages = [_request(PROMPT), _response(_call("1", "builtin-tool-call")),
+                    _request(PROMPT), _response(TEXT)]
+        assert boundaries(messages) == [1, 3, 4]
+
+    def test_a_kind_of_part_it_does_not_know_is_refused(self):
+        """It may be a call that waits for its result."""
+        with pytest.raises(HistoryUnreadable, match="native-tool-call"):
+            boundaries([_response(_call("1", "native-tool-call"))])
+
+    def test_it_knows_every_kind_that_pydantic_ai_stores(self):
+        def kinds(union):
+            members = get_args(union)
+            return set().union(*map(kinds, members)) if members else (
+                {union.part_kind} if isinstance(union, type) else set())
+        assert PART_KINDS == kinds(ModelRequestPart) | kinds(ModelResponsePart)
+
     def test_an_id_used_again_is_a_new_call(self):
         messages = [_response(_call("1")), _request(_result("1")), _response(_call("1"))]
         assert boundaries(messages) == [2]
@@ -162,19 +257,28 @@ class TestLastCompleteStep:
     async def test_leaves_a_call_in_flight_out(self, talk):
         await talk.turn("first")
         messages = read_history(talk.path)[:4]
-        snapshot = take_snapshot(messages, talk.store.of_instance("default"), instance="default")
+        snapshot = take_snapshot(messages, talk.runs, talk.saves, instance="default")
         assert snapshot.messages == messages[:3]
-        assert snapshot.step == 1
+        assert (snapshot.step, snapshot.left_out) == (1, 1)
 
     async def test_can_be_sent_to_a_model(self, talk):
         await talk.turn("first")
         messages = ModelMessagesTypeAdapter.validate_python(talk.snapshot().messages)
         result = await talk.agent.run("and now?", message_history=messages)
-        assert result.output == "done"
+        assert result.output == "answer to and now?"
 
-    def test_an_empty_conversation(self, talk):
+    async def test_what_the_reader_changes_stays_in_the_snapshot(self, talk):
+        """An export redacts in place."""
+        await talk.turn("first")
+        messages = read_history(talk.path)
+        snapshot = take_snapshot(messages, talk.runs, talk.saves, instance="default")
+        snapshot.messages[0]["parts"][0]["content"] = "[redacted]"
+        assert "first" in messages[0]["parts"][0]["content"]
+
+    async def test_an_empty_conversation(self, talk):
         snapshot = talk.snapshot()
         assert (snapshot.messages, snapshot.run_id, snapshot.at) == ([], None, None)
+        assert (snapshot.held, snapshot.missing_runs, snapshot.as_sent) == ("complete", [], True)
 
 
 class TestCutInARun:
@@ -184,7 +288,7 @@ class TestCutInARun:
         await talk.turn("third")
         snapshot = talk.snapshot(Cut(run_id=second.run_id))
         assert snapshot.messages == read_history(talk.path)[:7]
-        assert snapshot.messages[-1]["parts"][0]["content"] == "second"
+        assert _said(snapshot.messages)[-1] == "second"
         assert (snapshot.run_id, snapshot.step, snapshot.input_from) == (
             second.run_id, 0, "history")
         assert second.started_at <= snapshot.at <= second.finished_at
@@ -209,21 +313,48 @@ class TestCutInARun:
         assert snapshot.messages == messages[:1]
         assert snapshot.at < calls_out
 
+    async def test_results_that_came_together_count_from_the_last(self, talk):
+        run = await talk.turn("first")
+        messages = read_history(talk.path)
+        first, last = messages[2]["parts"]
+        last["timestamp"] = messages[2]["timestamp"]
+        first["timestamp"] = run.started_at.isoformat()
+        cut = Cut(run_id=run.run_id, step=1)
+        snapshot = take_snapshot(messages, talk.runs, talk.saves, instance="default", cut=cut)
+        assert snapshot.at == datetime.fromisoformat(last["timestamp"]) > run.started_at
+
     async def test_a_moment_before_the_run_is_refused(self, talk):
         run = await talk.turn("first")
         with pytest.raises(NoSuchCut, match="nothing of run"):
             talk.snapshot(Cut(run_id=run.run_id, at=run.started_at - timedelta(seconds=1)))
 
-    async def test_a_step_without_a_time_is_not_placed_in_time(self, talk):
+    async def test_an_answer_counts_from_when_it_was_complete(self, talk):
+        """pydantic-ai stamps a streamed answer when it begins."""
+        run = await talk.streamed("first")
+        began = datetime.fromisoformat(read_history(talk.path)[1]["timestamp"])
+        assert run.finished_at - began > timedelta(seconds=0.1)
+        during = talk.snapshot(Cut(run_id=run.run_id, at=began + timedelta(seconds=0.05)))
+        assert _said(during.messages) == ["first"]
+        after = talk.snapshot(Cut(run_id=run.run_id, at=run.finished_at))
+        assert "answer to first" in _said(after.messages)[1]
+
+    async def test_an_answer_without_a_known_end_is_left_out_and_counted(self, talk):
         run = await talk.turn("first")
         messages = read_history(talk.path)
-        for message in messages[4:]:
-            message.pop("timestamp")
-            for part in message["parts"]:
-                part.pop("timestamp", None)
-        snapshot = take_snapshot(messages, [run], instance="default",
+        unfinished = run.model_copy(update={"finished_at": None})
+        snapshot = take_snapshot(messages, [unfinished], talk.saves, instance="default",
                                  cut=Cut(run_id=run.run_id, at=run.finished_at))
-        assert snapshot.messages == messages[:3]
+        assert (snapshot.messages, snapshot.left_out) == (messages[:5], 1)
+        whole = take_snapshot(messages, [unfinished], talk.saves, instance="default")
+        assert (whole.messages, whole.at) == (messages, None)
+
+    async def test_the_next_request_shows_that_an_answer_was_complete(self, talk):
+        first = await talk.turn("first")
+        second = await talk.turn("second")
+        unfinished = first.model_copy(update={"finished_at": None})
+        snapshot = take_snapshot(read_history(talk.path), [unfinished, second], talk.saves,
+                                 instance="default", cut=Cut(run_id=first.run_id, step=3))
+        assert second.started_at <= snapshot.at <= second.finished_at
 
     async def test_another_conversations_run_is_refused(self, talk):
         await talk.turn("first")
@@ -238,48 +369,94 @@ class TestCutInARun:
 
 class TestRunTheHistoryDoesNotHold:
     async def test_a_running_run_is_cut_at_its_input(self, talk):
-        await talk.turn("first")
-        running = talk.start("second")
-        snapshot = talk.snapshot(Cut(run_id=running.run_id))
+        first = await talk.turn("first")
+        async with talk.going_on() as running:
+            snapshot = talk.snapshot(Cut(run_id=running.run_id))
         assert snapshot.messages[:-1] == read_history(talk.path)
         assert snapshot.messages[-1]["parts"] == [{
-            "part_kind": "user-prompt", "content": "second",
+            "part_kind": "user-prompt", "content": running.prompt,
             "timestamp": running.started_at.isoformat()}]
         assert (snapshot.input_from, snapshot.at) == ("run_record", running.started_at)
+        assert (snapshot.held, snapshot.as_sent) == ("complete", False)
+        assert [(t.run_id, t.start) for t in snapshot.turns] == [
+            (first.run_id, 0), (running.run_id, 6)]
+        # Stored somewhere as a history, it would otherwise look like the real thing.
+        assert snapshot.messages[-1]["metadata"] == {"miragen_input_from": "run_record"}
         ModelMessagesTypeAdapter.validate_python(snapshot.messages)
 
     async def test_nothing_of_a_later_run_comes_with_a_failed_one(self, talk):
         await talk.turn("first")
-        failed = talk.store.finish(talk.start("second"), status="failed", error="boom")
+        failed = await talk.failed()
         await talk.turn("third")
         snapshot = talk.snapshot(Cut(run_id=failed.run_id))
         assert len(snapshot.messages) == 7
         assert "third" not in json.dumps(snapshot.messages)
+
+    async def test_what_came_before_is_what_the_run_loaded_and_not_what_was_earlier(self, talk):
+        """The second run was still going when this one started."""
+        first = await talk.turn("first")
+        async with talk.going_on() as running:
+            loaded = running.loaded_history
+        second = await talk.turn("second")
+        late = talk.start("late")
+        late.loaded_history = loaded
+        talk.store.save(late)
+        snapshot = talk.snapshot(Cut(run_id=late.run_id))
+        assert [t.run_id for t in snapshot.turns] == [first.run_id, late.run_id]
+        assert (snapshot.held, snapshot.missing_runs) == (
+            "partial", [running.run_id, second.run_id])
+
+    async def test_without_what_it_loaded_there_is_only_its_input(self, talk):
+        """A record from before that was written down."""
+        first = await talk.turn("first")
+        old = talk.start("second")
+        snapshot = talk.snapshot(Cut(run_id=old.run_id))
+        assert (_said(snapshot.messages), snapshot.held) == (["second"], "not_held")
+        assert snapshot.missing_runs == [first.run_id]
+        alone = take_snapshot([], [old], instance="default", cut=Cut(run_id=old.run_id))
+        assert (alone.held, alone.missing_runs) == (None, [])
+
+    async def test_a_history_it_loaded_that_nobody_knows_is_not_held(self, talk):
+        run = talk.start("second")
+        run.loaded_history = LoadedHistory(messages_run_id="gone", message_count=4)
+        snapshot = take_snapshot([], [run], instance="default", cut=Cut(run_id=run.run_id))
+        assert (snapshot.held, snapshot.missing_runs) == ("not_held", [])
 
     async def test_its_steps_are_refused(self, talk):
         running = talk.start("first")
         with pytest.raises(NoSuchCut, match="only be cut at its input"):
             talk.snapshot(Cut(run_id=running.run_id, step=1))
 
-    def test_a_cut_off_prompt_is_said_to_be(self, talk):
+    async def test_a_moment_before_it_started_is_refused(self, talk):
+        running = talk.start("first")
+        with pytest.raises(NoSuchCut, match="had not started"):
+            talk.snapshot(Cut(run_id=running.run_id,
+                              at=running.started_at - timedelta(seconds=1)))
+
+    async def test_a_cut_off_prompt_is_said_to_be(self, talk):
         run = talk.start("x" * (PROMPT_MAX + 1))
         assert talk.snapshot(Cut(run_id=run.run_id)).input_from == "run_record_truncated"
 
-    def test_a_run_without_a_conversation(self, talk):
+    async def test_a_run_without_a_conversation(self, talk):
         run = talk.start("alone", use_history=False, instance=None)
         snapshot = take_snapshot([], [run], instance=None, cut=Cut(run_id=run.run_id))
         assert (snapshot.instance, len(snapshot.messages)) == (None, 1)
+        assert snapshot.held == "complete"
 
 
 class TestAlreadyCut:
     """snapshot_of: for a caller that knows its cut."""
 
-    def test_keeps_what_the_caller_says_of_the_cut(self, talk):
+    async def test_keeps_what_the_caller_says_of_the_cut(self, talk):
         """An edited view: its steps cannot be counted from the messages."""
         run = talk.start("hi", model="test:m")
-        view = [_request(PROMPT, timestamp=T0.isoformat()), _response(TEXT)]
-        snapshot = snapshot_of(view, instance="default", run=run, step=17, messages_are="complete")
-        assert (snapshot.messages, snapshot.step, snapshot.messages_are) == (view, 17, "complete")
+        view = [_request(PROMPT), _response(TEXT)]
+        snapshot = snapshot_of(view, instance="default", run=run, step=17, at=T0,
+                               held="partial", missing_runs=["r"], as_sent=True,
+                               turn_starts=[TurnStart(run_id="q", start=0)])
+        assert (snapshot.messages, snapshot.step, snapshot.at) == (view, 17, T0)
+        assert (snapshot.held, snapshot.missing_runs, snapshot.as_sent) == ("partial", ["r"], True)
+        assert snapshot.turns == [TurnStart(run_id="q", start=0)]
         assert (snapshot.run_id, snapshot.profile.model) == (run.run_id, "test:m")
 
     @pytest.mark.parametrize("messages", [
@@ -290,49 +467,248 @@ class TestAlreadyCut:
         with pytest.raises(IncompleteStep):
             snapshot_of(messages, instance="default", run=None, step=0)
 
-    def test_what_it_cannot_tell_stays_unknown(self):
-        snapshot = snapshot_of([], instance="default", run=None, step=0)
-        assert (snapshot.messages_are, snapshot.profile, snapshot.at) == (None, None, None)
+    def test_what_it_is_not_told_stays_unknown(self):
+        snapshot = snapshot_of([_request(PROMPT)], instance="default", run=None, step=0)
+        assert (snapshot.held, snapshot.as_sent, snapshot.profile, snapshot.at) == (
+            None, None, None, None)
 
 
-class TestWhatTheMessagesAre:
-    async def test_the_last_run_saved_what_it_was_given(self, talk):
-        await talk.turn("first")
-        second = await talk.turn("second")
-        assert talk.snapshot().messages_are == "as_sent"
-        assert talk.snapshot(Cut(run_id=second.run_id)).messages_are == "as_sent"
-
-    async def test_also_when_old_messages_were_dropped_for_it(self, tmp_path):
-        talk = Talk(tmp_path, cap=4)
-        await talk.turn("first")
-        second = await talk.turn("second")
-        snapshot = talk.snapshot(Cut(run_id=second.run_id))
-        assert (len(snapshot.messages), snapshot.messages_are) == (5, "as_sent")
-
-    async def test_an_earlier_run_needs_proof(self, talk):
+class TestWhatIsMissing:
+    async def test_nothing(self, talk):
         first = await talk.turn("first")
         await talk.turn("second")
-        cut = Cut(run_id=first.run_id, step=1)
-        assert talk.snapshot(cut).messages_are is None
-        assert talk.snapshot(cut, saved_count=talk.saved[first.run_id]).messages_are == "as_sent"
+        for snapshot in (talk.snapshot(), talk.snapshot(Cut(run_id=first.run_id, step=1))):
+            assert (snapshot.held, snapshot.missing_runs, snapshot.as_sent) == (
+                "complete", [], True)
 
-    async def test_messages_dropped_since_an_earlier_run(self, tmp_path):
-        """It was given more than the history holds now."""
-        talk = Talk(tmp_path, cap=8)
+    async def test_dropped_from_the_front(self, talk):
+        """The last run saved what it was given; an earlier one was given more
+        than the history holds now."""
+        talk.cap(8)
+        first = await talk.turn("first")
+        second = await talk.turn("second")
+        third = await talk.turn("third")
+        now = talk.snapshot()
+        assert (now.held, now.missing_runs, now.as_sent) == ("partial", [first.run_id], True)
+        assert [t.run_id for t in now.turns] == [first.run_id, second.run_id, third.run_id]
+        earlier = talk.snapshot(Cut(run_id=second.run_id, step=1))
+        assert (earlier.held, earlier.as_sent) == ("partial", None)
+
+    async def test_overwritten_by_a_run_that_overlapped_it(self, talk):
         await talk.turn("first")
+        before = talk.path.read_bytes()
+        second = await talk.turn("second")
+        talk.path.write_bytes(before)  # what the third had loaded
+        await talk.turn("third")
+        now = talk.snapshot()
+        assert (now.held, now.missing_runs, now.as_sent) == ("partial", [second.run_id], True)
+        snapshot = talk.snapshot(Cut(run_id=second.run_id))
+        assert _said(snapshot.messages)[-1] == "second" and len(snapshot.messages) == 7
+
+    async def test_a_turn_that_failed_or_is_going_on(self, talk):
+        await talk.turn("first")
+        failed = await talk.failed()
+        third = await talk.turn("third")
+        async with talk.going_on() as running:
+            now = talk.snapshot()
+        assert (now.held, now.missing_runs) == ("partial", [failed.run_id, running.run_id])
+        assert talk.snapshot(Cut(run_id=third.run_id)).missing_runs == [failed.run_id]
+
+    async def test_a_harness_that_keeps_its_own_session_is_not_an_empty_conversation(self, talk):
+        runs = [talk.elsewhere("first"), talk.elsewhere("second")]
+        now = talk.snapshot()
+        assert (now.messages, now.held, now.as_sent) == ([], "not_held", None)
+        assert now.missing_runs == [run.run_id for run in runs]
+        second = talk.snapshot(Cut(run_id=runs[1].run_id))
+        assert (_said(second.messages), second.held) == (["second"], "not_held")
+        assert second.missing_runs == [runs[0].run_id]
+
+    async def test_a_conversation_that_was_deleted(self, talk):
+        first = await talk.turn("first")
+        second = await talk.turn("second")
+        assert (await talk.client.delete("/instances/default")).is_success
+        await talk.turn("third")
+        snapshot = talk.snapshot(Cut(run_id=second.run_id))
+        assert (_said(snapshot.messages), snapshot.held) == (["second"], "not_held")
+        assert snapshot.missing_runs == [first.run_id]
+        now = talk.snapshot()
+        assert (now.held, now.missing_runs) == ("partial", [first.run_id, second.run_id])
+
+    async def test_a_run_whose_record_is_gone(self, talk):
+        talk.cap(1)
+        first = await talk.turn("first")
+        second = await talk.turn("second")
+        third = await talk.turn("third")
+        snapshot = take_snapshot(read_history(talk.path), [third], talk.saves, instance="default")
+        assert snapshot.missing_runs == [first.run_id, second.run_id]
+
+    async def test_without_the_link_it_cannot_be_told(self, talk):
+        """Saved before it was written down. The seeming gap may be the very
+        turn whose run is not known."""
+        await talk.turn("first")
+        await talk.turn("second")
+        for saves in ((), [Save(run_id=save.run_id, at=save.at) for save in talk.saves]):
+            now = take_snapshot(read_history(talk.path), talk.runs, saves, instance="default")
+            assert [t.run_id for t in now.turns] == [None, None]
+            assert (now.held, now.missing_runs, now.as_sent) == (None, [], True)
+            assert (now.run_id, now.profile, now.step) == (None, None, 3)
+
+
+    async def test_a_turn_of_no_known_run_leaves_it_open(self, talk):
+        """The line of the second save was cut short."""
+        runs = [await talk.turn(prompt) for prompt in ("first", "second", "third")]
+        saves = [talk.saves[0], Save(), talk.saves[2]]
+        for cut in (None, Cut(run_id=runs[2].run_id)):
+            snapshot = take_snapshot(read_history(talk.path), runs, saves, instance="default",
+                                     cut=cut)
+            assert [t.run_id for t in snapshot.turns] == [runs[0].run_id, None, runs[2].run_id]
+            assert (snapshot.held, snapshot.missing_runs) == (None, [])
+
+    async def test_a_history_that_may_have_lost_its_start_is_not_complete(self, talk):
+        """Each turn has its run, but nothing says which turn was saved first."""
+        await talk.turn("first")
+        run = await talk.turn("second")
+        messages = read_history(talk.path)[6:]
+        assert {message["run_id"] for message in messages} == {talk.saves[1].messages_run_id}
+        snapshot = take_snapshot(messages, [run], talk.saves[1:], instance="default")
+        assert snapshot.held == "complete"  # the first save there is, is this turn's
+        snapshot = take_snapshot(messages, [run], [Save(), *talk.saves[1:]], instance="default")
+        assert (snapshot.held, snapshot.missing_runs) == (None, [])
+
+
+class TestATurnThatLostItsStart:
+    """history_max_messages counts messages, not turns."""
+
+    @pytest.mark.parametrize("cap", [1, 3, 5])
+    async def test_only_its_recorded_input_is_left_to_cut_at(self, talk, cap):
+        talk.cap(cap)
+        first = await talk.turn("first")
         second = await talk.turn("second")
         await talk.turn("third")
-        snapshot = talk.snapshot(Cut(run_id=second.run_id), saved_count=talk.saved[second.run_id])
-        assert snapshot.run_id == second.run_id
-        assert snapshot.messages_are is None
+        for step in (1, 2, 3):
+            with pytest.raises(NoSuchCut, match="only be cut at its input"):
+                talk.snapshot(Cut(run_id=second.run_id, step=step))
+        snapshot = talk.snapshot(Cut(run_id=second.run_id))
+        assert _said(snapshot.messages) == ["second"]
+        assert (snapshot.step, snapshot.input_from) == (0, "run_record")
+        assert (snapshot.held, snapshot.missing_runs) == ("not_held", [first.run_id])
 
-    async def test_a_run_the_history_does_not_hold(self, talk):
-        await talk.turn("first")
-        assert talk.snapshot(Cut(run_id=talk.start("second").run_id)).messages_are is None
+    async def test_what_is_left_is_a_snapshot_without_a_step(self, talk):
+        """miragen drops messages before a turn, not after it, so its own last
+        turn is whole. Another writer's need not be, and can still be moved."""
+        run = await talk.turn("first")
+        messages = read_history(talk.path)[2:]
+        now = take_snapshot(messages, talk.runs, talk.saves, instance="default")
+        assert (now.messages, now.run_id, now.step) == (messages, run.run_id, None)
+        assert (now.held, now.missing_runs) == ("partial", [run.run_id])
+        assert InstanceSnapshot.model_validate_json(now.model_dump_json()) == now
+
+    async def test_words_that_a_tool_added_are_not_its_input(self, talk):
+        run = await talk.turn("first")
+        messages = read_history(talk.path)[2:]
+        messages[0]["parts"].append(PROMPT)
+        assert [t.whole for t in turns(messages, [run])] == [False]
+
+    async def test_a_turn_that_began_before_a_call_had_its_result(self, talk):
+        """Its input is not a complete step."""
+        first = await talk.turn("first")
+        second = await talk.turn("second")
+        messages = read_history(talk.path)
+        del messages[2:6]
+        with pytest.raises(NoSuchCut, match="had no result"):
+            take_snapshot(messages, [first, second], talk.saves, instance="default",
+                          cut=Cut(run_id=second.run_id))
 
 
-class TestTurns:
-    async def test_a_run_named_by_its_messages_beats_the_time(self, talk):
+class TestJoinedRequests:
+    """A streamed turn can end with a request, which pydantic-ai joins with the
+    next input, and a tool can queue words that are joined with its result."""
+
+    async def test_each_streamed_turn_keeps_its_own_messages(self, talk):
+        runs = [await talk.streamed(p) for p in ("first", "second", "third")]
+        assert None in [m.get("run_id") for m in json.loads(talk.path.read_bytes())]
+        messages = read_history(talk.path)
+        found = turns(messages, runs, talk.saves)
+        assert [(t.run_id, t.start, t.end) for t in found] == [
+            (runs[0].run_id, 0, 3), (runs[1].run_id, 3, 6), (runs[2].run_id, 6, 9)]
+        assert [_said(messages)[t.start] for t in found] == ["first", "second", "third"]
+        ModelMessagesTypeAdapter.validate_python(messages)
+
+    async def test_step_0_has_the_input_and_no_answer(self, talk):
+        await talk.streamed("first")
+        second = await talk.streamed("second")
+        await talk.streamed("third")
+        snapshot = talk.snapshot(Cut(run_id=second.run_id))
+        assert _said(snapshot.messages)[-1] == "second"
+        assert "answer to second" not in json.dumps(snapshot.messages)
+        assert second.started_at <= snapshot.at <= second.finished_at
+
+    async def test_an_earlier_answer_has_its_tool_result_and_not_the_next_words(self, talk):
+        first = await talk.streamed("first")
+        await talk.streamed("second")
+        await talk.streamed("third")
+        snapshot = talk.snapshot(Cut(run_id=first.run_id, step=1))
+        assert _kinds(snapshot.messages) == [["user-prompt"], ["text", "tool-call"],
+                                             ["tool-return"]]
+        assert "second" not in json.dumps(snapshot.messages)
+        assert first.started_at <= snapshot.at <= first.finished_at
+
+    async def test_after_old_messages_were_dropped(self, talk):
+        talk.cap(5)
+        for prompt in ("first", "second", "third", "fourth"):
+            await talk.streamed(prompt)
+        for run in talk.runs:
+            snapshot = talk.snapshot(Cut(run_id=run.run_id))
+            assert snapshot.messages[-1]["parts"][-1]["content"] == run.prompt
+            assert f"answer to {_said(snapshot.messages)[-1]}" not in json.dumps(snapshot.messages)
+
+    async def test_can_be_sent_to_a_model(self, talk):
+        for prompt in ("first", "second", "third"):
+            await talk.streamed(prompt)
+        messages = ModelMessagesTypeAdapter.validate_python(talk.snapshot().messages)
+        result = await talk.agent.run("and now?", message_history=messages)
+        assert result.output == "answer to and now?"
+
+    async def test_words_a_tool_queued_stay_in_its_turn(self, talk):
+        def read_file(ctx: RunContext, path: str) -> str:
+            ctx.enqueue("queued words")
+            return path
+
+        talk.agent = app_module._agent = Agent(FunctionModel(_looks_then_answers))
+        talk.agent.tool(read_file)
+        runs = [await talk.turn(p) for p in ("first", "second", "third")]
+        raw = json.loads(talk.path.read_bytes())
+        assert None in [m.get("run_id") for m in raw]
+        found = turns(read_history(talk.path), runs, talk.saves)
+        assert [t.run_id for t in found] == [run.run_id for run in runs]
+        assert [t.whole for t in found] == [True] * 3
+
+    async def test_one_with_two_inputs_is_not_split(self, talk):
+        """Whose words the first are cannot be told, so neither run gets them."""
+        runs = [await talk.streamed(p) for p in ("first", "second", "third")]
+        raw = json.loads(talk.path.read_bytes())
+        joined = next(m for m in raw if m.get("run_id") is None)
+        joined["parts"].insert(1, PROMPT)
+        talk.path.write_text(json.dumps(raw))
+        for cut in (Cut(run_id=runs[0].run_id, step=1), Cut(run_id=runs[1].run_id),
+                    Cut(run_id=runs[1].run_id, step=1)):
+            with pytest.raises(NoSuchCut):
+                talk.snapshot(cut)
+        assert _said(talk.snapshot(Cut(run_id=runs[0].run_id)).messages) == ["first"]
+
+
+class TestWhichRun:
+    async def test_the_link_and_not_the_time(self, talk):
+        """Two runs at once: the time of an input fits both."""
+        first = await talk.turn("first")
+        second = await talk.turn("second")
+        for run in (first, second):
+            run.started_at, run.finished_at = first.started_at, second.finished_at
+        messages = read_history(talk.path)
+        assert [t.run_id for t in turns(messages, [second, first], talk.saves)] == [
+            first.run_id, second.run_id]
+
+    async def test_a_run_named_by_its_messages(self, talk):
         """A harness that marks messages with miragen's own run id."""
         first = await talk.turn("first")
         second = await talk.turn("second")
@@ -344,40 +720,45 @@ class TestTurns:
         assert [t.run_id for t in turns(messages, [first, second])] == [
             second.run_id, first.run_id]
 
-    async def test_survives_a_capped_history(self, talk):
-        """history_max_messages drops from the front, so counts no longer index it."""
+    async def test_without_a_link_every_cut_in_a_run_is_refused(self, talk):
+        """Even where the time fits just one run."""
+        run = await talk.turn("first")
+        for saves in ((), [Save(run_id=run.run_id, at=T0)]):
+            with pytest.raises(NoSuchCut, match="cannot be told"):
+                take_snapshot(read_history(talk.path), [run], saves, instance="default",
+                              cut=Cut(run_id=run.run_id))
+
+    async def test_messages_without_any_mark(self, talk):
+        """Where one turn ends and the next begins would be a guess."""
         await talk.turn("first")
-        second = await talk.turn("second")
-        capped = read_history(talk.path)[4:]
-        assert [t.run_id for t in turns(capped, [second])] == [None, second.run_id]
-
-    async def test_a_turn_without_a_record_is_not_given_to_the_run_before(self, talk):
-        first = await talk.turn("first")
-        await talk.turn("second")
-        assert [t.run_id for t in turns(read_history(talk.path), [first])] == [first.run_id, None]
-
-    async def test_messages_stored_without_a_run_mark(self, talk):
-        first = await talk.turn("first")
-        second = await talk.turn("second")
         messages = read_history(talk.path)
         for message in messages:
             message.pop("run_id")
-        assert [(t.run_id, t.start, t.end) for t in turns(messages, [first, second])] == [
-            (first.run_id, 0, 6), (second.run_id, 6, 12)]
+        now = take_snapshot(messages, talk.runs, talk.saves, instance="default")
+        assert (now.messages, now.run_id, now.step) == (messages, None, None)
+
+    async def test_a_record_without_a_time_zone_is_in_utc(self, talk):
+        run = await talk.turn("first")
+        run.started_at = run.started_at.replace(tzinfo=None)
+        run.finished_at = run.finished_at.replace(tzinfo=None)
+        snapshot = take_snapshot(read_history(talk.path), [run], talk.saves, instance="default",
+                                 cut=Cut(run_id=run.run_id, step=3))
+        assert snapshot.at == run.finished_at.replace(tzinfo=timezone.utc)
 
 
 class TestProfileRevision:
-    def test_is_what_the_record_says(self, talk):
+    async def test_is_what_the_record_says(self, talk):
         run = talk.start("hi", model="test:m", snapshot_sha256="abc",
                          provenance=RunProvenance(environment_revision="7"))
-        run = talk.store.annotate(run, timing=RunTiming(turns=[TurnTiming(
-            turn_id="t", harness="pydantic-ai", harness_revision="1.0", effort="low")]))
+        run = talk.store.annotate(run, timing=RunTiming(turns=[
+            TurnTiming(turn_id="t", harness="pydantic-ai", harness_revision="0.9", effort="high"),
+            TurnTiming(turn_id="u", harness="pydantic-ai", harness_revision="1.0", effort="low")]))
         profile = talk.snapshot(Cut(run_id=run.run_id)).profile
         assert profile.model_dump() == {
             "agent": "a", "model": "test:m", "effort": "low", "harness": "pydantic-ai",
-            "harness_revision": "1.0", "snapshot_sha256": "abc"}
+            "harness_revision": "1.0", "environment_revision": "7", "snapshot_sha256": "abc"}
 
-    def test_what_was_not_recorded_stays_unknown(self, talk):
+    async def test_what_was_not_recorded_stays_unknown(self, talk):
         run = talk.start("hi")
         profile = talk.snapshot(Cut(run_id=run.run_id)).profile
         assert (profile.model, profile.snapshot_sha256) == (None, None)
@@ -394,20 +775,30 @@ class TestFormat:
         snapshot = talk.snapshot()
         assert InstanceSnapshot.model_validate_json(snapshot.model_dump_json()) == snapshot
 
-    def test_says_it_carries_no_workspace(self, talk):
+    async def test_says_it_carries_no_workspace(self, talk):
         assert talk.snapshot().model_dump()["workspace"] == {"captured": False}
 
     @pytest.mark.parametrize("change", [
         {"format": "miragen/instance-snapshot/v2"},
-        {"workspace": {"captured": True}}, {"messages_are": "edited"}])
-    def test_what_would_mislead_an_old_reader_is_refused(self, talk, change):
-        with pytest.raises(ValidationError):
+        {"later": 1},
+        {"workspace": {"captured": False, "files": ["a"]}},
+        {"workspace": {"captured": True}},
+        {"profile": {"agent": "a", "tools": []}},
+        {"messages": [_request(PROMPT), _response(_call("1"))]},
+        {"messages": [{"kind": "request", "parts": "secret"}]},
+        {"messages": "secret"},
+    ])
+    async def test_what_it_does_not_know_or_is_not_whole_is_refused(self, talk, change):
+        with pytest.raises(ValidationError) as caught:
             InstanceSnapshot.model_validate(talk.snapshot().model_dump() | change)
+        assert "secret" not in str(caught.value)
 
-    def test_a_field_added_later_is_ignored(self, talk):
-        """Why v1 may only gain fields whose loss does no harm."""
-        snapshot = talk.snapshot()
-        assert InstanceSnapshot.model_validate(snapshot.model_dump() | {"later": 1}) == snapshot
+    @pytest.mark.parametrize("field", ["format", "held", "as_sent", "left_out", "workspace"])
+    async def test_what_it_does_not_say_is_not_guessed(self, talk, field):
+        data = talk.snapshot().model_dump()
+        del data[field]
+        with pytest.raises(ValidationError):
+            InstanceSnapshot.model_validate(data)
 
 
 class TestReadHistory:
@@ -424,10 +815,26 @@ class TestReadHistory:
         assert caught.value.__suppress_context__
 
 
-def test_of_instance_is_the_conversations_runs(tmp_path):
-    talk = Talk(tmp_path)
-    named = talk.start("a")
+    def test_one_that_cannot_be_opened_is_not_empty(self, tmp_path):
+        (tmp_path / "default.json").mkdir()
+        with pytest.raises(HistoryUnreadable):
+            read_history(tmp_path / "default.json")
+        with pytest.raises(HistoryUnreadable):
+            read_saves(tmp_path / "default.json")
+
+
+class TestReadSaves:
+    def test_a_line_from_before_the_link_and_one_cut_short(self, tmp_path):
+        path = tmp_path / "default.runs.jsonl"
+        assert read_saves(path) == []
+        path.write_text(json.dumps({"run_id": "r", "saved_at": T0.isoformat(),
+                                    "message_count": 2}) + '\n{"run_id": "s", "sa')
+        assert read_saves(path) == [Save(run_id="r", at=T0), Save()]
+
+
+async def test_of_instance_is_the_conversations_runs_oldest_first(talk):
     unnamed = talk.start("b", instance=None)  # history without a name is `default`
     talk.start("c", instance="other")
     talk.start("d", use_history=False)
-    assert {r.run_id for r in talk.store.of_instance("default")} == {named.run_id, unnamed.run_id}
+    named = [talk.start(str(n)) for n in range(8)]  # within one second, which names share
+    assert [r.run_id for r in talk.runs] == [r.run_id for r in (unnamed, *named)]

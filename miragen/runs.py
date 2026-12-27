@@ -200,8 +200,10 @@ class RunStore:
 
     def of_instance(self, instance: str) -> list[RunRecord]:
         """The runs that took part in the instance's conversation, oldest first."""
-        return [record for record in self._iter_records()
-                if record.use_history and (record.instance or DEFAULT_INSTANCE) == instance]
+        # File names only order to the second.
+        return sorted((record for record in self._iter_records() if record.use_history
+                       and (record.instance or DEFAULT_INSTANCE) == instance),
+                      key=lambda record: record.started_at)
 
     def sweep_interrupted(self) -> int:
         """Rewrite any record still `running` (from a killed process) as `interrupted`."""
