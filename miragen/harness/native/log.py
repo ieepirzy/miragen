@@ -249,7 +249,8 @@ class Log(Story):
         `close` returned the last time, if it had the session before."""
         super().__init__()
         self.folder = folder
-        self._usable = True  # not after `close`, nor with half a line that cannot be cut off
+        self._usable = True  # not after `close`, nor with a line that cannot be taken back
+        self._known = True  # what is in the file
         for part in ("files", "plugins"):
             (folder / part).mkdir(parents=True, exist_ok=True, mode=0o700)
         self._held = contextlib.ExitStack()
@@ -321,16 +322,17 @@ class Log(Story):
 
     def _take_back(self) -> None:
         """Cut off what was written of a line. If that fails too, nothing more is
-        written: the next one to open the log cuts it off."""
+        written: the next one to open the log cuts it off, or finds a whole line."""
         try:
             os.ftruncate(self._fd, self.size)
         except OSError:
-            self._usable = False
+            self._usable, self._known = False, False
 
-    def close(self) -> str:
+    def close(self) -> str | None:
+        """The digest of the log, for the next time. None: what is in it is not known."""
         self._usable = False
         self._held.close()
-        return self._hash.hexdigest()
+        return self._hash.hexdigest() if self._known else None
 
     def entry(self, role: str, text: str, *, calls: tuple[ToolCall, ...] = (), **fields: Any) -> int:
         if calls:

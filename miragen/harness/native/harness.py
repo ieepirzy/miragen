@@ -86,7 +86,7 @@ class NativeHarness:
             steps=profile.spec.max_steps,
             tokens=profile.limits.tokens_per_run if profile.limits is not None else None)
         self._start = logs.next_start(settings.home)
-        self._digests: dict[str, str] = {}  # of each session's log, after its last turn here
+        self._digests: dict[str, str | None] = {}  # of each session's log, after its last turn here
         self._busy: set[str] = set()
         self._infos: dict[str, tuple[Path, int, dict[str, Any]]] = {}
         self.on_lifecycle: Callable[..., Any] | None = None

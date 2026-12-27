@@ -194,10 +194,13 @@ class Turn:
             self.usage.append(reply.usage)
         self.last_text = reply.text or self.last_text
         said_something = reply.finish != "refused" and (reply.calls or reply.text.strip())
-        entry = self.log.entry(
-            "assistant", reply.text, calls=reply.calls, raw=reply.raw, raw_kind=reply.raw_kind,
-            finish=reply.finish, joins=None if said_something else False,
-            usage=reply.usage and reply.usage.model_dump(mode="json", exclude_none=True))
+        try:
+            entry = self.log.entry(
+                "assistant", reply.text, calls=reply.calls, raw=reply.raw, raw_kind=reply.raw_kind,
+                finish=reply.finish, joins=None if said_something else False,
+                usage=reply.usage and reply.usage.model_dump(mode="json", exclude_none=True))
+        except (TypeError, ValueError):
+            raise Stopped("model_error", "the model part returned what is not JSON") from None
         if reply.finish == "refused":
             raise Stopped("refused", f"the model declined: {reply.text[:500] or 'no reason given'}")
         return replace(reply, calls=self.log.entries[entry].calls)  # with ids of their own
@@ -241,7 +244,7 @@ class Turn:
         self.log.append("asked", id=call.id, tool=call.name, args=args)
         try:
             before = await self.ask_hooks(ToolStarting, call_id=call.id, tool=call.name, args=args)
-        except asyncio.CancelledError:
+        except BaseException:  # cancelled, or the log cannot be written
             self.record(call.name, args, "not_run")
             raise
         why, args = "", before.event.args

@@ -210,6 +210,8 @@ async def test_an_unavailable_provider_is_asked_again(agent):
     await stops(agent, "model_error", *[Unavailable("overloaded")] * 3)
     await stops(agent, "model_error", RuntimeError("bug"))
     await stops(agent, "model_error", "not a reply")
+    await stops(agent, "model_error", reply("", call("shout", text=float("nan"))))
+    await stops(agent, "model_error", reply("hi", raw={1, 2}, raw_kind="x"))
     await stops(agent, "model_error", RequestRejected("no such field"))
     assert (await agent.run(reply("still here"))).output == "still here"
 

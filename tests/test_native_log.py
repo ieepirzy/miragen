@@ -402,15 +402,36 @@ async def test_a_full_disk_does_not_close_the_session(agent, monkeypatch, room, 
     assert (await agent.run(reply("four"))).output == "four"
 
 
-async def test_a_line_that_could_not_be_made_safe_is_taken_back(agent, monkeypatch):
+@pytest.mark.parametrize("cut_back", [True, False])
+async def test_a_line_that_could_not_be_made_safe_is_taken_back(agent, monkeypatch, cut_back):
     await agent.run(reply("one"))
     with monkeypatch.context() as patch:
         patch.setattr(logs.os, "fdatasync", lambda fd: fail(OSError(5, "I/O error")))
+        if not cut_back:
+            patch.setattr(logs.os, "ftruncate", lambda fd, size: fail(OSError(5, "I/O error")))
         with pytest.raises(TurnStopped) as stopped:
             await agent.run(reply("", call("pay", amount=5)))
     assert stopped.value.reason == "log_unwritable" and agent.ran == []
-    assert agent.lines("started") == []
+    assert len(agent.lines("started")) == (0 if cut_back else 1)
     assert (await agent.run(reply("two"))).output == "two"
+    [result] = [m for m in agent.requests[-1].messages if m.role == "tool"]
+    assert ("called off before" if cut_back else "not known") in result.text
+
+
+async def test_a_call_whose_guard_cannot_be_logged_is_on_the_record(agent, monkeypatch):
+    agent.hook("tool.starting", lambda s, e: Answer(state=1), kind="decide",
+               scope="session")
+    real, turn = Log.append, agent.turn()
+
+    def append(self, kind, **fields):
+        if kind in ("hook", "failed"):
+            raise logs.Stopped("log_unwritable", "no room")
+        return real(self, kind, **fields)
+    monkeypatch.setattr(Log, "append", append)
+    with pytest.raises(TurnStopped, match="no room"):
+        await agent.run(reply("", call("pay", amount=5)), turn=turn)
+    assert agent.ran == []
+    assert [c.outcome for c in turn.partial.result.tool_calls] == ["not_run"]
 
 
 async def test_a_rotation_that_fails_changes_nothing(agent, monkeypatch):
