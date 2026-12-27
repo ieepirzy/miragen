@@ -195,7 +195,7 @@ class Harness(Protocol):
 # History persistence hooks for harnesses whose conversation state the app
 # tier stores (pydantic-ai). A harness that owns its conversation natively
 # (Grok Build sessions) doesn't use them.
-LoadHistory = Callable[[str], list]
+LoadHistory = Callable[[str, "str | None"], list]
 SaveHistory = Callable[[str, list, "str | None"], None]
 
 

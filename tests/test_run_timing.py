@@ -58,7 +58,7 @@ def _turn(prompt="go") -> HarnessTurn:
 
 def _harness(agent) -> PydanticAIHarness:
     return PydanticAIHarness(agent, None, build_run_agent=lambda *a: (agent, None),
-                             load_history=lambda i: [], save_history=lambda *a: None)
+                             load_history=lambda i, r: [], save_history=lambda *a: None)
 
 
 def _profile(**kw) -> AgentProfile:
