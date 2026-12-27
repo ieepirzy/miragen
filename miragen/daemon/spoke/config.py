@@ -83,6 +83,7 @@ class SpokeConfig:
     # How long the hub may answer every call with 401 before the spoke exits
     # so a restart re-reads a rotated token file.
     hub_unauthorized_exit_seconds: float = 300.0
+    # One agent request as a whole, its answer included.
     agent_timeout_seconds: float = 30.0
     extra: dict[str, Any] = field(default_factory=dict)
 

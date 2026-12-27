@@ -25,6 +25,12 @@ One tick:
    has stopped and nothing is left to read, its final record goes up once
    more, so the hub sees the terminal status even with no new event.
 
+One tick handles its workloads one after another, so what agents may take of
+it is limited: per request, per workload, and for all of them together
+(`_Turns`). An agent that answers slowly or never goes last and waits for a
+later tick; the others, the hub's leases and the model tokens do not wait
+for it.
+
 Claims long-poll. With nothing to relay, the delivery claim waits up to
 `poll.wait_seconds` for work, and the intent claim waits a fifth of that,
 so an idle spoke costs the hub one held request at a time. While runs are
@@ -62,7 +68,8 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -111,8 +118,20 @@ _MAX_PAGES_PER_TICK = 10
 # this is the spoke's own guard).
 _SENT_ONCE_MEMORY = 10_000
 _DEFAULT_PAGE_LIMIT = 200
-# How long a workload that is about to go waits for its runs' last events.
-_DRAIN_SECONDS = 30.0
+# Agents' time in one tick, in seconds. The sum stays well under the hub's
+# 60-second lease and its 120-second limit for calling a spoke stale.
+_WORKLOAD_SECONDS = 10.0  # one workload: its deliveries, relays, results and token
+_WORK_SECONDS = 20.0      # all workloads together
+_DRAIN_SECONDS = 10.0     # the last events of one workload that is about to go
+_DRAINS_SECONDS = 15.0    # all such workloads together
+# A workload that took longer than this in a tick is slow, and goes last.
+_SLOW_SECONDS = 0.5
+# One that is not slow gets up to this long even when the others have spent
+# it all, and all of those together this long.
+_PROMPT_SECONDS = 1.0
+_PROMPTS_SECONDS = 10.0
+# An at-most-once delivery cannot wait for another lease: always this long.
+_AT_MOST_ONCE_SECONDS = 2.0
 # One event bigger than this is relayed as its envelope only, marked
 # `truncated`: the hub caps an event push at 1 MiB.
 _MAX_EVENT_BYTES = 256 * 1024
@@ -149,6 +168,10 @@ class TrackedWorkload:
     model_expires_at: datetime | None = None
     model_retry_at: datetime | None = None
     model_unpushed: dict[str, str] | None = field(default=None, repr=False)
+    # Whether its agent took long in this tick or the last one it was asked
+    # in, and when it last had its whole share.
+    slow: bool = False
+    served_at: float = 0.0
 
 
 @dataclass
@@ -190,6 +213,21 @@ class _Forwarded:
     turn: tuple[str, str] | None = None  # (instance, turn id) of a turn or answer
 
 
+class _NoTimeLeft(Exception):
+    """This tick has no time left for this workload; a later one has."""
+
+
+@dataclass
+class _Turns:
+    """What is left of one tick's time for agents."""
+
+    work: float = _WORK_SECONDS
+    drains: float = _DRAINS_SECONDS
+    prompts: float = _PROMPTS_SECONDS
+    spent: dict[UUID, float] = field(default_factory=dict)
+    total: dict[UUID, float] = field(default_factory=dict)  # drains included
+
+
 class KubeOutage(Exception):
     """The Kubernetes API has failed every call for too long to wait out."""
 
@@ -216,6 +254,8 @@ class Spoke:
     monotonic: Callable[[], float] = time.monotonic
     _next_resync: float = 0.0
     _open_runs_supported: bool = True
+    _turns: _Turns = field(default_factory=_Turns)
+    _turn_ends: float = float("inf")
     sent_once: OrderedDict[UUID, tuple[str, str | None]] = field(default_factory=OrderedDict)
 
     def __post_init__(self) -> None:
@@ -285,11 +325,71 @@ class Spoke:
         else:
             run.after = open_run.last_event_sequence
 
+    # -- agents' time -----------------------------------------------------------
+
+    @contextmanager
+    def _turn(self, intent_id: UUID, *, drain: bool = False, floor: float = 0.0) -> Iterator[None]:
+        """This workload's share of the tick for the calls in the block.
+        _NoTimeLeft, before anything is sent, when there is none."""
+        tracked = self.workloads.get(intent_id)
+        turns = self._turns
+        reserve = False
+        if drain:
+            share = _DRAIN_SECONDS
+            seconds = min(share, turns.drains)
+        else:
+            share = _WORKLOAD_SECONDS - turns.spent.get(intent_id, 0.0)
+            left = turns.work
+            if left < _PROMPT_SECONDS and (tracked is None or not tracked.slow):
+                left = min(_PROMPT_SECONDS, turns.prompts)
+                reserve = True
+            seconds = min(share, left)
+        whole = seconds >= share
+        seconds = max(seconds, floor)
+        if seconds <= 0:
+            raise _NoTimeLeft
+        started = self.monotonic()
+        self._turn_ends = started + seconds
+        try:
+            with self.agents.within(seconds):
+                yield
+        finally:
+            now = self.monotonic()
+            took = now - started
+            if drain:
+                turns.drains -= took
+            else:
+                if reserve:
+                    turns.prompts -= took
+                else:
+                    turns.work -= took
+                turns.spent[intent_id] = turns.spent.get(intent_id, 0.0) + took
+            turns.total[intent_id] = turns.total.get(intent_id, 0.0) + took
+            if tracked is not None:
+                tracked.slow = tracked.slow or turns.total[intent_id] > _SLOW_SECONDS
+                if whole:
+                    # Given less than its share, it keeps its place in line.
+                    tracked.served_at = now
+
+    def _new_turns(self) -> None:
+        for intent_id, took in self._turns.total.items():
+            tracked = self.workloads.get(intent_id)
+            if tracked is not None:
+                tracked.slow = took > _SLOW_SECONDS
+        self._turns = _Turns()
+
+    def _slow_last(self, intent_id: UUID) -> tuple[bool, float]:
+        """Sort key: agents that answer promptly, then the slow ones, the one
+        that has waited longest first."""
+        tracked = self.workloads.get(intent_id)
+        return (tracked.slow, tracked.served_at) if tracked is not None else (False, 0.0)
+
     # -- one tick ---------------------------------------------------------------
 
     def tick(self) -> bool:
         """One pass. True when anything was claimed, so the caller polls
         again at once instead of sleeping."""
+        self._new_turns()
         if self.monotonic() >= self._next_resync:
             self.resync_open_runs()
         busy = False
@@ -304,12 +404,16 @@ class Spoke:
         self.retry_settles()
         deliveries = self.hub.claim_deliveries(self.config.claim_limit, wait_seconds=wait)
         # At-most-once ones first: their leases are the ones that must not run out.
-        for delivery in sorted(deliveries, key=lambda d: not d.at_most_once):
+        # Then the agents that answer promptly.
+        for delivery in sorted(deliveries, key=lambda d: (
+                not d.at_most_once, *self._slow_last(d.intent_id))):
             busy = True
             self._contained("delivery", delivery.delivery_id, self.handle_delivery, delivery)
+        # Tokens first: an agent whose token expires stops working, while an
+        # event relayed one tick later is only late.
+        self.refresh_model_tokens()
         self.pump_events()
         self.pump_turn_results()
-        self.refresh_model_tokens()
         return busy
 
     def _contained(self, what: str, item: object, handler: Callable[[Any], None],
@@ -432,7 +536,8 @@ class Spoke:
         name = workload_name(intent.intent_id)
 
         if intent.desired_state == "deleted":
-            self._drain_runs(intent.intent_id)
+            if not self._drain_runs(intent.intent_id):
+                return  # not acknowledged: the hub offers it again
             self.driver.delete(intent.namespace, name, intent.workload_class, volumes=True)
             if self._ack(intent):
                 self._observe(intent, Observation(intent.generation, intent.attempt, "deleted",
@@ -447,8 +552,9 @@ class Spoke:
                 self._refuse(intent, "the intent's deadline has already passed")
                 return
         running = intent.desired_state == "running" and intent.instance_count > 0
-        if not running and intent.workload_class == "ephemeral":
-            self._drain_runs(intent.intent_id)
+        if not running and intent.workload_class == "ephemeral" and \
+                not self._drain_runs(intent.intent_id):
+            return  # not acknowledged: the hub offers it again
         token = (
             self.driver.internal_token(intent.namespace, name, intent.workload_class)
             or self.new_token()
@@ -521,7 +627,8 @@ class Spoke:
             # deadline counts as failed while its pod is still shutting down,
             # so the agent may yet answer. Once the pod is gone nothing can be
             # read any more, and `interrupted` is all that can be said.
-            self._drain_runs(tracked.intent_id)
+            if not self._drain_runs(tracked.intent_id):
+                return False  # reported on a later tick, after its runs' end
         self._observe(tracked, Observation(
             generation=tracked.generation,
             attempt=tracked.attempt,
@@ -538,7 +645,8 @@ class Spoke:
         return status.terminal
 
     def watch(self) -> None:
-        for intent_id, tracked in list(self.workloads.items()):
+        for intent_id, tracked in sorted(self.workloads.items(),
+                                         key=lambda item: self._slow_last(item[0])):
             try:
                 ended = self._report_status(tracked)
             except HubUnavailable:
@@ -637,7 +745,13 @@ class Spoke:
             # Otherwise leave it: the hub offers it again once the lease ends.
             return
         try:
-            forwarded = self._forward(delivery, tracked, endpoint, token)
+            with self._turn(delivery.intent_id,
+                            floor=_AT_MOST_ONCE_SECONDS if delivery.at_most_once else 0.0):
+                forwarded = self._forward(delivery, tracked, endpoint, token)
+        except _NoTimeLeft:
+            logger.warning("delivery %s: no time left for %s in this tick; the hub offers it"
+                           " again", delivery.delivery_id, tracked.name)
+            return
         except AgentOutcomeUnknown as exc:
             if delivery.at_most_once:
                 self._remember(delivery, "uncertain", f"forwarded once, outcome unknown: {exc}")
@@ -811,20 +925,23 @@ class Spoke:
                         run.page_limit = max(1, run.page_limit // 2)
                         return False
                     raise
-                if cursor is not None:
-                    run.after = cursor
-                elif isinstance(next_after, int):
-                    run.after = next_after
+                run.after = cursor
             elif isinstance(next_after, int):
                 run.after = next_after
             if not page.get("has_more"):
                 break
+            if self.monotonic() >= self._turn_ends:
+                return False
         return not page.get("events") and not page.get("has_more")
 
     def pump_events(self) -> None:
-        for key, run in list(self.runs.items()):
+        for key, run in sorted(self.runs.items(),
+                               key=lambda item: self._slow_last(item[1].intent_id)):
             try:
-                self._pump(key, run)
+                with self._turn(run.intent_id):
+                    self._pump(key, run)
+            except _NoTimeLeft:
+                continue
             except HubUnavailable:
                 raise
             except HubRefused as exc:
@@ -844,7 +961,8 @@ class Spoke:
         workload: a 429 waits that minute. A workload the hub no longer knows
         (404) stops being refreshed. Tokens are never logged."""
         now = self.clock()
-        for tracked in list(self.workloads.values()):
+        for tracked in sorted(self.workloads.values(),
+                              key=lambda tracked: self._slow_last(tracked.intent_id)):
             if tracked.model_expires_at is None or tracked.last_phase in _ENDED_PHASES:
                 continue
             if tracked.model_retry_at is not None and now < tracked.model_retry_at:
@@ -867,10 +985,13 @@ class Spoke:
                 if endpoint is None or token is None:
                     tracked.model_retry_at = now + _MODEL_PUSH_RETRY
                     continue
-                self.agents.put_model_credential(endpoint, token, tracked.model_unpushed)
+                with self._turn(tracked.intent_id):
+                    self.agents.put_model_credential(endpoint, token, tracked.model_unpushed)
                 tracked.model_expires_at = _model_expiry(tracked.model_unpushed)
                 tracked.model_unpushed = None
                 tracked.model_retry_at = None
+            except _NoTimeLeft:
+                continue  # minted already: handed over on a later tick
             except HubUnavailable:
                 raise
             except HubRefused as exc:
@@ -893,7 +1014,9 @@ class Spoke:
     def pump_turn_results(self) -> None:
         """Post each finished turn's record. A turn still running stays; one
         the agent or the hub no longer knows (404, 409) is dropped."""
-        for delivery_id, pending in list(self.pending_results.items()):
+        for delivery_id, pending in sorted(
+                self.pending_results.items(),
+                key=lambda item: self._slow_last(item[1].intent_id)):
             tracked = self.workloads.get(pending.intent_id)
             if tracked is None:
                 self.pending_results.pop(delivery_id, None)
@@ -904,8 +1027,9 @@ class Spoke:
                                                    tracked.workload_class)
                 if endpoint is None or token is None:
                     continue
-                record = self.agents.get_turn(endpoint, token, instance=pending.instance,
-                                              turn_id=pending.turn_id)
+                with self._turn(pending.intent_id):
+                    record = self.agents.get_turn(endpoint, token, instance=pending.instance,
+                                                  turn_id=pending.turn_id)
                 if record is None:
                     self.pending_results.pop(delivery_id, None)
                     continue
@@ -913,6 +1037,8 @@ class Spoke:
                     continue
                 self.hub.post_turn_result(delivery_id, record)
                 self.pending_results.pop(delivery_id, None)
+            except _NoTimeLeft:
+                continue
             except HubUnavailable:
                 raise
             except HubRefused as exc:
@@ -925,36 +1051,45 @@ class Spoke:
                     SpawnOperationFailed) as exc:
                 logger.warning("reading turn %s failed: %s", pending.turn_id, exc)
 
-    def _drain_runs(self, intent_id: UUID) -> None:
+    def _drain_runs(self, intent_id: UUID) -> bool:
         """Before a workload goes, relay what its runs still have: nothing can
         read it afterwards. All of it, unless that takes longer than
-        `_DRAIN_SECONDS` for the workload; a page the hub finds too large is
-        sent again in smaller ones (`_relay`)."""
-        deadline = self.monotonic() + _DRAIN_SECONDS
-        for key, run in list(self.runs.items()):
-            if run.intent_id != intent_id:
-                continue
-            try:
-                position = None
-                # A hub whose cursor stands still would be asked for good.
-                while position != (run.after, run.page_limit):
-                    position = (run.after, run.page_limit)
-                    if not self._pump(key, run):
-                        break
-                    if self.monotonic() >= deadline:
-                        logger.warning("draining events of %s: stopped after %.0fs at event %s",
-                                       run.agent_run_id, _DRAIN_SECONDS, run.after)
-                        break
-            except HubRefused as exc:
-                # 413: one event is too large even alone. Raised, it would
-                # keep this workload from ever being reported ended.
-                if exc.status_code not in _ITEM_REFUSALS | {413}:
-                    raise
-                logger.warning("draining events of %s: %s", run.agent_run_id, exc)
-            except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
-                    SpawnOperationFailed) as exc:
-                logger.warning("draining events of %s failed: %s", run.agent_run_id, exc)
-            self.runs.pop(key, None)
+        `_DRAIN_SECONDS`; a page the hub finds too large is sent again in
+        smaller ones (`_relay`). False, with nothing done, when this tick has
+        no time left for that: the workload must then wait for a later one."""
+        runs = [(key, run) for key, run in self.runs.items() if run.intent_id == intent_id]
+        if not runs:
+            return True
+        try:
+            with self._turn(intent_id, drain=True):
+                for key, run in runs:
+                    self._drain_run(key, run)
+        except _NoTimeLeft:
+            return False
+        return True
+
+    def _drain_run(self, key: str, run: TrackedRun) -> None:
+        try:
+            position = None
+            # A hub whose cursor stands still would be asked for good.
+            while position != (run.after, run.page_limit):
+                position = (run.after, run.page_limit)
+                if not self._pump(key, run):
+                    break
+                if self.monotonic() >= self._turn_ends:
+                    logger.warning("draining events of %s: out of time at event %s",
+                                   run.agent_run_id, run.after)
+                    break
+        except HubRefused as exc:
+            # 413: one event is too large even alone. Raised, it would keep
+            # this workload from ever being reported ended.
+            if exc.status_code not in _ITEM_REFUSALS | {413}:
+                raise
+            logger.warning("draining events of %s: %s", run.agent_run_id, exc)
+        except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
+                SpawnOperationFailed) as exc:
+            logger.warning("draining events of %s failed: %s", run.agent_run_id, exc)
+        self.runs.pop(key, None)
 
 
 def _iso(value: str | None) -> str | None:

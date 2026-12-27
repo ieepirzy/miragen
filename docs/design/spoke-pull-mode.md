@@ -39,8 +39,9 @@ listed in §6, which the spoke's own driver does not have.
    - An ephemeral Job that has ended is deleted only after the hub took its
      final report, with a 204 answer. Its runs' events are relayed before
      that report, because on it the hub ends every run still open there as
-     `interrupted`. The relay goes on until nothing is left, for at most 30
-     seconds. If the pod is already gone, what it had not relayed is
+     `interrupted`. The relay goes on until nothing is left, for at most 10
+     seconds. With many workloads ending at once, some wait for a later tick,
+     and are reported ended then. If the pod is already gone, what it had not relayed is
      lost, and a run that had finished stays `interrupted` too.
      The Job's `ttlSecondsAfterFinished` is a backstop of days, for a spoke
      that dies in between.
@@ -87,6 +88,26 @@ A hub that is unreachable means exponential backoff with jitter, capped at
 - while runs are being relayed, both return at once and the loop paces
   itself at `poll.interval_seconds`;
 - a claim that returns work means the spoke polls again at once.
+
+**Agents' time in a tick is limited**, because one tick handles its workloads
+one after another, and an agent runs code the spoke does not trust. Without
+limits, one that answers slowly holds up every other agent, the hub's
+60-second leases and the model tokens.
+
+| Limit | Seconds |
+|---|---|
+| One request, answer included (`agent_timeout_seconds`) | 30, and never more than what is left below |
+| One workload in one tick | 10 |
+| All workloads in one tick | 20 |
+| Together for workloads that answered promptly last time, once those 20 are spent | 10, at most 1 each |
+| Last events of one workload that is about to go | 10 |
+| The same, for all such workloads in one tick | 15 |
+
+A workload that took over half a second goes last in the next tick, the one
+that has waited longest first. What finds no time is left for a later tick: a
+relay, a result and a token are kept, a delivery is offered again by the hub.
+An at-most-once delivery always gets 2 seconds, because it has no second
+offer.
 
 ## 3. Configuration
 
