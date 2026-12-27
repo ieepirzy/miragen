@@ -7,12 +7,11 @@ allowed; it only decides when to ask.
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
-ResultStatus = Literal["ok", "failed", "denied", "pending", "cancelled", "unknown"]
+ResultStatus = Literal["ok", "failed", "denied", "cancelled", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -29,6 +28,10 @@ class ToolTraits:
     # Parameters that may not hold a reference to another node's output, for
     # text something will parse as code: a shell command, SQL.
     literal_args: frozenset[str] = frozenset()
+    # Its results carry structured content. If one does not (a hook may have
+    # changed the text), a node that needs a value from it fails: the text is
+    # not read as the value instead.
+    structured: bool = False
     # Why this tool cannot be a node (it talks to the person, starts another
     # graph, ...). None: it can.
     blocked: str | None = None
@@ -45,37 +48,34 @@ class ToolCall:
     node_id: str
     index: int | None  # position in an `each` node, else None
     args_digest: str
-    _wait: Callable[[bool], None] = field(default=lambda _on: None, repr=False, compare=False)
 
     @property
     def call_id(self) -> str:
         suffix = "" if self.index is None else f"[{self.index}]"
         return f"{self.graph_id}:{self.node_id}{suffix}"
 
-    @contextlib.contextmanager
-    def waiting(self) -> Iterator[None]:
-        """Put this around a wait for a person's approval: the node's and the
-        graph's time limits do not run meanwhile."""
-        self._wait(True)
-        try:
-            yield
-        finally:
-            self._wait(False)
-
 
 @dataclass(frozen=True)
 class ToolResult:
     """`failed`: it ran and went wrong. `denied`: the host's hooks or gate said
-    no, so it never ran. `cancelled`: it never ran because the host is
-    stopping. `unknown`: it was cut off while it ran and may have taken
-    effect. `pending`: it has not run yet and may still (an approval that is
-    delivered later). Only `ok` lets the nodes that need it start."""
+    no, or a person has to be asked first, so it never ran; the model may make
+    that call itself. `cancelled`: it never ran because the host is stopping.
+    `unknown`: it was cut off while it ran and may have taken effect. Only
+    `ok` lets the nodes that need it start."""
 
     status: ResultStatus
     text: str = ""
     reason: str = ""  # one short line, e.g. "exit 1"; if empty, the first line of `text`
     structured: Any = None  # the value, if the tool gave one; else `text` is parsed on demand
     cut: bool = False  # the host already dropped part of `text`
+
+
+@dataclass(frozen=True)
+class Left:
+    """What the host can still give the graph. None: no limit it knows of."""
+
+    seconds: float | None = None
+    calls: int | None = None
 
 
 class Dispatcher(Protocol):

@@ -17,7 +17,7 @@ from graph_exec import (
 )
 
 SEEDS = range(100)
-TOOLS = ("look", "look", "look", "look", "change", "change", "break", "miss", "refuse", "park")
+TOOLS = ("look", "look", "look", "look", "change", "change", "break", "miss", "refuse", "vanish")
 
 
 def random_graph(rng: random.Random) -> dict:
@@ -65,7 +65,7 @@ async def one_at_a_time(graph, world: World) -> dict[str, tuple[str, str]]:
     for at in graph.order:
         node = graph.nodes[at]
         needs = [done[n][0] for n in node.needs]
-        wrong = [s for s in needs if s in ("failed", "timeout")]
+        wrong = [s for s in needs if s in ("failed", "timeout", "unknown")]
         run_it = {"ok": all(s == "ok" for s in needs) and not (graph.stop_on_error and stopped),
                   "failed": bool(wrong), "always": True}[node.when]
         refs = [n for n in node.needs if f"{{{{{n}}}}}" in str(node.args)]
@@ -92,7 +92,7 @@ async def one_at_a_time(graph, world: World) -> dict[str, tuple[str, str]]:
             if results[-1][0] != "ok" and node.exclusive:
                 break
         bad = [s for s, _ in results if s != "ok"]
-        status = next((s for s in bad if s in ("denied", "pending")), bad[0] if bad else "ok")
+        status = "denied" if "denied" in bad else (bad[0] if bad else "ok")
         stopped = stopped or status != "ok"
         done[node.id] = (status, "\n".join(text for _, text in results if text))
     return done

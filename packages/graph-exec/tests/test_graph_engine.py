@@ -8,7 +8,7 @@ import time
 import pytest
 from graph_fakes import World, echo, fixed
 
-from graph_exec import DirSpill, GraphRun, Limits, ToolResult, parse, run_graph
+from graph_exec import DirSpill, GraphRun, Left, Limits, ToolResult, parse, run_graph
 
 
 def node(id, tool="look", **more):
@@ -116,7 +116,7 @@ async def test_part_of_an_output_is_never_passed_on_as_the_whole():
 # ── failure ──────────────────────────────────────────────────────────────
 @pytest.mark.parametrize(("tool", "status", "did"), [
     ("break", "failed", "failed"), ("miss", "failed", "failed"),
-    ("refuse", "denied", "was denied"), ("park", "pending", "waits for approval")])
+    ("refuse", "denied", "was denied"), ("vanish", "unknown", "was cut off")])
 async def test_only_a_clear_ok_lets_dependents_run(tool, status, did):
     world = World()
     result = await go(world, node("a", tool), node("b", needs=["a"]), node("c", needs=["b"]), node("free"))
@@ -213,34 +213,78 @@ async def test_the_graph_limit_ends_what_runs_and_returns_the_rest():
     assert not world.active
 
 
-async def test_waiting_for_a_person_does_not_use_up_the_time():
+async def test_the_graph_stops_before_the_hosts_time_is_up():
+    """The host would cancel the call that carries the graph, and all of it
+    would be lost."""
     world = World()
+    world.add("hang", hang, read_only=True)
+    ends = time.monotonic() + 0.4
+    limits = Limits(reserve_s=0.2)
+    result = await run_graph(
+        {"nodes": [node("a"), node("b", "hang"), node("c", "change"), node("d", needs=["c"])]},
+        world, limits, left=lambda: Left(seconds=ends - time.monotonic()))
+    assert time.monotonic() < ends
+    assert statuses(result) == {"a": "ok", "b": "timeout", "c": "skipped", "d": "skipped"}
+    assert not result.ok and world.version == 0
+    assert result.text.startswith("timeout: b (the time for this turn is nearly up)\n"
+                                  "skipped: c, d (the time for this turn is nearly up)\nok: a\n")
 
-    async def ask(call):
-        with call.waiting():
-            await asyncio.sleep(0.2)
-        return ToolResult("ok", "approved")
 
-    world.add("ask", ask)
-    limits = Limits(node_timeout_s=0.1, graph_timeout_s=0.1)
-    result = await go(world, node("a", "ask"), node("b"), limits=limits)
-    assert statuses(result) == {"a": "ok", "b": "ok"}
-    assert result.to_dict()["nodes"][0]["waited_ms"] >= 190
-
-
-async def test_after_the_wait_the_clock_runs_again():
+async def test_nothing_starts_when_there_is_no_time():
     world = World()
+    result = await run_graph({"nodes": [node("a"), node("b", "change")]}, world,
+                             left=lambda: Left(seconds=3))
+    assert statuses(result) == {"a": "skipped", "b": "skipped"} and not world.log
+    assert not result.ok
 
-    async def ask(call):
-        with call.waiting():
-            await asyncio.sleep(0.05)
-        await asyncio.sleep(30)
 
-    world.add("ask", ask)
-    began = time.monotonic()
-    result = await go(world, node("a", "ask", timeout_s=0.1))
-    assert statuses(result) == {"a": "timeout"}
-    assert time.monotonic() - began < 5
+class Counting(World):
+    """It gives so many calls, and no more."""
+
+    def __init__(self, calls: int) -> None:
+        super().__init__()
+        self.left = calls
+
+    async def call(self, call):
+        self.left -= 1
+        assert self.left >= 0
+        return await super().call(call)
+
+
+async def test_the_graph_makes_no_more_calls_than_the_host_gives():
+    world = Counting(4)
+    world.add("three", fixed("x\ny\nz"), read_only=True)
+    nodes = [node("a", "three"), node("b"), node("c", each="a", args={"q": "{{item}}"}),
+             node("d", "change"), node("e")]
+    result = await run_graph({"nodes": nodes}, world, left=lambda: Left(calls=world.left))
+    # Two are left when c needs three: none of them is made, and nothing after.
+    assert statuses(result) == {"a": "ok", "b": "ok", "c": "skipped", "d": "skipped", "e": "skipped"}
+    assert reasons(result)["c"] == "it needs 3 calls, and 2 are left in this turn"
+    assert world.left == 2 and world.version == 0 and not result.ok
+
+
+async def test_calls_that_are_announced_count_before_they_are_made():
+    world = Counting(3)
+    nodes = [node("a", each=["1", "2"], args={"q": "{{item}}"}),
+             node("b", each=["1", "2"], args={"q": "{{item}}"}), node("c")]
+    result = await run_graph({"nodes": nodes}, world, left=lambda: Left(calls=world.left))
+    assert statuses(result) == {"a": "ok", "b": "skipped", "c": "ok"}
+    assert reasons(result)["b"] == "it needs 2 calls, and 1 are left in this turn"
+
+
+async def test_a_host_that_fails_to_say_what_is_left_leaves_nothing_running():
+    world, asked = World(), []
+    world.add("hang", hang, read_only=True)
+
+    def left():
+        asked.append(1)
+        if len(asked) > 4:
+            raise RuntimeError("no turn")
+        return Left(seconds=10.05)
+
+    with pytest.raises(RuntimeError):
+        await run_graph({"nodes": [node("a", "hang")]}, world, left=left)
+    assert not world.active and not await leftover_tasks()
 
 
 # ── cancelling ───────────────────────────────────────────────────────────
@@ -427,19 +471,38 @@ async def test_without_a_reason_the_first_line_of_the_text_is_it():
     assert result.text.count("too many calls") == 1 and "KeyError" in result.text
 
 
-async def test_a_host_that_keeps_the_time_is_never_cut_short(monkeypatch):
-    clock = {"skip": 0.0}
-    now = time.monotonic
-    monkeypatch.setattr("graph_exec.engine.time.monotonic", lambda: now() + clock["skip"])
+STRUCTURED = {"read_only": True, "structured": True}
+
+
+async def test_a_missing_value_is_not_read_from_the_text():
+    """A hook may have changed the text, and then the value is held back."""
     world = World()
+    world.add("rows", fixed('[{"n": 1}, {"n": 2}]'), **STRUCTURED)
+    result = await go(world, node("json", "rows", filter=[{"json": "[0].n"}]),
+                      node("count", "rows", filter=[{"count": True}]), node("a", "rows"),
+                      node("path", args={"q": "{{a[0].n}}"}), node("each", each="a", args={"q": "{{item}}"}),
+                      node("text", args={"q": "{{a}}"}), node("lines", "rows", filter=[{"grep": "n"}, {"count": True}]))
+    assert statuses(result) == {"json": "failed", "count": "failed", "a": "ok", "path": "failed",
+                                "each": "failed", "text": "ok", "lines": "ok"}
+    for name in ("json", "count", "path", "each"):
+        assert "structured content is missing" in reasons(result)[name]
+    world.add("rows", fixed("2 rows", structured=[{"n": 1}, {"n": 2}]), **STRUCTURED)
+    result = await go(world, node("json", "rows", filter=[{"json": "[0].n"}]),
+                      node("count", "rows", filter=[{"count": True}]), node("a", "rows"),
+                      node("each", each="a", args={"q": "{{item.n}}"}))
+    assert result.ok and "== json\n1\n" in result.text and "== count\n2\n" in result.text
+    # Null is a value too, but no list.
+    world.add("rows", fixed("[1]", structured=None), read_only=True)
+    assert "== json\n1\n" in (await go(world, node("json", "rows", filter=[{"json": "[0]"}]))).text
 
-    async def approve(call):
-        clock["skip"] = 1e6  # a person took their time, and the host cannot tell us
-        await asyncio.sleep(0.01)
-        return ToolResult("ok", "sent")
 
-    world.add("send", approve)
-    limits = Limits(node_timeout_s=None, graph_timeout_s=None)
-    assert (await go(world, node("a", "send"), node("b"), limits=limits)).ok
-    clock["skip"] = 0.0
-    assert not (await go(world, node("a", "send"), node("b"))).ok
+async def test_a_refused_call_is_shown_as_it_would_have_to_be_made():
+    """The model has to make it itself, and has not seen what `{{...}}` was."""
+    world = World()
+    world.add("find", fixed("build/42"), read_only=True)
+    world.add("deploy", fixed("", status="denied", reason="needs approval, call it directly"))
+    result = await go(world, node("f", "find"), node("d", "deploy", args={"path": "{{f}}", "v": 1}),
+                      node("plain", "deploy", args={"path": "x"}), node("after", needs=["d"]))
+    assert result.text.startswith("denied: d, plain (needs approval, call it directly)\n"
+                                  "skipped: after (d was denied)\n")
+    assert 'args: {"path":"build/42","v":1}' in result.text and '"path":"x"' not in result.text

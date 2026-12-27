@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from graph_exec.engine import CallRun, GraphRun, NodeRun, args_digest
 from graph_exec.limits import Limits
-from graph_exec.protocol import Dispatcher, Spill, ToolCall, ToolResult, ToolTraits
+from graph_exec.protocol import Dispatcher, Left, Spill, ToolCall, ToolResult, ToolTraits
 from graph_exec.render import GraphResult, render
 from graph_exec.runner import run_graph
 from graph_exec.spec import Graph, GraphError, Node, help_text, input_schema, parse
@@ -20,6 +20,7 @@ __all__ = [
     "GraphError",
     "GraphResult",
     "GraphRun",
+    "Left",
     "Limits",
     "Node",
     "NodeRun",

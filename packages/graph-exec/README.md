@@ -49,9 +49,10 @@ problems come back at once, each with what to write instead.
 - **Every call is the host's.** The dispatcher gets each call with its final
   arguments, when it is about to run. That is the place for hooks, permission
   rules and the audit. The engine retries nothing and runs nothing ahead.
-- **Only a clear success counts as one.** After a failure, a denial, a timeout or
-  an approval that is still open, the nodes that need it are skipped, with the
-  reason. The others go on. What there is, is always returned.
+- **Only a clear success counts as one.** After a failure, a denial or a timeout, the
+  nodes that need the call are skipped, with the reason. The others go on. What
+  there is, is always returned, also when the host's time runs out: the graph
+  stops shortly before that.
 - **Nothing is evaluated.** No expressions, no code. A pattern that could take
   very long is matched in a child process with a time limit.
 - **Nothing is left out in silence.** The text has about 2,000 tokens for all
@@ -59,7 +60,7 @@ problems come back at once, each with what to write instead.
 - **Same results, same bytes.** The text holds no times or run ids, so it does
   not disturb a prompt cache. `to_dict()` has the times, the digest of each call's
   arguments and what became of it: `ok`, `failed`, `denied`, `cancelled` (it never
-  ran), `unknown` (cut off while it ran) or `pending`.
+  ran) or `unknown` (cut off while it ran).
 
 ## Use
 
@@ -85,12 +86,16 @@ except GraphError as error:
     print(error)  # nothing has run; every problem, and what to write instead
 ```
 
-Three things only the host can get right:
+What only the host can get right:
 
 - An exception from the gate itself must become `denied` or raise. Never `ok`.
-- Put `with call.waiting():` around a wait for a person. The time limits stand
-  still meanwhile. A host that keeps the time itself sets
-  `Limits(node_timeout_s=None, graph_timeout_s=None)` and cancels the graph.
+- A call that a person has to approve becomes `denied`, with a reason such as
+  "needs approval, call it directly". The result names it with its final
+  arguments, so the model can make that call by itself.
+- If the turn has limits of its own, pass `left=lambda: Left(seconds=..., calls=...)`.
+- `ToolTraits(structured=True)` for a tool that gives structured content. If it is
+  missing once (a hook changed the output), a node that needs a value from it
+  fails; the text is not parsed in its place.
 - When `call()` is cancelled, end what it started before returning.
 
 `help_text(limits)` and `input_schema(tools)` give the description and the JSON

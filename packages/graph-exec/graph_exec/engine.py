@@ -20,16 +20,16 @@ import hashlib
 import json
 import time
 import uuid
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, get_args
 
 from graph_exec import filters, refs
 from graph_exec.limits import DEFAULT, Limits
-from graph_exec.protocol import Dispatcher, ResultStatus, ToolCall, ToolResult
+from graph_exec.protocol import Dispatcher, Left, ResultStatus, ToolCall, ToolResult
 from graph_exec.spec import ITEM, Graph, Node
 
-Status = Literal["ok", "failed", "denied", "pending", "timeout", "unknown", "cancelled", "skipped"]
+Status = Literal["ok", "failed", "denied", "timeout", "unknown", "cancelled", "skipped"]
 # Statuses `when: failed` reacts to. A denial is not among them: "no" is an
 # answer, not a fault to work around.
 _WENT_WRONG = ("failed", "timeout", "unknown")
@@ -53,6 +53,7 @@ class CallRun:
     data: Any = None
     output_chars: int = 0  # as the tool returned it
     cut: bool = False  # it was over output_chars
+    missing: bool = False  # it should have a value (`data`) and has none
     started: float | None = None
     ended: float | None = None
 
@@ -66,7 +67,7 @@ class NodeRun:
     left_out: int = 0  # items past max_each
     started: float | None = None
     ended: float | None = None
-    waited: float = 0.0  # for a person's approval
+    claimed: int = 0  # calls it has announced and not started
 
     @property
     def text(self) -> str:
@@ -98,7 +99,8 @@ class GraphRun:
     for them, and raises; what had finished is still in `nodes`."""
 
     def __init__(self, graph: Graph, dispatcher: Dispatcher, limits: Limits = DEFAULT, *,
-                 graph_id: str | None = None) -> None:
+                 graph_id: str | None = None, left: Callable[[], Left] | None = None) -> None:
+        """`left`: what the host can still give, asked whenever it matters."""
         self.graph = graph
         self.limits = limits
         self.graph_id = graph_id or uuid.uuid4().hex
@@ -109,26 +111,24 @@ class GraphRun:
         self._slots = asyncio.Semaphore(limits.max_parallel)
         self._running: dict[asyncio.Task[None], NodeRun] = {}
         self._stopping: dict[asyncio.Task[None], tuple[Status, str, float]] = {}
-        self._waits: dict[str, tuple[int, float]] = {}  # node id -> how many, since when
-        self._graph_waited = 0.0
-        self._graph_wait_since: float | None = None
+        self._host_left = left or Left
         self._halted: str | None = None  # why nothing more starts
-        # Resolved when the clocks or `_halted` changed: the loop looks again.
+        # Resolved when `_halted` changed: the loop looks again.
         self._news: asyncio.Future[None] | None = None
 
     # ── from outside ─────────────────────────────────────────────────────
     def cancel(self, reason: str = "cancelled") -> None:
         """Stop: cancel what runs, start nothing more, and let `run()` return
         with what there is."""
-        if self._halted is None:
-            self._halted = reason
-            self._stop_running("cancelled", reason)
-            self._wake()
+        self._halted = self._halted or reason
+        self._stop_running("cancelled", reason)
+        self._wake()
 
     async def run(self) -> GraphRun:
         self.began = time.monotonic()
         try:
             while True:
+                self._check_clocks()
                 self._start_ready()
                 if not self._running:
                     return self
@@ -136,8 +136,7 @@ class GraphRun:
                 await asyncio.wait({self._news, *self._running}, timeout=self._next_deadline(),
                                    return_when=asyncio.FIRST_COMPLETED)
                 self._collect()
-                self._check_clocks()
-        except asyncio.CancelledError:
+        except BaseException:
             self.cancel("the caller went away")
             await self._drain()
             raise
@@ -211,6 +210,7 @@ class GraphRun:
     def _end(self, run: NodeRun, status: Status, reason: str) -> None:
         if run.status is not None:
             return
+        run.claimed = 0
         for call in run.calls:
             if call.status == "skipped" and call.started is not None:  # cut while it ran
                 call.status, call.ended = status, time.monotonic()
@@ -221,43 +221,28 @@ class GraphRun:
         run.status, run.reason, run.ended = status, reason, time.monotonic()
 
     # ── time ─────────────────────────────────────────────────────────────
-    def _waiting(self, run: NodeRun, on: bool) -> None:
-        """A call of `run` started (or ended) a wait for a person."""
-        now = time.monotonic()
-        count, since = self._waits.get(run.node.id, (0, now))
-        if on:
-            self._waits[run.node.id] = (count + 1, since if count else now)
-            if self._graph_wait_since is None:
-                self._graph_wait_since = now
-        elif count > 1:
-            self._waits[run.node.id] = (count - 1, since)
-        else:
-            self._waits.pop(run.node.id, None)
-            run.waited += now - since
-            if not self._waits and self._graph_wait_since is not None:
-                self._graph_waited += now - self._graph_wait_since
-                self._graph_wait_since = None
-        self._wake()
-
     def _left(self, run: NodeRun) -> float | None:
-        """Seconds until the node's limit; None while it waits for a person,
-        or if it has none."""
-        if run.node.id in self._waits or run.started is None or run.node.timeout_s is None:
+        """Seconds until the node's limit."""
+        if run.started is None:
             return None
-        return run.node.timeout_s - (time.monotonic() - run.started - run.waited)
+        return run.node.timeout_s - (time.monotonic() - run.started)
 
-    def _graph_left(self) -> float | None:
-        if self._graph_wait_since is not None or self.limits.graph_timeout_s is None:
-            return None
-        return self.limits.graph_timeout_s - (time.monotonic() - self.began - self._graph_waited)
+    def _graph_left(self) -> tuple[float, str]:
+        """Seconds until the graph has to stop, and why it has to."""
+        limit = self.limits.graph_timeout_s
+        own = limit - (time.monotonic() - self.began)
+        host = self._host_left().seconds
+        if host is not None and host - self.limits.reserve_s < own:
+            return host - self.limits.reserve_s, "the time for this turn is nearly up"
+        return own, f"the graph is over its limit of {limit:g} s"
 
     def _next_deadline(self) -> float | None:
         now = time.monotonic()
         due = [deadline - now for _, _, deadline in self._stopping.values()]
         due += [left for task, run in self._running.items()
                 if task not in self._stopping and (left := self._left(run)) is not None]
-        if self._halted is None and (left := self._graph_left()) is not None:
-            due.append(left)
+        if self._halted is None:
+            due.append(self._graph_left()[0])
         return max(0.0, min(due)) if due else None
 
     def _check_clocks(self) -> None:
@@ -276,10 +261,11 @@ class GraphRun:
         for task, run in self._running.items():
             if task not in self._stopping and (left := self._left(run)) is not None and left <= 0:
                 self._stop(task, "timeout", f"over its limit of {run.node.timeout_s:g} s")
-        if self._halted is None and (left := self._graph_left()) is not None and left <= 0:
-            reason = f"the graph is over its limit of {self.limits.graph_timeout_s:g} s"
-            self._halted = reason
-            self._stop_running("timeout", reason)
+        if self._halted is None:
+            left, reason = self._graph_left()
+            if left <= 0:
+                self._halted = reason
+                self._stop_running("timeout", reason)
 
     def _stop(self, task: asyncio.Task[None], status: Status, reason: str) -> None:
         if task not in self._stopping:
@@ -308,6 +294,7 @@ class GraphRun:
                 run.calls = [self._prepare(node, None, None)]
             else:
                 run.calls = [self._prepare(node, i, item) for i, item in enumerate(items)]
+            self._claim(run)
         except _Stop as stop:
             self._end(run, stop.status, stop.reason)
             return
@@ -322,13 +309,25 @@ class GraphRun:
             await _all(self._in_slot(run, call) for call in run.calls)
         self._finish(run)
 
+    def _claim(self, run: NodeRun) -> None:
+        """All of a node's calls fit into what the host still gives, or none is
+        made, and nothing more starts."""
+        calls = self._host_left().calls
+        if calls is not None:
+            free = calls - sum(other.claimed for other in self.nodes)
+            if len(run.calls) > free:
+                need, run.calls = len(run.calls), []
+                self._halted = self._halted or "no calls are left for it in this turn"
+                raise _Stop("skipped", f"it needs {need} calls, and {max(0, free)} are left in this turn")
+        run.claimed = len(run.calls)
+
     def _finish(self, run: NodeRun) -> None:
         """The node's status from its calls'."""
         bad = [call for call in run.calls if call.status != "ok"]
         if not bad:
             self._end(run, "ok", "")
             return
-        first = next((c for c in bad if c.status in ("denied", "pending")), bad[0])
+        first = next((c for c in bad if c.status == "denied"), bad[0])
         reason = first.reason
         if first.index is not None:
             count = sum(call.status == "ok" for call in run.calls)
@@ -393,6 +392,8 @@ class GraphRun:
         if source.node.each is not None:
             raise refs.RefError(f"{name} made one call per item, so its output has no '{path}'")
         call = source.calls[0]
+        if call.missing:
+            raise refs.RefError(f"{name}{path}: {filters.MISSING}")
         try:
             return refs.walk(filters.parsed(call.text, call.data), path)
         except (refs.RefError, filters.FilterError) as exc:
@@ -404,9 +405,10 @@ class GraphRun:
 
     async def _call(self, run: NodeRun, call: CallRun) -> None:
         call.started, call.outcome = time.monotonic(), "unknown"
+        run.claimed = max(0, run.claimed - 1)
         request = ToolCall(tool=run.node.tool, args=copy.deepcopy(call.args),
                            graph_id=self.graph_id, node_id=run.node.id, index=call.index,
-                           args_digest=call.args_digest, _wait=lambda on: self._waiting(run, on))
+                           args_digest=call.args_digest)
         try:
             result = await self._dispatcher.call(request)
         except Exception as exc:  # noqa: BLE001 — whatever it is, the call did not succeed
@@ -421,6 +423,7 @@ class GraphRun:
     async def _keep(self, node: Node, call: CallRun, result: ToolResult) -> None:
         text, data = result.text, result.structured
         call.output_chars, call.cut = len(text), result.cut
+        call.missing = node.structured and data is None
         if len(text) > self.limits.output_chars:
             text, data = text[:self.limits.output_chars], None
             # The first lines are all there if that is what the node asks for.
@@ -432,14 +435,14 @@ class GraphRun:
             reason = one_line(next((line for line in text.splitlines() if line.strip()), ""))
         if node.filters:
             try:
-                kept, kept_data = await filters.apply(node.filters, text, data)
+                kept, kept_data = await filters.apply(node.filters, text, data, call.missing)
             except (filters.FilterError, refs.RefError) as exc:
                 if status == "ok":
                     status, reason = "failed", one_line(f"filter: {exc}")
             else:
                 # A filter written for the good case must not hide the error.
                 if status == "ok" or kept:
-                    text, data = kept, kept_data
+                    text, data, call.missing = kept, kept_data, False
         call.text, call.data, call.status, call.reason = text, data, status, reason
 
 
@@ -478,6 +481,8 @@ def _list_of(source: NodeRun) -> list[Any]:
     """What `each: id` goes over: the items of a JSON list, else the lines."""
     if len(source.calls) == 1:
         call = source.calls[0]
+        if call.missing:
+            raise refs.RefError(f"{source.node.id}: {filters.MISSING}")
         value = filters.parsed_or_none(call.text, call.data)
         if isinstance(value, list):
             return value
@@ -488,5 +493,5 @@ def _list_of(source: NodeRun) -> list[Any]:
 
 def _did(run: NodeRun) -> str:
     return {"ok": "succeeded", "failed": "failed", "denied": "was denied",
-            "pending": "waits for approval", "timeout": "timed out",
+            "timeout": "timed out", "unknown": "was cut off",
             "cancelled": "was cancelled", "skipped": "was skipped"}.get(run.status or "", "is not over")
