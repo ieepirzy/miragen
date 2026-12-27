@@ -6,6 +6,7 @@ session survives a restart and is one folder to move. The folder:
 
     log-0001.jsonl   the log; a rotation starts log-0002 and keeps this one
     lock             locked while something works on the session
+    summary.json     what the API says about it, so that nobody has to read the log
     files/           full texts of results that were cut or changed
     plugins/<name>/  what a plugin keeps in files
     work/            where the agent's commands run
@@ -49,12 +50,16 @@ from miragen.harness.native.api import Entry, ToolCall
 
 FORMAT = 1
 TURN = ""  # where a call id would be, for what concerns the whole turn
+DEPTH_MAX = 100  # levels of nesting in the arguments of a call
+_LINE_DEPTH_MAX = DEPTH_MAX + 28  # and in a line that holds them
+FILE_MAX_BYTES = 8_000_000  # of one saved text
+FILES_MAX_BYTES = 256_000_000  # of all the saved texts of a session
 LAST_WORDS = ("tool.finished", "turn.finished")  # events a hook hears at least once
 # How a turn can end, in the harness's own words. A hook's `stop` needs another one.
 REASONS = frozenset({
     "answer", "budget", "cancelled", "closed", "context_full", "cut_off", "error", "hook_failed",
-    "in_use", "interrupted", "log_changed", "log_format", "log_unwritable", "max_steps",
-    "model_error", "no_answer", "not_accepted", "plugin_failed", "refused", "taken_over",
+    "in_use", "interrupted", "log_changed", "log_format", "log_full", "log_unwritable",
+    "max_steps", "model_error", "no_answer", "no_usage", "not_accepted", "plugin_failed", "refused", "taken_over",
     "turn_timeout", "timeout", "usage_limit"})
 
 
@@ -66,7 +71,18 @@ class Stopped(Exception):
         self.reason = reason
 
 
-def dumps(value: Any) -> str:
+def dumps(value: Any, depth: int = _LINE_DEPTH_MAX) -> str:
+    """As JSON that can be read back. Raises TypeError or ValueError when it is none,
+    also for NaN and for what is nested deeper: each reader has a limit there."""
+    level = [value]
+    for _ in range(depth):
+        level = [inner for outer in level for inner in (
+            outer.values() if isinstance(outer, dict) else
+            outer if isinstance(outer, (list, tuple)) else ())]
+        if not level:
+            break
+    else:
+        raise ValueError(f"it is nested deeper than {depth} levels")
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
@@ -214,7 +230,7 @@ def lines(data: bytes, name: str) -> list[dict[str, Any]]:
             record = json.loads(line)
             if record["n"] != expected or not isinstance(record["k"], str):
                 raise ValueError("it is out of place")
-        except (ValueError, KeyError, TypeError) as exc:
+        except (ValueError, KeyError, TypeError, RecursionError) as exc:
             raise _changed(f"line {expected} of {name} cannot be read ({exc!r})") from None
         out.append(record)
     return out
@@ -244,11 +260,12 @@ def _changed(what: str) -> Stopped:
 class Log(Story):
     """One session, held by this process for as long as this is open."""
 
-    def __init__(self, folder: Path, start: int, *, digest: str | None = None):
+    def __init__(self, folder: Path, start: int, *, digest: str | None = None,
+                 files_max: int = FILES_MAX_BYTES):
         """`start`: the number of this process (next_start). `digest`: what
         `close` returned the last time, if it had the session before."""
         super().__init__()
-        self.folder = folder
+        self.folder, self._files_max = folder, files_max
         self._usable = True  # not after `close`, nor with a line that cannot be taken back
         self._known = True  # what is in the file
         for part in ("files", "plugins"):
@@ -283,6 +300,7 @@ class Log(Story):
             raise _changed("it is not as it was after the last turn")
         if self.size != len(data):
             os.ftruncate(self._fd, self.size)
+        self.saved = sum(p.stat().st_size for p in (self.folder / "files").glob(f"{self.stem}-*"))
         if not self.n:
             self.append("open", format=FORMAT)
         if self.start != start:
@@ -328,6 +346,28 @@ class Log(Story):
         except OSError:
             self._usable, self._known = False, False
 
+    @property
+    def stem(self) -> str:
+        return self.path.stem.removeprefix("log-")
+
+    def save(self, name: str, text: str) -> bool:
+        """A text beside the log, in files/. False: only its start is there, because
+        it, or all of them together, would be too large. The file says so too."""
+        data = text.encode(errors="replace")
+        room = max(0, min(FILE_MAX_BYTES, self._files_max - self.saved))
+        if whole := len(data) <= room:
+            kept = data
+        else:
+            kept = data[:room] + f"\n[cut: {len(data) - room:,} more bytes are not kept]\n".encode()
+        try:
+            with os.fdopen(os.open(self.folder / "files" / name, os.O_WRONLY | os.O_CREAT
+                                   | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as file:
+                file.write(kept)
+        except OSError as exc:
+            raise Stopped("log_unwritable", f"a result cannot be saved: {exc.strerror}") from exc
+        self.saved += len(kept)
+        return whole
+
     def close(self) -> str | None:
         """The digest of the log, for the next time. None: what is in it is not known."""
         self._usable = False
@@ -341,8 +381,11 @@ class Log(Story):
             for at, c in enumerate(calls):
                 known = {"id": c.id}
                 if c.id in used and "replaces" not in fields:
-                    known = {"id": f"{c.id}~{self.n + 1}.{at}", "given": c.id}
-                used.add(c.id)
+                    fresh = f"{c.id}~{self.n + 1}.{at}"
+                    while fresh in used:  # a model can write such an id itself
+                        fresh += "~"
+                    known = {"id": fresh, "given": c.id}
+                used.add(known["id"])
                 logged.append({**known, "name": c.name, **(
                     {"args": c.args} if c.args is not None else {"written": c.written})})
         return self.append("entry", role=role, text=text, **fields)

@@ -339,7 +339,7 @@ async def test_what_a_plugin_raises_is_not_repeated(agent, caplog):
     await agent.harness.aclose()
     here = "tests/test_native_hooks.py:"
     errors = [r["error"].partition(here)[0] for r in agent.lines("failed")]
-    assert {"ValueError at ", "RuntimeError at ", "LookupError at "} == set(errors)
+    assert {"ValueError at ", "SystemExit at ", "LookupError at "} == set(errors)
     assert "RuntimeError at tests/native_fakes.py:" in str(stopped.value)
     assert "OSError at " + here in caplog.text
     everything = "".join(p.read_text() for p in agent.root.rglob("*") if p.is_file())
@@ -400,9 +400,22 @@ async def test_what_a_redacting_hook_removes_is_stored_nowhere(agent):
 
 
 async def test_a_hook_can_answer_with_data_and_the_log_does_not_hold_it(agent):
-    agent.hook("tool.finished", lambda s, e: Answer(structured={"was": e.structured}),
-               kind="change")
+    seen = []
+
+    def data(state, event):
+        seen.append(event.structured)
+        return Answer(structured={"was": event.structured})
+
+    def text_only(state, event):
+        seen.append(event.structured)
+        return Answer(text="cleaned")
+    agent.hook("tool.finished", data, name="a", kind="change")
+    agent.hook("tool.finished", data, name="b", kind="change")
+    agent.hook("tool.finished", text_only, name="c", kind="change")
+    agent.hook("tool.finished", lambda s, e: seen.append(e.structured), name="d")
     await agent.run(*one_call())
+    # Who does not give it back may have wanted to remove something from it.
+    assert seen == [None, {"was": None}, {"was": {"was": None}}, None]
     assert agent.lines("hook")[0]["answer"] == {"structured": "12 characters"}
 
 

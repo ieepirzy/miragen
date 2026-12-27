@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import shutil
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from miragen.harness.native.calls import serve
 from miragen.harness.native.hooks import call_plugin, fault
 from miragen.harness.native.log import Log, Stopped, Story
 from miragen.harness.native.loop import Limits, Turn
+from miragen.harness.native.parts import NAME
 from miragen.harness.procs import ended
 from miragen.harness.served import ServedLedger
 from miragen.harness.timing import APPROVAL, MODEL, TOOL, TurnTimer
@@ -35,11 +37,15 @@ from miragen.voice import with_voice_guidance
 
 logger = logging.getLogger("miragen.native")
 
-NAME = "native"
 CLOSE_TIMEOUT_S = 10.0
 # The run record has a few words that all harnesses share; the session's log and
 # the message say it more exactly.
 EXIT_REASONS = {"budget": "usage_limit", "max_steps": "usage_limit", "turn_timeout": "timeout"}
+
+
+_CAPS = {"calls": "MIRAGEN_NATIVE_MAX_CALLS_PER_REPLY",
+         "approval_s": "MIRAGEN_NATIVE_MAX_APPROVAL_WAIT_S",
+         "log_bytes": "MIRAGEN_NATIVE_LOG_MAX_BYTES"}
 
 
 @dataclass
@@ -47,13 +53,20 @@ class NativeSettings:
     home: Path
     records: Path  # the run store's directory
     turn_timeout_s: float = 600.0
+    files_max_bytes: int = logs.FILES_MAX_BYTES  # of one session's saved texts
+    # Limits.calls, .approval_s and .log_bytes, where they are not the default.
+    caps: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls, *, runs_root: Path) -> NativeSettings:
         env = os.environ
         return cls(home=Path(env.get("MIRAGEN_NATIVE_HOME") or runs_root / "harness" / NAME),
                    records=runs_root,
-                   turn_timeout_s=float(env.get("MIRAGEN_NATIVE_TURN_TIMEOUT_S", "600")))
+                   turn_timeout_s=float(env.get("MIRAGEN_NATIVE_TURN_TIMEOUT_S", "600")),
+                   files_max_bytes=int(env.get("MIRAGEN_NATIVE_FILES_MAX_BYTES")
+                                       or logs.FILES_MAX_BYTES),
+                   caps={name: int(env[variable]) for name, variable in _CAPS.items()
+                         if env.get(variable)})
 
     def session(self, instance: str) -> Path:
         return self.home / "sessions" / instance
@@ -71,7 +84,7 @@ class NativeHarness:
                  served: ServedLedger | None = None):
         assert profile.spec is not None
         self.profile, self.gateway, self.settings, self.served = profile, gateway, settings, served
-        harness = profile.spec.harness
+        harness, limits = profile.spec.harness, profile.limits
         self.parts = parts.load(profile, profile_dir or Path.cwd())
         for tool in self.parts.tools.values():
             gateway._add_local(tool.name, serve(tool), runtime=True)
@@ -83,12 +96,12 @@ class NativeHarness:
         self._limits = Limits(
             turn_s=(harness.turn_timeout_s if harness is not None else None)
             or settings.turn_timeout_s,
-            steps=profile.spec.max_steps,
-            tokens=profile.limits.tokens_per_run if profile.limits is not None else None)
+            steps=profile.spec.max_steps, tokens=limits.tokens_per_run if limits else None,
+            metered=bool(limits and (limits.tokens_per_run or limits.tokens_per_day)),
+            **settings.caps)
         self._start = logs.next_start(settings.home)
         self._digests: dict[str, str | None] = {}  # of each session's log, after its last turn here
         self._busy: set[str] = set()
-        self._infos: dict[str, tuple[Path, int, dict[str, Any]]] = {}
         self.on_lifecycle: Callable[..., Any] | None = None
 
     # ── turns ────────────────────────────────────────────────────────────
@@ -172,7 +185,8 @@ class NativeHarness:
         one takes a while; and to the end even if the turn is cancelled meanwhile,
         so that nobody is left holding the session."""
         opening = asyncio.create_task(asyncio.to_thread(
-            Log, folder, self._start, digest=self._digests.get(key)))
+            Log, folder, self._start, digest=self._digests.get(key),
+            files_max=self.settings.files_max_bytes))
         try:
             await ended(opening)
             yield opening.result()
@@ -182,7 +196,7 @@ class NativeHarness:
                 digest = log.close()
                 if keep:
                     self._digests[key] = digest
-                    self._infos[key] = (log.path, log.size, _info(log))
+                    _summarize(log.path, log.size, log)
 
     async def aclose(self) -> None:
         for name, close in self.parts.closers:
@@ -210,22 +224,9 @@ class NativeHarness:
             return {"seq": self._seq(instance, folder), "turns": 0, "compactions": 0,
                     "context_tokens": 0, "rotation_pending": False, "fresh": True,
                     "maintenance_running": False, "harness": NAME} if switched else None
-        return {"seq": self._seq(instance, folder), **self._summary(instance, files[-1]),
+        return {"seq": self._seq(instance, folder), **_summary(files[-1]),
                 "compactions": 0, "rotation_pending": False, "maintenance_running": False,
                 "harness": NAME} | ({"fresh": True} if switched else {})
-
-    def _summary(self, instance: str, path: Path) -> dict[str, Any]:
-        """What the log says about the session. Known from the last turn, and read
-        again only when another process has worked on it."""
-        size = path.stat().st_size
-        known = self._infos.get(instance)
-        if known is None or known[:2] != (path, size):
-            try:
-                info = _info(logs.read(path))
-            except Stopped as exc:
-                info = {"turns": 0, "context_tokens": 0, "fresh": True, "error": str(exc)}
-            known = self._infos[instance] = (path, size, info)
-        return known[2]
 
     async def rotate(self, instance: str, reason: str = "requested") -> dict:
         """The next message starts a new conversation, with empty plugin
@@ -234,10 +235,13 @@ class NativeHarness:
         if not logs.log_files(folder):
             raise KeyError(instance)
         self._not_busy(instance)
+        self._busy.add(instance)
         try:
-            logs.rotate(folder, self._start)
+            await asyncio.to_thread(logs.rotate, folder, self._start)
         except Stopped as exc:
             raise InstanceBusyError(str(exc)) from exc
+        finally:
+            self._busy.discard(instance)
         self._digests.pop(instance, None)
         if self.on_lifecycle is not None:
             with contextlib.suppress(Exception):
@@ -247,7 +251,6 @@ class NativeHarness:
     async def forget(self, instance: str) -> list[str]:
         self._not_busy(instance)
         self._digests.pop(instance, None)
-        self._infos.pop(instance, None)
         if self.served is not None:
             self.served.forget(instance)
         return await asyncio.to_thread(purge_instance, self.settings, instance)
@@ -257,10 +260,28 @@ class NativeHarness:
             raise InstanceBusyError(f"instance '{instance}' has a running turn")
 
 
-def _info(story: Story) -> dict[str, Any]:
-    return {"turns": story.turns, "context_tokens": story.context_tokens,
+def _summary(path: Path) -> dict[str, Any]:
+    """What the log says about the session. The app asks for it while it serves
+    others, so the log itself is read only when a turn did not come to its end."""
+    size = path.stat().st_size
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        known = json.loads((path.parent / "summary.json").read_text())
+        if (known["format"], known["log"], known["size"]) == (logs.FORMAT, path.name, size):
+            return known["says"]
+    try:
+        return _summarize(path, size, logs.read(path))
+    except Stopped as exc:
+        return _summarize(path, size, Story(), error=str(exc))
+
+
+def _summarize(path: Path, size: int, story: Story, **more: Any) -> dict[str, Any]:
+    says = {"turns": story.turns, "context_tokens": story.context_tokens,
             "fresh": not story.turns, "plugins": {
-                name: value for name, (_, value) in sorted(story.states.items())}}
+                name: value for name, (_, value) in sorted(story.states.items())}, **more}
+    with contextlib.suppress(OSError):
+        (path.parent / "summary.json").write_text(
+            json.dumps({"format": logs.FORMAT, "log": path.name, "size": size, "says": says}))
+    return says
 
 
 def purge_instance(settings: NativeSettings, instance: str) -> list[str]:
@@ -269,7 +290,10 @@ def purge_instance(settings: NativeSettings, instance: str) -> list[str]:
         return []
     try:
         with logs.locked(folder):
-            shutil.rmtree(folder)
+            if folder.is_symlink():  # somebody put it elsewhere, and keeps what is there
+                folder.unlink()
+            else:
+                shutil.rmtree(folder)
     except Stopped as exc:
         raise InstanceBusyError(str(exc)) from exc
     return ["session"]

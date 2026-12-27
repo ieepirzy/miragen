@@ -48,7 +48,7 @@ def pydantic_ai_model(profile: AgentProfile) -> str | None:
 def check_profile(profile: AgentProfile, home: Path, *, builtin_plugins_only: bool = False) -> None:
     """What the profile's harness wants to check when it is loaded. `home`:
     the profile's folder. Raises ValueError."""
-    if profile_harness(profile) == native.NAME:
+    if profile_harness(profile) == parts.NAME:
         parts.load(profile, home, builtins_only=builtin_plugins_only)
 
 
@@ -67,7 +67,7 @@ def build_model_harness(
     """A long-lived non-PydanticAI harness for this profile, plus the tool
     gateway it acts through: (harness, gateway)."""
     name = profile_harness(profile)
-    if name == native.NAME:
+    if name == parts.NAME:
         gateway = ToolGateway(profile, runtime_tools=runtime_tools, registered_tools=registered_tools,
                               bind_context=bind_context, session_key_for=session_key_for)
         return native.NativeHarness(
@@ -137,8 +137,8 @@ def forget_inactive_harnesses(instance: str, *, active: str | None, runs_root: P
     from miragen.harness import claude_code
 
     removed: list[str] = []
-    if active != native.NAME:
-        removed += [f"{native.NAME}:{item}" for item in native.purge_instance(
+    if active != parts.NAME:
+        removed += [f"{parts.NAME}:{item}" for item in native.purge_instance(
             native.NativeSettings.from_env(runs_root=runs_root), instance)]
     if active != claude_code.NAME:
         removed += [f"{claude_code.NAME}:{item}" for item in claude_code.purge_instance(

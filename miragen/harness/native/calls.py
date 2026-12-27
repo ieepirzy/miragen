@@ -7,9 +7,9 @@ import asyncio
 import contextvars
 import inspect
 import json
-import os
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,21 +17,34 @@ from mcp import types
 from pydantic import ValidationError
 
 from miragen.harness.gateway import ToolGateway
-from miragen.harness.native.api import Call, Scope
-from miragen.harness.native.hooks import Notes, plugin_dir, state_name
-from miragen.harness.native.log import Stopped, dumps
+from miragen.harness.native.api import Call, ModelReply, Scope, ToolCall
+from miragen.harness.native.hooks import (
+    Escaped, Notes, contained, fault, plugin_dir, state_name,
+)
+from miragen.harness.native.log import DEPTH_MAX, Stopped, dumps
 from miragen.harness.native.parts import PluginTool, exposed
 from miragen.harness.threads import TOOL_THREADS
-from miragen.plugins import blame
 
 if TYPE_CHECKING:
     from miragen.harness.native.loop import Turn
 
-FILE_MAX_BYTES = 8_000_000  # of one saved text
-
 # The call being served, for the gateway's "it starts" and for a plugin's tool:
 # the gateway runs a call in a task of its own, which inherits this.
 _serving: contextvars.ContextVar[ServedCall] = contextvars.ContextVar("miragen_native_call")
+
+
+def sound(reply: ModelReply) -> ModelReply:
+    """The reply, with each call's arguments a JSON object or None. NaN is no JSON,
+    and what is nested too deep could be neither copied for a hook nor read back."""
+    def check(call: ToolCall) -> ToolCall:
+        try:
+            dumps(call.args, DEPTH_MAX)
+        except (TypeError, ValueError):
+            return replace(call, args=None)
+        return call
+    fixed = tuple(map(check, reply.calls))
+    # The provider's own form of the reply holds the same arguments.
+    return reply if fixed == reply.calls else replace(reply, calls=fixed, raw=None, raw_kind="")
 
 
 def as_read(gateway: ToolGateway, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -58,7 +71,7 @@ def as_read(gateway: ToolGateway, name: str, args: dict[str, Any]) -> dict[str, 
         raise ValueError("; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors(
             include_url=False, include_context=False, include_input=False))) from None
     except Exception as exc:
-        raise ValueError(blame(exc)) from None
+        raise ValueError(fault(exc)) from None
     raise ValueError("they do not mean the same when they are read again")
 
 
@@ -69,24 +82,39 @@ async def through_gateway(serving: ServedCall) -> tuple[str, str]:
     token = _serving.set(serving)
     try:
         answer = await turn.gateway.call_tool(serving.name, serving.args, instance=turn.instance)
+        text = _text(answer)
     except Stopped:
         raise
-    except Exception as exc:
-        # A tool's own error comes back as a result. This is the gate's.
+    except (Exception, asyncio.CancelledError) as exc:
+        task = asyncio.current_task()
+        if isinstance(exc, asyncio.CancelledError) and task is not None and task.cancelling():
+            raise
+        # A tool's own error comes back as a result. This is the gate's, or it
+        # happened after the tool, and then nobody may say that it did not run.
+        if serving.started:
+            return "unknown", (f"The call ran, but its result was lost ({type(exc).__name__}). "
+                               "Look at what it did before you repeat it.")
         return "denied", f"Not run: the approval check failed ({type(exc).__name__})."
     finally:
         serving.over = True
         _serving.reset(token)
-    text = "\n".join(
-        block.text if isinstance(block, types.TextContent) else f"[{block.type} not shown]"
-        for block in answer.content)
-    if not text and answer.structuredContent is not None:
-        text = json.dumps(answer.structuredContent, ensure_ascii=False)
     if answer.isError and turn.served.stopped:  # the text says so
         return "unknown" if serving.started else "cancelled", text
     if not serving.started:
         return "denied", text
     return "failed" if answer.isError else "ok", text
+
+
+def _text(answer: types.CallToolResult) -> str:
+    text = "\n".join(
+        block.text if isinstance(block, types.TextContent) else f"[{block.type} not shown]"
+        for block in answer.content)
+    if text or answer.structuredContent is None:
+        return text
+    try:
+        return dumps(answer.structuredContent)
+    except (TypeError, ValueError):
+        return "[a result that is not JSON, or nested too deep to be shown]"
 
 
 def _starts(approver_note: str | None) -> None:
@@ -138,19 +166,21 @@ def serve(tool: PluginTool) -> Callable[..., Any]:
         if tool.call_param is not None:
             kwargs[tool.call_param] = call
         try:
-            if inspect.iscoroutinefunction(tool.fn):
-                value = await tool.fn(**kwargs)
-            else:
-                # The pool the gateway watches: a stopped run waits for the thread.
-                context = contextvars.copy_context()
-                value = await asyncio.get_running_loop().run_in_executor(
-                    TOOL_THREADS, lambda: context.run(tool.fn, **kwargs))
-            text = json.dumps(value, ensure_ascii=False) if isinstance(value, dict) else None
+            with contained():
+                if inspect.iscoroutinefunction(tool.fn):
+                    value = await tool.fn(**kwargs)
+                else:
+                    # The pool the gateway watches: a stopped run waits for the thread.
+                    context = contextvars.copy_context()
+                    value = await asyncio.get_running_loop().run_in_executor(
+                        TOOL_THREADS, lambda: context.run(tool.fn, **kwargs))
+            text = dumps(value) if isinstance(value, dict) else None
         except Exception as exc:
             # A result like any other, for the hooks to clean. Raised, the gateway
             # would write it into the process's own log.
+            error = exc.__cause__ if isinstance(exc, Escaped) else exc
             return types.CallToolResult(isError=True, content=[
-                types.TextContent(type="text", text=f"{type(exc).__name__}: {exc}")])
+                types.TextContent(type="text", text=f"{type(error).__name__}: {error}")])
         if text is None:
             return value
         return types.CallToolResult(content=[types.TextContent(type="text", text=text)],
@@ -171,10 +201,3 @@ async def list_tools(gateway: ToolGateway, before: list[dict[str, Any]]) -> list
         if any(tool["name"].startswith(f"{server}_") for server in silent):
             tools.setdefault(tool["name"], tool)
     return [tools[name] for name in sorted(tools)]
-
-
-def write(path: Path, text: str) -> None:
-    data = text.encode(errors="replace")[:FILE_MAX_BYTES]
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600),
-                   "wb") as file:
-        file.write(data)

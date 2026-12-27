@@ -17,6 +17,7 @@ exception only the type and the place are written down (`blame`).
 from __future__ import annotations
 
 import importlib
+import re
 import threading
 import traceback
 from collections.abc import Callable, Mapping
@@ -73,6 +74,9 @@ def blame(exc: BaseException) -> str:
     return f"{type(exc).__name__} at {'/'.join(Path(file).parts[-2:])}:{line}"
 
 
+_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+
+
 def _ours(module: str) -> bool:
     return module.partition(".")[0] in ("miragen", "importlib", "asyncio") and (
         not module.startswith("miragen.harness.native.builtin."))
@@ -104,6 +108,9 @@ def bounded(work: Callable[[], Any], what: str, timeout_s: float = LOAD_TIMEOUT_
 def find(group: str, name: str, builtins: Mapping[str, str]) -> Found:
     """The plugin `name`: miragen's own (`builtins`: name -> "module:attribute")
     or the one installed package that declares it in the entry-point `group`."""
+    if not _NAME.fullmatch(name):  # it becomes part of paths
+        raise PluginError(f"{name!r} is not a name a plugin can have: small letters, digits, "
+                          "- and _, at most 63")
     installed = list(metadata.entry_points(group=group, name=name))
     if name in builtins:
         if installed:
