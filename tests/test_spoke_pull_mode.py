@@ -449,6 +449,18 @@ def test_twenty_workloads_ending_together_keep_ticks_short():
     assert [b["phase"] for _, b in world.hub.reports].count("failed") == 20
 
 
+def test_one_ending_workload_does_not_take_the_time_of_the_next():
+    world, names, hosts = _fleet(2)
+    agents = SlowAgents(world, {hosts[0]: 29.0})
+    for name in names:
+        world.k8s.objects["jobs"][name]["status"] = {"failed": 1}
+    world.agent.status = "succeeded"
+    world.spoke.watch()
+    assert agents.now <= 11
+    assert hosts[1] in agents.answered
+    assert not world.k8s.objects["jobs"]
+
+
 def test_a_stop_with_no_time_left_waits_for_the_hubs_next_offer():
     world = World()
     intent = world.running()

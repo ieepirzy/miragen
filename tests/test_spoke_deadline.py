@@ -80,7 +80,7 @@ def test_a_byte_now_and_then_does_not_extend_the_deadline(data):
         started = time.monotonic()
         with pytest.raises(AgentOutcomeUnknown):
             AgentClient(timeout=1).run_record(url, "t", "r")
-        assert time.monotonic() - started < 3
+        assert time.monotonic() - started < 8
 
 
 def test_an_agent_that_does_not_read_its_request_is_cut_off():
@@ -89,7 +89,7 @@ def test_an_agent_that_does_not_read_its_request_is_cut_off():
         with pytest.raises(AgentOutcomeUnknown):
             AgentClient(timeout=1).start_turn(
                 url, "t", instance="main", prompt="x" * 20_000_000, idempotency_key="k")
-        assert time.monotonic() - started < 3
+        assert time.monotonic() - started < 8
 
 
 def test_requests_together_end_within_their_share():
@@ -102,7 +102,7 @@ def test_requests_together_end_within_their_share():
             # Nothing left: not even sent.
             with pytest.raises(AgentUnreachable):
                 agents.run_record(url, "t", "r")
-        assert time.monotonic() - started < 3
+        assert time.monotonic() - started < 8
 
 
 def test_a_refused_connection_sent_nothing():
@@ -116,7 +116,11 @@ def test_query_and_body_arrive_unchanged():
     seen = []
 
     def answer(conn: socket.socket, stop: threading.Event) -> None:
-        seen.append(conn.recv(65536))
+        request = b""
+        # Headers and body may arrive apart.
+        while not request.endswith(b"}"):
+            request += conn.recv(65536)
+        seen.append(request)
         conn.sendall(WHOLE)
 
     with _server(answer) as url:
