@@ -207,8 +207,11 @@ profile with the plugin's name in the message:
 - settings that do not fit its schema;
 - it needs a permission the profile does not give (`run_code`);
 - two plugins for a part that exists once, or two tools with one name;
+- a name that is not small letters, digits, `-` and `_`: it becomes part of paths;
 - an event that neither the core nor an enabled plugin raises, or an answer
   its kind of hook cannot give;
+- a hook on `tool.starting` or `turn.finishing` that does not say its kind: a guard
+  whose author forgot `kind="decide"` would only watch;
 - an error or a timeout while it registers.
 
 Hermes warns and goes on in several of these cases. An unattended agent has
@@ -249,6 +252,10 @@ secret, and quote it. Three kinds are for saying something, and their text stays
 tool raises, which is the call's result and goes through the hooks like any
 other.
 
+**`SystemExit` and a cancellation nobody asked for are failures like any other.** A
+tool that wraps a command-line parser calls `sys.exit()` when the model gives it a
+wrong argument, and that must not end the process with every other instance in it.
+
 A plugin that blocks a thread for ever keeps that thread: containment in one
 process ends there. Running plugins in their own process is the answer to that,
 and it is left to #250. **A tool written as a plain function runs in a thread, and
@@ -270,11 +277,19 @@ until it returns. A tool that can hang should be an async function.
 | a result, for the tool that dispatched it | | 1,000,000 characters |
 | dispatched calls | | 200 in a step, 8 at once |
 | notes that come together / a state / a saved text | | 20,000 characters / 32 KB / 8 MB |
+| calls in one reply | 64; the others are answered "not run" | `MIRAGEN_NATIVE_MAX_CALLS_PER_REPLY` |
+| the log of a session | 64 MB; then turns end as `log_full` until it is rotated | `MIRAGEN_NATIVE_LOG_MAX_BYTES` |
+| the saved texts of a session | 256 MB; then they are cut and say so | `MIRAGEN_NATIVE_FILES_MAX_BYTES` |
+| the arguments of a call | | 100 levels of nesting; deeper ones are no usable JSON |
 
 **Waiting for a person does not count** against the turn, up to
-`approval_timeout_s` for each approval. A wait that is longer than the profile
-allows counts again, so an approval handler that hangs cannot hold a turn for
-ever.
+`approval_timeout_s` for each approval, and up to an hour for all of them
+(`MIRAGEN_NATIVE_MAX_APPROVAL_WAIT_S`). What is longer counts again, so neither an
+approval handler that hangs nor a reply with hundreds of gated calls can hold a
+turn for ever.
+
+**A budget needs a model part that says what it spent.** With `tokens_per_run` or
+`tokens_per_day` set, a reply without usage ends the turn as `no_usage`.
 
 ### Safety is not a plugin
 
@@ -463,7 +478,8 @@ Nothing new in 6 steps. Try something else, or say what is missing and stop.
 ```
 
 The core writes the wrapper with the plugin's real name, and defuses the same
-mark in notes and in tool results, so neither can fake or close one. That is a
+mark in notes, in tool results and in the user's messages, so none of them can fake
+or close one. That is a
 label, not a wall: a model can still believe what a note says. A hook that puts
 the output of a test or a page into a note lifts it to a place the model trusts
 more, and should quote as little as it can.
@@ -727,6 +743,10 @@ is open. It runs nothing again:
 
 Then it tells the hooks what they have missed ([the promise](#reserving)).
 
+**Once a call has started, nothing says that it did not run**, whatever goes wrong
+after it. If its result is lost on the way, its outcome is `unknown`, and a hook
+does not give a reservation back.
+
 A process that dies while it writes can leave half a line at the end. That line
 is dropped: nothing it says has taken effect. A line that cannot be written, on a
 full disk for example, is taken back at once. The turn ends as `log_unwritable`,
@@ -768,8 +788,8 @@ enough.
 Everything a session needs is in one directory: the log (which holds the view
 and all session state), the plugins' folders, the saved outputs and the
 workspace. Files are named relative to it. Nothing lives only in the process
-between turns. The harness never writes a secret of its own; settings hold the
-names of environment variables.
+between turns. The harness never writes a secret of its own: a plugin's settings
+are logged as the profile has them, so a `${LAB_API_KEY}` in one stays a name.
 
 **That does not make the directory free of secrets.** The log and the saved
 outputs hold whatever a command printed or a tool returned, so a snapshot of a
@@ -819,7 +839,8 @@ has the exact one, and the error message on the run record starts with it.
 | `cut_off`, `no_answer` | the reply hit the output limit, or was empty, three times in a row | the same |
 | `context_full`, `model_error` | the provider did not take the request, or failed | the same |
 | `in_use`, `taken_over`, `closed`, `log_changed` | see [one writer](#one-writer-at-a-time) | the same |
-| `log_format`, `log_unwritable` | another version of MiraGen wrote the log; the disk is full | the same |
+| `log_format`, `log_unwritable`, `log_full` | another version of MiraGen wrote the log; the disk is full; the log has reached its [limit](#limits) | the same |
+| `no_usage` | there is a budget, and the model part does not say what it spent | the same |
 | `cancelled` | run-cancel/v1 | `abandoned`, `cancelled` |
 
 A hook that stops a turn gives a word of its own, like `out_of_samples`. The words
