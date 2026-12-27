@@ -1032,9 +1032,9 @@ is the likeliest next plugin.
 
 By how good the evidence is and how much depends on it:
 
-1. a whole turn without a shell, in three pull requests: the core, the plugin
-   host, hooks with state, `basics` and `memory-packet`; the model plugin
-   `pydantic-ai`; and tools that call tools;
+1. a whole turn without a shell, in four pull requests: the plugin host with
+   `basics` and `memory-packet`, and the profile; the core, the log and hooks
+   with state; the model plugin `pydantic-ai`; and tools that call tools;
 2. commands (`run_code`, `Call.command`, `r.run`) and the built-ins `shell`,
    `output-cap`, `meter`, `stall-guard`, `trim` and `command-hooks`;
 3. `tasks`;
