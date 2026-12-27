@@ -103,6 +103,12 @@ print(json.dumps([" ".join(os.environ)]))
     assert "SOME_API_KEY" not in str(error.value) and "PATH" not in str(error.value)
 
 
+async def test_a_file_in_the_working_folder_is_not_run_by_the_child(monkeypatch, tmp_path):
+    (tmp_path / "json.py").write_text("raise SystemExit(1)")
+    monkeypatch.chdir(tmp_path)
+    assert (await filters.apply(({"grep": "a*"},), "a"))[0] == "a"
+
+
 async def test_a_child_that_breaks_is_not_an_empty_answer(monkeypatch):
     monkeypatch.setattr(filters, "_CHILD", "raise SystemExit(3)")
     with pytest.raises(filters.FilterError, match="could not be run"):

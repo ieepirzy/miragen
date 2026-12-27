@@ -30,7 +30,7 @@ read-only nodes run in parallel, others alone, in the order written.
 - "{{id}}" in args: all of that node's output; "{{id.a[0].b}}": a value in its JSON output; \\{{ is a literal {{.
 - each: a list, or an id: one call per item or line, "{{item}}" in args (max %(max_each)d).
 - filter: {"grep":"regex"} {"head":n} {"tail":n} {"json":"a[*].b"}, in order, on each call that succeeded.
-- when: ok (default: all needs succeeded), failed (one did not), always.
+- when: ok (default: all needs succeeded), failed (one of them failed or timed out), always.
 - show: by default outputs that other nodes use are hidden.
 - timeout_s: for the node.
 You get every node's status, then the outputs, each under "== id" (a line in an output that starts \

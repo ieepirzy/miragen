@@ -77,8 +77,7 @@ def render(run: GraphRun, spill: Spill | None = None) -> GraphResult:
                 if (node.node.show or call.status != "ok" or call.misfit) and (body := _said(call))]
     spilled: dict[str, str] = {}
     body = _sections(sections, most - len(head), spill, spilled)
-    ok = run.stopped is None and all(
-        node.status == "ok" and not node.left_out or node.by_condition for node in run.nodes)
+    ok = all(node.status == "ok" and not node.left_out or node.by_condition for node in run.nodes)
     # Half a surrogate pair (JSON can hold one) could not be sent as UTF-8.
     text = (head + body).encode("utf-8", "replace").decode("utf-8")
     return GraphResult(ok=ok, text=text, run=run, spilled=spilled)
