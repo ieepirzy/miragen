@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import timedelta
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
@@ -14,7 +15,7 @@ import pytest
 
 from miragen.daemon.spawn.base import SpawnOperationFailed
 from miragen.daemon.spawn.kubernetes_workloads import KubernetesWorkloadDriver
-from miragen.daemon.spoke.agents import AgentClient
+from miragen.daemon.spoke.agents import AgentClient, AgentOutcomeUnknown
 from miragen.daemon.spoke.config import SpokeConfigInvalid, parse_config
 from miragen.daemon.spoke.hub import HubClient, HubRefused, HubUnavailable
 from miragen.daemon.spoke.loop import Spoke, workload_name
@@ -201,6 +202,186 @@ def test_an_ended_job_is_deleted_only_after_the_hub_takes_the_final_report():
     world.spoke.tick()
     assert world.hub.reports[-1][1]["phase"] == "failed"
     assert name not in world.k8s.objects["jobs"]
+
+
+def _launched_run(world: World) -> str:
+    """An ephemeral agent with one relayed, running run; the Job's name."""
+    intent = world.running()
+    world.deliver(intent, kind="launch")
+    world.agent.events = [{"seq": 1, "type": "turn.started"}]
+    world.spoke.tick()
+    assert world.hub.pages[-1][1]["run"]["status"] == "running"
+    return workload_name(UUID(intent["intent_id"]))
+
+
+def test_a_run_that_finished_is_relayed_before_its_job_is_reported_ended():
+    """The hub ends a run still open at the final report as `interrupted`, so
+    the run's own end has to be there first."""
+    world = World()
+    name = _launched_run(world)
+    # Between two ticks the run finishes and the Job passes its deadline; the
+    # pod is still shutting down.
+    world.agent.events.append({"seq": 2, "type": "turn.completed"})
+    world.agent.status = "succeeded"
+    world.k8s.objects["jobs"][name]["status"] = {"failed": 1}
+    world.timeline.clear()
+    world.spoke.tick()
+    calls = [what for who, what in world.timeline if who == "hub"]
+    assert world.hub.reports[-1][1]["phase"] == "failed"
+    assert world.hub.pages[-1][1]["run"]["status"] == "succeeded"
+    assert "events" in calls
+    assert max(i for i, c in enumerate(calls) if c == "events") < calls.index("observations")
+    assert name not in world.k8s.objects["jobs"]
+
+
+def test_the_job_is_not_reported_ended_while_the_hub_cannot_take_its_runs_end():
+    world = World()
+    name = _launched_run(world)
+    world.agent.events.append({"seq": 2, "type": "turn.completed"})
+    world.agent.status = "succeeded"
+    world.k8s.objects["jobs"][name]["status"] = {"failed": 1}
+    world.hub.fail["events"] = 503
+    with pytest.raises(HubUnavailable):
+        world.spoke.tick()
+    assert world.hub.reports[-1][1]["phase"] != "failed"
+    world.spoke.tick()
+    assert world.hub.pages[-1][1]["run"]["status"] == "succeeded"
+    assert world.hub.reports[-1][1]["phase"] == "failed"
+
+
+def test_a_job_whose_pod_is_gone_is_still_reported_and_deleted():
+    world = World()
+    name = _launched_run(world)
+    world.agent.events.append({"seq": 2, "type": "turn.completed"})
+    world.agent.status = "succeeded"
+    world.k8s.objects["jobs"][name]["status"] = {"failed": 1}
+    world.k8s.add_pod(name, phase="Failed", state={"terminated": {"exitCode": 1}})
+    world.spoke.tick()
+    assert world.hub.pages[-1][1]["run"]["status"] == "running"  # all it could learn
+    assert world.hub.reports[-1][1]["phase"] == "failed"
+    assert name not in world.k8s.objects["jobs"]
+
+
+def _finished_past_its_deadline(world: World, events: int) -> str:
+    """A launched run that finished with `events` events not relayed yet, on
+    a Job past its deadline whose pod still answers; the Job's name."""
+    name = _launched_run(world)
+    world.agent.events += [{"seq": n, "type": "e"} for n in range(2, events + 2)]
+    world.agent.status = "succeeded"
+    world.k8s.objects["jobs"][name]["status"] = {"failed": 1}
+    return name
+
+
+def _relayed(world: World) -> list[int]:
+    return [e["seq"] for _, page in world.hub.pages for e in page["events"]["events"]]
+
+
+def test_a_long_backlog_is_relayed_whole_before_the_job_goes():
+    world = World()
+    name = _finished_past_its_deadline(world, events=2_500)  # over one tick's pages
+    world.spoke.tick()
+    assert _relayed(world) == list(range(1, 2_502))
+    assert world.hub.pages[-1][1]["run"]["status"] == "succeeded"
+    assert world.hub.reports[-1][1]["phase"] == "failed"
+    assert name not in world.k8s.objects["jobs"]
+
+
+def test_a_too_large_page_is_sent_smaller_before_the_job_goes():
+    world = World()
+    _finished_past_its_deadline(world, events=3)
+    world.hub.fail["events"] = [413, 413]
+    world.spoke.tick()
+    assert _relayed(world) == [1, 2, 3, 4]
+    assert world.hub.pages[-1][1]["run"]["status"] == "succeeded"
+
+
+def test_an_event_too_large_even_alone_does_not_keep_the_job():
+    world = World()
+    name = _finished_past_its_deadline(world, events=1)
+    world.hub.fail["events"] = [413] * 50
+    world.spoke.tick()
+    assert world.hub.reports[-1][1]["phase"] == "failed"
+    assert name not in world.k8s.objects["jobs"]
+
+
+def test_draining_a_workload_ends_at_its_time_limit():
+    world = World()
+    name = _finished_past_its_deadline(world, events=10_000)
+    now = iter(range(0, 100_000, 20))
+    world.spoke.monotonic = lambda: float(next(now))
+    world.spoke._drain_runs(next(iter(world.spoke.workloads)))
+    assert 1 < len(_relayed(world)) < 10_000
+    assert world.spoke.runs == {}
+    world.spoke.tick()
+    assert name not in world.k8s.objects["jobs"]
+
+
+def test_a_hub_whose_cursor_stands_still_is_not_asked_for_good():
+    world = World()
+    _finished_past_its_deadline(world, events=1)
+    asked = []
+
+    def stuck(run_intent_id, record, page):
+        asked.append(page)
+        return 1  # the event after 1 is never counted
+
+    world.spoke.events = SimpleNamespace(push_events=stuck)
+    world.spoke._drain_runs(next(iter(world.spoke.workloads)))
+    assert 0 < len(asked) < 50
+
+
+# -- answers that are not the peer's own ------------------------------------
+
+NOT_AN_OBJECT = pytest.mark.parametrize("content", [b"<html>ok</html>", b"[]", b"null"])
+
+
+@NOT_AN_OBJECT
+def test_an_agents_success_without_an_object_is_an_unknown_outcome(content):
+    agents = AgentClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, content=content)))
+    calls = [
+        lambda: agents.start_turn("http://a", "t", instance="main", prompt="p",
+                                  idempotency_key="k"),
+        lambda: agents.control_run("http://a", "t", "r", "abandon"),
+        lambda: agents.events("http://a", "t", "r", after=0),
+        lambda: agents.get_turn("http://a", "t", instance="main", turn_id="t"),
+        lambda: agents.run_record("http://a", "t", "r"),
+    ]
+    for call in calls:
+        with pytest.raises(AgentOutcomeUnknown):
+            call()
+
+
+@NOT_AN_OBJECT
+def test_a_hubs_success_without_an_object_received_nothing(content):
+    hub = HubClient("https://hub.invalid", "mrsp_" + "x" * 43, transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, content=content)))
+    calls = [
+        lambda: hub.claim_intents(1),
+        lambda: hub.claim_deliveries(1),
+        lambda: hub.open_runs(),
+        lambda: hub.push_events(UUID(int=1), {}, {}),
+    ]
+    for call in calls:
+        with pytest.raises(HubUnavailable):
+            call()
+
+
+def test_events_a_proxy_swallowed_are_sent_again():
+    world = World()
+    intent = world.running()
+    world.deliver(intent, kind="launch")
+    world.spoke.tick()
+    world.agent.events = [{"seq": 1, "type": "e"}]
+    sink = world.spoke.events
+    proxied = HubClient("https://hub.invalid", "mrsp_" + "x" * 43, transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, content=b"<html>")))
+    world.spoke.events = proxied
+    with pytest.raises(HubUnavailable):
+        world.spoke.pump_events()
+    world.spoke.events = sink
+    world.spoke.tick()
+    assert _relayed(world) == [1]
 
 
 def test_one_workloads_refused_report_does_not_stop_the_tick():

@@ -261,7 +261,7 @@ class HubClient:
         response = self._post(
             f"{API_PREFIX}/intents/claim", _claim_body(limit, wait_seconds)
         )
-        return [ClaimedIntent.from_json(item) for item in response.json().get("intents") or []]
+        return [ClaimedIntent.from_json(item) for item in _json(response).get("intents") or []]
 
     def acknowledge(self, intent: ClaimedIntent) -> None:
         self._post(
@@ -281,7 +281,7 @@ class HubClient:
             f"{API_PREFIX}/deliveries/claim", _claim_body(limit, wait_seconds)
         )
         return [
-            ClaimedDelivery.from_json(item) for item in response.json().get("deliveries") or []
+            ClaimedDelivery.from_json(item) for item in _json(response).get("deliveries") or []
         ]
 
     def settle(
@@ -356,13 +356,17 @@ def _checked(response: httpx.Response, *, lease: bool) -> httpx.Response:
 
 
 def _json(response: httpx.Response) -> dict[str, Any]:
+    """The hub's JSON object, {} for an empty answer. Anything else did not
+    come from the hub (a proxy's page), so nothing was received."""
     if response.status_code == 204 or not response.content:
         return {}
     try:
         body = response.json()
     except ValueError:
-        return {}
-    return body if isinstance(body, dict) else {}
+        body = None
+    if not isinstance(body, dict):
+        raise HubUnavailable(f"hub answered {response.status_code} without a JSON object")
+    return body
 
 
 def _timestamp(value: str) -> datetime:
