@@ -9,7 +9,7 @@ import asyncio
 import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import FunctionModel
 
 import miragen.app as app_module
@@ -112,6 +112,40 @@ async def test_the_second_launch_is_told_to_wait_and_leaves_no_record(world):
     # ... and the conversation is free again.
     model.answer("P2")
     assert (await ended(c, await accepted(c, launch("P2"))))["status"] == "succeeded"
+
+
+async def test_the_run_itself_belongs_to_the_conversation_it_uses(world, monkeypatch):
+    """Tools read it off the run: a wake-up, say, is booked for it."""
+    c, _model = world
+    seen = []
+
+    def where() -> str:
+        seen.append(app_module._current_instance.get())
+        return "here"
+
+    async def ask_where(messages, _info):
+        return ModelResponse(parts=[
+            ToolCallPart("where", {}) if len(messages) == 1 else TextPart("done")])
+
+    monkeypatch.setattr(app_module, "_agent", Agent(FunctionModel(ask_where), tools=[where]))
+    record = await ended(c, await accepted(c, launch("P1")))
+    assert record["status"] == "succeeded" and seen == ["default"]
+
+
+async def test_a_launch_whose_record_cannot_be_written_frees_the_conversation(world, monkeypatch):
+    """Else `default` would answer 429 until a restart."""
+    c, model = world
+    with monkeypatch.context() as broken:
+        def disk_full(**_kw):
+            raise OSError("disk full")
+
+        broken.setattr(app_module._run_store, "start", disk_full)
+        with pytest.raises(OSError, match="disk full"):
+            await c.post("/runs", json=launch("P1"))
+    model.answer("P2")
+    second = await c.post("/runs", json=launch("P2"))
+    assert second.status_code == 202
+    assert (await ended(c, second.json()["run_id"]))["status"] == "succeeded"
 
 
 async def test_launches_that_share_no_conversation_still_overlap(world):
