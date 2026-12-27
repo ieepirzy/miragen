@@ -82,11 +82,12 @@ async def test_a_pattern_is_neither_compiled_nor_run_in_this_process(monkeypatch
     def never(*args):
         raise AssertionError("compiled here")
 
-    monkeypatch.setattr(re, "compile", never)
     for pattern in (".", "a|b", "[ab]", "^a", "a$", "a*", "a?", "a+", "a{2}", "(a)", "\\x61", "(?i)A"):
-        assert filters.check({"grep": pattern}) is None
-        assert await filters.wrong_patterns([pattern]) == {}
-        assert (await filters.apply(({"grep": pattern},), "aa\nb"))[0]
+        with monkeypatch.context() as patch:
+            patch.setattr(re, "compile", never)
+            assert filters.check({"grep": pattern}) is None
+            assert await filters.wrong_patterns([pattern]) == {}
+            assert (await filters.apply(({"grep": pattern},), "aa\nb"))[0]
     assert (await filters.apply(({"grep": "a b"},), "a\na b\n"))[0] == "a b"
 
 

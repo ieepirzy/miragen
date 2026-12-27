@@ -104,7 +104,7 @@ def _tally(run: NodeRun, most: int) -> str:
     room = most - len(f"{done} done, {idle} not run, {len(wrong)} more went wrong")
     for at, call in enumerate(wrong):
         said = f"[{call.index}] {'unknown' if call.outcome == 'unknown' else call.status}"
-        if call.reason and call.reason != run.reason:
+        if call.reason and not run.reason.startswith(call.reason):
             said += f": {one_line(call.reason, 60)}"
         room -= len(said) + 2
         if room < 0:
