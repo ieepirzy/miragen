@@ -207,6 +207,28 @@ class TestRunStoreList:
         assert managed_only[0].trigger == "managed"
 
 
+class TestRunStoreText:
+    def test_half_a_surrogate_pair_does_not_keep_a_run_from_ending(self, tmp_path):
+        store = RunStore(root=tmp_path)
+        record = store.start(agent_name="a", trigger="launch", prompt="hi \ud83d",
+                             provenance=RunProvenance(idempotency_key="k"))
+        store.finish(record, status="failed", output="before \ud83d after", error="\udc00",
+                     tool_calls=[ToolCallRecord(tool_name="t", args="{\ud800}", ok=True)])
+
+        stored = store.get(record.run_id)
+        assert (stored.status, stored.output, stored.error) == (
+            "failed", "before \ufffd after", "\ufffd")
+        assert stored.prompt == "hi \ufffd"
+        assert stored.provenance.idempotency_key == "k"
+        stored.model_dump_json().encode()
+
+    def test_whole_pairs_are_kept(self, tmp_path):
+        store = RunStore(root=tmp_path)
+        record = store.finish(store.start(agent_name="a", trigger="cron", prompt="p"),
+                              status="succeeded", output="ok \U0001f600")
+        assert store.get(record.run_id).output == "ok \U0001f600"
+
+
 class TestRunStoreRetention:
     def _finish_newer(self, store, count: int) -> None:
         # A second apart: records are ordered by their start, to the second.
@@ -226,6 +248,19 @@ class TestRunStoreRetention:
         # A retried launch still finds it instead of starting a second run.
         assert store.find_by_idempotency_key("k").run_id == long_run.run_id
         assert len(list(tmp_path.glob("*.json"))) == 4
+
+    def test_a_launched_runs_end_can_be_read_for_an_hour(self, tmp_path):
+        store = RunStore(root=tmp_path, retention=3)
+        launched = store.finish(
+            _backdated(store, provenance=RunProvenance(idempotency_key="k")), status="succeeded")
+        self._finish_newer(store, 6)
+        assert store.get(launched.run_id).status == "succeeded"
+        assert store.find_by_idempotency_key("k") is not None
+
+        store.annotate(launched, finished_at=launched.finished_at - timedelta(hours=1))
+        self._finish_newer(store, 1)
+        assert store.get(launched.run_id) is None
+        assert len(list(tmp_path.glob("*.json"))) == 3
 
     def test_the_run_that_just_finished_outlives_its_own_prune(self, tmp_path):
         store = RunStore(root=tmp_path, retention=3)
