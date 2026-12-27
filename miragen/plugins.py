@@ -89,7 +89,9 @@ def find(group: str, name: str, builtins: Mapping[str, str]) -> Found:
             raise PluginError(f"plugin '{name}': an installed package claims the name of a "
                               "built-in plugin; uninstall it or have it renamed")
         module, _, attribute = builtins[name].partition(":")
-        plugin = bounded(lambda: getattr(importlib.import_module(module), attribute),
+        # The module comes from the caller's own table, a constant in miragen's
+        # code. A profile only picks a name that is in it.
+        plugin = bounded(lambda: getattr(importlib.import_module(module), attribute),  # nosemgrep: python.lang.security.audit.non-literal-import.non-literal-import
                          f"plugin '{name}': loading it")
         return Found(checked(plugin, name), "built-in", True)
     if not installed:
