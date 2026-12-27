@@ -11,12 +11,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from graph_exec import refs
 from graph_exec.engine import CallRun, GraphRun, NodeRun, one_line
 from graph_exec.protocol import Spill
 
 # The order the statuses are listed in: what needs attention first.
-_LISTED = ("failed", "timeout", "unknown", "denied", "pending", "cancelled", "skipped", "ok")
-_NAMES = {"pending": "waiting for approval", "unknown": "cut off while it ran"}
+_LISTED = ("failed", "timeout", "unknown", "denied", "cancelled", "skipped", "ok")
+_NAMES = {"unknown": "cut off while it ran"}
 MIN_SHARE = 400  # characters: a smaller piece of an output is not worth its header
 
 
@@ -37,7 +38,7 @@ class GraphResult:
             "duration_ms": _ms(run.began, run.over),
             "nodes": [{
                 "id": node.node.id, "tool": node.node.tool, "status": node.status,
-                "reason": node.reason, "waited_ms": round(node.waited * 1000, 1),
+                "reason": node.reason,
                 "calls": [{
                     "index": call.index, "args_digest": call.args_digest, "status": call.status,
                     "outcome": call.outcome,
@@ -57,8 +58,9 @@ def _ms(start: float | None, end: float | None) -> float | None:
 def render(run: GraphRun, spill: Spill | None = None) -> GraphResult:
     most = run.limits.result_chars
     head = _summary(run.nodes, most // 2)
-    sections = [(_title(node, call), call.text, _name(node, call))
-                for node in run.nodes for call in node.calls if _shown(node, call)]
+    sections = [(_title(node, call), body, _name(node, call))
+                for node in run.nodes for call in node.calls
+                if (node.node.show or call.status != "ok") and (body := _said(call))]
     spilled: dict[str, str] = {}
     body = _sections(sections, most - len(head), spill, spilled)
     ok = run.stopped is None and all(node.status in ("ok", "skipped") for node in run.nodes)
@@ -75,11 +77,16 @@ def _title(node: NodeRun, call: CallRun) -> str:
     return f"{_name(node, call)}{' ' + call.label if call.label else ''}"
 
 
-def _shown(node: NodeRun, call: CallRun) -> bool:
-    """A hidden node still shows what went wrong."""
-    if not call.text or (call.index is None and call.text.strip() == call.reason != ""):
-        return False  # nothing that the status line does not say
-    return node.node.show or call.status != "ok"
+def _said(call: CallRun) -> str:
+    """What there is to show of a call beside its status."""
+    if call.status == "denied" and call.label:
+        # The model has not seen what the references became, and it may have
+        # to make this call by itself.
+        args = f"args: {refs.dumps(call.args)}"
+        return args if call.text.strip() in ("", call.reason) else f"{args}\n{call.text}"
+    if call.index is None and call.text.strip() == call.reason:
+        return ""  # the status line says it
+    return call.text
 
 
 def _summary(nodes: list[NodeRun], most: int) -> str:
@@ -99,8 +106,9 @@ def _statuses(nodes: list[NodeRun], reason: int) -> str:
         found = [node for node in nodes if node.status == status]
         name = _NAMES.get(status, status)
         if reason and status != "ok":
-            out += [f"{name}: {node.node.id}"
-                    + (f" ({one_line(node.reason, reason)})" if node.reason else "") for node in found]
+            for why in dict.fromkeys(node.reason for node in found):
+                ids = ", ".join(node.node.id for node in found if node.reason == why)
+                out.append(f"{name}: {ids}" + (f" ({one_line(why, reason)})" if why else ""))
         elif found:
             out.append(f"{name}: "
                        + ", ".join(node.node.id + (_note(node) if reason else "") for node in found))

@@ -75,10 +75,15 @@ def _dotted(path: str) -> str:
     return path if path.startswith(("[", ".")) else f".{path}"
 
 
-async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None) -> tuple[str, Any]:
-    """(text, parsed value or None) after every filter."""
+async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None,
+                missing: bool = False) -> tuple[str, Any]:
+    """(text, parsed value or None) after every filter. `missing`: there should
+    be a value and there is none, so the text must not pass for it."""
     for spec in filters:
         (name, value), = spec.items()
+        if missing and name in ("json", "count"):
+            raise FilterError(MISSING)
+        missing = False  # what follows works on lines that were asked for
         if name == "json":
             data = refs.walk(parsed(text, data), _dotted(value))
             text = data if isinstance(data, str) else refs.dumps(data)
@@ -106,6 +111,10 @@ def lines(text: str) -> list[str]:
     if kept[-1] == "":
         kept.pop()
     return kept
+
+
+MISSING = ("its structured content is missing (a hook may have changed the output), and its text "
+           "is not read instead")
 
 
 def parsed(text: str, data: Any = None) -> Any:

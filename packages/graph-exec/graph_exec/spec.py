@@ -56,8 +56,9 @@ class Node:
     when: str
     filters: tuple[dict[str, Any], ...]
     show: bool
-    timeout_s: float | None
+    timeout_s: float
     exclusive: bool  # it may change something: nothing runs next to it
+    structured: bool = False  # its results carry structured content
 
 
 @dataclass(frozen=True)
@@ -71,7 +72,7 @@ def help_text(limits: Limits) -> str:
     return HELP % {"max_each": limits.max_each, "tokens": round(limits.result_chars / 4, -2)}
 
 
-def input_schema(tools: Iterable[str] = (), limits: Limits = DEFAULT) -> dict[str, Any]:
+def input_schema(tools: Iterable[str] = ()) -> dict[str, Any]:
     """The JSON schema of the tool's input. Small on purpose: it is sent with
     every request. What it leaves out, `parse` reports in words."""
     tool: dict[str, Any] = {"type": "string"}
@@ -86,9 +87,8 @@ def input_schema(tools: Iterable[str] = (), limits: Limits = DEFAULT) -> dict[st
         "when": {"enum": list(WHEN)},
         "filter": {"type": "array", "items": {"type": "object"}},
         "show": {"type": "boolean"},
+        "timeout_s": {"type": "number"},
     }
-    if limits.node_timeout_s is not None:
-        node["timeout_s"] = {"type": "number"}
     return {
         "type": "object",
         "properties": {
@@ -227,19 +227,16 @@ def _node(at: int, raw: Any, ids: list[str], traits: Callable[[str], ToolTraits 
         bad('"show" is true or false')
 
     timeout = raw.get("timeout_s", limits.node_timeout_s)
-    if limits.node_timeout_s is None:
-        if timeout is not None:
-            bad('there is no "timeout_s" here: the time limit is the turn\'s')
-    elif isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout:
         bad('"timeout_s" is a number of seconds')
-    else:
-        timeout = min(float(timeout), limits.max_node_timeout_s)
+        timeout = limits.node_timeout_s
     if len(problems) > before:
         return None
     return Node(id=name, tool=tool, args=args, needs=needs, each=each, when=when,
                 filters=tuple(chain), show=raw.get("show", True),
-                timeout_s=timeout,
-                exclusive=known is None or not known.read_only)
+                timeout_s=min(float(timeout), limits.max_node_timeout_s),
+                exclusive=known is None or not known.read_only,
+                structured=known is not None and known.structured)
 
 
 def _check_args(args: dict[str, Any], tool: str, traits: ToolTraits,

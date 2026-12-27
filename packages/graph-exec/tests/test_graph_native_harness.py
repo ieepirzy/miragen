@@ -1,8 +1,10 @@
 """The engine behind the tool API of miragen's native harness, as its design
-note describes it (docs/design/native-harness.md, "Calling tools from a tool").
+note describes it (docs/design/native-harness.md, "Calling tools from a tool")
+with what its second review decided.
 
-`Outer` copies that API: `tools()`, `dispatch()` and its `Result`. `Bridge` is
-all a plugin needs between the two. If something in a `Result` could not be
+`Outer` copies that API: `tools()`, `dispatch()` and its `Result`,
+`time_left()`, `dispatches_left`. `Bridge` is all a plugin needs between the
+two. If something in a `Result` could not be
 passed on, it would show here.
 """
 
@@ -10,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -17,7 +20,7 @@ from typing import Any, Literal
 import pytest
 
 from graph_exec import (
-    DirSpill, GraphError, Limits, ToolCall, ToolResult, ToolTraits, input_schema, run_graph,
+    DirSpill, GraphError, Left, ToolCall, ToolResult, ToolTraits, run_graph,
 )
 
 
@@ -26,6 +29,8 @@ class ToolSpec:
     name: str
     description: str
     parameters: dict[str, Any]
+    read_only: bool = False
+    structured: bool = False
 
 
 @dataclass(frozen=True)
@@ -43,15 +48,22 @@ class Outer:
 
     def __init__(self, folder: Path, **tools: Any) -> None:
         self.dir = folder
+        self.dispatches_left = 200
+        self.ends = time.monotonic() + 600
         self._tools = tools
         self.log: list[tuple[str, str]] = []  # (tool, outcome), in the harness's words
 
     def tools(self) -> tuple[ToolSpec, ...]:
         text = {"type": "object", "properties": {"q": {"type": "string"}, "n": {
             "anyOf": [{"type": "integer"}, {"type": "null"}]}}, "required": ["q"]}
-        return tuple(ToolSpec(name, "", text) for name in [*self._tools, "graph"])
+        return tuple(ToolSpec(name, "", text, read_only=name in ("find", "read"),
+                              structured=name == "find") for name in [*self._tools, "graph"])
+
+    def time_left(self) -> float:
+        return self.ends - time.monotonic()
 
     async def dispatch(self, tool: str, args: dict[str, Any]) -> Result:
+        self.dispatches_left -= 1
         try:
             result = await self._tools[tool](args)
         except asyncio.CancelledError:
@@ -62,14 +74,15 @@ class Outer:
 
 
 class Bridge:
-    def __init__(self, outer: Outer, read_only: frozenset[str]) -> None:
-        self.outer, self.read_only = outer, read_only
+    def __init__(self, outer: Outer) -> None:
+        self.outer = outer
         self.specs = {spec.name: spec for spec in outer.tools()}
 
     def traits(self, tool: str) -> ToolTraits | None:
         if (spec := self.specs.get(tool)) is None:
             return None
-        return ToolTraits(read_only=tool in self.read_only, parameters=spec.parameters,
+        return ToolTraits(read_only=spec.read_only, parameters=spec.parameters,
+                          structured=spec.structured,
                           blocked="a graph cannot hold a graph" if tool == "graph" else None)
 
     async def call(self, call: ToolCall) -> ToolResult:
@@ -77,15 +90,14 @@ class Bridge:
         return ToolResult("denied" if result.status == "not_run" else result.status, result.text,
                           structured=result.structured, cut=result.cut)
 
-
-# The turn's clock counts, and it stands still while a person decides.
-LIMITS = Limits(node_timeout_s=None, graph_timeout_s=None)
+    def left(self) -> Left:
+        return Left(seconds=self.outer.time_left(), calls=self.outer.dispatches_left)
 
 
 async def go(outer: Outer, *nodes: dict[str, Any]):
-    bridge = Bridge(outer, frozenset({"find", "read"}))
-    return await run_graph({"nodes": list(nodes)}, bridge, LIMITS, graph_id=outer.id,
-                           spill=DirSpill(outer.dir / "outputs"))
+    bridge = Bridge(outer)
+    return await run_graph({"nodes": list(nodes)}, bridge, graph_id=outer.id,
+                           spill=DirSpill(outer.dir / "outputs"), left=bridge.left)
 
 
 def answers(result: Result):
@@ -139,17 +151,13 @@ async def test_the_graph_is_held_against_the_schemas_before_anything_runs(tmp_pa
         await go(outer, {"id": "a", "tool": "read", "args": {"q": 3}},
                  {"id": "b", "tool": "read", "args": {"q": "x", "n": "many"}},
                  {"id": "c", "tool": "read", "args": {"query": "x"}},
-                 {"id": "d", "tool": "graph", "args": {"q": "x"}},
-                 {"id": "e", "tool": "read", "args": {"q": "x"}, "timeout_s": 5})
+                 {"id": "d", "tool": "graph", "args": {"q": "x"}})
     text = str(error.value)
     assert "node 'a': read's 'q' is of type string, not 3" in text
     assert "node 'b': read's 'n' is none of the kinds it can be" in text
     assert "node 'c': read has no argument 'query'" in text
     assert "node 'd': 'graph' cannot be a node: a graph cannot hold a graph" in text
-    assert "node 'e': there is no \"timeout_s\" here" in text
     assert outer.log == []
-    offered = input_schema(outer._tools, LIMITS)["properties"]["nodes"]["items"]["properties"]
-    assert "timeout_s" not in offered
 
 
 async def test_when_the_turn_ends_every_call_has_ended_before_the_graph_does(tmp_path):
@@ -179,3 +187,35 @@ async def test_long_outputs_are_kept_in_the_sessions_folder(tmp_path):
     kept = Path(result.spilled["a"])
     assert kept.is_relative_to(tmp_path) and kept.read_text() == value
     assert str(kept) in result.text
+
+
+async def test_a_call_that_needs_a_person_is_left_to_the_model(tmp_path):
+    asks = Result("not_run", "Not run: it needs approval, call it directly.")
+    outer = Outer(tmp_path, find=answers(Result("ok", "1 file", structured=["a.py"])), send=answers(asks),
+                  read=echo)
+    result = await go(outer, {"id": "f", "tool": "find", "args": {"q": "x"}},
+                      {"id": "s", "tool": "send", "args": {"q": "{{f[0]}}"}},
+                      {"id": "after", "tool": "read", "needs": ["s"], "args": {"q": "x"}})
+    assert result.text == ("denied: s (Not run: it needs approval, call it directly.)\n"
+                           "skipped: after (s was denied)\nok: f (1 lines hidden)\n"
+                           '\n== s {"q":"a.py"}\nargs: {"q":"a.py"}\n')
+
+
+async def test_a_value_the_harness_held_back_is_not_guessed(tmp_path):
+    outer = Outer(tmp_path, find=answers(Result("ok", '{"files": ["[removed]"]}')), read=echo)
+    result = await go(outer, {"id": "f", "tool": "find", "args": {"q": "x"}},
+                      {"id": "r", "tool": "read", "each": "f.files", "args": {"q": "{{item}}"}})
+    assert [n.status for n in result.run.nodes] == ["ok", "failed"]
+    assert outer.log == [("find", "ok")] and "structured content is missing" in result.text
+
+
+async def test_what_there_is_comes_back_before_the_turn_ends(tmp_path):
+    outer = Outer(tmp_path, read=echo, send=echo)
+    outer.dispatches_left = 1
+    result = await go(outer, {"id": "a", "tool": "read", "args": {"q": "1"}},
+                      {"id": "b", "tool": "send", "args": {"q": "2"}})
+    assert result.text.startswith("skipped: b (it needs 1 calls, and 0 are left in this turn)\nok: a\n")
+    outer = Outer(tmp_path, read=echo)
+    outer.ends = time.monotonic() + 5
+    result = await go(outer, {"id": "a", "tool": "read", "args": {"q": "1"}})
+    assert result.text == "skipped: a (the time for this turn is nearly up)\n" and outer.log == []

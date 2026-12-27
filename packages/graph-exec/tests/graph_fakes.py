@@ -32,7 +32,7 @@ class World:
         self.add("break", self._break)
         self.add("miss", self._miss, read_only=True)
         self.add("refuse", self._refuse)
-        self.add("park", self._park)
+        self.add("vanish", self._vanish)
 
     def add(self, name: str, tool: Tool, **traits: Any) -> None:
         self.tools[name], self.traits_of[name] = tool, ToolTraits(**traits)
@@ -76,8 +76,9 @@ class World:
     async def _refuse(self, call: ToolCall) -> ToolResult:
         return ToolResult("denied", reason="not allowed")
 
-    async def _park(self, call: ToolCall) -> ToolResult:
-        return ToolResult("pending", reason="asked a person")
+    async def _vanish(self, call: ToolCall) -> ToolResult:
+        self.version += 1
+        return ToolResult("unknown", reason="the connection broke")
 
 
 def fixed(text: str, status: Any = "ok", **more: Any) -> Tool:
