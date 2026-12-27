@@ -25,6 +25,8 @@ class DirSpill:
 
     def __call__(self, text: str) -> str | None:
         data = text.encode("utf-8", "replace")
+        if self.most_bytes is not None and len(data) > self.most_bytes:
+            return None
         path = self.root / f"{hashlib.sha256(data).hexdigest()[:16]}.txt"
         scratch = self.root / f".{path.name}.{secrets.token_hex(4)}"
         try:

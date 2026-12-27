@@ -20,7 +20,7 @@ harnesses that cannot be a host. Why it is built this way:
   {"id": "files", "tool": "search", "args": {"pattern": "def main", "files": true}},
   {"id": "read", "tool": "read", "each": "files", "args": {"path": "{{item}}"},
    "filter": [{"head": 40}]},
-  {"id": "log", "tool": "git", "args": {"args": ["log", "--oneline", "-10"]}}
+  {"id": "notes", "tool": "read", "args": {"path": "README.md", "limit": 40}}
 ]}
 ```
 
@@ -123,9 +123,8 @@ wants to stop a graph and keep what there is.
 
 For a harness that cannot run a graph itself (Claude Code, Codex, Grok Build, ...)
 there is an MCP server with one tool, `run_graph`. It cannot call the harness's
-own tools. It brings its own, and **they only read**: `read`, `list`, `search`
-(needs ripgrep) and `git` (`log`, `show`, `diff`, `blame`, `status`, `ls-files`,
-`branch`, with a fixed list of flags).
+own tools. It brings its own, and they only read: `read`, `list` and `search`
+(needs ripgrep). Commands are off until you allow them one by one.
 
 ```bash
 pip install "graph-exec[mcp] @ git+https://github.com/ieepirzy/miragen#subdirectory=packages/graph-exec"
@@ -139,47 +138,64 @@ pip install "graph-exec[mcp] @ git+https://github.com/ieepirzy/miragen#subdirect
 `run_graph` and the graph as text, never the calls inside. A rule like "do not
 read `secrets/`" does not reach them. What is allowed is decided here:
 
-- Only files below the given folders, links followed first. Files that usually
-  hold secrets (`.env`, `*.pem`, `id_rsa*`, `.aws`, ...) are refused by name, in
-  `git` output too. Copy your harness's own read rules into `refuse`.
-- A command runs only if you put it in the configuration file. That file cannot
-  be inside a folder the agent works in, if it allows commands.
+- Only files below the given folders, links followed first. Files and folders
+  that usually hold secrets (`.env`, `*.pem`, `id_rsa*`, `.aws`, `.git`, ...) are
+  refused by name; `REFUSED` in `graph_exec/local/paths.py` is the whole list. No
+  such list is complete, and what is in a file is not looked at. Copy your
+  harness's own read rules into `refuse`.
+- A command runs only if you put it in the configuration file. That file, and the
+  log, cannot be in a folder the agent works in, nor lead through one by a link.
 - `log` gets a line when a call starts (the tool, its arguments) and one when it
   ends (how, and how long it took). While it cannot be written, nothing is run.
 
 ```toml
 # graph-exec-mcp --config ~/.config/graph-exec.toml
 roots = ["/path/to/project"]
-refuse = ["*.sqlite", "customers"]     # names, on top of the built-in ones
+refuse = ["*.sqlite", "customers"]     # names, on top of the built-in ones; * and ?
 log = "/path/to/graph-exec.jsonl"
 time_limit_s = 50                      # below what your harness gives an MCP call
 result_chars = 8000
 
 [commands.tests]                       # now the tool may change things, and says so
 argv = ["pytest", "-q"]
-args = ["tests/[\\w/]+\\.py"]          # every further argument has to match one, whole
+args = ["tests/[\\w/]+\\.py"]          # what may follow: each one has to match, whole
+flags = ["-x", "--maxfail=\\d+"]       # the same for what starts with "-"
 ```
 
-A command that is allowed runs what the repository says: `pytest` runs its
-`conftest.py`. So allowing one means that whoever can write in the repository
-can run code here. `read_only = true` lets a command run beside others; say it
-only of one that changes nothing.
+Before you allow a command:
+
+- It runs what the repository says: `pytest` runs its `conftest.py`. So whoever can
+  write in the repository can then run code here, as the user the server runs as.
+  That code can read what this user can, refused files and the server's token
+  included.
+- An argument with `..` as a folder, or longer than 200 characters, is always
+  refused. Anything else your patterns let through is passed on, absolute paths too.
+- `read_only = true` lets a command run beside others, and keeps the tool marked as
+  one that only reads. Say it only of a command that changes nothing.
 
 `--http 127.0.0.1:8765` serves streamable HTTP at `/mcp` instead of stdio, for one
 user. It needs a token of 24 characters or more in `GRAPH_EXEC_TOKEN`
 (`Authorization: Bearer ...`), and has no TLS.
 
+What it writes: the log, if you want one, and the outputs that were too long for a
+result, so that the model can read the rest. Those are in `~/.cache/graph-exec` (or
+`$XDG_CACHE_HOME`), a folder for each set of roots and refused names, for this user
+only. At most 256 MB in each; files older than seven days are deleted when a server
+starts or writes there, so they stay for longer if none does.
+
 Known limits:
 
-- Secrets are recognised by the name of a file, not by what is in it.
-- `git diff --name-only` and `--name-status` also list files of which only the
-  time changed. git finds that out by writing to its index, and this server does
-  not write.
-- A repository's `.git` folder is trusted to say where its objects are. Do not
-  point a root at a repository made by someone you do not trust.
-- When the server is stopped or a call is cancelled, it ends what it started. If
-  the server itself is killed (`kill -9`), a command can go on. A client that only
-  drops its HTTP connection does not cancel its graph; the time limit does.
+- ripgrep opens files by itself. If a file is replaced by a link at the moment it
+  searches, the result can hold text from outside the folders. `read` and `list`
+  cannot be led out like that.
+- A second name for a refused file (a hard link) is not recognised.
+- At most four graphs run at the same time, and eight searches and commands for all
+  of them together. The others wait, and their harness's time runs.
+- When the server is stopped or a call is cancelled, it ends what it started. It
+  does not find a program that left both its process group and its environment
+  behind (`env -i setsid ...`), nor, on a system without `/proc`, one that left its
+  group. If the server itself is killed (`kill -9`), a command can go on. A client
+  that only drops its HTTP connection does not cancel its graph; the time limit does.
 
 ### What it costs and saves
 

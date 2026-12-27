@@ -19,7 +19,7 @@ from typing import Any
 import tiktoken
 
 from graph_exec import GraphResult, Limits, ToolCall, run_graph
-from graph_exec.local import files, git
+from graph_exec.local import files
 from graph_exec.local.config import Config
 from graph_exec.local.tools import LocalTools
 from graph_exec.mcp_server import build
@@ -29,8 +29,6 @@ FIRST: list[tuple[str, str, dict[str, Any]]] = [
     ("top", "list", {}),
     ("readme", "read", {"path": "README.md", "limit": 40}),
     ("project", "read", {"path": "pyproject.toml", "limit": 40}),
-    ("log", "git", {"args": ["log", "--oneline", "-10"]}),
-    ("state", "git", {"args": ["status", "-sb"]}),
     ("mains", "search", {"pattern": "^def main", "files": True, "glob": "*.py"}),
 ]
 READS = 4  # of the files the search found
@@ -44,8 +42,8 @@ def tokens(value: Any) -> int:
 
 
 def single_tools(tools: LocalTools) -> list[dict[str, Any]]:
-    """The same four tools, given to the model one by one."""
-    schemas = {"read": files.READ, "list": files.LIST, "search": files.SEARCH, "git": git.SCHEMA}
+    """The same three tools, given to the model one by one."""
+    schemas = {"read": files.READ, "list": files.LIST, "search": files.SEARCH}
     about = dict(line.removeprefix("- ").split(" ", 1) for line in tools.about().splitlines())
     return [{"name": name, "description": about[name], "input_schema": schema}
             for name, schema in schemas.items()]
@@ -113,7 +111,7 @@ async def main(root: Path) -> None:
     whole, _ = await as_graph(Limits(result_chars=100_000))
     print(f"The definition of run_graph: {tokens(offered):,} tokens, "
           f"{tokens(definition):,} with its annotations")
-    print(f"The four tools one by one: {tokens(single_tools(tools)):,} tokens\n")
+    print(f"The three tools one by one: {tokens(single_tools(tools)):,} tokens\n")
     print("| | requests | definitions | written by the model | results | input sent, all requests |")
     print("|---|---|---|---|---|---|")
     print(serial.row("one call at a time"))
