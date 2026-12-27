@@ -14,9 +14,10 @@ from __future__ import annotations
 import copy
 import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
+from importlib.metadata import version
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal
@@ -24,10 +25,12 @@ from typing import Any, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 
-from miragen.models import RunRecord
-from miragen.runs import PROMPT_MAX
+from miragen.models import LoadedHistory, RunRecord, RunStatus, RunTrigger
+from miragen.runs import PROMPT_MAX, as_utc
 
 SNAPSHOT_FORMAT = "miragen/instance-snapshot/v1"
+# What read_snapshot takes. A later version adds its own and keeps these.
+READABLE_FORMATS = (SNAPSHOT_FORMAT,)
 
 # A message as pydantic-ai stores it. Kept as plain JSON: loading it into
 # pydantic-ai's types gives a part without a timestamp the current time, and
@@ -42,6 +45,8 @@ _RESULTS = frozenset({"tool-return", "retry-prompt"})
 PART_KINDS = _RESULTS | {
     "system-prompt", "user-prompt", "text", "thinking", "file", "compaction",
     "tool-call", "builtin-tool-call", "builtin-tool-return"}
+# Fields of a message that pydantic-ai still reads, and writes under a new name.
+_RENAMED = frozenset({"vendor_details", "vendor_id", "request_tokens", "response_tokens"})
 
 
 class SnapshotError(ValueError):
@@ -50,6 +55,14 @@ class SnapshotError(ValueError):
 
 class HistoryUnreadable(SnapshotError):
     """There is a conversation and it cannot be read. Never taken for an empty one."""
+
+
+class UnknownFormat(SnapshotError):
+    """A snapshot of another version, which may be a good one."""
+
+
+class SnapshotDamaged(SnapshotError):
+    """Not a snapshot, or not a whole one."""
 
 
 class IncompleteStep(SnapshotError):
@@ -81,8 +94,9 @@ class Cut(BaseModel):
 
 
 class _Part(BaseModel):
-    # A field this version does not know would be lost without a word. The
-    # input stays out of the errors: it quotes the conversation.
+    # A field this version does not know would be lost without a word. The text
+    # of an error does not quote the input, which is the conversation. The
+    # error's own data still holds it: read a document with read_snapshot.
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 
@@ -91,32 +105,45 @@ class ProfileRevision(_Part):
     filled in from the profile the agent has now."""
 
     agent: str
-    model: str | None = None
-    effort: str | None = None
-    harness: str | None = None
-    harness_revision: str | None = None
+    model: str | None
+    effort: str | None
+    harness: str | None
+    harness_revision: str | None
+    # canonical_sha256 of the profile the run started with, not of its text.
+    profile_canonical_sha256: str | None
     # The caller's name for the environment revision it launched.
-    environment_revision: str | None = None
+    environment_revision: str | None
     # Hash of the resolved environment the run was launched with; the document
     # is RunStore.read_snapshot(run_id). None: launched without one.
-    snapshot_sha256: str | None = None
+    snapshot_sha256: str | None
 
 
 class TurnStart(_Part):
-    """messages[start] begins this run's part of the conversation."""
+    """messages[start] begins this run's part of the conversation. All but
+    `start` is None when it is not known."""
 
-    run_id: str | None  # None: it is not known which run
-    start: int
+    run_id: str | None
+    start: int = Field(ge=0)
+    # What started the run, and for whom, as its caller said.
+    trigger: RunTrigger | None
+    requested_by: str | None
+
+
+class OtherRun(_Part):
+    run_id: str
+    status: RunStatus
 
 
 class Workspace(_Part):
     """Room for the files the conversation worked on. v1 never carries them."""
 
-    captured: Literal[False] = False
+    captured: Literal[False]
 
 
 class InstanceSnapshot(_Part):
     format: Literal["miragen/instance-snapshot/v1"]
+    # The pydantic-ai that wrote `messages`.
+    pydantic_ai_version: str
     instance: str | None  # None: a run without a conversation
     # The run the cut falls in. None: its record is gone, or there is no history.
     run_id: str | None
@@ -133,17 +160,21 @@ class InstanceSnapshot(_Part):
     # No tool call is left without its result.
     messages: list[Message]
     turns: list[TurnStart]
-    # Whether the turns before the cut are here. partial: some are not.
-    # not_held: there were some and none is here. None: cannot be told.
+    # Whether the conversation that led to the cut is here: the turns its run
+    # continued from, and what those continued from. partial: some of it is
+    # not. not_held: there was some and none is here. None: cannot be told.
     held: Held | None
-    # The instance's earlier runs whose turns are not here, or not whole. Why
-    # is not said: a turn dropped for history_max_messages and one overwritten
-    # by a run that overlapped it look the same.
+    # The runs of that conversation whose turns are not here, or not whole, as
+    # far back as the records go.
     missing_runs: list[str]
+    # The instance's other runs that had started by then. As far as is known
+    # they are not part of that conversation: they failed, are going on, ran at
+    # the same time, or belong to a conversation that was deleted.
+    other_runs: list[OtherRun]
     # Whether this is what the model was given at the cut. None: cannot be told.
     as_sent: bool | None
-    # Messages after the cut that may belong before it: a step that is not
-    # complete, or one that may have been complete at `Cut.at`.
+    # Messages after the cut that had begun by then, or may have: the start of
+    # a step that was not complete.
     left_out: int = Field(ge=0)
     profile: ProfileRevision | None
     workspace: Workspace
@@ -151,7 +182,35 @@ class InstanceSnapshot(_Part):
     @model_validator(mode="after")
     def _is_whole(self) -> InstanceSnapshot:
         _check_whole(self.messages)
+        starts = [turn.start for turn in self.turns]
+        if starts and (starts[0] or starts[-1] >= len(self.messages)
+                       or any(a >= b for a, b in pairwise(starts))):
+            raise ValueError("`turns` does not divide the messages from the first one on")
+        if starts and self.run_id and self.turns[-1].run_id != self.run_id:
+            raise ValueError("the last of `turns` is not the run the cut falls in")
         return self
+
+
+def read_snapshot(document: str | bytes) -> InstanceSnapshot:
+    """The snapshot in a JSON document from elsewhere. UnknownFormat when it is
+    of another version, whatever else it holds; SnapshotDamaged when it is not
+    a snapshot. Both may name a field; neither holds what the fields hold."""
+    try:
+        data = json.loads(document)
+    except (ValueError, RecursionError):
+        raise SnapshotDamaged("not a JSON document") from None
+    given = data.get("format") if isinstance(data, dict) else None
+    if not isinstance(given, str):
+        raise SnapshotDamaged("not a snapshot: it names no format")
+    if given not in READABLE_FORMATS:
+        raise UnknownFormat(f"a snapshot of the format {given[:100]!r}; this miragen reads "
+                            + ", ".join(READABLE_FORMATS))
+    try:
+        return InstanceSnapshot.model_validate(data)
+    except ValidationError as exc:
+        where = [f"{'.'.join(map(str, error['loc'])) or 'document'}: {error['msg']}"
+                 for error in exc.errors(include_url=False, include_input=False)]
+    raise SnapshotDamaged("; ".join(where))
 
 
 @dataclass(frozen=True)
@@ -171,14 +230,16 @@ class Turn:
     end: int
     mark: str | None  # the run_id its messages carry, which is pydantic-ai's own
     run_id: str | None  # None: it is not known which run
-    # It begins with its input. False: history_max_messages dropped the start.
-    whole: bool
+    # It begins with the prompt its run was given. False: its start is gone.
+    # None: cannot be told, as without the run's record.
+    whole: bool | None
 
 
 def read_history(path: Path) -> list[Message]:
     """The stored history as plain messages; a missing file is an empty one.
 
-    Read it before the saves and the run records: they are written after it."""
+    Read it before the saves and the run records. A save writes its line first
+    and the messages after, so the lines read later cover every message here."""
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -207,7 +268,7 @@ def read_saves(path: Path) -> list[Save]:
 def _save(line: str) -> Save:
     try:
         entry = json.loads(line)
-        return Save(run_id=entry["run_id"], at=_utc(datetime.fromisoformat(entry["saved_at"])),
+        return Save(run_id=entry["run_id"], at=as_utc(datetime.fromisoformat(entry["saved_at"])),
                     messages_run_id=entry.get("messages_run_id"))
     except (ValueError, KeyError, TypeError):
         return Save()  # it still says that something was saved
@@ -275,23 +336,34 @@ def boundaries(messages: Sequence[Message]) -> list[int]:
 
 def _check_whole(messages: Sequence[Message]) -> None:
     try:
-        ModelMessagesTypeAdapter.validate_python(messages)
-    except ValidationError:
+        known = ModelMessagesTypeAdapter.dump_python(
+            ModelMessagesTypeAdapter.validate_python(messages), mode="json")
+    except ValueError:  # not messages, or nested too deep to be written
         raise HistoryUnreadable("these are not stored conversation messages") from None
+    if lost := next(_dropped(messages, known), None):
+        raise HistoryUnreadable(f"a message has the field {lost[:100]!r}, which this pydantic-ai "
+                                "does not know and would drop")
     if messages and boundaries(messages)[-1:] != [len(messages)]:
         raise IncompleteStep("the messages end with a tool call that has no result, or with an "
                              "answer that is half received")
 
 
-def _utc(moment: datetime) -> datetime:
-    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+def _dropped(given: Any, kept: Any) -> Iterator[str]:
+    """The fields of `given` that pydantic-ai did not keep, at any depth."""
+    if isinstance(given, dict) and isinstance(kept, dict):
+        yield from given.keys() - kept.keys() - _RENAMED
+        for key in given.keys() & kept.keys():
+            yield from _dropped(given[key], kept[key])
+    elif isinstance(given, Sequence) and isinstance(kept, list) and not isinstance(given, str):
+        for one, other in zip(given, kept, strict=True):
+            yield from _dropped(one, other)
 
 
 def message_times(message: Message) -> list[datetime]:
     """The moments a message and its parts carry, earliest first. A provider
     stamps an answer when it begins, not when it is complete."""
     stamps = [message.get("timestamp"), *(part.get("timestamp") for part in message["parts"])]
-    return sorted(_utc(datetime.fromisoformat(stamp)) for stamp in stamps if stamp)
+    return sorted(as_utc(datetime.fromisoformat(stamp)) for stamp in stamps if stamp)
 
 
 def turns(messages: Sequence[Message], runs: Sequence[RunRecord],
@@ -301,19 +373,29 @@ def turns(messages: Sequence[Message], runs: Sequence[RunRecord],
     compared: two runs can overlap, and clocks step. So a turn saved before the
     link was written down belongs to no known run."""
     linked = {save.messages_run_id: save.run_id for save in saves if save.messages_run_id}
-    known = {run.run_id for run in runs}
+    known = {run.run_id: run for run in runs}
     starts = [i for i, message in enumerate(messages)
               if i == 0 or message.get("run_id") != messages[i - 1].get("run_id")]
     found = []
     for start, end in pairwise([*starts, len(messages)]):
         mark = messages[start].get("run_id")
-        kinds = {part["part_kind"] for part in messages[start]["parts"]}
-        found.append(Turn(
-            start=start, end=end, mark=mark,
-            run_id=linked.get(mark) or (mark if mark in known else None),
-            # A tool can add words to its result; that is not an input.
-            whole="user-prompt" in kinds and not kinds & _RESULTS))
+        run_id = linked.get(mark) or (mark if mark in known else None)
+        found.append(Turn(start=start, end=end, mark=mark, run_id=run_id,
+                          whole=_begins_with_prompt(messages[start], known.get(run_id))))
     return found
+
+
+def _begins_with_prompt(message: Message, run: RunRecord | None) -> bool | None:
+    parts = message["parts"]
+    if message["kind"] == "response" or any(part["part_kind"] in _RESULTS for part in parts):
+        return False  # what it answers is not here
+    said = [part["content"] for part in parts if part["part_kind"] == "user-prompt"]
+    if run is None or len(said) != 1 or not isinstance(said[0], str):
+        return None
+    # A tool can queue words of its own, which look just like a prompt.
+    same = said[0] == run.prompt or (
+        len(run.prompt) >= PROMPT_MAX and said[0].startswith(run.prompt))
+    return True if same else None
 
 
 def snapshot_of(
@@ -325,6 +407,7 @@ def snapshot_of(
     at: datetime | None = None,
     held: Held | None = None,
     missing_runs: Sequence[str] = (),
+    other_runs: Sequence[OtherRun] = (),
     as_sent: bool | None = None,
     turn_starts: Sequence[TurnStart] = (),
     input_from: InputFrom = "history",
@@ -339,11 +422,12 @@ def snapshot_of(
     when the messages end inside a step."""
     _check_whole(messages)
     return InstanceSnapshot(
-        format=SNAPSHOT_FORMAT, instance=instance, run_id=run.run_id if run else None, step=step,
+        format=SNAPSHOT_FORMAT, pydantic_ai_version=version("pydantic-ai-slim"),
+        instance=instance, run_id=run.run_id if run else None, step=step,
         at=at, input_from=input_from, messages=copy.deepcopy(list(messages)),
-        turns=list(turn_starts), held=held, missing_runs=list(missing_runs), as_sent=as_sent,
-        left_out=left_out, profile=_profile_revision(run) if run else None,
-        workspace=Workspace())
+        turns=list(turn_starts), held=held, missing_runs=list(missing_runs),
+        other_runs=list(other_runs), as_sent=as_sent, left_out=left_out,
+        profile=_profile_revision(run) if run else None, workspace=Workspace(captured=False))
 
 
 def take_snapshot(
@@ -368,7 +452,7 @@ def take_snapshot(
         if turn is None:
             held, missing = past.before(None, [])
             return snapshot_of([], instance=instance, run=None, step=0, held=held,
-                               missing_runs=missing, as_sent=None if missing else True,
+                               missing_runs=missing, other_runs=past.others(None, [], missing),
                                left_out=len(messages))
         try:
             step = _steps(messages, turn).index(end)
@@ -397,14 +481,15 @@ def take_snapshot(
     if not reached:
         raise NoSuchCut(f"nothing of run '{run.run_id}' was complete at {cut.at.isoformat()}")
     step = reached[-1]
-    unknown = [end for end, at in zip(steps, times, strict=True) if at is None and end > steps[step]]
-    return past.cut_in(turn, steps[step], step, instance,
-                       left_out=unknown[-1] - steps[step] if unknown else 0)
+    end = steps[step]
+    begun = [message_times(message)[:1] for message in messages[end:turn.end]]
+    left_out = sum(not times or times[0] <= cut.at for times in begun)
+    return past.cut_in(turn, end, step, instance, left_out=left_out)
 
 
 def _steps(messages: Sequence[Message], turn: Turn) -> list[int]:
     """Where the turn can be cut: after its input, then after each complete step."""
-    if not turn.whole or not turn.mark:
+    if not turn.whole:
         raise NoSuchCut("the start of the turn is not in the history, or cannot be told from "
                         "what was before it, so its steps cannot be counted")
     steps = [end for end in boundaries(messages) if turn.start < end <= turn.end]
@@ -422,19 +507,31 @@ class _Past:
         self.messages = messages
         self.records = {run.run_id: run for run in runs}
         self.saves = saves
+        self.linked = {save.messages_run_id: save.run_id for save in saves
+                       if save.messages_run_id and save.run_id}
         self.turns = turns(messages, runs, saves)
-        self.linked = {save.run_id for save in saves if save.messages_run_id}
-        # Each save holds the one before it, less what history_max_messages
-        # dropped from the front. So while the first turn ever saved is there,
-        # nothing was dropped, for any run.
-        first, start = saves[0] if saves else Save(), self.turns[0] if self.turns else None
-        self.untrimmed = start is None or bool(
-            start.whole and start.mark and start.mark == first.messages_run_id)
+        self.begins = self._begins()
+
+    def _begins(self) -> bool | None:
+        """Whether the conversation begins with the first turn that is here.
+        Each save holds what its run was given and that run's own messages, so
+        nothing is missing after it. None: cannot be told."""
+        if not self.turns:
+            return None
+        first, loaded = self.turns[0], self._loaded(self.turns[0])
+        if first.whole is False or loaded and loaded.message_count:
+            return False
+        return True if first.whole and loaded else None
+
+    def _loaded(self, turn: Turn) -> LoadedHistory | None:
+        """What the turn's run was given, if that is known."""
+        run = self.records.get(turn.run_id) if turn.run_id else None
+        return run.loaded_history if run else None
 
     def may_hold(self, run: RunRecord) -> bool:
         """Whether a turn of no known run may be this run's."""
         saved = run.status == "succeeded" or any(s.run_id == run.run_id for s in self.saves)
-        return saved and run.run_id not in self.linked and any(
+        return saved and run.run_id not in self.linked.values() and any(
             turn.run_id is None for turn in self.turns)
 
     def complete_at(self, turn: Turn, end: int) -> datetime | None:
@@ -445,44 +542,90 @@ class _Past:
         if last["kind"] == "request":
             times = message_times(last)[-1:]
         elif end == turn.end and run is not None and run.finished_at:
-            times = [_utc(run.finished_at)]
+            times = [as_utc(run.finished_at)]
         else:
             times = message_times(self.messages[end])[:1] if end < len(self.messages) else []
         return times[0] if times else None
 
     def before(self, run: RunRecord | None, kept: Sequence[Turn]) -> tuple[Held | None, list[str]]:
-        """Whether every turn before `run` (None: every turn so far) is one of `kept`."""
-        start = _utc(run.started_at) if run else None
-        earlier = [save.run_id for save in self.saves
-                   if save.run_id and save.run_id not in self.records
-                   and (start is None or save.at and save.at <= start)]
-        earlier += [other.run_id for other in sorted(self.records.values(),
-                                                     key=lambda r: _utc(r.started_at))
-                    if start is None or _utc(other.started_at) < start]
-        here = {turn.run_id for turn in kept if turn.whole}
-        missing = [run_id for run_id in dict.fromkeys(earlier) if run_id not in here]
-        unsure = any(turn.run_id is None for turn in kept)
-        if unsure:  # a run without a link may be that turn's
-            missing = [run_id for run_id in missing if run_id in self.linked]
-        if missing:
-            return "partial" if kept else "not_held", missing
-        return None if unsure or not self.untrimmed else "complete", []
+        """Whether the conversation that led to `run` is here, when `kept` is
+        what is here of it, and the runs known to be gone from it."""
+        if kept:
+            held = {True: "complete", False: "partial", None: None}[self.begins]
+            return held, [] if self.begins else self._gone_before(kept)
+        loaded = run.loaded_history if run else None
+        if loaded is not None:
+            return ("not_held", self._led_to(run)) if loaded.message_count else ("complete", [])
+        if run is not None and not run.use_history:
+            return "complete", []
+        # A harness that keeps the session itself saves nothing here, and
+        # notes nothing that it loaded.
+        spoken = run is None and bool(self.saves) or any(
+            other.status == "succeeded" and other.loaded_history is None
+            for other in self._earlier(run))
+        return "not_held" if spoken and not self.turns else None, []
+
+    def _gone_before(self, kept: Sequence[Turn]) -> list[str]:
+        # The first message can be a joined one, which names no run.
+        first = next((turn for turn in kept if turn.run_id), None)
+        if first is None:
+            return []
+        run = self.records.get(first.run_id)
+        gone = self._led_to(run) if run else []
+        return [*gone, first.run_id] if first.whole is False else gone
+
+    def _led_to(self, run: RunRecord) -> list[str]:
+        """The runs that `run` continued from, oldest first, as far back as the
+        records go."""
+        found: list[str] = []
+        at: RunRecord | None = run
+        while at and at.loaded_history and (mark := at.loaded_history.messages_run_id):
+            run_id = self.linked.get(mark) or (mark if mark in self.records else None)
+            if run_id is None or run_id in found:
+                break
+            found.insert(0, run_id)
+            at = self.records.get(run_id)
+        return found
+
+    def _earlier(self, run: RunRecord | None) -> list[RunRecord]:
+        """The other runs that had started before `run` did (None: all)."""
+        return sorted((other for other in self.records.values() if run is None or (
+            other is not run and as_utc(other.started_at) < as_utc(run.started_at))),
+            key=lambda other: as_utc(other.started_at))
+
+    def others(self, run: RunRecord | None, kept: Sequence[Turn],
+               missing: Sequence[str]) -> list[OtherRun]:
+        known = {*(turn.run_id for turn in kept), *missing}
+        return [OtherRun(run_id=other.run_id, status=other.status)
+                for other in self._earlier(run) if other.run_id not in known]
+
+    def starts(self, kept: Sequence[Turn]) -> list[TurnStart]:
+        return [_turn_start(turn.run_id, turn.start, self.records.get(turn.run_id or ""))
+                for turn in kept]
 
     def cut_in(self, turn: Turn, end: int, step: int | None, instance: str | None, *,
                now: bool = False, left_out: int = 0) -> InstanceSnapshot:
         run = self.records.get(turn.run_id) if turn.run_id else None
         kept = [t for t in self.turns if t.start <= turn.start]
-        held, missing = self.before(None if now else run, kept)
+        # A turn that may not be all here is itself part of the question.
+        held, missing = self.before(run, kept[:-1] or ([] if turn.whole else kept))
+        # A run saves what it was given and its own messages. So the last one is
+        # exact, and the others are while nothing was dropped after them. The
+        # counts can differ: requests are joined here and taken apart there.
+        loaded = self._loaded(turn) if turn.whole else None
+        exact = loaded is not None and bool(loaded.message_count) == bool(turn.start) and (
+            turn is self.turns[-1] or self.begins)
         return snapshot_of(
             self.messages[:end], instance=instance, run=run, step=step,
             at=self.complete_at(turn, end), held=held, missing_runs=missing,
-            # A run saves what it was given and its own messages.
-            as_sent=True if self.untrimmed or turn is self.turns[-1] else None,
-            turn_starts=_starts(kept), left_out=left_out)
+            other_runs=self.others(None if now else run, kept, missing),
+            as_sent=True if exact else None, turn_starts=self.starts(kept), left_out=left_out)
 
 
-def _starts(kept: Sequence[Turn]) -> list[TurnStart]:
-    return [TurnStart(run_id=turn.run_id, start=turn.start) for turn in kept]
+def _turn_start(run_id: str | None, start: int, run: RunRecord | None) -> TurnStart:
+    return TurnStart(
+        run_id=run_id, start=start, trigger=run.trigger if run else None,
+        requested_by=run.provenance.requested_by if run and run.provenance else None)
 
 
 def _at_recorded_input(past: _Past, run: RunRecord, cut: Cut,
@@ -492,7 +635,7 @@ def _at_recorded_input(past: _Past, run: RunRecord, cut: Cut,
     if cut.step:
         raise NoSuchCut(f"the steps of run '{run.run_id}' ({run.status}) are not in the stored "
                         "history, or not all; it can only be cut at its input, step 0")
-    started = _utc(run.started_at)
+    started = as_utc(run.started_at)
     if cut.at is not None and cut.at < started:
         raise NoSuchCut(f"run '{run.run_id}' had not started at {cut.at.isoformat()}")
     loaded = run.loaded_history
@@ -500,11 +643,6 @@ def _at_recorded_input(past: _Past, run: RunRecord, cut: Cut,
                  if loaded and turn.mark and turn.mark == loaded.messages_run_id), None)
     kept = past.turns[:last + 1] if last is not None else []
     held, missing = past.before(run, kept)
-    if held == "complete" and not kept and run.use_history:
-        if loaded is None:
-            held = None
-        elif loaded.message_count:
-            held = "not_held"
     end = kept[-1].end if kept else 0
     input_from: InputFrom = (
         "run_record_truncated" if len(run.prompt) >= PROMPT_MAX else "run_record")
@@ -518,9 +656,9 @@ def _at_recorded_input(past: _Past, run: RunRecord, cut: Cut,
         raise NoSuchCut(f"the turn before run '{run.run_id}' does not end with a complete step")
     return snapshot_of(
         messages, instance=instance, run=run, step=0, at=started,
-        held=held, missing_runs=missing,
+        held=held, missing_runs=missing, other_runs=past.others(run, kept, missing),
         as_sent=False,  # the instructions are not in it, and the prompt may be cut off
-        turn_starts=[*_starts(kept), TurnStart(run_id=run.run_id, start=end)],
+        turn_starts=[*past.starts(kept), _turn_start(run.run_id, end, run)],
         input_from=input_from)
 
 
@@ -532,6 +670,8 @@ def _profile_revision(run: RunRecord) -> ProfileRevision:
         effort=turn.effort if turn else None,
         harness=turn.harness if turn else None,
         harness_revision=turn.harness_revision if turn else None,
+        # Not a field of every record yet (#313).
+        profile_canonical_sha256=getattr(run, "profile_canonical_sha256", None),
         environment_revision=run.provenance.environment_revision if run.provenance else None,
         snapshot_sha256=run.snapshot_sha256,
     )

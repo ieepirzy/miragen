@@ -17,9 +17,9 @@ is refused with `NoSuchCut`; nothing is guessed from times.
 ## Taking one
 
 ```python
-messages = read_history(histories / "default.json")     # in this order: each is
-saves = read_saves(histories / "default.runs.jsonl")    # written after the one before
-runs = run_store.of_instance("default")
+messages = read_history(histories / "default.json")     # first: a save writes its line
+saves = read_saves(histories / "default.runs.jsonl")    # and then the messages, so every
+runs = run_store.of_instance("default")                 # message read has its line
 
 take_snapshot(messages, runs, saves, instance="default")                            # now: the last complete step
 take_snapshot(messages, runs, saves, instance="default", cut=Cut(run_id=r))         # run r's input, unanswered
@@ -102,52 +102,93 @@ stored one later.
 
 `history_max_messages` counts messages, not turns, so it can drop the first part of
 a turn. The steps of such a turn cannot be counted any more, and it is treated as one
-that is not in the history.
+that is not in the history. A turn has its start when its first message is the prompt
+in the run's record. Words that a tool queued look just like a prompt, so a turn whose
+record is gone, or says something else, is treated the same way.
 
 ## What is missing
 
-Three fields say how far the messages are the whole story:
+Four fields say how far the messages are the whole story. `complete` and
+`as_sent: true` are said only when a record shows it. Without one the answer is null.
 
-- `held`: whether the turns before the cut are here.
-  - `complete`: all of them.
-  - `partial`: some are not, or not whole.
-  - `not_held`: there were some and none is here. A harness that keeps its own
-    session looks like this, never like an empty conversation.
+- `held`: whether the conversation that led to the cut is here. That is the turns its
+  run continued from, and the turns those continued from.
+  - `complete`: all of them, or there were none.
+  - `partial`: some are not here, or not whole.
+  - `not_held`: there were some and none is here.
   - null: it cannot be told.
-- `missing_runs`: the earlier runs of the instance whose turns are not here, or not
-  whole. It does not say why. A turn that was dropped and one that was overwritten
-  by an overlapping run look the same, and after `DELETE /instances/{name}` the runs
-  of the deleted conversation are listed too, as their records remain.
+- `missing_runs`: the runs of that conversation whose turns are not here, or not whole,
+  oldest first, as far back as the records go. A turn of which that cannot be told is
+  not listed.
+- `other_runs`: `[{run_id, status}]`, the instance's other runs that had started by
+  then. As far as is known they are not part of the conversation: they failed, were
+  stopped, are still going, ran at the same time as one that is, or belong to a
+  conversation that was deleted. A run that was saved before the link was written down
+  is here too, since nothing says where its turn is. Only runs with a record are listed.
 - `as_sent`: whether this is what the model was given at that point, apart from what
   an operator's own capability may change on the way. True for the last turn saved,
   even if older messages were dropped for it, and for earlier turns while nothing has
   been dropped. False when the input is rebuilt from the run record. Else null.
 
-Without a cut, "before" means up to now, so a run that is still going is missing.
+Each save holds what its run was given and that run's own messages, so messages can only
+be missing at the front. The record of the first turn that is here says how many messages
+that run was given (`loaded_history`): none means that the conversation begins there. So:
 
-`left_out` counts messages after the cut that may belong before it: the start of a
-step that is not complete, or an answer that may have been complete at `Cut.at`.
-Providers stamp an answer when it begins. It is known to be complete at the next
-request, or at its run's `finished_at`.
+- When that record is pruned, `held` goes from `complete` to null. A long conversation
+  gets there. Pruning never changes one answer into another.
+- A run that failed or overlapped makes no difference to `held`, and neither does the
+  pruning of its record.
+- A history that came here without its `.runs.jsonl`, or lost a line of it, is not taken
+  for complete.
+
+**A harness that keeps its own session** (Claude Code, Codex, Grok Build) leaves no
+messages here. Once a run of it has succeeded, the snapshot is empty with `not_held`,
+and with null when the records are gone too; so an empty snapshot is not by itself an
+empty conversation. After `DELETE /instances/{name}` it still says `not_held` until the
+records are pruned: they remain, and nothing notes the deletion.
+
+`left_out` counts the messages after the cut that had begun by then, or may have: the
+start of a step that was not complete. Providers stamp an answer when it begins. It is
+known to be complete at the next request, or at its run's `finished_at`.
+
+Times decide only this, `at`, and which other runs had started by then.
 
 ## The format, `miragen/instance-snapshot/v1`
 
 | Field | Meaning |
 | --- | --- |
 | `format` | the version |
+| `pydantic_ai_version` | the pydantic-ai of the miragen that took it |
 | `instance` | null for a run without a conversation |
-| `run_id`, `step` | where the cut is. `run_id` is null when the run is not known or its record is gone; `step` is null when the start of that turn is not here, which only a snapshot of now can have |
+| `run_id`, `step` | where the cut is. `run_id` is null when the run is not known or its record is gone; `step` is null when the start of that turn is not here or cannot be told, which only a snapshot of now can have |
 | `at` | the last message kept was complete by then; null when that is not known |
 | `input_from` | `history`, `run_record`, or `run_record_truncated` |
 | `messages` | pydantic-ai's stored messages, except that joined requests are taken apart and an input from the run record is rebuilt (above) |
-| `turns` | `[{run_id, start}]`: which run each part of `messages` belongs to; `run_id` null when unknown |
-| `held`, `missing_runs`, `as_sent`, `left_out` | above |
-| `profile` | `agent`, `model`, `effort`, `harness`, `harness_revision`, `environment_revision`, `snapshot_sha256`; null for what was not recorded |
+| `turns` | `[{run_id, start, trigger, requested_by}]`: which run each part of `messages` belongs to, what started that run, and for whom, as its caller said. Null where it is not known. The last one is the run of the cut |
+| `held`, `missing_runs`, `other_runs`, `as_sent`, `left_out` | above |
+| `profile` | `agent`, `model`, `effort`, `harness`, `harness_revision`, `profile_canonical_sha256`, `environment_revision`, `snapshot_sha256`; null for what was not recorded |
 | `workspace` | `{"captured": false}`: room for the files, which v1 never carries |
 
-Every field must be there, and a reader refuses a field or a version it does not
-know, as well as messages that do not end at a complete step. So **every new field
-needs a new `format`**.
+Every field must be there, those inside `turns`, `other_runs`, `profile` and `workspace`
+too; what is not known is null. A reader refuses a field it does not know, `turns` that do
+not divide the messages, and messages that do not end at a complete step.
+
+It also refuses a message with a field that its pydantic-ai does not know, at any depth.
+pydantic-ai would drop the field without a word when it sends the message.
+
+### Reading one, and later versions
+
+`read_snapshot(document)` looks at `format` first. A version it does not read raises
+`UnknownFormat`, whatever else the document holds; anything else that is wrong raises
+`SnapshotDamaged`. Neither error holds the document's content, not even in a field of the
+error, though it may name a field. (An error of `InstanceSnapshot.model_validate` does
+hold it, in `errors()`.)
+
+- **Every new field needs a new `format`, and so does a new value of a field**, such as
+  another `held`. A reader refuses both.
+- **A new reader keeps reading the old formats.** `READABLE_FORMATS` lists what it reads.
+- So the reader is upgraded before the writer. Whoever moves a conversation asks the
+  target what it reads before the source is stopped (#293).
 
 `messages` stay plain JSON. Loading them into pydantic-ai's types gives a part
 that has no timestamp the current time, which would turn "unknown" into a fact.
@@ -156,9 +197,10 @@ Load them with `ModelMessagesTypeAdapter.validate_python` to send them.
 `profile` is only what the run's record says. It is never filled in from the
 profile the agent has now. Unknown today:
 
-- the model of a run that has not finished, unless it was launched with one;
-- the exact profile of a run launched without an environment definition, which has
-  no `snapshot_sha256`. No turn on a named instance has one;
+- which profile exactly, and the model of a run that has not finished: a record has
+  them only once #313 writes them down when a run starts. Only a run launched with an
+  environment definition has `snapshot_sha256`, and no turn on a named instance has
+  that;
 - which tools the model had, and their versions.
 
 ## What a snapshot does hold that is easy to miss

@@ -36,6 +36,11 @@ class AmbiguousRunIdError(Exception):
         super().__init__(f"ambiguous run_id prefix, {len(candidates)} candidates: {candidates}")
 
 
+def as_utc(moment: datetime) -> datetime:
+    """A time without a zone is read as UTC."""
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
 class RunStore:
     """
     Persists one JSON file per agent run under `root`.
@@ -203,7 +208,7 @@ class RunStore:
         # File names only order to the second.
         return sorted((record for record in self._iter_records() if record.use_history
                        and (record.instance or DEFAULT_INSTANCE) == instance),
-                      key=lambda record: record.started_at)
+                      key=lambda record: as_utc(record.started_at))
 
     def sweep_interrupted(self) -> int:
         """Rewrite any record still `running` (from a killed process) as `interrupted`."""
