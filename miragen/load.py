@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -23,6 +24,7 @@ from miragen.agent_type import (
     allowed_providers_from_env,
     check_agent_type,
 )
+from miragen.edf import canonical_sha256
 from miragen.models import AgentProfile
 from miragen.peer import build_peer_capability
 
@@ -260,6 +262,20 @@ def interpolate_env(
 
 # ── Loader ───────────────────────────────────────────────────────────────────
 
+def _written_sha256(written: dict, loaded: dict) -> str:
+    """Hash of the profile as its author wrote it, apart from comments and the
+    order of keys. ${VAR} is not filled in: a secret is not in the hash, and a
+    new one doesn't make it another profile. An instructions file counts by
+    its text."""
+    spec = written.get("spec")
+    if isinstance(spec, dict) and spec.get("instructions_file"):
+        spec = {**spec, "instructions": loaded["spec"]["instructions"]}
+        del spec["instructions_file"]
+        written = {**written, "spec": spec}
+    # YAML has dates and keys that are not strings; JSON does not.
+    return canonical_sha256(json.loads(json.dumps(written, default=str)))
+
+
 def _resolve_instructions_file(raw: dict, profile_path: Path) -> None:
     """spec.instructions_file → spec.instructions (the file's text): the
     loaded profile carries the text, exactly as if it had been inline."""
@@ -332,6 +348,7 @@ def load_profile(
 
     # Validate + coerce via Pydantic
     profile = AgentProfile.model_validate(raw)
+    profile._canonical_sha256 = _written_sha256(uninterpolated, raw)
 
     # Eagerly resolve capabilities so we catch unknown names at load time
     # rather than at agent construction time (model tier only — executor

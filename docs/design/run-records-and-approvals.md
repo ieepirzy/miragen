@@ -79,6 +79,14 @@ class RunSummary(BaseModel):
 `tool_calls` is extracted by walking `result.all_messages()` for
 `ToolCallPart`s and pairing them with their return/retry parts.
 
+Added since: every run records which profile it started with. `model` is the
+profile's model as written there, not the one a provider reports back (that is in
+`timing` and `usage.calls`). `profile_canonical_sha256` is the hash of the profile's
+canonical JSON, as its author wrote it: comments and the order of keys make no
+difference, `${VAR}` is not filled in, so it says nothing about a secret and does not
+change with one, and an `instructions_file` counts by its text. It covers the profile
+only, not skill files or the version of a tool. It is not the hash of the file.
+
 ### Storage: `RunStore` (new module `miragen/runs.py`)
 
 - Directory: `/agent/runs/` (workspace-relative, so it survives container

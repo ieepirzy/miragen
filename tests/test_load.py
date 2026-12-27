@@ -1,8 +1,16 @@
+from datetime import date
+
 import pytest
 import yaml
 from unittest.mock import patch
 
-from miragen.load import resolve_capabilities, load_profile, _CAPABILITY_REGISTRY, register_capability
+from miragen.load import (
+    _CAPABILITY_REGISTRY,
+    _written_sha256,
+    load_profile,
+    register_capability,
+    resolve_capabilities,
+)
 
 
 class TestResolveCapabilities:
@@ -116,6 +124,47 @@ class TestLoadProfile:
         p = load_profile(path)
         assert p.name == "test"
         assert p.mode == "autonomous"
+
+    @pytest.mark.parametrize("change,same", [
+        (lambda text: "# a comment\n" + text, True),
+        (lambda text: yaml.dump(yaml.safe_load(text), sort_keys=False), True),
+        (lambda text: text.replace("Test.", "Test!"), False),
+        (lambda text: text.replace("${KEY}", "${OTHER}"), False),
+    ])
+    def test_the_hash_is_of_what_the_author_wrote(self, tmp_path, monkeypatch, change, same):
+        monkeypatch.setenv("KEY", "secret")
+        monkeypatch.setenv("OTHER", "secret")
+        path = self._write(tmp_path, self._valid_data(on_complete={
+            "post_to": "https://example.com/${KEY}"}))
+        before = load_profile(path).canonical_sha256
+        assert len(before) == 64
+        path.write_text(change(path.read_text()))
+        assert (load_profile(path).canonical_sha256 == before) is same
+
+    def test_a_new_secret_is_not_another_profile(self, tmp_path, monkeypatch):
+        path = self._write(tmp_path, self._valid_data(on_complete={
+            "post_to": "https://example.com/${KEY}"}))
+        found = {}
+        for value in ("old", "new"):
+            monkeypatch.setenv("KEY", value)
+            profile = load_profile(path)
+            found[str(profile.on_complete.post_to)] = profile.canonical_sha256
+        assert len(found) == 2 and len(set(found.values())) == 1
+
+    def test_an_instructions_file_counts_by_its_text(self, tmp_path):
+        inline = load_profile(self._write(tmp_path, self._valid_data()))
+        path = self._write(tmp_path, self._valid_data(spec={
+            "model": "anthropic:claude-haiku-4-5", "instructions_file": "words.md"}))
+        found = []
+        for text in ("Test.", "Other."):
+            (tmp_path / "words.md").write_text(text)
+            found.append(load_profile(path).canonical_sha256)
+        assert found[0] == inline.canonical_sha256 != found[1]
+
+    def test_yaml_that_json_does_not_know_can_be_hashed(self):
+        """A date in YAML is not a string."""
+        written = {"spec": {"since": date(2026, 1, 1), 3: "x", "y": 1}}
+        assert len(_written_sha256(written, written)) == 64
 
     def test_accepts_string_path(self, tmp_path):
         path = self._write(tmp_path, self._valid_data())

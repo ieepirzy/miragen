@@ -16,7 +16,8 @@ from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 app_module = sys.modules["miragen.app"]
 from miragen.app import app, _handle_on_complete, _load_file_secrets
-from miragen.models import AgentProfile, LoadedHistory, OnComplete
+from miragen.load import load_profile
+from miragen.models import AgentProfile, LoadedHistory, OnComplete, RunUsage
 from miragen.runs import RunStore
 
 
@@ -275,6 +276,53 @@ async def _text_then_a_tool_call(messages, info):
 
 def look() -> str:
     return "seen"
+
+
+class TestTheProfileOfARun:
+    @pytest.fixture
+    async def started(self, tmp_path, monkeypatch):
+        """Loads a profile and starts a run in one of the five ways."""
+        monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
+        app_module._run_store = RunStore(root=tmp_path / "runs")
+        app_module._agent = Agent(FunctionModel(
+            lambda messages, info: ModelResponse(parts=[TextPart("ok")]),
+            stream_function=_text_then_a_tool_call))
+        app_module._agent.tool_plain(look)
+
+        def use(model):
+            path = tmp_path / "agent.yaml"
+            path.write_text(f"name: a\nmode: interactive\ntriggers: [{{type: http}}]\n"
+                            f"spec: {{model: '{model}', instructions: hi}}\n")
+            app_module._profile = load_profile(path)
+            return app_module._profile
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            async def start(way):
+                before = {r.run_id for r in app_module._run_store._iter_records()}
+                if way == "scheduled":
+                    await app_module.run_agent_cron("hi")
+                else:
+                    body = {"prompt": "hi"} | (
+                        {"idempotency_key": str(len(before))} if way == "/runs" else {})
+                    assert (await c.post(way, json=body)).is_success
+                while True:
+                    [run] = [r for r in app_module._run_store._iter_records()
+                             if r.run_id not in before]
+                    if run.status != "running":
+                        return run
+                    await asyncio.sleep(0.01)
+            yield use, start
+
+    @pytest.mark.parametrize("way", ["/run", "/run/async", "/run/stream", "/runs", "scheduled"])
+    async def test_is_recorded_however_it_starts(self, started, way):
+        use, start = started
+        first = use("test:one")
+        before = await start(way)
+        second = use("test:two")
+        after = await start(way)
+        assert [(r.model, r.profile_canonical_sha256) for r in (before, after)] == [
+            ("test:one", first.canonical_sha256), ("test:two", second.canonical_sha256)]
+        assert first.canonical_sha256 != second.canonical_sha256
 
 
 class TestHistorySidecar:
@@ -1187,6 +1235,28 @@ class TestBudgetGuardrails:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
             resp = await c.post("/run", json={"prompt": "hi"})
         assert resp.status_code == 200  # 50 uncached + 950 x 0.02 = 69 < 100
+
+    async def test_a_new_model_does_not_weigh_the_earlier_runs_of_the_day_again(self, tmp_path):
+        from miragen import model_rates
+        from miragen.model_rates import StaticRatesSource, parse_rates_document
+
+        model_rates.configure(StaticRatesSource(parse_rates_document({"models": {
+            "anthropic:cheap": {"input": "1", "cached_input": "0.02", "output": "5"},
+            "anthropic:dear": {"input": "1", "cached_input": "0.5", "output": "5"}}})))
+        app_module._run_store = self._seed_cache_heavy(tmp_path)  # from before it was recorded
+        app_module._agent = MagicMock(run=AsyncMock(return_value=_mock_run_result()))
+        used = {}
+        for model in ("cheap", "dear"):
+            app_module._profile = _make_profile(
+                limits={"tokens_per_day": 10_000},
+                spec={"model": f"anthropic:{model}", "instructions": "Test."})
+            run = app_module._start_run(agent_name="a", trigger="http", prompt="p")
+            app_module._run_store.finish(run, status="succeeded", usage=RunUsage(
+                requests=1, input_tokens=1000, cached_input_tokens=950, output_tokens=0))
+            used[model] = app_module._daily_budget_status()[0]
+        cheap, dear = 50 + 19, 50 + 475
+        # Only the run that names no model goes along with the profile.
+        assert used == {"cheap": cheap + cheap, "dear": dear + cheap + dear}
 
     async def test_run_succeeds_when_under_budget(self, profile_with_daily_limit, tmp_path):
         store = self._seed_usage(tmp_path, started_at=self._midnight_utc(), input_tokens=10, output_tokens=5)

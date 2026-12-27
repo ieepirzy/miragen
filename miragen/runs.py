@@ -57,6 +57,7 @@ class RunStore:
         use_history: bool = False,
         instance: str | None = None,
         model: str | None = None,
+        profile_canonical_sha256: str | None = None,
         snapshot_sha256: str | None = None,
         provenance: RunProvenance | None = None,
     ) -> RunRecord:
@@ -70,6 +71,7 @@ class RunStore:
             use_history=use_history,
             instance=instance,
             model=model,
+            profile_canonical_sha256=profile_canonical_sha256,
             snapshot_sha256=snapshot_sha256,
             provenance=provenance,
         )
