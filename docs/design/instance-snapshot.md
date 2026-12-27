@@ -121,14 +121,17 @@ Four fields say how far the messages are the whole story. `complete` and
   oldest first, as far back as the records go. A turn of which that cannot be told is
   not listed.
 - `other_runs`: `[{run_id, status}]`, the instance's other runs that had started by
-  then. As far as is known they are not part of the conversation: they failed, were
-  stopped, are still going, ran at the same time as one that is, or belong to a
-  conversation that was deleted. A run that was saved before the link was written down
-  is here too, since nothing says where its turn is. Only runs with a record are listed.
+  then (`at`; without it, before the run of the cut). They are not known to be part of
+  the conversation: they failed, were stopped, are still going, ran at the same time as
+  one that is, or belong to a conversation that was deleted or whose file could not be
+  read, so that the next run began again. A run that was saved before the link was
+  written down is here too, since nothing says where its turn is. Only runs with a
+  record are listed.
 - `as_sent`: whether this is what the model was given at that point, apart from what
   an operator's own capability may change on the way. True for the last turn saved,
   even if older messages were dropped for it, and for earlier turns while nothing has
-  been dropped. False when the input is rebuilt from the run record. Else null.
+  been dropped. The number of messages before the turn must fit what its run was given.
+  False when the input is rebuilt from the run record. Else null.
 
 Each save holds what its run was given and that run's own messages, so messages can only
 be missing at the front. The record of the first turn that is here says how many messages
@@ -174,7 +177,9 @@ too; what is not known is null. A reader refuses a field it does not know, `turn
 not divide the messages, and messages that do not end at a complete step.
 
 It also refuses a message with a field that its pydantic-ai does not know, at any depth.
-pydantic-ai would drop the field without a word when it sends the message.
+pydantic-ai would drop the field without a word when it sends the message. Two things
+lead there: a message that another version wrote, and a tool result that looks like one
+of pydantic-ai's own types, such as `{"kind": "document-url", …}` with a field more.
 
 ### Reading one, and later versions
 
@@ -197,7 +202,7 @@ Load them with `ModelMessagesTypeAdapter.validate_python` to send them.
 `profile` is only what the run's record says. It is never filled in from the
 profile the agent has now. Unknown today:
 
-- which profile exactly, and the model of a run that has not finished: a record has
+- which profile exactly, and the model it names: a record has
   them only once #313 writes them down when a run starts. Only a run launched with an
   environment definition has `snapshot_sha256`, and no turn on a named instance has
   that;

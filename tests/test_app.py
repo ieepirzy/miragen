@@ -475,7 +475,8 @@ class TestHistoryEndpoint:
         resp = await client.get("/history")
 
         assert resp.status_code == 200
-        assert resp.json() == {"message_count": 0, "messages": [], "run_id": None}
+        assert resp.json() == {
+            "message_count": 0, "messages": [], "run_id": None, "from_start": None}
 
     async def test_returns_newest_limit_messages(self, client, tmp_path, monkeypatch):
         history_path = tmp_path / "default.json"

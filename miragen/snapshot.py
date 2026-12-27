@@ -168,9 +168,10 @@ class InstanceSnapshot(_Part):
     # The runs of that conversation whose turns are not here, or not whole, as
     # far back as the records go.
     missing_runs: list[str]
-    # The instance's other runs that had started by then. As far as is known
-    # they are not part of that conversation: they failed, are going on, ran at
-    # the same time, or belong to a conversation that was deleted.
+    # The instance's other runs that had started by then. They are not known to
+    # be part of that conversation: they failed, are going on, ran at the same
+    # time, belong to a conversation that was deleted or could not be read, or
+    # nothing says which messages are theirs.
     other_runs: list[OtherRun]
     # Whether this is what the model was given at the cut. None: cannot be told.
     as_sent: bool | None
@@ -343,7 +344,8 @@ def _check_whole(messages: Sequence[Message]) -> None:
         raise HistoryUnreadable("these are not stored conversation messages") from None
     if lost := next(_dropped(messages, known), None):
         raise HistoryUnreadable(f"a message has the field {lost[:100]!r}, which this pydantic-ai "
-                                "does not know and would drop")
+                                "would drop: another version wrote it, or what a tool returned "
+                                "looks like a type of pydantic-ai's own")
     if messages and boundaries(messages)[-1:] != [len(messages)]:
         raise IncompleteStep("the messages end with a tool call that has no result, or with an "
                              "answer that is half received")
@@ -488,6 +490,13 @@ def take_snapshot(
     return past.cut_in(turn, end, step, instance, left_out=left_out)
 
 
+def has_start(messages: Sequence[Message], runs: Sequence[RunRecord],
+              saves: Sequence[Save]) -> bool | None:
+    """Whether the conversation begins with the first message that is here.
+    None: cannot be told. The arguments are those of take_snapshot."""
+    return _Past(messages, runs, saves).begins
+
+
 def _steps(messages: Sequence[Message], turn: Turn) -> list[int]:
     """Where the turn can be cut: after its input, then after each complete step."""
     if not turn.whole:
@@ -590,15 +599,30 @@ class _Past:
 
     def _earlier(self, run: RunRecord | None) -> list[RunRecord]:
         """The other runs that had started before `run` did (None: all)."""
-        return sorted((other for other in self.records.values() if run is None or (
-            other is not run and as_utc(other.started_at) < as_utc(run.started_at))),
-            key=lambda other: as_utc(other.started_at))
+        return [other for other in self.records.values() if run is None or (
+            other is not run and as_utc(other.started_at) < as_utc(run.started_at))]
 
-    def others(self, run: RunRecord | None, kept: Sequence[Turn],
-               missing: Sequence[str]) -> list[OtherRun]:
-        known = {*(turn.run_id for turn in kept), *missing}
+    def others(self, run: RunRecord | None, kept: Sequence[Turn], missing: Sequence[str],
+               by: datetime | None = None) -> list[OtherRun]:
+        """The runs besides `run` and those turns that had started `by` then
+        (None: all), oldest first."""
+        known = {run.run_id if run else None, *(turn.run_id for turn in kept), *missing}
         return [OtherRun(run_id=other.run_id, status=other.status)
-                for other in self._earlier(run) if other.run_id not in known]
+                for other in sorted(self.records.values(), key=lambda r: as_utc(r.started_at))
+                if other.run_id not in known and (by is None or as_utc(other.started_at) <= by)]
+
+    def _is_what_it_was_given(self, turn: Turn, loaded: LoadedHistory) -> bool:
+        """Whether as many messages are before the turn as its run was given.
+
+        pydantic-ai joins requests in a row, some of them after they were
+        counted. Those of two turns are two messages here, and those of one
+        turn (a tool queued words) are one."""
+        before = self.messages[:turn.start]
+        apart = sum(before[t.start - 1]["kind"] == before[t.start]["kind"] == "request"
+                    for t in self.turns if 0 < t.start < turn.start)
+        queued = sum(part["part_kind"] == "user-prompt"
+                     for message in before for part in message["parts"][1:])
+        return turn.start - apart <= loaded.message_count <= turn.start + queued
 
     def starts(self, kept: Sequence[Turn]) -> list[TurnStart]:
         return [_turn_start(turn.run_id, turn.start, self.records.get(turn.run_id or ""))
@@ -610,16 +634,17 @@ class _Past:
         kept = [t for t in self.turns if t.start <= turn.start]
         # A turn that may not be all here is itself part of the question.
         held, missing = self.before(run, kept[:-1] or ([] if turn.whole else kept))
+        at = self.complete_at(turn, end)
+        by = None if now or run is None else at or as_utc(run.started_at)
         # A run saves what it was given and its own messages. So the last one is
-        # exact, and the others are while nothing was dropped after them. The
-        # counts can differ: requests are joined here and taken apart there.
+        # exact, and the others are while nothing was dropped after them.
         loaded = self._loaded(turn) if turn.whole else None
-        exact = loaded is not None and bool(loaded.message_count) == bool(turn.start) and (
+        exact = loaded is not None and self._is_what_it_was_given(turn, loaded) and (
             turn is self.turns[-1] or self.begins)
         return snapshot_of(
             self.messages[:end], instance=instance, run=run, step=step,
-            at=self.complete_at(turn, end), held=held, missing_runs=missing,
-            other_runs=self.others(None if now else run, kept, missing),
+            at=at, held=held, missing_runs=missing,
+            other_runs=self.others(run, kept, missing, by),
             as_sent=True if exact else None, turn_starts=self.starts(kept), left_out=left_out)
 
 
@@ -657,7 +682,7 @@ def _at_recorded_input(past: _Past, run: RunRecord, cut: Cut,
         raise NoSuchCut(f"the turn before run '{run.run_id}' does not end with a complete step")
     return snapshot_of(
         messages, instance=instance, run=run, step=0, at=started,
-        held=held, missing_runs=missing, other_runs=past.others(run, kept, missing),
+        held=held, missing_runs=missing, other_runs=past.others(run, kept, missing, started),
         as_sent=False,  # the instructions are not in it, and the prompt may be cut off
         turn_starts=[*past.starts(kept), _turn_start(run.run_id, end, run)],
         input_from=input_from)

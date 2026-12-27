@@ -572,6 +572,21 @@ class TestWhatIsMissing:
                                cut=Cut(run_id=third.run_id))
         assert pruned == snapshot.model_copy(update={"other_runs": []})
 
+    async def test_a_run_that_started_during_the_turn_is_there_from_then_on(self, talk):
+        started = {}
+
+        async def answers_during_another_run(messages, info):
+            if _asked(messages) == "first" and not started:
+                started["other"] = talk.store.finish(talk.start("other"), status="failed")
+            return await _looks_then_answers(messages, info)
+
+        app_module._agent.model = FunctionModel(answers_during_another_run)
+        first = await talk.turn("first")
+        at_input = talk.snapshot(Cut(run_id=first.run_id))
+        assert at_input.other_runs == [] and at_input.at < started["other"].started_at
+        later = talk.snapshot(Cut(run_id=first.run_id, step=1))
+        assert _others(later) == [(started["other"].run_id, "failed")]
+
     async def test_a_harness_that_keeps_its_own_session_is_not_an_empty_conversation(self, talk):
         runs = [talk.elsewhere("first"), talk.elsewhere("second")]
         now = talk.snapshot()
@@ -743,6 +758,10 @@ class TestATurnThatLostItsStart:
         now = take_snapshot(read_history(talk.path)[6:], talk.runs, talk.saves, instance="default")
         assert (_said(now.messages)[0], now.step) == ("second", 3)
         assert (now.held, now.as_sent) == ("not_held", None)
+        await talk.turn("third")
+        now = take_snapshot(read_history(talk.path)[6:], talk.runs, talk.saves, instance="default")
+        assert (_said(now.messages)[0], now.step) == ("second", 3)
+        assert (now.held, now.as_sent) == ("partial", None)
 
     async def test_nor_one_whose_run_was_given_less(self, talk):
         """Another writer put something before it."""
@@ -828,6 +847,14 @@ class TestJoinedRequests:
         assert "answer to second" not in json.dumps(snapshot.messages)
         assert second.started_at <= snapshot.at <= second.finished_at
 
+    async def test_each_was_given_what_is_here(self, talk):
+        """More messages than its run counted: the joined ones are taken apart."""
+        runs = [await talk.streamed(p) for p in ("first", "second", "third", "fourth")]
+        snapshots = [talk.snapshot(Cut(run_id=run.run_id)) for run in runs]
+        assert [s.as_sent for s in snapshots] == [True] * 4
+        assert [run.loaded_history.message_count for run in runs] == [0, 3, 6, 8]
+        assert [s.turns[-1].start for s in snapshots] == [0, 3, 6, 9]
+
     async def test_an_earlier_answer_has_its_tool_result_and_not_the_next_words(self, talk):
         first = await talk.streamed("first")
         await talk.streamed("second")
@@ -876,6 +903,7 @@ class TestJoinedRequests:
         found = turns(read_history(talk.path), runs, talk.saves)
         assert [t.run_id for t in found] == [run.run_id for run in runs]
         assert [t.whole for t in found] == [True] * 3
+        assert [talk.snapshot(Cut(run_id=run.run_id)).as_sent for run in runs] == [True] * 3
 
     async def test_one_with_two_inputs_is_not_split(self, talk):
         """Whose words the first are cannot be told, so neither run gets them."""
@@ -1094,6 +1122,63 @@ class TestFormat:
         data = talk.snapshot().model_dump(mode="json")
         with pytest.raises(SnapshotDamaged, match="last of `turns`"):
             read_snapshot(json.dumps(data | {"run_id": "nobody"}))
+
+
+class TestTheHistoryOfARun:
+    """GET /history?run_id="""
+
+    async def _asked(self, talk, run):
+        response = await talk.client.get("/history", params={"run_id": run.run_id})
+        if response.status_code == 404:
+            return None
+        body = response.json()
+        assert (response.status_code, body["run_id"]) == (200, run.run_id)
+        assert body["message_count"] == len(body["messages"])
+        return [line for message in body["messages"] for line in message["content"].splitlines()
+                if line in ("first", "second", "third", "fourth")], body["from_start"]
+
+    async def test_nothing_of_a_later_turn(self, talk):
+        runs = [await talk.turn(prompt) for prompt in ("first", "second", "third")]
+        assert [await self._asked(talk, run) for run in runs] == [
+            (["first"], True), (["first", "second"], True),
+            (["first", "second", "third"], True)]
+        whole = (await talk.client.get("/history")).json()["messages"]
+        assert len(whole) == 18
+        for turn, run in enumerate(runs, 1):
+            response = await talk.client.get("/history", params={"run_id": run.run_id})
+            assert response.json()["messages"] == whole[:6 * turn]
+
+    async def test_nor_after_old_messages_were_dropped(self, talk):
+        """Of the second turn only the answer is left."""
+        talk.cap(7)
+        runs = [await talk.turn(prompt) for prompt in ("first", "second", "third", "fourth")]
+        assert [await self._asked(talk, run) for run in runs] == [
+            None, ([], False), (["third"], False), (["third", "fourth"], False)]
+
+    async def test_nor_the_words_that_were_joined_with_its_end(self, talk):
+        runs = [await talk.streamed(prompt) for prompt in ("first", "second", "third")]
+        assert [await self._asked(talk, run) for run in runs] == [
+            (["first"], True), (["first", "second"], True),
+            (["first", "second", "third"], True)]
+
+    async def test_a_start_that_cannot_be_told_is_null(self, talk):
+        """The record of the first run is pruned."""
+        first, second = await talk.turn("first"), await talk.turn("second")
+        [record] = talk.store.root.glob(f"*{first.run_id[:8]}.json")
+        record.unlink()
+        assert await self._asked(talk, second) == (["first", "second"], None)
+
+    async def test_nor_can_it_in_a_history_that_cannot_be_read(self, talk):
+        """A line from before the link is answered by its count."""
+        run = await talk.turn("first")
+        talk.path.with_name("default.runs.jsonl").write_text(
+            json.dumps({"run_id": run.run_id, "message_count": 6}))
+        talk.path.write_text("[{broken")
+        assert await self._asked(talk, run) == ([], None)
+
+    async def test_without_a_run_id_it_is_not_said(self, talk):
+        await talk.turn("first")
+        assert (await talk.client.get("/history")).json()["from_start"] is None
 
 
 class TestReadHistory:

@@ -700,13 +700,13 @@ If the container is killed mid-run, the interrupted record is marked `interrupte
 
 ```
 GET /history?limit=20
-→ {"message_count": 12, "messages": [{"role": "user", "content": "..."}, ...], "run_id": null}
+→ {"message_count": 12, "messages": [{"role": "user", "content": "..."}, ...], "run_id": null, "from_start": null}
 
 GET /history?run_id=3f2a1b9c&instance=support
-→ {"message_count": 8, "messages": [...], "run_id": "3f2a1b9c..."}
+→ {"message_count": 8, "messages": [...], "run_id": "3f2a1b9c...", "from_start": true}
 ```
 
-Without `run_id`, returns the newest `limit` messages (default 20, max 200). With `run_id`, returns the message slice that existed right after that run saved history, correlated via the instance's `<instance>.runs.jsonl` sidecar; an unknown or non-history-saving `run_id` returns `404`, and so does a run whose messages are not in the history (any more). If the instance has no history yet, returns an empty list rather than erroring.
+Without `run_id`, returns the newest `limit` messages (default 20, max 200). With `run_id`, returns the history up to that run's last message, and nothing of a later run, correlated via the instance's `<instance>.runs.jsonl` sidecar. That is what the run saved, less what is gone since: older messages that `history_max_messages` dropped, and a last tool result that is now stored in one message with the next prompt. `from_start` says whether the messages go back to the start of the conversation: `false` when older ones were dropped, `null` when it can't be told, as when the first run's record has been pruned. Without `run_id` it is always `null`. An unknown or non-history-saving `run_id` returns `404`, and so does a run whose messages are not in the history (any more). A run saved by a version that did not yet write `messages_run_id` to the sidecar is cut by its number of messages, which can include later turns once older messages were dropped. If the instance has no history yet, returns an empty list rather than erroring.
 
 ---
 
