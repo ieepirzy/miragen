@@ -149,7 +149,11 @@ class _Stopping:
 class GraphRun:
     """One run of one graph. `run()` returns when every node is over; after
     `cancel()` too, soon. If its task is cancelled it stops its calls, waits
-    for them, and raises; what had finished is still in `nodes`."""
+    for them, and raises; what had finished is still in `nodes`.
+
+    `run_graph` refuses a graph with a wrong regular expression before anything
+    runs. A host that uses this class directly gets it as a filter that did not
+    fit: the call is made, and its output is shown unfiltered."""
 
     def __init__(self, graph: Graph, dispatcher: Dispatcher, limits: Limits = DEFAULT, *,
                  graph_id: str | None = None, left: Callable[[], Left] | None = None) -> None:
