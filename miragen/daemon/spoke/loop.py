@@ -513,6 +513,13 @@ class Spoke:
         status = self.driver.status(tracked.namespace, tracked.name, tracked.workload_class)
         if status.phase == tracked.last_phase:
             return status.terminal
+        if status.terminal and tracked.workload_class == "ephemeral":
+            # Before the report: on it the hub ends every run still open here
+            # as `interrupted`, one that has finished included. A Job past its
+            # deadline counts as failed while its pod is still shutting down,
+            # so the agent may yet answer. Once the pod is gone nothing can be
+            # read any more, and `interrupted` is all that can be said.
+            self._drain_runs(tracked.intent_id)
         self._observe(tracked, Observation(
             generation=tracked.generation,
             attempt=tracked.attempt,
@@ -545,10 +552,9 @@ class Spoke:
             if tracked.last_phase == "absent":
                 self.workloads.pop(intent_id, None)
             elif ended and tracked.workload_class == "ephemeral":
-                # The hub has the final report (the call above returned), so
-                # the Job can go. Its backstop TTL covers a spoke that dies
-                # between the two.
-                self._drain_runs(intent_id)
+                # The hub has the runs' last events and the final report (the
+                # call above returned), so the Job can go. Its backstop TTL
+                # covers a spoke that dies between the two.
                 try:
                     self.driver.delete(tracked.namespace, tracked.name, "ephemeral")
                 except SpawnOperationFailed as exc:

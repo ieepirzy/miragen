@@ -203,6 +203,64 @@ def test_an_ended_job_is_deleted_only_after_the_hub_takes_the_final_report():
     assert name not in world.k8s.objects["jobs"]
 
 
+def _launched_run(world: World) -> str:
+    """An ephemeral agent with one relayed, running run; the Job's name."""
+    intent = world.running()
+    world.deliver(intent, kind="launch")
+    world.agent.events = [{"seq": 1, "type": "turn.started"}]
+    world.spoke.tick()
+    assert world.hub.pages[-1][1]["run"]["status"] == "running"
+    return workload_name(UUID(intent["intent_id"]))
+
+
+def test_a_run_that_finished_is_relayed_before_its_job_is_reported_ended():
+    """The hub ends a run still open at the final report as `interrupted`, so
+    the run's own end has to be there first."""
+    world = World()
+    name = _launched_run(world)
+    # Between two ticks the run finishes and the Job passes its deadline; the
+    # pod is still shutting down.
+    world.agent.events.append({"seq": 2, "type": "turn.completed"})
+    world.agent.status = "succeeded"
+    world.k8s.objects["jobs"][name]["status"] = {"failed": 1}
+    world.timeline.clear()
+    world.spoke.tick()
+    calls = [what for who, what in world.timeline if who == "hub"]
+    assert world.hub.reports[-1][1]["phase"] == "failed"
+    assert world.hub.pages[-1][1]["run"]["status"] == "succeeded"
+    assert "events" in calls
+    assert max(i for i, c in enumerate(calls) if c == "events") < calls.index("observations")
+    assert name not in world.k8s.objects["jobs"]
+
+
+def test_the_job_is_not_reported_ended_while_the_hub_cannot_take_its_runs_end():
+    world = World()
+    name = _launched_run(world)
+    world.agent.events.append({"seq": 2, "type": "turn.completed"})
+    world.agent.status = "succeeded"
+    world.k8s.objects["jobs"][name]["status"] = {"failed": 1}
+    world.hub.fail["events"] = 503
+    with pytest.raises(HubUnavailable):
+        world.spoke.tick()
+    assert world.hub.reports[-1][1]["phase"] != "failed"
+    world.spoke.tick()
+    assert world.hub.pages[-1][1]["run"]["status"] == "succeeded"
+    assert world.hub.reports[-1][1]["phase"] == "failed"
+
+
+def test_a_job_whose_pod_is_gone_is_still_reported_and_deleted():
+    world = World()
+    name = _launched_run(world)
+    world.agent.events.append({"seq": 2, "type": "turn.completed"})
+    world.agent.status = "succeeded"
+    world.k8s.objects["jobs"][name]["status"] = {"failed": 1}
+    world.k8s.add_pod(name, phase="Failed", state={"terminated": {"exitCode": 1}})
+    world.spoke.tick()
+    assert world.hub.pages[-1][1]["run"]["status"] == "running"  # all it could learn
+    assert world.hub.reports[-1][1]["phase"] == "failed"
+    assert name not in world.k8s.objects["jobs"]
+
+
 def test_one_workloads_refused_report_does_not_stop_the_tick():
     world = World()
     first = world.offer()
