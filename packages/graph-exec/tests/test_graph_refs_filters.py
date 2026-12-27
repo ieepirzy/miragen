@@ -78,6 +78,11 @@ async def test_filters(chain, text, want):
     assert (await filters.apply(tuple(chain), text))[0] == want
 
 
+async def test_head_counts_the_lines_of_a_tool_that_also_gave_a_list():
+    """Its text is what the model saw; it did not ask for the list."""
+    assert await filters.apply(({"head": 1},), "a.py\nb.py", ["x", "y", "z"]) == ("a.py", None, "")
+
+
 async def test_a_pattern_that_never_ends_is_stopped(monkeypatch):
     monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 0.5)
     began = time.monotonic()
@@ -122,9 +127,9 @@ HUNGRY = "(" * 140 + "a|b" + ")" * 140 + "*c"
 
 
 async def test_a_pattern_cannot_take_all_the_memory(monkeypatch):
-    monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 20.0)
     with pytest.raises(filters.FilterError, match="takes too much memory"):
-        await filters.apply(({"grep": HUNGRY},), "ab" * 500_000)
+        await filters.apply(({"grep": HUNGRY},), "ab" * 100_000)  # 700 MB if nothing stops it
 
 
 async def test_the_longest_output_fits_into_the_childs_memory():
