@@ -127,6 +127,12 @@ class _InFlight:
     task: "asyncio.Task | None" = None
 
 
+def _unfinished(call: _InFlight) -> ToolCallRecord:
+    """The record of a call that has no result and will get none."""
+    return ToolCallRecord(tool_name=call.name, args=_args_json(call.arguments), ok=False,
+                          outcome="unknown" if call.running else "not_run")
+
+
 @dataclass
 class TurnLog:
     run_id: str | None
@@ -333,15 +339,21 @@ class ToolGateway:
         for call in calls:
             if call.log.stopped or call.task is None:
                 continue
-            call.log.calls.append(ToolCallRecord(
-                tool_name=call.name, args=_args_json(call.arguments), ok=False,
-                outcome="unknown" if call.running else "not_run"))
+            call.log.calls.append(_unfinished(call))
             call.task.cancel()
             self._cut.setdefault(run_id, set()).add(call.task)
             call.task.add_done_callback(functools.partial(self._cut_ended, run_id))
         for log in [*self._active.values(), *(call.log for call in calls)]:
             if log.run_id == run_id:
                 log.stopped = True
+
+    def calls_so_far(self, log: TurnLog) -> list[ToolCallRecord]:
+        """The turn's tool calls for a turn that ends without a result: the
+        served ones, and those still in progress as calls without one."""
+        if log.stopped:
+            return list(log.calls)  # cut_run has recorded the rest
+        return log.calls + [_unfinished(call) for call in self._in_flight
+                            if call.log is log and call.task is not None and not call.task.done()]
 
     async def drained(self, run_id: str) -> None:
         """Return once every call cut_run() cancelled has really ended."""
@@ -513,6 +525,9 @@ class ToolGateway:
             current = asyncio.current_task()
             if log.stopped and not (current is not None and current.cancelling()):
                 return _error(f"this run was stopped while '{name}' was in progress")
+            if call.task.cancelled() and not log.stopped:
+                # Whoever carried the call is gone (the agent's process ended, say).
+                log.calls.append(_unfinished(call))
             raise
         finally:
             self._in_flight.discard(call)

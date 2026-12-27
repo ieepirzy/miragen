@@ -49,6 +49,7 @@ from miragen.harness import (
     pydantic_ai_model,
 )
 from miragen.harness import procs
+from miragen.harness.base import EXIT_ERROR
 from miragen.harness.threads import TrackedPool
 from miragen.load import load_profile
 from miragen.profile_contract import SUPPORTED_PROFILE_CONTRACTS
@@ -622,6 +623,56 @@ def _cut_run(run_id: str) -> None:
     get_broker().withdraw_run(run_id)
 
 
+async def _record_unfinished(
+    record: RunRecord, live: LiveRun, *, ending: dict[str, str], outcome: str,
+    output: str | None, **finish: Any,
+) -> str | None:
+    """End a run that has no result, keeping what it had done as far as its
+    harness knows: output, usage and tool calls. What the harness does not say
+    stays unknown (None), never 0. `outcome` is the memory's word for the
+    ending. Returns the output kept."""
+    partial = live.turn.partial.result if live.turn is not None else None
+    calls = partial.tool_calls if partial is not None else []
+    output = output or (partial.output if partial is not None else None) or None
+    usage = partial.usage if partial is not None else None
+    if _run_store is not None:
+        _finish_run(
+            record, **ending, output=output, usage=usage, tool_calls=calls,
+            tool_call_count=len(calls) if partial is not None else None,
+            tool_call_failures=(sum(1 for c in calls if not c.ok)
+                                if partial is not None else None),
+            **finish,
+        )
+        _write_model_run_events(record.run_id, tool_calls=calls, usage=usage, output=output,
+                                error=ending["error"], cancelled=live.requested)
+        _record_audio_artifacts(record.run_id)
+    if _memory is not None:
+        await _memory.finish_turn(
+            instance=record.instance, run_id=record.run_id, trigger=record.trigger,
+            status=outcome, error=ending["error"],
+            # A failure is remembered as its error.
+            summary=output if outcome != "failed" else None,
+        )
+    return output
+
+
+async def _record_failed(
+    record: RunRecord | None, live: LiveRun, exc: Exception, *,
+    instance: str | None, output: str | None = None,
+) -> None:
+    """End a run that ended with an error."""
+    if record is not None:
+        output = await _record_unfinished(
+            record, live, outcome="failed", output=output,
+            ending={"status": "failed", "error": str(exc),
+                    "exit_reason": getattr(exc, "exit_reason", None) or EXIT_ERROR},
+            timings=getattr(exc, "timings", None),
+            session_rotated=getattr(exc, "session_rotated", None))
+    if _bridge_memory is not None:
+        await _bridge_memory.finish(instance=instance, run_id=record.run_id if record else None,
+                                    output=output, status="failed")
+
+
 async def _record_cut(
     record: RunRecord | None, live: LiveRun, *, output: str | None = None,
     timings: dict | None = None,
@@ -637,31 +688,15 @@ async def _record_cut(
     if record.still_alive:
         # Only when shutting down cut the wait short: it has not stopped.
         return
-    partial = live.turn.partial.result if live.turn is not None else None
-    calls = partial.tool_calls if partial is not None else []
-    output = output or (partial.output if partial is not None else None) or None
-    usage = partial.usage if partial is not None else None
     if live.requested:
         ending = {"status": STOPPED_STATUS, "exit_reason": STOPPED_EXIT_REASON,
                   "error": STOPPED_ERROR}
     else:
         ending = {"status": "interrupted", "exit_reason": "client_disconnected",
                   "error": "the client this run was streaming to went away"}
-    if _run_store is not None:
-        _finish_run(
-            record, **ending, output=output, usage=usage, tool_calls=calls,
-            tool_call_count=len(calls), tool_call_failures=sum(1 for c in calls if not c.ok),
-            timings=timings,
-        )
-        _write_model_run_events(record.run_id, tool_calls=calls, usage=usage, output=output,
-                                error=ending["error"], cancelled=live.requested)
-        _record_audio_artifacts(record.run_id)
     status = "cancelled" if live.requested else "interrupted"
-    if _memory is not None:
-        await _memory.finish_turn(
-            instance=record.instance, run_id=record.run_id, trigger=record.trigger,
-            status=status, summary=output, error=ending["error"],
-        )
+    output = await _record_unfinished(record, live, ending=ending, outcome=status,
+                                      output=output, timings=timings)
     if _bridge_memory is not None:
         await _bridge_memory.finish(instance=record.instance, run_id=record.run_id,
                                     output=output, status=status)
@@ -762,6 +797,9 @@ async def _run_live(
     except RunCancelled:
         await _record_cut(record, live)
         raise
+    except Exception as e:
+        await _record_failed(record, live, e, instance=instance)
+        raise
 
     history_instance = instance or DEFAULT_INSTANCE
     turn = HarnessTurn(
@@ -807,20 +845,7 @@ async def _run_live(
         await _record_cut(record, live, timings=e.timings)
         raise
     except Exception as e:
-        if record is not None and _run_store is not None:
-            _finish_run(record, status="failed", error=str(e),
-                        timings=getattr(e, "timings", None),
-                        session_rotated=getattr(e, "session_rotated", None))
-            _write_model_run_events(record.run_id, error=str(e))
-            _record_audio_artifacts(record.run_id)
-            if _memory is not None:
-                await _memory.finish_turn(
-                    instance=instance, run_id=record.run_id, trigger=record.trigger,
-                    status="failed", error=str(e),
-                )
-        if _bridge_memory is not None:
-            await _bridge_memory.finish(instance=instance, run_id=record.run_id if record else None,
-                                        output=None, status="failed")
+        await _record_failed(record, live, e, instance=instance)
         raise
     finally:
         _current_run_id.reset(run_id_token)
@@ -2397,9 +2422,13 @@ async def _launch_run(
                 record.run_id,
                 build_run_snapshot(resolved, run_id=record.run_id, created_at=record.started_at.isoformat()),
             )
-    except Exception:
+    except Exception as e:
         release()
         if record is not None:
+            # Accepted and never started: it must not read as running.
+            with suppress(Exception):
+                _finish_run(record, status="failed", error=str(e), exit_reason=EXIT_ERROR,
+                            tool_call_count=0, tool_call_failures=0)
             _retire_run(record.run_id)
         raise
 
@@ -2865,6 +2894,9 @@ async def run_stream(request: RunRequest):
         except RunCancelled as e:
             await _record_cut(record, live)
             raise _stopped_409(e) from None
+        except Exception as e:
+            await _record_failed(record, live, e, instance=instance)
+            raise
         turn = HarnessTurn(
             prompt=prompt,
             instance=history_instance,
@@ -2913,17 +2945,8 @@ async def run_stream(request: RunRequest):
                     await _record_cut(record, live, output="".join(chunks), timings=e.timings)
                     raise
                 except Exception as e:
-                    if record is not None and _run_store is not None:
-                        _finish_run(record, status="failed", error=str(e),
-                                    output="".join(chunks) or None,
-                                    timings=getattr(e, "timings", None),
-                                    session_rotated=getattr(e, "session_rotated", None))
-                        _write_model_run_events(record.run_id, error=str(e))
-                        if _memory is not None:
-                            await _memory.finish_turn(
-                                instance=instance, run_id=record.run_id,
-                                trigger="http", status="failed", error=str(e),
-                            )
+                    await _record_failed(record, live, e, instance=instance,
+                                         output="".join(chunks))
                     raise
                 output = "".join(chunks)
                 if record is not None and _run_store is not None:
@@ -2942,6 +2965,7 @@ async def run_stream(request: RunRequest):
                     _write_model_run_events(
                         record.run_id, tool_calls=tool_calls, usage=usage, output=output
                     )
+                    _record_audio_artifacts(record.run_id)
                     if _memory is not None:
                         await _memory.finish_turn(
                             instance=instance, run_id=record.run_id,

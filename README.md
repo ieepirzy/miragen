@@ -473,8 +473,8 @@ limits:
 
 At least one of `tokens_per_run` / `tokens_per_day` must be set — an empty `limits: {}` block fails `miragen validate` as dead config.
 
-- **`tokens_per_run`** caps a run's [budget tokens](#what-a-budget-token-is), checked by the in-flight reserve; the model tier also wires it into PydanticAI's `UsageLimits(total_tokens_limit=...)`, whose total counts cache reads in full. Exceeding it ends the run with PydanticAI's own usage-limit error; the [run record](#run-records) is written with `status: failed` and that error as `error`.
-- **`tokens_per_day`** is a rolling UTC-day sum of budget tokens across this agent's run records (a run with no recorded usage — e.g. one that failed before the model responded — counts as 0, not unbounded). Checked before every run starts:
+- **`tokens_per_run`** caps a run's [budget tokens](#what-a-budget-token-is), checked by the in-flight reserve; the model tier also wires it into PydanticAI's `UsageLimits(total_tokens_limit=...)`, whose total counts cache reads in full. Exceeding it ends the run with PydanticAI's own usage-limit error; the [run record](#run-records) is written with `status: failed`, `exit_reason: usage_limit` and that error as `error`.
+- **`tokens_per_day`** is a rolling UTC-day sum of budget tokens across this agent's run records, failed and stopped runs included (a run with no recorded usage — e.g. one that failed before the model responded — counts as 0, not unbounded). Checked before every run starts:
   - A cron/interval/startup run over budget is **skipped**, with a log line. If `on_exceeded: notify`, the `on_complete.notify` handler fires with a budget-exceeded message (not `log_to` or `post_to` — there's no run output to log).
   - `POST /run` and `POST /run/async` return `429` with the used/limit counts and the UTC reset time in the message.
   - The budget resets at UTC midnight — yesterday's records never count against today.
@@ -685,6 +685,8 @@ GET /runs?limit=20&status=succeeded
 GET /runs/3f2a1b9c
 → {"run_id": "3f2a1b9c...", "status": "succeeded", "output": "...", "tool_calls": [...], ...}
 ```
+
+A run that fails keeps what is known of it: the text so far as `output`, the tool calls, the usage, and `exit_reason` (`usage_limit` for `tokens_per_run` or `max_steps`, `timeout`, or `error` for anything else). What the harness could not say is `null`, not 0. A call that was in progress has `ok: false` and `outcome: "unknown"`: it may have taken effect.
 
 `/run/async` is the non-blocking counterpart to `/run` — useful when a caller (notably miragen-mcp, with its own timeout) can't hold a connection open for a long-running agent:
 

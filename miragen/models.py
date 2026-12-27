@@ -49,8 +49,8 @@ class ToolCallRecord(BaseModel):
     # The result's own "status" field when it is a JSON object that has one
     # (e.g. a memory write's "accepted"); never the result's content.
     result_status: str | None = None
-    # Set only on a call a stopped run left without a result (run-cancel/v1).
-    # `unknown`: it was running when the run was stopped, so it may or may
+    # Set only on a call left without a result, by a run that was stopped
+    # (run-cancel/v1) or failed. `unknown`: it was running, so it may or may
     # not have taken effect; nothing was undone. `not_run`: it was still
     # waiting for approval and never ran.
     outcome: Literal["unknown", "not_run"] | None = None
@@ -633,7 +633,8 @@ class RunRecord(BaseModel):
     # Executor-tier fields (None for model-tier runs). The thread handle lives
     # on the agent-run record, not any job record — resume re-opens the thread
     # bound to this run. exit_reason qualifies non-succeeded terminal states
-    # (e.g. 'budget', 'crash', 'abandoned').
+    # (e.g. 'budget', 'crash', 'abandoned'); a failed model-tier run has
+    # 'usage_limit', 'timeout' or, for anything else, 'error'.
     thread_id: Optional[str] = None
     workspace: Optional[str] = None
     exit_reason: Optional[str] = None

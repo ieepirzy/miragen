@@ -26,6 +26,7 @@ Prompt directives (one per line) script the "model":
                             now past fake-window.txt (an overflow mid-turn)
   STDERR <text>             write <text> to stderr (a literal \\n breaks the line)
   FAIL                      answer the prompt with a bare "Internal error"
+  REFUSE                    end the turn as refused by the model
 anything else is echoed back.
 
 Reasoning effort: session/new and session/load list a `reasoning_effort`
@@ -362,6 +363,9 @@ def handle_prompt(rid, params):
         elif line.startswith("STDERR "):
             sys.stderr.write(line[len("STDERR "):].replace("\\n", "\n") + "\n")
             sys.stderr.flush()
+        elif line == "REFUSE":
+            stop = "refusal"
+            break
         elif line == "FAIL":  # any other "Internal error" answer
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error"}})
             return
