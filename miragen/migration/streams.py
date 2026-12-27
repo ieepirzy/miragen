@@ -1,51 +1,11 @@
-"""Reading a stream with a hash, a limit, or an end of its own."""
+"""Reading content piece by piece."""
 
 from __future__ import annotations
 
-import hashlib
-from typing import BinaryIO, Protocol
-
-from miragen.migration.errors import CannotCarry
+from typing import Protocol
 
 CHUNK = 1 << 20
 
 
 class Readable(Protocol):
     def read(self, size: int, /) -> bytes: ...
-
-
-class Hashing:
-    """Remembers the hash and size of what was read from `source`."""
-
-    def __init__(self, source: Readable, *, limit: int, where: str) -> None:
-        self._source, self._limit, self._where = source, limit, where
-        self._sha256 = hashlib.sha256()
-        self.size = 0
-
-    def read(self, size: int) -> bytes:
-        data = self._source.read(size)
-        self.size += len(data)
-        if self.size > self._limit:
-            raise CannotCarry(f"{self._where}: too large")
-        self._sha256.update(data)
-        return data
-
-    def copy(self, out: BinaryIO | None = None) -> None:
-        while data := self.read(CHUNK):
-            if out is not None:
-                out.write(data)
-
-    def hexdigest(self) -> str:
-        return self._sha256.hexdigest()
-
-
-class Slice:
-    """The next `size` bytes of `source`, as a stream that ends there."""
-
-    def __init__(self, source: Readable, size: int) -> None:
-        self._source, self._left = source, size
-
-    def read(self, size: int) -> bytes:
-        data = self._source.read(min(size, self._left))
-        self._left -= len(data)
-        return data
