@@ -37,7 +37,10 @@ listed in §6, which the spoke's own driver does not have.
    again is safe.
 2. **Watch.** The spoke reports a tracked workload's phase when it changes.
    - An ephemeral Job that has ended is deleted only after the hub took its
-     final report, with a 204 answer. Its runs' events are relayed first.
+     final report, with a 204 answer. Its runs' events are relayed before
+     that report, because on it the hub ends every run still open there as
+     `interrupted`. If the pod is already gone, what it had not relayed is
+     lost, and a run that had finished stays `interrupted` too.
      The Job's `ttlSecondsAfterFinished` is a backstop of days, for a spoke
      that dies in between.
    - An agent is a server, so its Job does not end on its own. It ends
