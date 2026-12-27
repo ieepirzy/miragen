@@ -99,6 +99,32 @@ async def test_what_the_refusal_says_to_write_instead_works(text, each):
     assert result.ok and [c.args["p"] for c in world.calls if c.tool == "look"] == [f"f{i}" for i in range(16)]
 
 
+@pytest.mark.parametrize("files", [
+    node("files", "list", filter=[{"grep": ".py"}]),
+    node("files", "list", each=["src", "lib", "x"], args={"p": "{{item}}"}),
+    node("files", "list", each=["src", "lib", "x"], args={"p": "{{item}}"}, filter=[{"grep": ".py"}]),
+    node("files", "json", filter=[{"json": "names"}]),
+    node("files", "json", each=["src", "lib"], args={"p": "{{item}}"}, filter=[{"json": "names"}]),
+])
+async def test_what_it_says_to_add_to_a_filter_works(files):
+    """A filter that is there stays, and for an `each` it counts for each call."""
+    names = [f"f{i}.{end}" for i in range(20) for end in ("md", "py")]
+    want = [name for name in names if files["tool"] == "json" or name.endswith("py")
+            or "filter" not in files]
+    world = World()
+    world.add("list", fixed("\n".join(names)), read_only=True)
+    world.add("json", fixed(json.dumps({"names": names})), read_only=True)
+    check = node("check", each="files", args={"p": "{{item}}"})
+    said = reasons(await go(world, files, check))["check"].partition("To take the first: ")[2]
+    if "filter" in files:
+        add = json.loads("[" + said.partition("add ")[2].partition(" at the end of the filter of files")[0] + "]")
+    else:
+        add = json.loads(said.removeprefix('"filter": ').partition(" in files")[0])
+    result = await go(world, files | {"filter": files.get("filter", []) + add}, check)
+    calls = len(files.get("each", "x"))
+    assert result.ok and [c.args["p"] for c in world.calls if c.node_id == "check"] == want[:16 // calls] * calls
+
+
 async def test_the_dispatcher_gets_the_final_arguments_and_cannot_change_the_record():
     world = World()
 
@@ -284,6 +310,11 @@ async def test_the_graph_makes_no_more_calls_than_the_host_gives():
     assert statuses(result) == {"a": "ok", "b": "ok", "c": "skipped", "d": "skipped", "e": "skipped"}
     assert reasons(result)["c"] == "it needs 3 calls, and 2 are left in this turn"
     assert world.left == 2 and world.version == 0 and not result.ok
+
+
+async def test_fewer_than_no_calls_are_none():
+    result = await run_graph({"nodes": [node("a")]}, World(), left=Left(calls=-2))
+    assert "it needs 1 calls, and 0 are left in this turn" in result.text
 
 
 async def test_calls_that_are_announced_count_before_they_are_made():
@@ -537,11 +568,10 @@ async def test_a_missing_value_is_not_read_from_the_text():
                       node("line", each="lines", args={"q": "{{item}}"}),
                       node("used", args={"q": "{{json}}"}))
     assert statuses(result) == {"json": "ok", "later": "ok", "a": "ok", "path": "failed", "each": "failed",
-                                "text": "ok", "lines": "ok", "line": "ok", "used": "failed"}
+                                "text": "ok", "lines": "ok", "line": "failed", "used": "failed"}
     for name in ("path", "each"):
         assert "structured content is missing" in reasons(result)[name]
     assert result.text.count("(the filter did not fit: its structured content is missing") == 2
-    assert result.run.nodes[7].calls[0].args == {"q": '[{"n": 1}, {"n": 2}]'}
     world.add("rows", fixed("2 rows", structured=[{"n": 1}, {"n": 2}]), **STRUCTURED)
     result = await go(world, node("json", "rows", filter=[{"json": "[0].n"}]),
                       node("a", "rows"), node("each", each="a", args={"q": "{{item.n}}"}))

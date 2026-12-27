@@ -70,7 +70,11 @@ def test_text_brought_in_by_a_reference_is_not_read_again():
     ([{"head": 1}], "a\x0cb\nc", "a\x0cb"),
     ([{"json": "x[*].n"}, {"head": 2}], '{"x":[{"n":1},{"n":2},{"n":3}]}', "[1,2]"),
     ([{"json": "x"}, {"head": 3}, {"tail": 1}], '{"x":[1,2,3,4]}', "[3]"),
-    ([{"json": "x"}, {"grep": "2"}, {"head": 1}], '{"x":[1,2]}', "[1,2]"),
+    ([{"json": "x"}, {"grep": "2"}, {"head": 1}], '{"x":[1,2]}', "[2]"),
+    ([{"json": "x"}, {"grep": "^1$"}], '{"x":[1,12,"1","1\\n2"]}', '[1,"1"]'),
+    ([{"json": "x"}, {"grep": '"n":2'}, {"json": "[*].m"}], '{"x":[{"n":1,"m":3},{"n":2,"m":4}]}', "[4]"),
+    ([{"json": "x"}, {"grep": "9"}], '{"x":[1,2]}', ""),
+    ([{"json": "x"}, {"grep": "q"}], '{"x":"p\\nq"}', "q"),
     ([{"head": 1}], "[1,\n2]", "[1,"),
 ])
 async def test_filters(chain, text, want):
@@ -80,7 +84,8 @@ async def test_filters(chain, text, want):
 
 async def test_head_counts_the_lines_of_a_tool_that_also_gave_a_list():
     """Its text is what the model saw; it did not ask for the list."""
-    assert await filters.apply(({"head": 1},), "a.py\nb.py", ["x", "y", "z"]) == ("a.py", None, "")
+    assert await filters.apply(({"head": 1},), "a.py\nb.py", ["x", "y", "z"]) == (
+        "a.py", None, "", "lines")
 
 
 async def test_a_pattern_that_never_ends_is_stopped(monkeypatch):
@@ -134,7 +139,7 @@ async def test_a_pattern_cannot_take_all_the_memory(monkeypatch):
 
 async def test_the_longest_output_fits_into_the_childs_memory():
     lines = Limits().output_chars // 2
-    text, _, _ = await filters.apply(({"grep": "."},), "\U0001f600\n" * lines)
+    text, *_ = await filters.apply(({"grep": "."},), "\U0001f600\n" * lines)
     assert text.count("\n") == lines - 1
 
 

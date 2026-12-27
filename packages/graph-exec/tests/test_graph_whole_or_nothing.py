@@ -402,11 +402,26 @@ async def test_a_value_that_holds_nothing_is_an_empty_output(value):
     result = await go(world, j, node("rm", "change", args={"value": "build/{{a}}"}),
                       node("rm_each", "change", each="a", args={"value": "build/{{item}}"}))
     assert world.version == 0 and "skipped: rm (a is empty)" in result.text
-    assert "a (no output)" in result.text
+    assert "a (no output)" in result.text and statuses(result)["rm_each"] == "ok"
     world.add("no", fixed('{"dir": false, "n": 0}'), read_only=True)
     await go(world, node("a", "no", filter=[{"json": "dir"}]), node("b", args={"v": "{{a}}"}),
              node("c", "no", filter=[{"json": "n"}]), node("d", args={"v": "{{c}}"}))
     assert [c.args for c in called(world, "b") + called(world, "d")] == [{"v": "false"}, {"v": "0"}]
+
+
+@pytest.mark.parametrize("text", ["null", "[]", "{}", " null\n", "[ ]", "{\n}", "", "\n"])
+async def test_a_whole_output_that_holds_nothing_is_empty_too(text):
+    world = World()
+    world.add("j", fixed(text), read_only=True)
+    user = {"value": "build/{{a}}"}
+    result = await go(world, node("a", "j"), node("rm", "change", args=user),
+                      node("rm_each", "change", each="a", args={"value": "build/{{item}}"}))
+    assert statuses(result) == {"a": "ok", "rm": "skipped", "rm_each": "ok"} and world.version == 0
+    await go(world, node("a", "j", each=[1, 2], args=ITEM), node("rm", "change", args=user))
+    assert world.version == 0
+    world.add("mixed", lambda call: fixed(text if call.index else "x")(call), read_only=True)
+    await go(world, node("a", "mixed", each=[1, 2], args=ITEM), node("rm", "change", args=user))
+    assert called(world, "rm")[0].args["value"].startswith("build/x")
 
 
 async def test_an_item_that_is_empty_stops_all_of_them():
