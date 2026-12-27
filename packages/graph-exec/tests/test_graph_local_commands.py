@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from graph_exec import Limits, ToolCall, run_graph
+from graph_exec import Limits, ToolCall, filters, run_graph
 from graph_exec.local import procs
 from graph_exec.local.config import Command, Config, ConfigError, load
 from graph_exec.local.tools import TOKEN_ENV, LocalTools
@@ -103,7 +103,7 @@ async def test_a_command_and_its_arguments(tmp_path, monkeypatch):
     monkeypatch.setenv(TOKEN_ENV, "not for the command")
     show = "import os, sys; print(sys.argv[1:], os.environ.get('GRAPH_EXEC_TOKEN')); sys.exit(len(sys.argv) - 1)"
     tools = LocalTools(Config(roots=(tmp_path,), commands=(
-        Command("show", (sys.executable, "-c", show), (re.compile(r"[\w/.;$() -]+"), re.compile("-k"))),
+        Command("show", (sys.executable, "-c", show), (r"[\w/.;$() -]+",), ("-k", r"--n=\d+")),
         Command("plain", (sys.executable, "-c", show), read_only=True))))
 
     async def call(tool, *args):
@@ -111,12 +111,16 @@ async def test_a_command_and_its_arguments(tmp_path, monkeypatch):
 
     result = await call("plain")
     assert (result.status, result.text, result.reason) == ("ok", "[] None\n", "")
-    result = await call("show", "-k", "$(id); x")  # no shell reads it
-    assert (result.status, result.reason) == ("failed", "exit 2")
-    assert result.text == "['-k', '$(id); x'] None\n"
-    for tool, arg in (("plain", "x"), ("show", "a\nb"), ("show", "--config=x"), ("show", "")):
-        result = await call(tool, arg)
-        assert result.status == "denied" and not result.text
+    result = await call("show", "-k", "$(id); x", "--n=12", "./...")  # no shell reads it
+    assert (result.status, result.reason) == ("failed", "exit 4")
+    assert result.text == "['-k', '$(id); x', '--n=12', './...'] None\n"
+    for tool, arg in (("plain", "x"), ("plain", "-k"), ("plain", ""), ("show", "a\nb"), ("show", "a\n"),
+                      ("show", "--config=x"), ("show", "-kx"), ("show", "--n=1x"), ("show", ""),
+                      # A pattern for names fits these, too.
+                      ("show", "--delete"), ("show", "tests/../../x"), ("show", ".."), ("show", "x/.."),
+                      ("show", "a" * 201)):
+        result = await call(tool, "-k", arg) if tool == "show" else await call(tool, arg)
+        assert result.status == "denied" and not result.text, arg
     assert tools.traits("plain").read_only and not tools.traits("show").read_only
     assert not tools.read_only
     assert LocalTools(Config(roots=(tmp_path,))).read_only
@@ -143,17 +147,27 @@ def test_the_file(tmp_path):
         log = "calls.jsonl"
         [commands.tests]
         argv = ["pytest", "-q"]
-        args = ["-k", "tests/.*"]
+        args = ["tests/.*"]
+        flags = ["-k"]
         read_only = true
     """))
     assert config.roots == (tmp_path / "project",) and config.log == tmp_path / "calls.jsonl"
     assert (config.refuse, config.result_chars, config.time_limit_s) == (("*.sqlite",), 6000, 50.0)
     (tests,) = config.commands
     assert (tests.name, tests.argv, tests.read_only) == ("tests", ("pytest", "-q"), True)
-    assert tests.allows("-k") and tests.allows("tests/x.py") and not tests.allows("x tests/x.py")
-    # A pattern for names that happens to match a flag does not allow the flag.
-    names = Command("x", ("x",), (re.compile(r"[\w./-]+"),))
-    assert names.allows("a-b/c.py") and not names.allows("--delete")
+    assert (tests.args, tests.flags) == (("tests/.*",), ("-k",))
+
+
+async def test_a_pattern_that_takes_too_long_refuses(monkeypatch):
+    """Found in review: it held up the whole server."""
+    monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 0.5)
+    slow = Command("x", ("x",), (r"tests/(\w+/?)+\.py",))
+    assert await slow.refuses(["tests/a/b.py"]) is None
+    beats, asked = 0, asyncio.create_task(slow.refuses(["tests/" + "a" * 60]))
+    while not asked.done():
+        await asyncio.sleep(0.01)
+        beats += 1
+    assert "could not be checked" in (await asked or "") and beats > 10
 
 
 @pytest.mark.parametrize("text,says", [
@@ -165,7 +179,9 @@ def test_the_file(tmp_path):
     ("[commands.x]", '"argv" is the command as a list'),
     ("[commands.x]\nargv = 'rm -r'", "argv is a list of texts"),
     ("[commands.x]\nargv = ['x']\nshell = true", "unknown setting shell"),
-    ("[commands.x]\nargv = ['x']\nargs = ['(']", "args: "),
+    ("[commands.x]\nargv = ['x']\nargs = ['(']", "commands.x: '(': "),
+    ("[commands.x]\nargv = ['x']\nflags = ['a)(b']", "commands.x: 'a)(b': "),
+    ("[commands.x]\nargv = ['x']\nargs = ['-k']", 'put \'-k\' into "flags"'),
     ("[commands.x]\nargv = ['x']\nread_only = 'yes'", "read_only is true or false"),
     ("roots = [", "graph.toml: "),
 ])
@@ -174,16 +190,52 @@ def test_a_file_with_a_mistake_is_refused(tmp_path, text, says):
         load(write(tmp_path, text))
 
 
-def test_a_file_that_the_agent_could_change_is_refused(tmp_path):
-    path = write(tmp_path, "[commands.x]\nargv = ['x']")
+@pytest.fixture
+def places(tmp_path):
+    """Ways to the file "real", each with something in a root on the way."""
+    root, away = tmp_path / "project", tmp_path / "away"
+    (root / "sub").mkdir(parents=True)
+    away.mkdir()
+    (away / "real").write_text("")
+    (root / "in").write_text("")
+    (root / "link").symlink_to(away / "real")
+    (root / "folder").symlink_to(away)
+    (away / "back").symlink_to("../project/in")
+    (away / "chain").symlink_to(root / "link")
+    (away / "fine").symlink_to("real")
+    (tmp_path / "alias").symlink_to(root)
+    return root
+
+
+@pytest.mark.parametrize("name", [
+    "project/in", "project/new", "project/link", "project/folder/real", "away/back", "away/chain", "alias/link",
+    "project/sub/../../away/real",
+])
+def test_a_file_that_the_agent_could_change_is_refused(places, name):
+    file = places.parent / name
     with pytest.raises(ConfigError, match="the agent could change it"):
-        LocalTools(Config(roots=(tmp_path,), source=path, commands=load(path).commands))
-    (tmp_path / "project").mkdir()
-    link = tmp_path.parent / f"{tmp_path.name}-link.toml"
-    link.symlink_to(path)
+        LocalTools(Config(roots=(places,), source=file))  # with or without commands
+    with pytest.raises(ConfigError, match="the agent could change it"):
+        LocalTools(Config(roots=(places,), log=file))
+
+
+@pytest.mark.parametrize("name", ["away/real", "away/fine", "away/new", "project/../away/real"])
+def test_a_file_that_it_could_not_change(places, name, monkeypatch):
+    LocalTools(Config(roots=(places,), source=places.parent / name, log=places.parent / name))
+    monkeypatch.chdir(places)
+    LocalTools(Config(roots=(places,), source=Path("..") / name))
     with pytest.raises(ConfigError):
-        LocalTools(Config(roots=(tmp_path,), source=link, commands=load(path).commands))
-    LocalTools(Config(roots=(tmp_path / "project",), source=path, commands=load(path).commands))
+        LocalTools(Config(roots=(places,), source=Path("in")))
+
+
+async def test_one_call_is_one_line_in_the_record(tmp_path):
+    (tmp_path / "project").mkdir()
+    log = tmp_path / "calls.jsonl"
+    tools = LocalTools(Config(roots=(tmp_path / "project",), log=log))
+    strange = "a\u2028b\u0085c\u009b\ud800\r\n{"
+    await tools.call(ToolCall("read", {"path": strange}, "g", "n", None, ""))
+    lines = log.read_text(encoding="ascii").splitlines()
+    assert len(lines) == 2 and json.loads(lines[0])["args"] == {"path": strange}
 
 
 async def test_the_operators_record(tmp_path):

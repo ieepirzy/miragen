@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import json
 import os
 import signal
 import sys
@@ -35,11 +36,14 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from graph_exec import DirSpill, GraphError, GraphResult, Limits, __version__, help_text, input_schema
 from graph_exec.local.config import Config, ConfigError, load
+from graph_exec.local.paths import REFUSED
 from graph_exec.local.tools import TOKEN_ENV, LocalTools
 from graph_exec.runner import run_graph
 
 TOOL = "run_graph"
 RECORD = "graph-exec/run"  # in the result's _meta: times, digests, outcomes
+MAX_GRAPHS = 4  # that run at the same time; the others wait
+KEPT_BYTES = 256_000_000  # what the kept outputs of one set of roots may take
 
 
 class Service:
@@ -48,6 +52,7 @@ class Service:
     def __init__(self, tools: LocalTools, limits: Limits, spill: DirSpill) -> None:
         self.tools, self.limits, self.spill = tools, limits, spill
         self._running: set[asyncio.Task[GraphResult]] = set()
+        self._turns = asyncio.Semaphore(MAX_GRAPHS)
         self._closing = False
         # Made once: a definition that changes makes the host pay for its
         # whole prompt again.
@@ -63,7 +68,7 @@ class Service:
             return _answer("the server is stopping; nothing was run", wrong=True)
         # In a task of its own: the SDK cancels its handler over and over, and
         # the calls that run have to be stopped once, in order.
-        task = asyncio.create_task(run_graph(spec, self.tools, self.limits, spill=self.spill))
+        task = asyncio.create_task(self._graph(spec))
         self._running.add(task)
         task.add_done_callback(self._running.discard)
         try:
@@ -76,6 +81,10 @@ class Service:
                 await asyncio.wait({task})
             raise
         return _answer(result.text, record=result.to_dict())
+
+    async def _graph(self, spec: Mapping[str, Any]) -> GraphResult:
+        async with self._turns:
+            return await run_graph(spec, self.tools, self.limits, spill=self.spill)
 
     async def close(self) -> None:
         """Stop every graph, and return when all they started has ended."""
@@ -180,23 +189,26 @@ def serve_http(service: Service, address: str) -> None:
 
 def build(config: Config) -> Service:
     if not config.roots:
-        here = Path.cwd()
-        if here in (Path(here.anchor), Path.home()):
+        here = Path.cwd().resolve()
+        if Path.home().resolve().is_relative_to(here):
             raise ConfigError(f"started in {here}: say which folders may be read with --root")
         config = Config(**{**vars(config), "roots": (here,)})
     limits = Limits(result_chars=config.result_chars, graph_timeout_s=config.time_limit_s,
                     max_node_timeout_s=max(config.time_limit_s, Limits.max_node_timeout_s))
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "graph-exec"
     # A folder for each set of roots: one project's outputs are not another's.
-    names = "\n".join(sorted(os.path.realpath(root) for root in config.roots))
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    folder = cache / "graph-exec" / hashlib.sha256(names.encode()).hexdigest()[:16]
-    spill = DirSpill(folder)
-    spill.prune()
+    # And for each set of refused names: what was read before a name was
+    # refused cannot be read again after that.
+    roots = sorted(os.path.realpath(root) for root in config.roots)
+    names = json.dumps([roots, sorted({*REFUSED, *config.refuse})])
+    folder = cache / hashlib.sha256(names.encode()).hexdigest()[:16]
+    for old in cache.glob("*/"):
+        DirSpill(old, most_bytes=KEPT_BYTES).prune()
     try:
         tools = LocalTools(config, limits=limits, spill=folder)
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
-    return Service(tools, limits, spill)
+    return Service(tools, limits, DirSpill(folder, most_bytes=KEPT_BYTES))
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -214,9 +226,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         if asked.root:
             config = Config(**{**vars(config), "roots": tuple(asked.root)})
         service = build(config)
-        if missing := [name for name in ("search", "git") if name not in service.tools.names]:
-            print(f"graph-exec-mcp: without {' and '.join(missing)}: "
-                  "rg (ripgrep) or git is not installed", file=sys.stderr)
+        if "search" not in service.tools.names:
+            print("graph-exec-mcp: without search: rg (ripgrep) is not installed", file=sys.stderr)
         if asked.http:
             serve_http(service, asked.http)
         else:

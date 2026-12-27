@@ -7,6 +7,7 @@ written here and in the operator's file, and nothing else.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from graph_exec.limits import DEFAULT, Limits
-from graph_exec.local import files, git, procs
+from graph_exec.local import files, procs
 from graph_exec.local.config import Command, Config, ConfigError
 from graph_exec.local.paths import Paths, Refused, Wrong
 from graph_exec.protocol import ToolCall, ToolResult, ToolTraits
@@ -31,8 +32,6 @@ _ABOUT = {
     "list": "list {path?, glob?, depth?}: files and folders/",
     "search": "search {pattern, path?, glob?, files?, ignore_case?, context?}: ripgrep, "
               "path:line:text; files: true gives only paths",
-    "git": f"git {{args, cwd?}}: read-only {', '.join(git.COMMANDS)}; e.g. "
-           '{"args":["log","--oneline","-5"]}',
 }
 
 
@@ -41,22 +40,22 @@ class LocalTools:
         self.paths = Paths(config.roots, refuse=config.refuse, also_read=spill)
         self.limits = limits
         self.commands: Mapping[str, Command] = {one.name: one for one in config.commands}
-        source = config.source and Path(os.path.realpath(config.source))
-        if self.commands and source and any(source.is_relative_to(root) for root in self.paths.roots):
-            raise ConfigError(f"{source} allows commands and lies in a folder the agent works in, so "
-                              "the agent could change it: move it out of there")
-        self._rg, self._git = shutil.which("rg"), shutil.which("git")
+        for file in (config.source, config.log):
+            if file and self.paths.holds(file):
+                raise ConfigError(f"{file} is in a folder the agent works in, or leads through one, "
+                                  "so the agent could change it: move it out of there")
+        self._rg = shutil.which("rg")
         self._log = config.log
+        # For all graphs together; each one has a limit of its own, too.
+        self._programs = asyncio.Semaphore(limits.max_parallel)
         self._env = {key: value for key, value in os.environ.items() if key != TOKEN_ENV}
         self._traits = {"read": ToolTraits(read_only=True, parameters=files.READ),
                         "list": ToolTraits(read_only=True, parameters=files.LIST)}
         if self._rg:
             self._traits["search"] = ToolTraits(read_only=True, parameters=files.SEARCH)
-        if self._git:
-            self._traits["git"] = ToolTraits(read_only=True, parameters=git.SCHEMA)
         for one in self.commands.values():
             self._traits[one.name] = ToolTraits(
-                read_only=one.read_only, parameters=_COMMAND if one.args else _NO_ARGS)
+                read_only=one.read_only, parameters=_COMMAND if one.args or one.flags else _NO_ARGS)
 
     @property
     def names(self) -> list[str]:
@@ -69,7 +68,7 @@ class LocalTools:
     def about(self) -> str:
         """The tools, for the description the model gets."""
         lines = [_ABOUT[name] for name in self._traits if name in _ABOUT]
-        lines += [f"{one.name} {'{args?}' if one.args else '{}'}: runs `{' '.join(one.argv)}`"
+        lines += [f"{one.name} {'{args?}' if one.args or one.flags else '{}'}: runs `{' '.join(one.argv)}`"
                   for one in self.commands.values()]
         return "\n".join(f"- {line}" for line in lines)
 
@@ -113,20 +112,16 @@ class LocalTools:
             return await files.read(self.paths, args, keep)
         if tool == "list":
             return await files.list_(self.paths, args)
-        if tool == "search" and self._rg:
-            return await files.search(self.paths, self._rg, self._env, args, keep)
-        if tool == "git" and self._git:
-            return await git.git(self.paths, self._git, _strings(args.get("args")),
-                                 str(args.get("cwd") or ""), keep)
-        if (command := self.commands.get(tool)) is not None:
-            return await self._command(command, _strings(args.get("args")), keep)
+        async with self._programs:
+            if tool == "search" and self._rg:
+                return await files.search(self.paths, self._rg, self._env, args, keep)
+            if (command := self.commands.get(tool)) is not None:
+                return await self._command(command, _strings(args.get("args")), keep)
         raise Refused(f"there is no tool '{tool}' here")
 
     async def _command(self, command: Command, more: list[str], keep: int) -> ToolResult:
-        for arg in more:
-            if not command.allows(arg):
-                raise Refused(f"{command.name} does not take {arg!r}; its arguments must match: "
-                              + (" or ".join(one.pattern for one in command.args) or "none"))
+        if why := await command.refuses(more):
+            raise Refused(why)
         done = await procs.run([*command.argv, *more], cwd=self.paths.home, env=self._env, keep=keep,
                                merge=True, stop_when_full=False)
         return ToolResult("ok" if done.code == 0 else "failed", done.out, cut=done.cut,
@@ -140,9 +135,9 @@ class LocalTools:
             "at": datetime.now(UTC).isoformat(timespec="milliseconds"), "call": call.call_id,
             "tool": call.tool, "event": event, **more,
             **({"args": call.args} if event == "started" else {}),
-        }, ensure_ascii=False)
+        })
         fd = os.open(self._log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as out:
+        with os.fdopen(fd, "a", encoding="ascii") as out:
             out.write(line + "\n")
 
 

@@ -21,6 +21,7 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from test_graph_local_commands import FAMILY, alive, pids
 
+from graph_exec import GraphError, mcp_server
 from graph_exec.local.config import Command, Config, ConfigError
 from graph_exec.local.tools import TOKEN_ENV
 from graph_exec.mcp_server import RECORD, build, main
@@ -186,6 +187,9 @@ async def test_http_takes_only_the_token(project):
             for wrong in ({}, {"Authorization": "Bearer x"}, {"Authorization": f"Bearer {TOKEN}x"},
                           {"Authorization": TOKEN}):
                 assert (await client.post(url, json=hello, headers={**accept, **wrong})).status_code == 401
+            two = [*right.items(), ("Authorization", "Bearer x")]
+            for headers in (two, two[::-1], [*right.items(), ("Authorization", f"Bearer {TOKEN}")]):
+                assert (await client.post(url, json=hello, headers=headers)).status_code == 401
             assert (await client.post(url, json=hello, headers=right)).status_code == 200
             # A web page that points its own name at this address.
             assert (await client.post(url, json=hello, headers={**right, "Host": "evil.example"})
@@ -230,11 +234,48 @@ def test_http_needs_a_token(project, monkeypatch):
 
 
 def test_a_home_folder_is_no_default(project, monkeypatch):
-    monkeypatch.setenv("HOME", str(project))
-    monkeypatch.chdir(project)
-    with pytest.raises(ConfigError, match="say which folders"):
-        build(Config())
+    (project / "home").mkdir()
+    (project.parent / "link").symlink_to(project / "home")
+    for home, here in (("project", "project"), ("project/home", "project"), ("link", "project/home"),
+                       ("link", "project")):
+        monkeypatch.setenv("HOME", str(project.parent / home))
+        monkeypatch.chdir(project.parent / here)
+        with pytest.raises(ConfigError, match="say which folders"):
+            build(Config())
     assert build(Config(roots=(project,))).tools.read_only
+    monkeypatch.setenv("HOME", str(project / "home"))
+    (project.parent / "away").mkdir()
+    monkeypatch.chdir(project.parent / "away")
+    assert build(Config()).tools.read_only
+
+
+async def test_only_so_many_graphs_run_at_once(project, monkeypatch):
+    running, most, waiting = 0, 0, asyncio.Event()
+
+    async def slow(*_, **__):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        try:
+            await waiting.wait()
+        finally:
+            running -= 1
+        raise GraphError(["done"])
+
+    monkeypatch.setattr(mcp_server, "run_graph", slow)
+    service = build(Config(roots=(project,)))
+    graphs = [asyncio.create_task(service.run({})) for _ in range(9)]
+    await asyncio.sleep(0.05)
+    assert running == mcp_server.MAX_GRAPHS
+    waiting.set()
+    assert all(result.isError for result in await asyncio.gather(*graphs)) and most == mcp_server.MAX_GRAPHS
+    waiting.clear()
+    graphs = [asyncio.create_task(service.run({})) for _ in range(9)]
+    await asyncio.sleep(0.05)
+    async with asyncio.timeout(5):
+        await service.close()  # also those that wait
+        await asyncio.gather(*graphs, return_exceptions=True)
+    assert running == 0
 
 
 async def test_the_operators_time_limit(project):
@@ -258,3 +299,26 @@ def test_kept_outputs_of_other_projects_are_apart(project):
     folders = {build(Config(roots=roots)).tools.paths.also_read
                for roots in ((project,), (other,), (project, other))}
     assert len(folders) == 3
+
+
+async def test_what_was_kept_before_a_name_was_refused_is_not_read_after_that(project):
+    graph = {"nodes": [{"id": "a", "tool": "read", "args": {"path": "long.txt"}}]}
+    kept = text(await build(Config(roots=(project,))).run(graph)).partition("all of it: ")[2].partition(" ...]")[0]
+    again = {"nodes": [{"id": "a", "tool": "read", "args": {"path": kept}}]}
+    assert text(await build(Config(roots=(project,))).run(again)).startswith("ok: a")
+    later = build(Config(roots=(project,), refuse=("long.txt",)))
+    assert text(await later.run(again)).startswith("denied: a")
+
+
+def test_what_is_kept_has_an_end(project, monkeypatch):
+    monkeypatch.setattr(mcp_server, "KEPT_BYTES", 25_000)
+    service = build(Config(roots=(project,)))
+    paths = [Path(service.spill(str(i) * 10_000) or "") for i in range(5)]
+    for path in paths[:-1]:
+        os.utime(path, (1, 1)) if path.exists() else None
+    assert sum(path.stat().st_size for path in service.spill.root.iterdir()) <= 25_000 and paths[-1].exists()
+    old = service.spill.root / "old.txt"
+    old.write_text("")
+    os.utime(old, (1, 1))
+    build(Config(roots=(project.parent,)))  # any server cleans up after all of them
+    assert not old.exists() and paths[-1].exists()

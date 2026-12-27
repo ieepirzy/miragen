@@ -6,7 +6,8 @@ import asyncio
 import os
 import re
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,8 @@ from graph_exec.protocol import ToolResult
 
 MAX_ENTRIES = 2_000  # that list returns
 MAX_LOOKED_AT = 200_000
+MAX_GLOB = 200
+MAX_GLOBS = 32  # that the braces of one stand for
 # Shown, not entered, unless asked for by path.
 NOT_ENTERED = frozenset({"node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache",
                          ".pytest_cache", ".ruff_cache", ".terraform", "target"})
@@ -93,7 +96,7 @@ def _text(pieces: list[bytes]) -> str:
 async def list_(paths: Paths, args: Mapping[str, Any]) -> ToolResult:
     place = paths.find(str(args.get("path") or "."))
     glob = args.get("glob")
-    wanted = _glob(str(glob)) if glob else None
+    wanted = _globs(str(glob)) if glob else None
     depth = number(args, "depth", 20 if wanted else 1, 20)
 
     def work(stop: threading.Event) -> ToolResult:
@@ -101,8 +104,8 @@ async def list_(paths: Paths, args: Mapping[str, Any]) -> ToolResult:
         looked_at = 0
         for path, is_dir in _walk(paths, place, depth, stop):
             looked_at += 1
-            if wanted is None or (not is_dir and wanted.fullmatch(
-                    str(path.relative_to(place.path)))):
+            below = path.relative_to(place.path).parts
+            if wanted is None or (not is_dir and any(_fits(below, one) for one in wanted)):
                 found.append(paths.show(path) + ("/" if is_dir else ""))
             if len(found) >= MAX_ENTRIES or looked_at >= MAX_LOOKED_AT:
                 return ToolResult("ok", "\n".join(found), cut=True)
@@ -133,32 +136,49 @@ def _walk(paths: Paths, place: Place, depth: int, stop: threading.Event) -> Iter
                 continue  # it is gone, or was replaced by a link
 
 
-def _glob(text: str) -> re.Pattern[str]:
-    """`*` stays within a folder, `**/` crosses them. A pattern without `/`
-    is for the name, in any folder."""
-    if len(text) > 200 or text.count("**") > 2 or text.count("*") > 8:
-        raise Wrong("the glob is too long or has too many *")
-    out = [] if "/" in text else ["(?:.*/)?"]
-    for part in re.findall(r"\*\*/|\*\*|\*|\?|\{[^{}]*\}|[^*?{]+|\{", text):
-        if part == "**/":
-            out.append("(?:.*/)?")
-        elif part == "**":
-            out.append(".*")
-        elif part == "*":
-            out.append("[^/]*")
-        elif part == "?":
-            out.append("[^/]")
-        elif part.startswith("{") and part.endswith("}"):
-            out.append("(?:" + "|".join(map(re.escape, part[1:-1].split(","))) + ")")
+def _globs(text: str) -> list[list[str]]:
+    """A glob as patterns for the parts of a path, one list for each choice of
+    its braces. Without `/` it is for the name, in any folder."""
+    if len(text) > MAX_GLOB:
+        raise Wrong(f"a glob has at most {MAX_GLOB} characters")
+    found: list[str] = []
+    left = [text]
+    while left:
+        one = left.pop()
+        if braces := re.search(r"\{([^{}]*)\}", one):
+            left += [one[:braces.start()] + choice + one[braces.end():] for choice in braces[1].split(",")]
         else:
-            out.append(re.escape(part))
-    return re.compile("".join(out))
+            found.append(one)
+        if len(found) + len(left) > MAX_GLOBS:
+            raise Wrong(f"the braces of a glob stand for at most {MAX_GLOBS} choices")
+    return [(one.removeprefix("/") if "/" in one else f"**/{one}").split("/") for one in found]
+
+
+def _fits(parts: Sequence[str], wanted: Sequence[str]) -> bool:
+    """Part by part, so that no pattern can take long: `*` stays in its part,
+    and `**` is any number of parts. If a later part does not fit, only the
+    last `**` has to take one more."""
+    at = step = 0
+    again: tuple[int, int] | None = None
+    while at < len(parts):
+        if step < len(wanted) and wanted[step] == "**":
+            step += 1
+            again = at, step
+        elif step < len(wanted) and fnmatchcase(parts[at], wanted[step]):
+            at, step = at + 1, step + 1
+        elif again:
+            at, step = again[0] + 1, again[1]
+            again = at, step
+        else:
+            return False
+    return all(one == "**" for one in wanted[step:])
 
 
 async def search(paths: Paths, rg: str, env: Mapping[str, str], args: Mapping[str, Any],
                  keep: int) -> ToolResult:
-    """ripgrep's search. Matches in refused files are dropped here, by the
-    same rule that read and list go by."""
+    """ripgrep's search. It does not open refused files: how much there is of
+    its output would say something about them. What it still finds in one is
+    dropped here, by the same rule that read and list go by."""
     pattern = str(args["pattern"])
     if not pattern or "\0" in pattern or "\n" in pattern:
         raise Wrong("the pattern is one line of text")
@@ -174,7 +194,9 @@ async def search(paths: Paths, rg: str, env: Mapping[str, str], args: Mapping[st
         argv.append("--ignore-case")
     if glob := args.get("glob"):
         argv.append(f"--glob={glob}")
-    argv += ["--glob=!.git", "--regexp", pattern, "--", os.path.join(".", *place.parts)]
+    # These count more than the glob above, wherever they stand.
+    argv += [f"--iglob=!{name}" for name in paths.refused]
+    argv += ["--regexp", pattern, "--", os.path.join(".", *place.parts)]
     done = await procs.run(argv, cwd=place.root, env=env, keep=keep)
     text = _matches(paths, place.root, done.out, names_only)
     if done.code in (0, 1) or done.cut:

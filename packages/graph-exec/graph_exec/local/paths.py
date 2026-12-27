@@ -3,28 +3,31 @@
 A path is resolved first, symbolic links included, and then has to lie inside
 one of the roots and to have no refused name in it. It is opened one component
 at a time without following links, so a link that is put there in between does
-not lead out either. Programs that open files themselves (rg, git) are given
-the resolved path; for them that last step does not hold.
+not lead out either. ripgrep opens files by itself; it is given the resolved
+path, and that last step does not hold for it.
 """
 
 from __future__ import annotations
 
 import fnmatch
 import os
+import re
 import stat
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-# Names that often hold secrets, and git's own folder: its config can hold a
+# Names that often hold secrets, and git's own folders: their config can hold a
 # token in a remote's address. Any file or folder with such a name is refused,
-# with all that is in it.
+# with all that is in it. `*` and `?` as in a shell, in any case.
 REFUSED = (
-    ".git", ".env", ".env.*", ".envrc", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx",
-    "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", ".ssh", ".gnupg", ".aws", ".azure", ".kube",
-    ".docker", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".htpasswd", ".git-credentials",
-    "credentials", "credentials.json", "service-account*.json", "secrets.json", "secrets.toml",
-    "secrets.y*ml", "*.tfstate", "*.tfstate.*",
+    "*.git", ".git-credentials", ".gitconfig", ".env*", "*.env", "*.pem", "*.pem.*", "*.pem~",
+    "*.key", "*.key.*", "*.key~", "*.p8", "*.p12", "*.pfx", "*.jks", "*.kdbx", "id_rsa*",
+    "id_ed25519*", "id_ecdsa*", "id_dsa*", ".ssh", ".gnupg", ".aws", ".azure", ".kube", "kubeconfig*",
+    "*.kubeconfig", ".docker", ".dockercfg", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".htpasswd",
+    "credentials", "credentials.json", ".credentials.json", "application_default_credentials.json",
+    "service-account*.json", "auth.json", "secrets.json", "secrets.toml", "secrets.y*ml", "*.tfstate",
+    "*.tfstate.*", "*.tfvars", "*.tfvars.json",
 )
 
 
@@ -55,9 +58,12 @@ class Paths:
         if not self.roots or not all(root.is_dir() for root in self.roots):
             raise ValueError("every root must be a folder that exists")
         self.also_read = Path(os.path.realpath(also_read)) if also_read else None
-        self._refuse = tuple(pattern.lower() for pattern in (*REFUSED, *refuse))
-        if any("/" in pattern or not pattern for pattern in self._refuse):
-            raise ValueError('a refused name is one name, such as "*.sqlite", without "/"')
+        self.refused = tuple(pattern.casefold() for pattern in (*REFUSED, *refuse))
+        # ripgrep gets them too, and reads brackets and braces in its own way.
+        if any(not pattern.strip() or set(pattern) & set("/\\[]{}\0") for pattern in self.refused):
+            raise ValueError('a refused name is one name, such as "*.sqlite", without "/", '
+                             "brackets or braces")
+        self._refused = re.compile("|".join(map(fnmatch.translate, self.refused)))
 
     @property
     def home(self) -> Path:
@@ -65,7 +71,7 @@ class Paths:
 
     def refused_name(self, parts: Iterable[str]) -> str | None:
         for part in parts:
-            if any(fnmatch.fnmatchcase(part.lower(), pattern) for pattern in self._refuse):
+            if self._refused.match(part.casefold()):
                 return part
         return None
 
@@ -95,6 +101,24 @@ class Paths:
                 return Place(root, parts)
         raise Refused(f"{text} is outside the folders this server reads: "
                       + ", ".join(map(str, self.roots)))
+
+    def holds(self, path: Path) -> bool:
+        """Whether someone who can write in the roots can decide what `path`
+        is: the file, or a folder or link on the way to it, is in one."""
+        at, left, links = Path("/"), [*reversed(path.absolute().parts[1:])], 0
+        while left:
+            part = left.pop()
+            step = at.parent if part == ".." else at / part
+            if any(root in step.parents for root in self.roots):
+                return True
+            if step.is_symlink() and links < 40:
+                links += 1
+                target = Path(os.readlink(step))
+                left += reversed(target.parts[1:] if target.is_absolute() else target.parts)
+                at = Path("/") if target.is_absolute() else at
+            else:
+                at = step
+        return False
 
     def show(self, path: Path) -> str:
         """As the model can use it again: relative to the first root if it is

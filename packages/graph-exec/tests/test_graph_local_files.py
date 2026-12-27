@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import os
+import random
 import shutil
 import threading
+import time
 
 import pytest
 
-from graph_exec import Limits, ToolCall
-from graph_exec.local import files
-from graph_exec.local.config import Config
+from graph_exec import Limits, ToolCall, run_graph
+from graph_exec.local import files, procs
+from graph_exec.local.config import Command, Config
 from graph_exec.local.paths import Paths, Place, open_place
 from graph_exec.local.tools import LocalTools
 
@@ -72,6 +74,24 @@ async def test_what_is_not_read(tools, path, why):
             assert result.status == "denied" and why in result.reason and not result.text, tool
 
 
+@pytest.mark.parametrize("name", [
+    ".env~", ".env.local", ".envrc", "prod.env", "x.pem", "x.pem.old", "x.pem~", "server.key", "server.key.bak",
+    "AuthKey.p8", "store.jks", "terraform.tfvars", "prod.auto.tfvars.json", "x.tfstate.backup",
+    ".credentials.json", "auth.json", "application_default_credentials.json", "kubeconfig", "kubeconfig.yaml",
+    "dev.kubeconfig", ".gitconfig", ".dockercfg", "mirror.git", "ID_RSA", ".\u017f\u017fh",
+])
+async def test_names_that_often_hold_secrets(name):
+    assert Paths(["/"]).refused_name(["a", name]) == name
+
+
+@pytest.mark.parametrize("name", [
+    "environment.py", "env", "keys.py", "key.py", "monkey", "credentials.py", "auth.py", "authors.json",
+    "config.json", "digit", "gitignore", ".gitignore", ".github", "secrets.py", "template.py", "docker",
+])
+async def test_names_that_do_not(name):
+    assert Paths(["/"]).refused_name(["a", name]) is None
+
+
 async def test_the_name_of_a_link_counts_too(tools, world):
     (world / "id_rsa").symlink_to("notes.md")
     assert (await call(tools, "read", path="id_rsa")).status == "denied"
@@ -81,8 +101,9 @@ async def test_more_names_can_be_refused(world):
     tools = LocalTools(Config(roots=(world,), refuse=("*.MD",)))
     assert (await call(tools, "read", path="notes.md")).status == "denied"
     assert "notes.md" not in (await call(tools, "list")).text
-    with pytest.raises(ValueError, match="one name"):
-        Paths([world], refuse=["config/*.yaml"])
+    for wrong in ("config/*.yaml", "[a]", "{a,b}", "a\\b", " ", ""):
+        with pytest.raises(ValueError, match="one name"):
+            Paths([world], refuse=[wrong])
 
 
 async def test_a_file_that_becomes_a_link_after_the_check_is_not_followed(world):
@@ -153,6 +174,13 @@ async def test_list(tools):
     ("**/*.{md,txt}", ["innocent.txt", "link.txt", "notes.md"]),
     ("?otes.md", ["notes.md"]),
     ("*.p", [""]),
+    ("[mn]o*.md", ["notes.md"]),
+    ("/*.py", ["inner.py"]),
+    ("src/**", ["src/api.py", "src/deep/more.py"]),
+    ("**/deep/**/*.py", ["src/deep/more.py"]),
+    ("{src,lib}/{api,more}.py", ["src/api.py"]),
+    ("*.{x,{md,rst}}", ["notes.md"]),
+    ("src{,/deep}/*.py", ["src/api.py", "src/deep/more.py"]),
 ])
 async def test_globs(tools, glob, found):
     # What a link leads to is not looked at, and node_modules is not entered.
@@ -163,7 +191,47 @@ async def test_a_long_list_is_cut(tools, world, monkeypatch):
     monkeypatch.setattr(files, "MAX_ENTRIES", 2)
     result = await call(tools, "list")
     assert result.cut and result.text == "inner.py\ninnocent.txt"
-    assert (await call(tools, "list", glob="*" * 9)).status == "failed"
+
+
+@pytest.mark.parametrize("glob,says", [
+    ("x" * 201, "at most 200 characters"), ("{a,b}" * 6, "at most 32 choices"),
+    ("{" + "," * 40 + "}", "at most 32 choices"),
+])
+async def test_a_glob_that_is_too_long(tools, glob, says):
+    result = await call(tools, "list", glob=glob)
+    assert result.status == "failed" and says in result.reason
+
+
+@pytest.mark.parametrize("glob", [
+    "*?*?*?*?*?*?*?*!", "*a" * 99 + "!", "*" * 199 + "!", "**/" * 60 + "!", "**/*a/" * 30 + "!",
+    "{*a*a*a*a*a*a!,*a*a*a*a*a*a?!}{,x}{,y}{,z}",
+])
+async def test_no_glob_takes_long(tools, world, glob):
+    """One that did held up the whole server, its time limit and its end."""
+    (world / ("a" * 250)).write_text("")
+    deep = world.joinpath(*["a" * 20] * 18)
+    deep.mkdir(parents=True)
+    (deep / ("a" * 250)).write_text("")
+    began = time.monotonic()
+    assert (await call(tools, "list", glob=glob)).text == ""
+    assert time.monotonic() - began < 1
+
+
+def test_globs_fit_as_if_every_way_was_tried():
+    def fits(parts, wanted):
+        if not wanted:
+            return not parts
+        if wanted[0] == "**":
+            return fits(parts, wanted[1:]) or bool(parts) and fits(parts[1:], wanted)
+        return bool(parts) and wanted[0] in ("*", parts[0]) and fits(parts[1:], wanted[1:])
+
+    pick, seen = random.Random(3), set()
+    for _ in range(4_000):
+        parts = pick.choices("ab", k=pick.randint(1, 6))
+        wanted = pick.choices(["a", "b", "*", "**", "**"], k=pick.randint(1, 6))
+        assert files._fits(parts, wanted) == fits(parts, wanted), (parts, wanted)
+        seen.add(fits(parts, wanted))
+    assert seen == {True, False}
 
 
 async def test_work_in_a_thread_has_ended_before_a_cancellation_goes_on():
@@ -193,6 +261,48 @@ async def test_search(tools):
         "src/api.py:1-one", "src/api.py:2:secret word here", "src/api.py:3-three"]
     assert (await call(tools, "search", pattern="no such")).text == ""
     assert (await call(tools, "search", pattern="def", glob="*.md")).text == ""
+
+
+@needs_rg
+@pytest.mark.parametrize("more", [{}, {"glob": "*"}, {"glob": ".env"}, {"files": True}])
+async def test_a_search_says_nothing_about_refused_files(world, more):
+    """Whether there was too much output must not depend on what is in them."""
+    (world / "deep/.AWS").mkdir(parents=True)
+    for name in (".env", "deep/.AWS/config", "deep/x.PEM", "names.sqlite"):
+        (world / name).write_text("hunter2\n" * 1_000)
+    tools = LocalTools(Config(roots=(world,), refuse=("*.SQLite",)), limits=Limits(output_chars=30))
+    result = await call(tools, "search", pattern="hunter2", **more)
+    assert (result.status, result.text, result.cut) == ("ok", "", False)
+
+
+@needs_rg
+async def test_ripgreps_own_configuration_is_not_read(world, tmp_path, monkeypatch):
+    program = tmp_path / "pre.sh"
+    program.write_text(f"#!/bin/sh\ntouch {tmp_path}/ran\n")
+    program.chmod(0o755)
+    (tmp_path / "ripgreprc").write_text(f"--pre={program}\n")
+    monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(tmp_path / "ripgreprc"))
+    result = await call(LocalTools(Config(roots=(world,))), "search", pattern="three")
+    assert result.text == "src/api.py:3:three" and not (tmp_path / "ran").exists()
+
+
+async def test_all_graphs_together_run_only_so_many_programs(world, monkeypatch):
+    running, most = 0, 0
+
+    async def run(argv, **_):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0.02)
+        running -= 1
+        return procs.Done(0, "", "", False)
+
+    monkeypatch.setattr(procs, "run", run)
+    commands = (Command("look", ("x",), read_only=True),)
+    tools = LocalTools(Config(roots=(world,), commands=commands), limits=Limits(max_parallel=3))
+    graph = {"nodes": [{"id": f"n{i}", "tool": "look"} for i in range(5)]}
+    results = await asyncio.gather(*(run_graph(graph, tools, Limits(max_parallel=3)) for _ in range(4)))
+    assert all(result.ok for result in results) and most == 3
 
 
 @needs_rg
