@@ -99,6 +99,19 @@ same 409 semantics.
 - Fires are not idempotency-keyed: each fire is a new run whose provenance
   carries `(schedule_name, fired_at)`; the control plane deduplicates via
   run records/events as it already must for cron.
+- **A one-shot (`at`) whose run is skipped is put off, not lost.** A recurring
+  schedule has a next fire; a one-shot has none. A run that started counts as
+  the fire, however it ended. A skipped one is tried again:
+  - when the day's budget is spent: after the reset at 00:00 UTC, spread over
+    five minutes, and the day after if it is spent again;
+  - when a run is in the way (the instance is busy, no free run slot, or the
+    rest of the budget is held for running runs): five minutes later.
+  - Seven days after the first try it gives up, with an error in the log. The
+    binding stays, `enabled: false`. The count starts anew with the container.
+  - Only the job moves: `next_fire_at` shows the new time, while the file keeps
+    `at`. After a restart the wake-up is therefore tried at once.
+  - The run's provenance has `scheduled_for` next to `fired_at`. The prompt
+    stays verbatim and does not say that it comes late.
 
 ## 5a. Externally fired bindings (`managed-schedules-external-fire/v1`)
 
@@ -150,7 +163,8 @@ only when it comes back `true`.
   (previous content restored) and the PUT returns 500 — the store never
   claims a binding the scheduler doesn't hold.
 - Missed fires while the container was down are **not** replayed
-  (`misfire_grace_time` stays default). Catch-up semantics are a routine
+  (`misfire_grace_time` stays default). A one-shot is the exception: it fires
+  as soon as it can. Catch-up semantics are a routine
   policy — MiraRun's, not MiraGen's. For externally fired bindings (§5a)
   MiraGen has no misfire behavior at all; the control plane owns it.
 

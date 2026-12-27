@@ -6,12 +6,14 @@ import hmac
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
@@ -912,6 +914,13 @@ async def _notify_budget_exceeded(used: int, limit: int) -> None:
         await handler(_profile.name, message)
 
 
+class SkippedRun(Enum):
+    """Why a scheduled run was not started."""
+
+    OVER_BUDGET = "daily budget"
+    BUSY = "instance busy or no free run slot"
+
+
 async def run_agent_scheduled(
     prompt: str,
     *,
@@ -919,7 +928,8 @@ async def run_agent_scheduled(
     provenance: RunProvenance | None = None,
     stamp: bool = True,
     instance: str | None = None,
-) -> None:
+    notify_skip: bool = True,
+) -> SkippedRun | None:
     """Scheduler-triggered run (cron, interval, startup, or a managed
     binding). Handles on_complete side effects — for managed fires too, by
     decision: uniform with profile fires. The daily budget applies to every
@@ -929,7 +939,10 @@ async def run_agent_scheduled(
     `instance` (a trigger's / binding's opt-in) makes the fire a turn of that
     named instance — serialized on it, and conversing with its history on the
     model tier. Admission overflow skips the fire with a warning, exactly like
-    a budget-exceeded skip: the next fire will try again."""
+    a budget-exceeded skip: the next fire will try again.
+
+    Returns why the run was skipped, or None when it was started, however it
+    ended. `notify_skip=False`: the skip was already reported today."""
     assert _profile is not None
     logger.info(f"[{_profile.name}] scheduled run triggered ({trigger})")
 
@@ -937,18 +950,18 @@ async def run_agent_scheduled(
     if budget is not None and budget[0] >= budget[1]:
         used, limit = budget
         logger.warning(f"[{_profile.name}] daily token budget exceeded ({used}/{limit}) — skipping scheduled run")
-        if _profile.limits.on_exceeded == "notify":
+        if _profile.limits.on_exceeded == "notify" and notify_skip:
             try:
                 await _notify_budget_exceeded(used, limit)
             except Exception as e:
                 logger.error(f"[{_profile.name}] budget-exceeded notify failed: {e}", exc_info=True)
-        return
+        return SkippedRun.OVER_BUDGET
 
     try:
         release = _acquire_run_slot(instance)
     except RunBusy as e:
         logger.warning(f"[{_profile.name}] scheduled run skipped: {e}")
-        return
+        return SkippedRun.BUSY
 
     if stamp and _profile.inject_timestamp:
         prompt = _stamp_prompt(prompt)
@@ -976,10 +989,10 @@ async def run_agent_scheduled(
         logger.info(f"[{_profile.name}] scheduled run complete")
     except RunCancelled:
         logger.info(f"[{_profile.name}] scheduled run stopped on request")
-        return
+        return None
     except Exception as e:
         logger.error(f"[{_profile.name}] scheduled run failed: {e}", exc_info=True)
-        return
+        return None
     finally:
         release()
 
@@ -995,12 +1008,13 @@ async def run_agent_scheduled(
                 f"[{_profile.name}] scheduled run ended in status '{final.status}', "
                 "not 'succeeded' — skipping on_complete"
             )
-            return
+            return None
 
     try:
         await _handle_on_complete(output, run_id=record.run_id if record else None)
     except Exception as e:
         logger.error(f"[{_profile.name}] on_complete failed: {e}", exc_info=True)
+    return None
 
 
 # Alias — kept so existing imports of `run_agent_cron` (e.g. in tests) don't break.
@@ -1014,8 +1028,19 @@ run_agent_cron = run_agent_scheduled
 # never collide. Design record: docs/design/managed-schedules.md.
 
 
+# A one-shot whose run is skipped is put off: no later fire makes up for it.
+ONE_SHOT_RETRY = timedelta(minutes=5)  # a run in the way ends by itself
+ONE_SHOT_RESET_SPREAD_S = 300  # so that not every agent starts at 00:00 sharp
+ONE_SHOT_GIVES_UP = timedelta(days=7)  # after the first try
+
+
 def _managed_job_id(name: str) -> str:
     return f"managed:{name}"
+
+
+def _booked_for(spec: ScheduleSpec) -> datetime:
+    """A one-shot's own time; one without a zone is UTC."""
+    return spec.at if spec.at.tzinfo else spec.at.replace(tzinfo=timezone.utc)
 
 
 def _apscheduler_trigger(spec: ScheduleSpec):
@@ -1026,15 +1051,19 @@ def _apscheduler_trigger(spec: ScheduleSpec):
     if spec.at is not None:
         # One-shot: a past `at` fires promptly rather than being silently
         # dropped by a misfire window.
-        run_date = spec.at if spec.at.tzinfo else spec.at.replace(tzinfo=timezone.utc)
         floor = datetime.now(timezone.utc) + timedelta(seconds=2)
-        return DateTrigger(run_date=max(run_date, floor))
+        return DateTrigger(run_date=max(_booked_for(spec), floor))
     return APIntervalTrigger(seconds=spec.every_s)
 
 
-async def _run_managed_schedule(name: str) -> None:
+async def _run_managed_schedule(
+    name: str, first_try: datetime | None = None, told: bool = False,
+) -> None:
     """One fire of a managed binding. Reads the binding fresh so a
-    just-disabled or just-deleted binding never fires stale."""
+    just-disabled or just-deleted binding never fires stale.
+
+    For a one-shot that was put off: when it was first tried, and whether
+    its owner was told today that the budget is spent."""
     if _schedule_store is None:
         return
     binding = _schedule_store.get(name)
@@ -1047,14 +1076,24 @@ async def _run_managed_schedule(name: str) -> None:
     prov["fired_at"] = datetime.now(timezone.utc).isoformat()
     if binding.metadata:
         prov["schedule_metadata"] = dict(binding.metadata)
-    await run_agent_scheduled(
+    if binding.schedule.one_shot:
+        # Next to fired_at, this shows a wake-up that came late.
+        prov["scheduled_for"] = _booked_for(binding.schedule).isoformat()
+    skipped = await run_agent_scheduled(
         binding.prompt,
         trigger="managed",
         provenance=RunProvenance.model_validate(prov),
         stamp=False,  # completed prompt, dispatched verbatim
         instance=binding.instance,
+        notify_skip=not told,
     )
-    if binding.schedule.one_shot:
+    if not binding.schedule.one_shot or _schedule_store.get(name) != binding:
+        # A one-shot changed or booked again under its name meanwhile is
+        # another wake-up, with a job of its own: not this fire's to touch.
+        return
+    if isinstance(skipped, SkippedRun):
+        _put_off_one_shot(binding, skipped, first_try, told)
+    else:
         # Fired once: the binding removes itself, mirroring the tool
         # contract ("fires once, then deletes"). Best-effort — a crash
         # between fire and delete re-fires promptly on restart, which the
@@ -1067,18 +1106,70 @@ async def _run_managed_schedule(name: str) -> None:
         _drop_managed_job(name)
 
 
+def _next_try(skipped: SkippedRun, now: datetime) -> datetime:
+    """When a skipped one-shot is worth trying again."""
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if (
+        skipped is SkippedRun.OVER_BUDGET
+        and tokens_used_since(_run_store, today, budget_model(_profile))
+        >= _profile.limits.tokens_per_day
+    ):
+        return today + timedelta(days=1, seconds=random.uniform(0, ONE_SHOT_RESET_SPREAD_S))
+    # Busy, or a budget that is not spent but reserved for runs still going.
+    return now + ONE_SHOT_RETRY
+
+
+def _put_off_one_shot(
+    binding: ScheduleBinding, skipped: SkippedRun, first_try: datetime | None, told: bool,
+) -> None:
+    """Try a skipped one-shot again later. Only its job moves: the file keeps
+    the time it was booked for, so after a restart it is tried at once."""
+    now = datetime.now(timezone.utc)
+    again = _next_try(skipped, now)
+    # Not counted from the booked time: after a long stop every wake-up is
+    # overdue, and all but the first may find the agent busy.
+    first_try = first_try or now
+    if again > first_try + ONE_SHOT_GIVES_UP:
+        logger.error(
+            f"wake-up '{binding.name}' was due {_booked_for(binding.schedule).isoformat()} and "
+            f"its run could still not start ({skipped.value}) — giving up; the binding is "
+            "kept, disabled"
+        )
+        _schedule_store.save(
+            binding.model_copy(update={"enabled": False, "version": binding.version + 1})
+        )
+        _drop_managed_job(binding.name)
+        return
+    logger.warning(
+        f"wake-up '{binding.name}' put off to {again.isoformat()} ({skipped.value})"
+    )
+    told = (told or skipped is SkippedRun.OVER_BUDGET) and again.date() == now.date()
+    _add_managed_job(binding, DateTrigger(run_date=again), first_try=first_try, told=told)
+
+
+def _add_managed_job(binding: ScheduleBinding, trigger, **put_off) -> None:
+    options = {}
+    if binding.schedule.one_shot:
+        # By default the scheduler drops a fire that is a second late, or that
+        # comes while an earlier run under the same name is still going.
+        options = {"misfire_grace_time": None, "max_instances": 100}
+    _scheduler.add_job(
+        _run_managed_schedule,
+        trigger,
+        args=[binding.name],
+        kwargs=put_off,
+        id=_managed_job_id(binding.name),
+        replace_existing=True,
+        **options,
+    )
+
+
 def _reconcile_managed_job(binding: ScheduleBinding) -> None:
     """Make the scheduler match one binding: enabled → (re)registered job,
     disabled or externally fired → no job. Raises on scheduler failure
     (callers roll back)."""
     if binding.fires_here:
-        _scheduler.add_job(
-            _run_managed_schedule,
-            _apscheduler_trigger(binding.schedule),
-            args=[binding.name],
-            id=_managed_job_id(binding.name),
-            replace_existing=True,
-        )
+        _add_managed_job(binding, _apscheduler_trigger(binding.schedule))
     else:
         _drop_managed_job(binding.name)
 
