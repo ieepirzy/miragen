@@ -1,7 +1,8 @@
 # The native harness
 
-Status: proposed (2026-12-26). This note is the design; the code follows in its
-own pull requests. Part of #175 and #178, and a first step for #250.
+Status: proposed (2026-12-27, after two rounds of review). This note is the
+design; the code follows in its own pull requests. Part of #175 and #178, and a
+first step for #250.
 
 ## What it is
 
@@ -23,8 +24,9 @@ average at 45% lower cost per task. With lower-tier models on one benchmark the
 result reversed: the vendor harnesses led by 5.1 to 6.7 points. Most of the
 saving comes from the short prompt and the single tool: putting one vendor's
 prompt and tools back raised cost by 52% and 67%. Letting the model edit its
-context adds less (see [the view](#the-conversation-a-complete-log-and-an-editable-view)).
-These are the authors' own numbers and nobody has repeated them yet.
+context adds less (see [the
+view](#the-conversation-a-complete-log-and-an-editable-view)). These are the
+authors' own numbers and nobody has repeated them yet.
 
 **Make every part replaceable.** [Hermes Agent][hermes] (Nous Research, MIT)
 hands each plugin one context object with `register_*` methods, and its rule is
@@ -45,7 +47,7 @@ The core is the loop, the log, the limits and the plugin host. Everything else
 is a plugin, also what we ship.
 
 ```
-take the session's lock; close what the last turn left open
+take the session's lock; close what the last turn left open, and tell the hooks
 input.received
 until the model replies without a tool call and turn.finishing agrees:
     stop at a hard limit: cancelled, budget, steps, time
@@ -68,18 +70,17 @@ automatic summary.
 
 ## Plugins
 
-A plugin can register six kinds of thing.
+A plugin can register five kinds of thing.
 
 | Part | How many | Gets | Returns |
 |---|---|---|---|
 | `model` | exactly one | system text, messages, tools | text, calls, usage |
-| `runner` | at most one | a command, a clean environment, where to write | exit code |
 | `tool` | any | the call's arguments | the result |
-| `prompt` | any | facts about the session | text for the system prompt, once per session |
+| `prompt` | any | facts about the agent | text for the system prompt, made once when the profile loads |
 | `view` | any | the entries of the conversation | an edited list of them |
 | `hook` | any | its state and an event | its new state and an answer |
 
-What we ship is built from the same six:
+What we ship is built from the same five:
 
 | Plugin | Parts | On by default | What it does |
 |---|---|---|---|
@@ -87,15 +88,15 @@ What we ship is built from the same six:
 | `basics` | prompt | yes | a few sentences on how the loop works |
 | `memory-packet` | hook | yes | MiraGen's per-run memory packet |
 | `output-cap` | hook, order 100 | yes | cuts long results in the middle, keeps the rest in a file |
-| `stall-guard` | hook, order 0 | yes | warns, then stops, when nothing new comes in |
+| `stall-guard` | hook, order 0 | yes | warns when nothing new comes in |
 | `meter` | hook, order 100 | yes | one line on tokens, budget and time |
-| `local-runner` | runner | with a shell | bash in the agent's container |
 | `shell` | tool | with a shell | `shell(command, timeout_s)` |
 | `trim` | view, order 0 | yes | replaces old results when the context is nearly full |
-| `transcript` | view, prompt | no, needs a shell | the model edits its own context |
 | `command-hooks` | hook | no | hooks as scripts, without a package |
 | `tasks` | tool, hook | no | a task list outside the conversation |
-| `guided` | prompt | no | a short working method, for weaker models |
+
+Planned, each in a pull request of its own: `transcript` (the model edits its own
+context, off by default) and `guided` (a short working method for weaker models).
 
 They register through the same call as a third-party plugin and import nothing
 from the harness but its public module, `miragen.harness.native.api`. A test
@@ -103,51 +104,41 @@ checks both. If a built-in needs a private back door, the API is wrong.
 
 ### The API
 
-This is all of it. What is not here, a plugin cannot rely on.
+**The contract is one file**,
+[`miragen/harness/native/api.py`](../../miragen/harness/native/api.py) (it comes
+with the first code): every type, field and method a plugin can rely on, with
+its rules. What is not there, a plugin cannot rely on. This is the overview.
 
-**At load**, `register(r)` gets:
+**At load**, `register(r)` gets the plugin's own typed settings, some facts
+about the agent, and `r.model`, `r.tool`, `r.prompt`, `r.view`, `r.hook`,
+`r.event`, `r.on_close` and `r.run`.
 
-| | |
-|---|---|
-| `r.settings`, `r.facts` | the plugin's own typed settings; agent name, whether it has a shell, the profile's folder, window, output limit, temperature, effort |
-| `r.model(fn)` | async: a request to a reply. Raises `Unavailable`, `ContextFull` or `RequestRejected` for what the core can act on |
-| `r.runner(fn)` | async: `(command, run)` to an exit; `run(argv)` starts the process, the core owns its end |
-| `r.tool(fn)` | name, docstring and parameters are what the model sees. A parameter annotated `Call` is filled in by the core and not shown |
-| `r.prompt(text, order=0)` | negative order: before the profile's instructions |
-| `r.view(fn, order=0)` | a `View` to a list of entries, or nothing |
-| `r.hook(event, fn, kind="observe", match="*", scope="turn", order=0, timeout_s=5, on_failure="closed")` | see [hooks](#hooks-with-state) |
-| `r.event(name)` | declares an event of its own, `<plugin>.<name>` |
-| `r.on_close(fn)` | called once when the agent shuts down: close connections here |
-| `r.run(argv, stdin, timeout_s)` | start a program outside any call; needs `run_code` |
-
-**During a call**, a tool that asks for a `Call` gets:
+**During a call**, a tool that asks for a `Call` gets its ids, the plugin's own
+folder in the session, and
 
 | | |
 |---|---|
-| `id`, `instance`, `run_id` | |
-| `dir` | the plugin's own folder in the session. What does not fit in a state goes here, and moves with the session |
-| `await update(scope, fn)` | the plugin's state, changed by `fn(state) -> state` in one step; returns the new state |
-| `await dispatch(tool, args)` | call another enabled tool; see [below](#calling-tools-from-a-tool) |
-| `tools()` | the enabled tools with their schemas |
-| `await ask(event, **data)` | ask the deciding hooks about an event of its own: nothing, or why not |
-| `await command(text, timeout_s)` | run a command with the enabled runner |
+| `update` | change the plugin's state in one step |
+| `dispatch`, `dispatches_left`, `time_left`, `tools` | call another enabled tool; see [below](#calling-tools-from-a-tool) |
+| `ask` | ask the deciding hooks about an event of its own |
+| `command` | run a command; needs the permission `run_code` |
 
-**Events**, and what a hook may answer. Every event also has `instance`,
-`run_id`, `step` and `dir`. Any kind of hook may answer with a new `state`.
+**Events**, and what a hook may answer. Any kind of hook may answer with a new
+`state`.
 
-| Event | Fields | Any kind | `change` | `decide` |
+| Event | About | Any kind | `change` | `decide` |
 |---|---|---|---|---|
-| `input.received` | `text`, `context` (MiraGen's memory packet) | `note` | | |
-| `tool.starting` | `call_id`, `parent_id`, `tool`, `args` | | `args` | `deny` |
-| `tool.finished` | the same, `outcome`, `text`, `file` | `note` | `text`, `keep`, `discard` | |
-| `step.finished` | `calls`, `context_tokens`, `window_tokens`, `input_tokens`, `cached_tokens`, `spent_tokens`, `budget_tokens`, `elapsed_s`, `limit_s` | `note` | | `stop` |
-| `turn.finishing` | `text`, `sent_back` | | | `deny` |
-| `turn.finished` | `reason`, `text`, `spent_tokens` | | | |
-| `<plugin>.<name>` | `data` | | | `deny` |
+| `input.received` | the message, and MiraGen's memory packet | `note` | | |
+| `tool.starting` | the call | | `args` | `deny` |
+| `tool.finished` | the call, its outcome, text and structured content | `note` | `text`, `structured`, `keep`, `discard` | |
+| `step.finished` | the calls of the step, context, tokens, time | `note` | | `stop` |
+| `turn.finishing` | the answer the model wants to give | | | `deny` |
+| `turn.finished` | how the turn ended | | | |
+| `<plugin>.<name>` | what the plugin says | | | `deny` |
 
-`outcome` is `ok`, `failed`, `denied` (by a hook or the gate, so it never ran),
-`cancelled` (the turn ended before it ran) or `unknown` (the turn ended while it
-ran).
+An `outcome` is `ok`, `failed`, `denied` (it never ran: a hook, the gate or the
+check of its arguments refused it), `cancelled` (called off before it ran) or
+`unknown` (called off while it ran).
 
 ### Writing one
 
@@ -180,7 +171,8 @@ plugin = Plugin(name="lab-bench", api=1, settings=Settings, register=register)
 
 The place is taken before the call and not counted after it. So a hundred calls
 at once get exactly as many samples as there are, and one that a person refuses
-gives its place back.
+gives its place back. It keeps the ids of the calls and not their number, for a
+[reason](#reserving).
 
 ```toml
 [project.entry-points."miragen.native"]
@@ -213,8 +205,7 @@ profile with the plugin's name in the message:
 - not installed, or two packages that claim one name, or the name of a built-in;
 - another plugin API version than this build supports;
 - settings that do not fit its schema;
-- something it needs is missing: a permission the profile does not give
-  (`run_code`), or a part no enabled plugin provides (`shell` needs a `runner`);
+- it needs a permission the profile does not give (`run_code`);
 - two plugins for a part that exists once, or two tools with one name;
 - an event that neither the core nor an enabled plugin raises, or an answer
   its kind of hook cannot give;
@@ -240,7 +231,6 @@ takes the harness with it. What happens depends on what was lost:
 | Part | Then |
 |---|---|
 | `model` | the turn fails: `model_error` |
-| `runner` | the command failed; its processes are killed; the model is told |
 | `tool` | a failed call, in the run record and to the model |
 | `prompt` | the profile does not load: an agent must not run with half its instructions |
 | `view` | the previous view stays |
@@ -248,8 +238,9 @@ takes the harness with it. What happens depends on what was lost:
 
 **A hook or view that did not answer in time is not called again in that turn,
 and counts as failed every time.** So a guard that hangs once blocks, and does
-not disappear. A *tool* or *command* that reaches its own time limit is an
-ordinary result, and the next call is made as usual.
+not disappear. The other hooks of its plugin go on. A *tool* or *command* that
+reaches its own time limit is an ordinary result, and the next call is made as
+usual.
 
 A plugin that blocks a thread for ever keeps that thread: containment in one
 process ends there. Running plugins in their own process is the answer to that,
@@ -260,16 +251,16 @@ and it is left to #250.
 | | Default | At most |
 |---|---|---|
 | a turn | 600 s, or `spec.harness.turn_timeout_s` | |
-| a hook | 5 s | 600 s |
+| a hook, from when it runs | 5 s | 30 s; 600 s for `turn.finishing` and a plugin's own events, where a hook may run the tests |
 | a view | 5 s | 5 s |
 | importing and registering a plugin | 10 s each | |
-| a command | 120 s | `spec.native.command_ceiling_s` (3,600 s), and what is left of the turn |
+| a command | 120 s | the `timeout_max_s` of `shell` (3,600 s), and what is left of the turn |
 | any other tool | what is left of the turn | |
 | all hooks after a turn has ended | 15 s together | |
 | a result, for the model | 8,000 or 40,000 characters (`output-cap`) | 100,000 |
 | a result, for the tool that dispatched it | | 1,000,000 characters |
 | dispatched calls | | 200 in a step, 8 at once |
-| a note / a state / a saved text | | 20,000 characters / 32 KB / 8 MB |
+| notes that come together / a state / a saved text | | 20,000 characters / 32 KB / 8 MB |
 
 **Waiting for a person does not count** against the turn, up to
 `approval_timeout_s` for each approval. A wait that is longer than the profile
@@ -367,11 +358,12 @@ the other hooks left it.
 lasts as long as the conversation and is in the log. `instance`, for what should
 survive a session rotation, is a reserved name: no plugin needs it yet.
 
-**One at a time.** All hooks of a session, and every `update`, run under one
-short lock. It is never held while a tool runs or a person is asked. A tool does
-not return state, because by then others may have changed it: it calls
-`update(scope, fn)`, which applies `fn` to the state as it is now. A plugin's
-hooks and tools that name the same scope share one state.
+**One at a time.** Each state has a lock of its own, held while one hook has the
+state or one `update` changes it, never while a tool runs or a person is asked.
+So a slow hook holds up only the calls that need its answer. A tool does not
+return state, because by then others may have changed it: it calls `update`,
+which applies a function to the state as it is now. A plugin has one state for
+each scope, which its hooks and tools share, and can have more by name.
 
 **Limits.** JSON, at most 32 KB, written only when it changed. A plugin that
 has to remember more keeps files in its `dir`. A state that contains one of the
@@ -393,10 +385,23 @@ hook.
 ### Reserving
 
 `tool.starting` is the place to take something that is limited, and
-`tool.finished` the place to give it back. The core promises the second for
-**every** call that got the first, once, with an `outcome`: also when a later
-hook or a person refuses it, when the turn is cancelled, and after a crash.
-[The example](#writing-one) does this.
+`tool.finished` the place to give it back. [The example](#writing-one) does
+this. The core promises:
+
+- **`tool.finished` is sent at least once, to every hook that matches, for every
+  call that got as far as `tool.starting`**: also when a hook or a person refuses
+  the call, when it or the turn is called off, and after a crash.
+- A hook that crashed or did not answer hears it once more when the next turn
+  begins. So does one that had no time left after a turn was stopped.
+- A hook can hear the end of a call whose start it never saw, because another
+  hook refused it first, and it can hear an end twice. **So keep call ids, never
+  a counter.** An id is used once in a session, also with a provider that numbers
+  its calls anew in every reply.
+- An event that comes late carries the `run_id` of its call, not of the turn
+  that sends it. A reservation needs `session` scope to be there still.
+
+`turn.finished` is promised in the same way. For a turn whose process died, the
+next turn sends it, with the reason `interrupted`.
 
 ### Changing and removing
 
@@ -404,6 +409,11 @@ A hook may change a call's arguments before it runs and a result before it is
 first seen, never anything already sent. The model's own reply stays as it wrote
 it. When arguments were changed, the result says so, and the log has both
 versions.
+
+**Structured content goes the same way as text.** A tool can give both, and a hook
+that cleans only the text would leave a secret in the other. So the event
+carries both, and structured content is dropped unless every `change` hook that
+is asked about the call gives it back.
 
 When a hook changes a result, the core keeps the original beside it, so the
 record stays complete. That is wrong for a hook that removes a secret, so a
@@ -414,7 +424,8 @@ what the hook would have removed.
 
 A redacting hook that sets `discard` can promise that what it removes does not
 reach the model, the provider, the log, the saved outputs, the run record or a
-tool that dispatched the call. It cannot promise more. The arguments of the call
+tool that dispatched the call. What a hook before it answered is in the log only
+as a length, for the same reason. It cannot promise more. The arguments of the call
 are logged as the model wrote them, a hook that runs before it has seen the
 original, and the command itself may have written the secret to a file.
 
@@ -427,7 +438,7 @@ wrapper means:
 
 ```
 <miragen-note from="stall-guard">
-Nothing new in 6 steps. After 6 more the turn is stopped.
+Nothing new in 6 steps. Try something else, or say what is missing and stop.
 </miragen-note>
 ```
 
@@ -458,9 +469,10 @@ native:
 ```
 
 The script gets `{"api": 1, "state": …, "event": {…}}` on stdin and prints the
-answer: `{"state": …, "deny": "…"}`. The fields are the same as in Python.
-Printing nothing means nothing to say. A non-zero exit, other output or a
-timeout is a failure, with the rules above.
+answer: `{"state": …, "deny": "…"}`. The fields are the same as in Python. Each
+hook has a state of its own. Two that name the same `state:` share one, which a
+pair that reserves and gives back needs. Printing nothing means nothing to say.
+A non-zero exit, other output or a timeout is a failure, with the rules above.
 
 A profile that names a command makes the container run it, so this plugin needs
 `run_code`, like the shell.
@@ -483,26 +495,26 @@ a script could not.
   cost by 14% and 26% with two models and moved success by no detectable
   amount, even though there the cut text was lost ([arXiv 2612.05657][tax]).
   Without a shell the model cannot open the file, so the cap is 40,000 there.
-  It leaves dispatched calls alone: the tool that asked needs all of it.
+  It is not asked about dispatched calls: the tool that asked needs all of it.
 - **`meter`** (`step.finished`, observe): one line. `spent` counts what
   `limits.tokens_per_run` counts (`budget_tokens`). The limit itself is in the
   core.
   ```
   step 12 | context 48.2k of 200k | spent 310k of 2.0M (+21k) | cached 88% | 6m of 60m
   ```
-- **`stall-guard`** (`step.finished`, decide): counts steps in a row that
-  brought nothing new. A step is new if a result has lines this turn has not
-  seen (at least 64 characters and 10% of the text), or if a call not tried
-  before finished without output, as a write does. It remembers the last 1,000
-  lines and calls as short hashes. It warns at half its limit and then stops
-  with `stalled`. The conversation is kept, and the next message continues it.
+- **`stall-guard`** (`step.finished`, observe): counts steps in a row that
+  brought nothing new, and leaves a note after 6. **It only warns.** A call that
+  was not tried before in this turn is new, whatever it prints; so is a repeated
+  one whose result has lines this turn has not seen (at least 64 characters and
+  10% of the text). It remembers the last 1,000 lines and calls as short hashes.
 
-  The idea and the two thresholds are from [arXiv 2612.29384][livelock], but
-  the rule is not the same, so its results do not carry over: there the guard
-  counts whole context windows without news, here steps within one turn. The
-  paper also shows the risk. In one setting its guard stopped all ten real
-  runs, while six of ten separate unguarded runs of the same tasks succeeded.
-  The limit (12 steps) is our guess until we have measured it.
+  The idea and the two thresholds are from [arXiv 2612.29384][livelock], where
+  the guard stops the run. The paper also shows the risk. In one setting it
+  stopped all ten real runs, while six of ten separate unguarded runs of the
+  same tasks succeeded. Our own first rule, which did not look at the call,
+  would have stopped 20 measurements in a row at the twelfth. Budget, steps and
+  time are hard limits in the core. A guard that stops comes when we have
+  measured one.
 
 ## Tasks
 
@@ -543,31 +555,39 @@ async def survey(call: Call, samples: list[str]) -> str:
 ```
 
 **An inner call is gated like any other**: hooks, approval, run record, log. The
-log names its parent call. Nothing is approved because its parent was.
+log names its parent call. Nothing is approved because its parent was. **A call
+that needs a person's approval does not run**: it comes back as `not_run`, with
+"needs approval, call it directly". The model can then make it itself, and a
+person sees one call with its reason, not a row of them out of a graph.
 
 **Its result is for the tool, not for the model.** `dispatch` returns a `Result`
-with a `status` (`ok`, `failed`, or `not_run` for a refused call), the full
-`text`, and `structured` when the tool gave structured content. There is no
-output cap, no time stamp and no approver's note in it, so JSON stays JSON.
-Beyond 1,000,000 characters the text is cut, and `cut` says so. When a hook
-changed the text, `structured` is left out: the hook did not see it. The log
-keeps a long inner result as a file. Notes that hooks and approvers add to inner
-calls go to the model, after the result of the outer call.
+with a `status` (`ok`, `failed`, or `not_run` with the reason), the full `text`,
+and `structured` when the tool gave structured content. There is no output cap,
+no time stamp and no note in it, so JSON stays JSON. Beyond 1,000,000 characters
+the text is cut, and `cut` says so. The log keeps a long inner result as a file.
+Notes that hooks add to inner calls go to the model, after the result of the
+outer call. Whatever is wrong with a call (no such tool, arguments that do not
+fit, one call too many) is a result and not an exception.
 
-**Limits.** 200 inner calls in a step, 8 at once; a call that waits for a person
-keeps its place among the 8. A tool that was itself dispatched cannot dispatch.
-Cancelling the outer call cancels the inner ones, and nothing can be dispatched
-after it has ended.
+**Limits.** 200 inner calls in a step, 8 at once. A tool that was itself
+dispatched cannot dispatch. `dispatches_left` and `time_left` tell an engine when
+to return what it has. An inner call can be called off alone, for a node with a
+time limit of its own: its hooks hear `unknown` if it had started, else
+`cancelled`, before the tool that dispatched it goes on. Calling off the outer
+call ends the inner ones, and nothing can be dispatched after it has ended.
 
-An approval that a person gives while the call waits works: that inner call
-waits, the others go on, and the clock of the turn stands still. With
-`approval_delivery: async` the gateway would run an approved call after the
-turn, outside the log and the hooks. The native harness refuses such a profile.
+**Which tools only read.** An engine wants to know what it may run side by side.
+A tool can say at registration that it changes nothing; the default is that it
+may. That is a claim. The profile overrules it (`read_only_tools`, a glob to true
+or false, and false wins), and what an MCP server says about its own tools does
+not count until the profile repeats it. The flag comes with the schemas in
+`call.tools()`. It never decides whether a call is allowed.
 
 This is the seam for a graph of tool calls that the model submits in one piece
 and gets one filtered result for. `call.tools()` gives the engine the schemas to
 check a graph against before it starts. The engine itself is a package of its
-own. It becomes a tool plugin here, and other harnesses can reach it over MCP.
+own (#291). It becomes a tool plugin here, and other harnesses can reach it over
+MCP.
 
 ## The shell
 
@@ -587,6 +607,10 @@ adopts what detaches itself, so a new session or an empty environment does not
 hide a process from it. (Linux only.) A server has to be started and used within
 one command; there is no background work in this version.
 
+**Another place to run commands**, such as a remote sandbox, is a tool of a
+plugin: switch `shell` off and enable that one. How `shell` starts a command is
+a seam inside the harness, and becomes public with the second runner.
+
 ## The conversation: a complete log and an editable view
 
 This is where Freehand and MiraGen disagree. Freehand lets the model rewrite
@@ -603,20 +627,15 @@ can read that, so that the same provider gets its own words back.
 entries join it at the end.
 
 The split is in the core from the start, because resuming, snapshots and `trim`
-need it. Letting the *model* edit the view is a plugin, `transcript`, and off
-by default. The evidence for it is thinner than for the rest: when *Freehand*
-replaced it with a summary at 90% of the window, accuracy did not change on
-either benchmark, and cost rose by 18% on one and by about 5% on the other,
-where the difference was not significant ([section 5.2][freehand]). It pays on
-very long runs. With `transcript` on, the view is also a file, one entry per
-line, and the model may edit it with the shell:
+need it. Letting the *model* edit the view is a [planned plugin](#plugins),
+`transcript`, off by default. The evidence for it is thinner than for the rest:
+when *Freehand* replaced it with a summary at 90% of the window, accuracy did
+not change on either benchmark, and cost rose by 18% on one and by about 5% on
+the other, where the difference was not significant ([section 5.2][freehand]).
+It pays on very long runs.
 
-| The model can | How |
-|---|---|
-| drop an entry | delete its line; a call goes together with its results |
-| shorten a result or a reply | change `text` |
-| leave itself a summary | add `{"role": "note", "text": "…"}` |
-| get the original back | write `{"id": N}` |
+A `view` plugin can drop an entry, shorten a result or a reply, add a note, and
+bring the original back.
 
 A changed entry is a new line in the log that names the one it replaces, and
 the new list of numbers is logged too. Every request can therefore be rebuilt
@@ -625,11 +644,11 @@ looking at.
 
 The core checks an edit as a whole, whoever made it. It must use known entries,
 keep each call next to its results, and leave the user's words alone: they can
-be dropped, not rewritten, and the current task cannot be dropped. A summary the
-model leaves itself is sent [as a note](#notes), so it is labelled as one and
-not as the user's words. **An edit that fails is refused with the reason, and
-the previous view stays.** If the provider refuses the first request after an
-edit, the edit is undone and the model is told.
+be dropped, not rewritten, and the current task cannot be dropped. A summary is
+sent [as a note](#notes), so it is labelled as one and not as the user's words.
+**An edit that fails is refused with the reason, and the previous view stays.**
+If the provider refuses the first request after an edit, the edit is undone and
+the model is told.
 
 ### Prompt caching
 
@@ -650,8 +669,7 @@ broken many of them itself ([arXiv 2612.25352][frames]). So:
 - With no edit, each request is the previous one plus new entries. A test
   compares the bytes on the wire.
 - An edit breaks the cache from the edited entry on. That is worth it when it
-  removes a lot, and not one line at a time. The prompt of `transcript` says
-  so, and the meter shows the cached share.
+  removes a lot, and not one line at a time. The meter shows the cached share.
 
 ### When the context is full
 
@@ -673,6 +691,7 @@ needs to hear how it ended. So the log has a line at each stage of a call:
 | `asked` | before any hook sees it |
 | `started` | after the gate said yes, right before it runs; with the arguments as they are then. Synced to disk |
 | `ended` | with its outcome, before the `tool.finished` hooks |
+| a hook's answer, or its failure | after each hook that said something |
 | the result | after them |
 
 Whenever a turn ends, and again when the next one starts, the core closes what
@@ -681,9 +700,11 @@ is open. It runs nothing again:
 | The log has | The model reads | `outcome` |
 |---|---|---|
 | no line for the call | not run: the turn ended first | (no event) |
-| `asked` | not run: the turn ended before it was allowed | `cancelled` |
+| `asked` | not run: it was called off before it was allowed | `cancelled` |
 | `started` | it was running; whether it took effect is not known. Look before repeating it. For a tool that dispatched others: how each of those ended | `unknown` |
-| `ended` | how it ended, and that its result is lost | (was sent) |
+| `ended` | how it ended, and that its result is lost | the same again, for the hooks without a line of their own for this call |
+
+Then it tells the hooks what they have missed ([the promise](#reserving)).
 
 A process that dies while it writes can leave half a line at the end. That line
 is dropped: nothing it says has taken effect. Other lines are written but not
@@ -699,18 +720,15 @@ after a move (#177).
   of a turn, a rotation or an export. A second process gets "in use" and
   changes nothing. This works between processes on one machine; a network file
   system may not support it.
-- **An owner line.** The first time a process works on a session it writes
-  `{"k": "owner", "generation": N + 1, "by": "<random id of the process>"}`. A
-  process that then finds a newer owner than itself refuses the turn
-  (`taken_over`) for as long as it lives. So the process that started last wins,
-  and the old one never writes again.
-- **A closing line.** `close_session(directory)` waits for no one: it fails if
-  the lock is taken. It writes `{"k": "closed", "generation": N}` and returns
-  `N`. From then on this copy refuses turns and rotations. Now it can be copied.
-- **Opening the copy.** `reopen_session(directory, generation=N)` checks that the
-  last line is that closing line and writes an owner line with `N + 1`. To give
-  up on a move, reopen the original instead. **Never both**: the lock cannot see
-  another machine, so whoever moves a session must decide which copy lives.
+- **An owner line.** A process gets a start number from a counter in the runs
+  folder when it starts. The first time it works on a session it writes
+  `{"k": "owner", "generation": N + 1, "start": <its number>}`. A process whose
+  number is lower than the owner's refuses the turn (`taken_over`), **also when it
+  has never touched the session before**. So the process that started last wins,
+  and an old one that is still finishing its work never takes a session back. A
+  rotation carries both numbers on.
+- **A closing line**, `closed`, is reserved for moving a session (#177). Nothing
+  writes it yet; a process that finds one refuses turns and rotations.
 
 **When the log was changed by something else**, the turn ends as `log_changed`,
 and the session refuses turns from then on, also after a restart: a file
@@ -719,7 +737,8 @@ log for a look. The harness compares the file's size and place at each line and
 its hash between turns, as long as it runs. That finds accidents. **It does not
 protect against a hostile command**: that runs as the same user, and could
 rewrite the log, hook state included, and make the process restart. The answer
-to that is a second user ([open question](#open-questions)).
+to that is a second user in the container. For this version, finding accidents is
+enough.
 
 ### On another machine
 
@@ -733,36 +752,33 @@ names of environment variables.
 outputs hold whatever a command printed or a tool returned, so a snapshot of a
 session can carry a secret that way. Treat it like the workspace itself.
 
+**What a move needs** (#293) is there or planned:
+
+| It asks a harness for | Here |
+|---|---|
+| the name of its format | the log's format number |
+| its own files | the session's directory; `work/` and `home/` are the agent's and follow the rules for those |
+| problems to solve before a move | a log marked as changed, or of another format; a state newer than its plugin, or a plugin that is missing (the log names plugins and versions); a call without a result |
+| `close` and `reopen` | with #177. The line `closed` is reserved |
+
+Every new profile field is under `spec`, which that design compares as a whole.
+The generation here counts owners on one machine and is not its epoch.
+
 ### As an instance snapshot
 
 Side questions (#267), prefix exports (#273) and moving a session (#177) share
-one type, the instance snapshot (proposed in #285): a conversation cut at a
-complete step, as PydanticAI's stored messages. A native session gives one with
-a pure function of its log: read the lines up to the cut, take the view as it
-was there, write it as messages.
+one type, the instance snapshot (#285): a conversation cut at a complete step. A
+native session gives one with a pure function of its log. One rule belongs here:
+**the cut is made in the log**, because after an edit the start of today's view
+is not what the model saw then. Read the lines up to the cut, take the view as it
+was there, and write it as messages, each with MiraGen's own id of its run.
 
-- **A message per entry.** A reply is the provider's own when the `pydantic-ai`
-  plugin made it (that is how it is stored), else its text and calls. Results
-  and notes become the parts of one request, with the system text as its
-  `instructions`. Every message carries the time from the log and MiraGen's own
-  id of its run, so no turn has to be guessed from times.
-- **The same rule for a complete step**: every call has its result. Step 0 of a
-  run is what its first request held; step *n* is what the request after *n*
-  complete steps held. A call that a crash left open is not complete until the
-  core has [closed it](#stops-and-crashes).
-- **The view as it was, not as it is.** After an edit, the start of today's
-  view is not what the model saw then. So the cut is made in the log and not in
-  the finished list of messages, and the number of the step comes from the log
-  too: counting it in the messages would miss steps that were edited out. A
-  reader who wants what happened, and not what was sent, gets every original
-  entry instead.
-- **Runs that failed or were stopped are there**, unlike in PydanticAI's
-  history, because the log keeps them.
+### How long it is kept
 
-A snapshot is for reading and for asking from. It does not hold the tool
-definitions, the hook and task state or the saved outputs. So a side question
-that wants the cached prefix takes the tools from the log's `setup` line, and
-moving a session moves its directory, not a snapshot.
+A session's directory goes with its instance. What a one-off run leaves (its log
+and saved outputs) goes with its run record: the next one-off run deletes what
+belongs to no record any more. If #289 is merged first, its retention setting
+takes the place of this rule.
 
 ## How a turn ends
 
@@ -770,12 +786,13 @@ moving a session moves its directory, not a snapshot.
 |---|---|---|
 | answer | a complete reply without a tool call that no hook sends back | `succeeded` |
 | `budget`, `max_steps`, `turn_timeout` | a hard limit | `failed`, with the reason as `exit_reason` |
-| `stalled`, or a hook's own word | a hook's stop | the same |
+| a hook's own word | a hook's stop | the same |
 | `not_accepted`, `hook_failed`, `plugin_failed` | see above | the same |
 | `refused` | the provider or the model declined to answer | the same |
 | `cut_off`, `no_answer` | the reply hit the output limit, or was empty, three times in a row | the same |
 | `context_full`, `model_error` | the provider did not take the request, or failed | the same |
-| `log_changed`, `closed`, `taken_over` | see [one writer](#one-writer-at-a-time) | the same |
+| `in_use`, `taken_over`, `closed`, `log_changed` | see [one writer](#one-writer-at-a-time) | the same |
+| `log_format` | another version of MiraGen wrote the log | the same |
 | cancelled | run-cancel/v1 | `abandoned`, `cancelled` |
 
 **A cut-off or refused reply is never a success**, although it has no tool call
@@ -788,10 +805,11 @@ a 429 or a 5xx twice, within seconds. If the model part then raises
 inside the turn's time. After that the turn ends as `model_error`, and the next
 message continues the conversation.
 
-A stopped turn hands its usage, tool calls and last text back with the error, so
-that they can be put on the run record. Recording them for failed runs is a
-change to all harnesses and not part of this work; until then only `exit_reason`
-is new there.
+A stopped turn hands its usage, tool calls and last text back with the error.
+Putting those on the record of a failed run is a change to all harnesses and
+comes separately (`fix/failed-run-usage`). **Until it is merged, a run that was
+stopped for `budget` counts as 0 against `tokens_per_day`.** `exit_reason` is
+recorded already.
 
 ## Where safety lives
 
@@ -829,9 +847,9 @@ spec:
   harness: {posture: engineer, env_passthrough: [CI], turn_timeout_s: 3600}
   native:
     plugins: {}
+    read_only_tools: {"crm_get_*": true}
     context_window_tokens: 200000
     effort: high
-    command_ceiling_s: 3600
 ```
 
 - **A new contract level.** `native:` or `spec.native` implies the next free
@@ -889,13 +907,13 @@ These are the supported places (#178). A gap here is a bug report.
 Not supported: patching the loop, writing to the log, importing anything but
 `miragen.harness.native.api`. The log carries a format version and may be read.
 
-**Help for weaker models** is a choice of plugins, made per profile: `guided`,
-`tasks`, an earlier `trim`, a lower `output-cap`, more tools. In one study compacting
-earlier made runs 1.47 to 1.70 times as expensive and lowered success by 13% to
-24%, though not every one of those differences was statistically detectable
-([arXiv 2612.05657][tax]). So `trim` acts late, at 80% of the window, and calls
-no model. Which models need what is a question for measurement, not for this
-note.
+**Help for weaker models** is a choice of plugins, made per profile: `tasks`,
+`guided` when it is there, an earlier `trim`, a lower `output-cap`, more tools.
+In one study compacting earlier made runs 1.47 to 1.70 times as expensive and
+lowered success by 13% to 24%, though not every one of those differences was
+statistically detectable ([arXiv 2612.05657][tax]). So `trim` acts late, at 80%
+of the window, and calls no model. Which models need what is a question for
+measurement, not for this note.
 
 ## One model for two levels
 
@@ -907,7 +925,7 @@ trust rule and errors (`miragen/plugins.py`):
 |---|---|---|
 | entry-point group | `miragen.harnesses` | `miragen.native` |
 | chosen by | `spec.model` prefix | `spec.native.plugins` |
-| provides | how to build it, and how to delete an instance's files | the six parts above |
+| provides | how to build it, and how to delete an instance's files | the five parts above |
 
 This work only makes the factory's harness table data, with `native` as its
 first entry. Still open in #250: reading the `miragen.harnesses` group,
@@ -922,6 +940,9 @@ process, and harnesses that are not a conversation.
 | hooks on the request to the model | they break the prompt cache unseen |
 | hooks as a URL or a prompt | a hook can call a URL itself. A call to a model that counts against the budget is missing; it comes with the first plugin that needs one |
 | background commands | a command ends with its call. Work that outlives a turn needs rules for its end and its cost first |
+| a person's approval inside a dispatched call | the model makes the call itself; see [above](#calling-tools-from-a-tool) |
+| a stall guard that stops | it would have stopped healthy work; see [above](#the-stall-guard-the-meter-and-the-output-cap-are-hooks) |
+| a public `runner` part | there is one runner |
 | state that survives a rotation | the name `instance` is reserved |
 | replacing a built-in tool | switch it off and add your own under another name |
 | a memory part | hooks on `input.received` and `turn.finished`, some tools and `on_close` are one |
@@ -952,12 +973,14 @@ is the likeliest next plugin.
 
 By how good the evidence is and how much depends on it:
 
-1. the core, the plugin host, hooks with state, and the built-ins `shell`,
+1. the core, the plugin host, hooks with state, and the built-ins `pydantic-ai`,
+   `basics` and `memory-packet`: a whole turn, without a shell;
+2. commands (`run_code`, `Call.command`, `r.run`) and the built-ins `shell`,
    `output-cap`, `meter`, `stall-guard`, `trim` and `command-hooks`;
-2. `tasks`;
-3. an example plugin as a package of its own, and the conformance tests for
+3. `tasks`;
+4. an example plugin as a package of its own, and the conformance tests for
    plugin authors;
-4. `transcript`, in its own pull request: the most code and the most risk for
+5. `transcript` and `guided`. The first is the most code and the most risk for
    the smaller gain.
 
 ## How we will judge it
@@ -976,19 +999,11 @@ Fixed before any measurement:
   the ratio lies below 1.
 - **By tier.** Frontier and lower-tier models are reported apart, each with and
   without `guided` and `tasks`. `transcript` is judged by itself, on long runs.
-- **Also reported.** Stall stops, and how many of those tasks succeed when run
-  again without the guard.
+- **Also reported.** Stall warnings, and what became of the runs that got one.
 
 If native is not cheaper on a tier, that tier keeps its current harness, and
 native stays what it is for: domain agents and models without a harness of
 their own. No comparison has been run yet.
-
-## Open questions
-
-- Hiding the log from the shell needs a second user in the container, which is
-  a change to the image. Is detection enough?
-- Logs and full outputs are kept until the instance is deleted. How long should
-  those of one-off runs live?
 
 [freehand]: https://arxiv.org/abs/2612.02442
 [hermes]: https://github.com/NousResearch/hermes-agent
