@@ -21,6 +21,7 @@ importers.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +44,24 @@ LEGACY_EVENT_SCHEMAS = {
 EVENTS_SUFFIX = ".events.jsonl"
 
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def well_formed(value: Any) -> Any:
+    """`value` with every half of a surrogate pair in its strings (object
+    keys included) replaced by U+FFFD. Tool output and model text hold one
+    now and then. JSON can escape it, but it has no UTF-8 form, so an answer
+    with it cannot be sent: one such event would make every page that holds
+    it, and the run's own record, unreadable for good."""
+    if isinstance(value, str):
+        return _LONE_SURROGATE.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {well_formed(key): well_formed(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [well_formed(item) for item in value]
+    return value
+
+
 def events_path(root: Path, run_id: str) -> Path:
     """The run's event stream file. Both tiers use the run store root, so
     executor- and model-tier streams live in the same namespace."""
@@ -61,7 +80,9 @@ def iter_event_lines(path: Path) -> Iterator[tuple[int, dict[str, Any] | None]]:
                 continue
             line_no += 1
             try:
-                yield line_no, json.loads(line)
+                event = json.loads(line)
+                # Lines written before the writer replaced these itself.
+                yield line_no, well_formed(event) if "\\ud" in line.lower() else event
             except ValueError:
                 yield line_no, None
 
@@ -93,7 +114,11 @@ class EventWriter:
         payload.setdefault("ts", datetime.now(timezone.utc).isoformat())
         payload["seq"] = self._last_seq
         payload["schema"] = EVENT_SCHEMA
-        self._fh.write(json.dumps(payload, default=str) + "\n")
+        line = json.dumps(payload, default=str)
+        if "\\ud" in line:
+            # Parsed again: `default=str` may have made strings of its own.
+            line = json.dumps(well_formed(json.loads(line)))
+        self._fh.write(line + "\n")
         self._fh.flush()
 
     def __enter__(self) -> "EventWriter":
