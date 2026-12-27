@@ -87,7 +87,7 @@ _REVISION = re.compile(r"\^?[A-Za-z0-9_@][A-Za-z0-9_./@{}^~+-]{0,250}")
 # Set for every call, over any configuration file.
 _CONFIG = {
     "core.fsmonitor": "false", "core.hooksPath": os.devnull, "core.pager": "cat",
-    "log.showSignature": "false", "status.submoduleSummary": "false",
+    "status.submoduleSummary": "false",
     "safe.bareRepository": "explicit", "color.ui": "false", "core.quotePath": "false",
 }
 _PROGRAMS = r"^(filter\..*\.(clean|smudge|process|required)|diff\.(.*\.)?(command|textconv|external))$"

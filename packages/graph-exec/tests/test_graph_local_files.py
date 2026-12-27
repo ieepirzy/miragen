@@ -197,13 +197,17 @@ async def test_search(tools):
 
 @needs_rg
 @pytest.mark.parametrize("args", [
-    {"pattern": "--pre=touch hacked"}, {"pattern": "x", "glob": "--pre=touch hacked"},
-    {"pattern": "x", "path": "--pre=touch"}, {"pattern": "-f/etc/passwd"},
+    {"pattern": "PRE"}, {"pattern": "one", "glob": "PRE"}, {"pattern": "one", "path": "PRE"},
+    {"pattern": "-f/etc/passwd"}, {"pattern": "--files"},
 ])
-async def test_nothing_the_model_writes_is_a_flag_for_ripgrep(tools, world, args):
-    result = await call(tools, "search", **args)
+async def test_nothing_the_model_writes_is_a_flag_for_ripgrep(tools, world, tmp_path, args):
+    """`--pre` runs a program on every file."""
+    program = tmp_path / "pre.sh"
+    program.write_text(f'#!/bin/sh\ntouch {tmp_path}/hacked\ncat "$1"\n')
+    program.chmod(0o755)
+    result = await call(tools, "search", **{k: v.replace("PRE", f"--pre={program}") for k, v in args.items()})
     assert not result.text or result.status == "failed"
-    assert not (world / "hacked").exists()
+    assert not (tmp_path / "hacked").exists()
 
 
 @needs_rg

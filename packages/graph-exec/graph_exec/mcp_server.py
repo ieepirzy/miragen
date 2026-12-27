@@ -158,11 +158,8 @@ def http_app(service: Service, token: str, hosts: Sequence[str]) -> ASGIApp:
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
-        async with manager.run():
-            try:
-                yield
-            finally:
-                await service.close()
+        async with manager.run():  # when it ends, it cancels its requests and waits for them
+            yield
 
     return Guard(Starlette(routes=[Route("/mcp", _Endpoint(manager))], lifespan=lifespan),
                  token)

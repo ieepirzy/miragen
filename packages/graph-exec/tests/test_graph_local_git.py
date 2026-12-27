@@ -103,6 +103,20 @@ async def test_refused_files_are_left_out_and_named(tools, repo):
     assert "-KEY=hunter" not in await ok(tools, "show", "HEAD")
 
 
+async def test_a_refused_file_that_got_another_name_is_still_left_out(tools, repo):
+    """git shows a rename as one change, under the new name."""
+    rest = "".join(f"line {i}\n" for i in range(20))
+    (repo / ".env").write_text(f"KEY=old-secret\n{rest}")
+    sh(repo, "commit", "-qam", "longer")
+    sh(repo, "mv", ".env", "config.txt")
+    (repo / "config.txt").write_text(f"KEY=none\n{rest}")
+    sh(repo, "commit", "-qam", "move")
+    assert "old-secret" in sh(repo, "show", "HEAD"), "git does not see a rename here"
+    for args in (["show", "HEAD"], ["show", "-M", "HEAD"], ["diff", "HEAD~1"]):
+        text = await ok(tools, *args)
+        assert "KEY=none" in text and "old-secret" not in text
+
+
 async def test_a_merge_does_not_show_them_either(tools, repo):
     sh(repo, "checkout", "-qb", "side", "HEAD~1")
     (repo / ".env").write_text("KEY=hunter6\n")
@@ -161,6 +175,23 @@ EVERY = [
     ["ls-files", "-m"], ["ls-files", "--others", "--exclude-standard"], ["branch", "-vv"],
     ["show", "HEAD:a.py"], ["diff", "--stat"], ["diff", "--word-diff"],
 ]
+
+
+async def test_a_signature_does_not_start_a_program(tools, repo, tmp_path):
+    program = tmp_path / "gpg.sh"
+    program.write_text("#!/bin/sh\ncat >/dev/null\n"
+                       f"case \"$*\" in *--verify*) touch {tmp_path}/verified;; esac\n"
+                       "printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'\n"
+                       "echo '[GNUPG:] SIG_CREATED ' >&2\n")
+    program.chmod(0o755)
+    sh(repo, "config", "gpg.program", str(program))
+    sh(repo, "config", "log.showSignature", "true")
+    sh(repo, "commit", "--allow-empty", "-qSkey", "-m", "signed")
+    for args in (["log", "-n", "1"], ["show", "HEAD"], ["show", "-s", "HEAD"]):
+        assert "signed" in await ok(tools, *args)
+    assert not (tmp_path / "verified").exists()
+    sh(repo, "log", "-n", "1")
+    assert (tmp_path / "verified").exists(), "nothing to be stopped here"
 
 
 async def test_a_repository_cannot_start_a_program(tools, repo, tmp_path, monkeypatch):

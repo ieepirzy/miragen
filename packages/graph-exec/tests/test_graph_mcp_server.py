@@ -15,6 +15,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import uvicorn
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
@@ -213,8 +214,12 @@ async def test_a_graph_over_http_and_a_stop_in_the_middle(project):
         await gone(started)
 
 
-def test_http_needs_a_token(project, monkeypatch, capsys):
+def test_http_needs_a_token(project, monkeypatch):
     monkeypatch.delenv(TOKEN_ENV, raising=False)
+    with pytest.raises(SystemExit, match="needs a token of 24 characters"):
+        main(["--root", str(project), "--http", "127.0.0.1:1"])
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **more: pytest.fail("it was started"))
+    monkeypatch.setenv(TOKEN_ENV, "x" * 23)
     with pytest.raises(SystemExit, match="needs a token of 24 characters"):
         main(["--root", str(project), "--http", "127.0.0.1:1"])
     monkeypatch.setenv(TOKEN_ENV, TOKEN)
@@ -230,6 +235,13 @@ def test_a_home_folder_is_no_default(project, monkeypatch):
     with pytest.raises(ConfigError, match="say which folders"):
         build(Config())
     assert build(Config(roots=(project,))).tools.read_only
+
+
+async def test_the_operators_time_limit(project):
+    sleep = Command("sleep", (sys.executable, "-c", "import time; time.sleep(60)"))
+    service = build(Config(roots=(project,), commands=(sleep,), time_limit_s=1))
+    result = await service.run({"nodes": [{"id": "a", "tool": "sleep"}, READ | {"id": "b", "needs": ["a"]}]})
+    assert text(result).startswith("timeout: a (the graph is over its limit of 1 s; it may have taken effect)")
 
 
 def test_the_definition_stays_the_same(project):

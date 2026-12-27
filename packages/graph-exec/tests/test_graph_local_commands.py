@@ -151,6 +151,9 @@ def test_the_file(tmp_path):
     (tests,) = config.commands
     assert (tests.name, tests.argv, tests.read_only) == ("tests", ("pytest", "-q"), True)
     assert tests.allows("-k") and tests.allows("tests/x.py") and not tests.allows("x tests/x.py")
+    # A pattern for names that happens to match a flag does not allow the flag.
+    names = Command("x", ("x",), (re.compile(r"[\w./-]+"),))
+    assert names.allows("a-b/c.py") and not names.allows("--delete")
 
 
 @pytest.mark.parametrize("text,says", [
