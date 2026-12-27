@@ -807,8 +807,8 @@ message continues the conversation.
 
 A stopped turn hands its usage, tool calls and last text back with the error.
 Putting those on the record of a failed run is a change to all harnesses and
-comes separately (`fix/failed-run-usage`). **Until it is merged, a run that was
-stopped for `budget` counts as 0 against `tokens_per_day`.** `exit_reason` is
+comes separately (#306). **Until it is merged, a run that was stopped for
+`budget` counts as 0 against `tokens_per_day`.** `exit_reason` is
 recorded already.
 
 ## Where safety lives
@@ -973,8 +973,9 @@ is the likeliest next plugin.
 
 By how good the evidence is and how much depends on it:
 
-1. the core, the plugin host, hooks with state, and the built-ins `pydantic-ai`,
-   `basics` and `memory-packet`: a whole turn, without a shell;
+1. a whole turn without a shell, in three pull requests: the core, the plugin
+   host, hooks with state, `basics` and `memory-packet`; the model plugin
+   `pydantic-ai`; and tools that call tools;
 2. commands (`run_code`, `Call.command`, `r.run`) and the built-ins `shell`,
    `output-cap`, `meter`, `stall-guard`, `trim` and `command-hooks`;
 3. `tasks`;
