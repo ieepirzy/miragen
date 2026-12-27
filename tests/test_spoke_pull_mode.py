@@ -24,6 +24,7 @@ from miragen.daemon.spoke.hub import (
     HubClient,
     HubRefused,
     HubUnavailable,
+    OpenRun,
 )
 from miragen.daemon.spoke.loop import Spoke, workload_name
 from tests.spoke_fakes import (
@@ -314,9 +315,14 @@ def test_an_event_too_large_even_alone_does_not_keep_the_job():
 def test_draining_a_workload_ends_at_its_time_limit():
     world = World()
     name = _finished_past_its_deadline(world, events=10_000)
-    now = iter(range(0, 100_000, 20))
+    now = iter(range(100_000))
     world.spoke.monotonic = lambda: float(next(now))
-    world.spoke._drain_runs(next(iter(world.spoke.workloads)))
+    (intent_id,) = world.spoke.workloads
+    passes = 1
+    while not world.spoke._drain_runs(intent_id):
+        world.spoke._new_turns()
+        passes += 1
+    assert 3 <= passes <= 6  # 10 seconds each, 30 in all, and a little per pass
     assert 1 < len(_relayed(world)) < 10_000
     assert world.spoke.runs == {}
     world.spoke.tick()
@@ -382,8 +388,8 @@ def _fleet(count: int, *, kind: str = "launch") -> tuple[World, list[str], list[
     return world, names, hosts
 
 
-# Under the hub's 60-second lease, with room for the calls to the hub itself.
-_TICK_LIMIT = 50.0
+# All limits together. The hub calls a spoke stale after 120 seconds.
+_TICK_LIMIT = 65.0
 
 
 def test_slow_agents_take_a_bounded_part_of_a_tick():
@@ -458,7 +464,10 @@ def test_one_ending_workload_does_not_take_the_time_of_the_next():
     world.spoke.watch()
     assert agents.now <= 11
     assert hosts[1] in agents.answered
-    assert not world.k8s.objects["jobs"]
+    assert list(world.k8s.objects["jobs"]) == [names[0]]  # asked again later
+    for _ in range(4):
+        world.spoke.tick()
+    assert not world.k8s.objects["jobs"]  # and let go in the end
 
 
 def test_a_stop_with_no_time_left_waits_for_the_hubs_next_offer():
@@ -487,6 +496,141 @@ def test_an_at_most_once_delivery_is_sent_even_when_the_time_is_spent():
             offered_delivery(intent, kind=kind)))
     # The turn is left for the hub to offer again; an abandon has no second offer.
     assert [kind for kind, _ in world.agent.forwarded] == ["abandon"]
+
+
+@pytest.mark.parametrize("delay", [0.21, 0.7, 1.4, 1.9, 2.3])
+@pytest.mark.parametrize("count", [6, 20])
+def test_every_healthy_run_ends_when_many_workloads_end_together(count, delay):
+    """Whatever one request takes, and however that divides a tick."""
+    world, names, hosts = _fleet(count)
+    agents = SlowAgents(world, dict.fromkeys(hosts, delay))
+    world.agent.events = [{"seq": 1, "type": "e"}]
+    world.agent.status = "succeeded"
+    for name in names:
+        world.k8s.objects["jobs"][name]["status"] = {"failed": 1}
+    for _ in range(60):
+        before = agents.now
+        world.spoke.tick()
+        assert agents.now - before <= _TICK_LIMIT
+        if not world.k8s.objects["jobs"]:
+            break
+    ended = {path for path, page in world.hub.pages
+             if page["run"]["status"] == "succeeded" and not page["events"]["events"]}
+    assert len(ended) == count
+    # Each run's end arrived before its workload was reported ended.
+    order = [what for who, what in world.timeline if who == "hub"]
+    assert [b["phase"] for _, b in world.hub.reports].count("failed") == count
+    assert order.index("events") < len(order) - 1 - order[::-1].index("observations")
+
+
+@pytest.mark.parametrize("delay", [3.0, 6.0, 9.0])
+def test_a_busy_agent_that_answers_once_a_tick_is_relayed(delay):
+    world, _, hosts = _fleet(1)
+    agents = SlowAgents(world, {hosts[0]: delay})
+    world.agent.events = [{"seq": n, "type": "e"} for n in range(1, 4)]
+    for _ in range(4):
+        world.spoke.tick()
+    assert _relayed(world) == [1, 2, 3]
+    world.agent.events.append({"seq": 4, "type": "last"})
+    world.agent.status = "succeeded"
+    for _ in range(12):
+        world.spoke.tick()
+    assert _relayed(world) == [1, 2, 3, 4]
+    assert world.hub.pages[-1][1]["run"]["status"] == "succeeded" and world.spoke.runs == {}
+    assert agents.answered
+
+
+def test_a_kept_page_is_dropped_when_the_hub_names_another_position():
+    world, _, _ = _fleet(1)
+    (run,) = world.spoke.runs.values()
+    run.page, run.after = {"events": [{"seq": 8}]}, 7
+    world.spoke._adopt_run(OpenRun(run.run_intent_id, run.intent_id, run.agent_run_id, 3))
+    assert (run.after, run.page) == (3, None)
+
+
+def test_a_page_without_an_answer_is_asked_for_in_smaller_parts_for_a_while():
+    world, _, hosts = _fleet(1)
+    agents = SlowAgents(world, {hosts[0]: 29.0})
+    (run,) = world.spoke.runs.values()
+    world.spoke.tick()
+    assert run.page_limit == 100
+    agents.delays.clear()
+    world.agent.events = [{"seq": 1, "type": "e"}]
+    world.spoke.tick()
+    assert run.page_limit == 200
+
+
+def test_deliveries_sent_once_to_dead_agents_are_bounded_together():
+    count = 7  # and a healthy one: as many as are claimed at once
+    world = World()
+    intents, hosts = [], []
+    for n in range(count + 1):
+        intents.append(world.offer())
+        world.spoke.tick()
+        hosts.append(f"10.2.0.{n + 1}")
+        world.k8s.add_pod(workload_name(UUID(intents[-1]["intent_id"])), phase="Running",
+                          state={"running": {"startedAt": "t0"}}, ip=hosts[-1])
+    agents = SlowAgents(world, dict.fromkeys(hosts[:-1], 29.0))
+    sent = [world.deliver(intent, kind="abandon") for intent in intents]
+    started = agents.now
+    for _ in range(count):
+        before = agents.now
+        world.hub.now = NOW + timedelta(seconds=agents.now - started)
+        world.spoke.tick()
+        assert agents.now - before <= _TICK_LIMIT
+        if len(world.hub.settles) == len(sent):
+            break
+    settled = {path.split("/")[2]: body for path, body in world.hub.settles}
+    assert len(settled) == count + 1
+    # The healthy one got through; the others were sent once, or not at all.
+    assert settled[sent[-1]["delivery_id"]]["status"] == "accepted"
+    assert {settled[d["delivery_id"]]["status"] for d in sent[:-1]} <= {"uncertain", "rejected"}
+
+
+def test_an_abandon_that_waits_for_the_run_to_stop_is_not_uncertain():
+    world, _, hosts = _fleet(1)
+    intent = {"organization_id": str(TENANT),
+              "intent_id": str(next(iter(world.spoke.workloads)))}
+    SlowAgents(world, {hosts[0]: 5.5})  # as long as miragen waits, and a little
+    world.spoke._turns.work = 0.0
+    delivery = world.deliver(intent, kind="abandon")
+    world.spoke.handle_delivery(ClaimedDelivery.from_json(delivery))
+    assert next(iter(world.spoke.sent_once.values()))[0] == "accepted"
+
+
+def test_the_hubs_time_does_not_make_an_agent_slow_and_is_limited():
+    world, _, _ = _fleet(30)
+    agents = SlowAgents(world, {})
+    world.agent.events = [{"seq": 1, "type": "e"}]
+    push = world.spoke.events.push_events
+
+    def slowly(*page):
+        agents.now += 3.0
+        return push(*page)
+
+    world.spoke.events = SimpleNamespace(push_events=slowly)
+    for _ in range(8):
+        before = agents.now
+        world.spoke.tick()
+        assert agents.now - before <= 30
+        assert not any(tracked.slow for tracked in world.spoke.workloads.values())
+    assert len({path for path, _ in world.hub.pages}) == 30  # every run had its turn
+
+
+def test_a_tick_without_time_for_all_says_so_once(caplog):
+    world, _, hosts = _fleet(12)
+    SlowAgents(world, dict.fromkeys(hosts, 29.0))
+    for _ in range(2):
+        caplog.clear()
+        world.spoke.tick()
+    (message,) = [r.getMessage() for r in caplog.records if "no time left" in r.getMessage()]
+    assert "10 workload(s)" in message and "mw-" in message
+
+
+@pytest.mark.parametrize("seconds", [0, -1, 11, 30])
+def test_an_agent_timeout_no_agent_would_get_is_refused(seconds):
+    with pytest.raises(SpokeConfigInvalid, match="agent_timeout_seconds"):
+        _config(agent_timeout_seconds=seconds)
 
 
 def test_a_minted_token_with_no_time_to_hand_it_over_is_kept():
@@ -848,7 +992,8 @@ def test_a_too_large_page_is_halved_until_it_fits():
     world.spoke.tick()
     world.spoke.tick()
     world.spoke.tick()
-    assert world.agent.limits[-3:] == [200, 100, 50]  # 413, 413, then it fits
+    # 413, 413, then it fits, and it stays at what fits.
+    assert world.agent.limits[1:4] == [200, 100, 50] and set(world.agent.limits[4:]) == {50}
     relayed = [e["seq"] for _, page in world.hub.pages for e in page["events"]["events"]]
     assert relayed == [1, 2, 3, 4]
 

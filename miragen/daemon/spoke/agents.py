@@ -70,6 +70,11 @@ class AgentClient:
         finally:
             self._until = before
 
+    def allow(self, seconds: float) -> None:
+        """Inside `within`: time that went to something else."""
+        if self._until is not None:
+            self._until += seconds
+
     def _send(
         self, method: str, endpoint: str, path: str, token: str, **kwargs: Any
     ) -> httpx.Response:
