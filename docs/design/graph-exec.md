@@ -74,11 +74,11 @@ failed, or always (`when`). Everything else is for the next turn.
 | `needs` | nodes that must be over first. Nodes referred to are needed anyway |
 | `each` | a list or a node: one call for each item, with `{{item}}` in `args` |
 | `when` | `ok` (default), `failed` or `always` |
-| `filter` | `grep`, `head`, `tail`, `json`, in order, on the output of **each call** that succeeded, before outputs are put together. `head` and `tail` count lines, or the items of a list that `json` gave |
+| `filter` | `grep`, `head`, `tail`, `json`, in order, on the output of **each call** that succeeded, before outputs are put together. The first three take lines, or after `json` the items of its list |
 | `show` | whether the output is in the result. Default: yes, unless another node uses it |
 | `timeout_s` | for the whole node, from its first call, up to the host's limit |
 
-The tool's description names every one of these. It is 250 tokens and the
+The tool's description names every one of these. It is 261 tokens and the
 schema about 120 (`o200k_base`), without the list of tools that the MCP server
 adds.
 
@@ -108,8 +108,11 @@ They came out of the review, where most mistakes were a case of one of them.
    off, a filter did not fit, structured content did not arrive), the node that
    refers to it does not run, and the result says why. What a single failed call
    said can be used, with `when`: it is whole, and often the reason to go on. An
-   empty value is not filled in either, and neither are `null` and `[]`:
-   `rm -r build/{{dir}}` must not run without a `dir`.
+   empty output or value is not filled in either, and neither are `null`, `[]` and
+   `{}`: `rm -r build/{{dir}}` must not run without a `dir`. And what was filtered
+   by lines is not read as a list afterwards: a JSON list on one line passes
+   `grep` whole, and a node that deletes would then go over all of it. The lines
+   of a JSON output can be looked at, but are not passed on.
 2. **A node's status is what its call said.** If a filter does not fit the output
    of a successful call, the call stays successful, the output is shown as it was,
    and the reason stands with it. Otherwise `when: failed` would repeat a change
