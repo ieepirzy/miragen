@@ -5,11 +5,11 @@ import functools
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
-import zlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -18,14 +18,17 @@ import pytest
 from miragen.migration import repository as r
 from miragen.migration.errors import CannotCarry
 from miragen.migration.repository import GitLimits, clean_config, travels
+from miragen.migration.secrets import LiveValues, SecretScan
 from miragen.migration.tree import Limits
 from tests.migration.fakes import FAKE_KEY, LIVE, address
 from tests.migration.workspace import (
+    add_pack,
     capture,
     commit,
     found,
     git,
     left_out,
+    loose_object,
     paths,
     private,
     repository,
@@ -38,15 +41,6 @@ PASSWORD = "hunter2-" + "x" * 8
 @pytest.fixture
 def repo(tmp_path):
     return repository(tmp_path / "work")
-
-
-def loose_object(repo: Path, kind: str, content: bytes) -> Path:
-    whole = f"{kind} {len(content)}\0".encode() + content
-    name = hashlib.sha1(whole).hexdigest()
-    path = repo / ".git/objects" / name[:2] / name[2:]
-    path.parent.mkdir(exist_ok=True)
-    path.write_bytes(zlib.compress(whole))
-    return path
 
 
 # ── What travels ─────────────────────────────────────────────────────────────
@@ -100,6 +94,33 @@ def in_a_cherry_pick(repo):
     assert (repo / ".git/CHERRY_PICK_HEAD").exists()
 
 
+def in_a_series_of_cherry_picks(repo):
+    conflict(repo)
+    git(repo, "checkout", "-q", "other")
+    commit(repo, "second.txt", "second")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "cherry-pick", "other~1", "other", ok=False)
+
+
+def in_a_rebase_with_patches(repo):
+    conflict(repo)
+    git(repo, "rebase", "--apply", "other", ok=False)
+
+
+def with_no_commit_yet(repo):
+    git(repo, "checkout", "-q", "--orphan", "new")
+
+
+def with_a_branch_that_is_gone_at_origin(repo):
+    # What `git fetch --prune` leaves when origin has another default branch now.
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/gone")
+
+
+def with_a_file_that_will_be_added(repo):
+    (repo / "later.txt").write_text("x")
+    git(repo, "add", "-N", "later.txt")
+
+
 def with_a_stash_and_a_note(repo):
     (repo / "tracked.txt").write_text("stashed")
     git(repo, "stash", "-q")
@@ -123,8 +144,10 @@ def with_a_split_index_and_excludes(repo):
     git(repo, "update-index", "--assume-unchanged", "tracked.txt")
 
 
-@pytest.mark.parametrize("state", [in_a_merge, in_a_rebase, in_a_cherry_pick, with_a_stash_and_a_note,
-                                   packed, with_a_split_index_and_excludes], ids=lambda s: s.__name__)
+@pytest.mark.parametrize("state", [
+    in_a_merge, in_a_cherry_pick, with_a_stash_and_a_note, packed, with_a_split_index_and_excludes,
+    with_no_commit_yet, with_a_branch_that_is_gone_at_origin, with_a_file_that_will_be_added,
+], ids=lambda state: state.__name__)
 def test_a_repository_goes_on_where_it_was(state, repo, tmp_path):
     state(repo)
     captured = capture(repo)
@@ -161,8 +184,6 @@ def test_a_shallow_a_sha256_and_a_nested_repository_travel(repo, tmp_path):
     ("refs", "branches"), ("refs/heads/a/b", "refs/heads/.env"), ("refs/tags/v1", "refs/tags/v1.lock"),
     ("logs/HEAD", "logs/.x/y"), ("info", "lfs"), ("info/exclude", "info/.env"),
     ("info/attributes", "info/grafts"), ("info/sparse-checkout", "info/x/exclude"),
-    ("rebase-merge/done", "rebase-merge/a/b"), ("rebase-apply/0001", "rebase-other"),
-    ("sequencer/todo", "sequencer/.x"),
     ("objects/ab", "objects/abc"), ("objects/ab/" + "c" * 38, "objects/ab/" + "c" * 40),
     ("objects/ab/" + "c" * 62, "objects/ab/tmp_obj_x"), ("objects/info", "objects/linked"),
     ("objects/pack/pack-" + "a" * 40 + ".pack", "objects/pack/tmp_pack_x"),
@@ -225,24 +246,28 @@ def test_a_repository_that_needs_something_unusual_stops_it(name):
         travels(name)
 
 
+@pytest.mark.parametrize("state", [in_a_rebase, in_a_rebase_with_patches, in_a_series_of_cherry_picks],
+                         ids=lambda state: state.__name__)
+def test_what_could_start_a_program_when_it_goes_on_has_to_end_first(repo, state):
+    # `strategy = a/x` in there runs the program git-merge-a/x.
+    state(repo)
+    with pytest.raises(CannotCarry, match=r"^'\.git/[a-z-]+': .* is in progress; finish or abort it first$"):
+        capture(repo)
+
+
+@pytest.mark.parametrize("name", ["rebase-merge", "Rebase-Merge", "REBASE-APPLY", "sequencer", "Sequencer"])
+def test_it_has_to_end_whatever_the_case_of_the_letters(repo, name):
+    (repo / ".git" / name).mkdir()
+    with pytest.raises(CannotCarry, match="finish or abort it first"):
+        capture(repo)
+
+
 def test_a_pack_without_its_index_stops_it(repo):
     git(repo, "gc", "-q")
     [index] = (repo / ".git/objects/pack").glob("*.idx")
     index.unlink()
     with pytest.raises(CannotCarry, match="pack without its index"):
         capture(repo)
-
-
-def test_a_rebase_that_would_run_commands_stops_it(repo):
-    commit(repo, "b", "b")
-    git(repo, "rebase", "-q", "-i", "--exec", "false", "HEAD~1", ok=False)
-    todo = repo / ".git/rebase-merge/git-rebase-todo"
-    for line in ("exec touch /tmp/x", "x touch /tmp/x"):
-        todo.write_text(f"pick 1234567 one\n{line}\n")
-        with pytest.raises(CannotCarry, match="finish or abort the rebase first"):
-            capture(repo)
-    todo.write_text("pick 1234567 exec x\n")
-    capture(repo)
 
 
 def test_a_hard_link_is_fine_only_for_gits_own_objects(repo, tmp_path):
@@ -264,10 +289,19 @@ def test_a_pipe_does_not_make_git_wait(repo, path):
     (repo / path).parent.mkdir(exist_ok=True)
     (repo / path).unlink(missing_ok=True)
     os.mkfifo(repo / path)
-    started = time.monotonic()
     with pytest.raises(CannotCarry, match="neither a file|a socket, pipe or device"):
-        capture(repo)
-    assert time.monotonic() - started < 30
+        capture(repo, limits=Limits(seconds=20))
+
+
+@pytest.mark.parametrize("name", [".git", ".GIT"])
+def test_git_is_not_led_outside_by_a_file(repo, tmp_path, name):
+    outside = repository(tmp_path / "outside") / ".git"
+    (outside / "HEAD").unlink()
+    os.mkfifo(outside / "HEAD")
+    (repo / "build/sub").mkdir(parents=True)  # git ignores build
+    (repo / "build/sub" / name).write_text(f"gitdir: {outside}\n")
+    with pytest.raises(CannotCarry, match=f"^'build/sub/{name}': a worktree or submodule"):
+        capture(repo, limits=Limits(seconds=20))
 
 
 def test_a_link_in_dot_git_stops_it(repo, tmp_path):
@@ -281,7 +315,67 @@ def test_a_broken_object_stops_it(repo):
     loose = next((repo / ".git/objects").glob("??/*"))
     loose.chmod(0o600)
     loose.write_bytes(loose.read_bytes()[:12])
-    with pytest.raises(CannotCarry, match="object is missing or broken|cannot read its objects"):
+    with pytest.raises(CannotCarry, match="object is missing or broken|cannot read its objects|are missing or broken"):
+        capture(repo)
+
+
+@pytest.mark.parametrize(("kind", "content"), [
+    ("tree", b"no tree"), ("tree", b"40000 x"), ("commit", b"no commit")])
+def test_an_object_that_is_not_what_it_says_stops_it(repo, kind, content):
+    # Nothing names it, so git does not mind.
+    path = loose_object(repo, kind, content)
+    with pytest.raises(CannotCarry, match=f"git object {path.parent.name}{path.name} is broken"):
+        capture(repo)
+
+
+def forget(repo, what):
+    oid = git(repo, "rev-parse", what).strip()
+    (repo / ".git/objects" / oid[:2] / oid[2:]).unlink()
+
+
+@pytest.mark.parametrize("named_by", ["HEAD", "a branch", "a tag in packed-refs", "a log", "the index",
+                                      "a commit", "a directory", "the parent of a commit"])
+def test_a_repository_that_is_not_whole_stops_it(repo, named_by):
+    if named_by == "HEAD":
+        (repo / ".git/HEAD").write_text("1" * 40 + "\n")
+    if named_by == "a branch":
+        (repo / ".git/refs/heads/other").write_text("1" * 40 + "\n")
+    if named_by == "a tag in packed-refs":
+        (repo / ".git/packed-refs").write_text("1" * 40 + " refs/tags/v1\n")
+    if named_by == "a log":
+        with (repo / ".git/logs/HEAD").open("a") as log:
+            log.write(f"{'1' * 40} {git(repo, 'rev-parse', 'HEAD').strip()} a <a@example.com> 1 +0000\tx\n")
+    if named_by == "the index":
+        (repo / "staged").write_text("staged")
+        git(repo, "add", "staged")
+        forget(repo, ":staged")
+    if named_by == "a commit":
+        commit(repo, "sub/x", "x")
+        git(repo, "rm", "-q", "--cached", "sub/x")
+        forget(repo, "HEAD^{tree}")
+    if named_by == "a directory":
+        commit(repo, "sub/x", "x")
+        git(repo, "rm", "-q", "--cached", "sub/x")
+        forget(repo, "HEAD:sub/x")
+    if named_by == "the parent of a commit":
+        commit(repo, "x", "x")
+        (repo / ".git/logs/HEAD").unlink()
+        (repo / ".git/logs/refs/heads/main").unlink()
+        forget(repo, "HEAD~1")
+    with pytest.raises(CannotCarry, match=r"^'\.git': git objects that it needs are missing or broken"):
+        capture(repo)
+
+
+@pytest.mark.parametrize("says", ["error: refs/heads/main: invalid sha1 pointer 000", "error: something new",
+                                  "error: refs/x: invalid sha1 pointer 000", ""])
+def test_only_the_one_known_complaint_of_fsck_is_fine(repo, tmp_path, monkeypatch, says):
+    (tmp_path / "bin").mkdir()
+    fake = tmp_path / "bin/git"
+    fake.write_text(f'#!/bin/sh\nPATH={os.environ["PATH"]}\n'
+                    f'case "$*" in *fsck*) echo "{says}"; exit 2;; esac\nexec git "$@"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
+    with pytest.raises(CannotCarry, match="are missing or broken"):
         capture(repo)
 
 
@@ -319,14 +413,14 @@ exec git "$@"
 
 def is_gone(pid: Path) -> bool:
     try:
-        os.kill(int(pid.read_text()), 0)
-    except ProcessLookupError:
+        # A process whose parent has not looked after it yet is still in the list.
+        return Path(f"/proc/{pid.read_text().strip()}/stat").read_text().rpartition(")")[2].split()[0] == "Z"
+    except (FileNotFoundError, ProcessLookupError):
         return True
-    return False
 
 
 @pytest.mark.parametrize(("command", "says"), [
-    ("ls-files", ""), ("--batch-check", ""),
+    ("ls-files", ""), ("--batch-check", ""), ("fsck", ""), ("fsck", "missing blob 0123"),
     ("--batch ", "0123 tree"),  # and not that this is no object
 ])
 def test_git_has_one_deadline_and_is_gone_after_it(repo, tmp_path, monkeypatch, command, says):
@@ -334,9 +428,52 @@ def test_git_has_one_deadline_and_is_gone_after_it(repo, tmp_path, monkeypatch, 
     monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
     started = time.monotonic()
     with pytest.raises(CannotCarry, match="git took too long"):
-        capture(repo, limits=Limits(git=GitLimits(seconds=5)))
+        capture(repo, limits=Limits(seconds=5))
     assert time.monotonic() - started < 40
     assert is_gone(pid)
+
+
+@pytest.mark.skipif(shutil.which("setpriv") is None, reason="only Linux can")
+@pytest.mark.parametrize("command", ["config", "ls-files", "--batch-check"])
+def test_git_is_gone_when_this_process_is_killed(repo, tmp_path, command):
+    # Waiting for a pipe, it would stay for ever.
+    pid = slow_git(tmp_path, command)
+    environ = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"}
+    exporting = subprocess.Popen([sys.executable, "-c", UNPACK, repo, private(repo)], env=environ)
+    try:
+        wait_for(lambda: pid.exists() and pid.read_text())
+        assert not is_gone(pid)
+    finally:
+        exporting.kill()
+        exporting.wait()
+    wait_for(lambda: is_gone(pid))
+
+
+def test_without_a_setpriv_that_can_git_runs_all_the_same(repo, tmp_path, monkeypatch):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/setpriv").write_text("#!/bin/sh\nexit 1\n")
+    (tmp_path / "bin/setpriv").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
+    assert "tracked.txt" in paths(capture(repo))
+
+
+def test_with_git_ends_what_it_started(repo, tmp_path, monkeypatch):
+    pid = slow_git(tmp_path, "ls-files")
+    fake = tmp_path / "bin/git"
+    fake.write_text(fake.read_text().replace("echo $$ >", "sleep 60 & echo $! >"))
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
+    started = time.monotonic()
+    with pytest.raises(CannotCarry, match="git took too long"):
+        capture(repo, limits=Limits(seconds=5))
+    wait_for(lambda: is_gone(pid))
+    assert time.monotonic() - started < 40  # and not after the 60 seconds
+
+
+def wait_for(done, seconds=30):
+    end = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < end
+        time.sleep(0.02)
 
 
 def test_git_is_gone_when_the_search_ends_in_another_way(repo, tmp_path, monkeypatch):
@@ -353,25 +490,94 @@ def test_git_is_gone_when_the_search_ends_in_another_way(repo, tmp_path, monkeyp
     assert is_gone(pid)
 
 
-@pytest.mark.parametrize("limits", [
-    GitLimits(objects=2), GitLimits(unpacked_bytes=1_000), GitLimits(other_than_file_bytes=20),
-    GitLimits(paths_in_history=1),
+@pytest.mark.parametrize(("limits", "why"), [
+    ({"objects": 2}, "objects are too many or too large"),
+    ({"unpacked_bytes": 1_000}, "objects are too many or too large"),
+    ({"other_than_file_bytes": 1_500}, "objects are too many or too large"),
+    ({"paths_in_history": 1}, "too many paths"),
+    ({"directory_bytes": 20}, "too many directories"),
+    ({"depth": 1}, "path that is too long"), ({"path_bytes": 5}, "path that is too long"),
+    ({"listed": 2}, "more than 2 places"),
 ], ids=str)
-def test_limits_for_what_git_unpacks(repo, limits):
-    commit(repo, "big/file", "x" * 2_000)
-    with pytest.raises(CannotCarry, match="too many or too large|too many paths"):
+def test_limits_for_what_git_unpacks(repo, limits, why):
+    commit(repo, "big/deep/x.key", "x" * 2_000)
+    for number in range(3):
+        commit(repo, f"{number}.pem", str(number))
+    git(repo, "commit", "-q", "--allow-empty", "-m", "subject\n\n" + "x" * 2_000)
+    capture(repo)
+    with pytest.raises(CannotCarry, match=why):
+        capture(repo, limits=Limits(git=GitLimits(**limits)))
+
+
+def test_a_limit_for_what_the_search_finds(repo):
+    for number in range(3):
+        commit(repo, "x.txt", f"{FAKE_KEY}{number}")
+    with pytest.raises(CannotCarry, match="more than 2 places"):
+        capture(repo, limits=Limits(git=GitLimits(listed=2)))
+
+
+@pytest.mark.parametrize("path", ["info/exclude", "info/attributes", "packed-refs", "logs/HEAD", "FETCH_HEAD"])
+def test_a_large_file_of_gits_own_stops_it(repo, path):
+    limits = GitLimits(other_than_file_bytes=20_000, settings_bytes=10_000)
+    (repo / ".git" / path).write_text("# " + "x" * 9_000)
+    if path.startswith("info/"):
         capture(repo, limits=Limits(git=limits))
+    (repo / ".git" / path).write_text("# " + "x" * (11_000 if path.startswith("info/") else 21_000))
+    with pytest.raises(CannotCarry, match=f"^'.git/{path}': too large"):
+        capture(repo, limits=Limits(git=limits))
+
+
+@pytest.mark.parametrize("path", [".gitignore", "sub/.gitignore", "sub/commondir", "sub/.GitIgnore"])
+def test_git_does_not_read_a_large_file_of_the_workspace(repo, path):
+    (repo / path).parent.mkdir(exist_ok=True)
+    with (repo / path).open("wb") as file:
+        file.truncate(1536 << 20)  # nothing on the disk
+    started = time.monotonic()
+    with pytest.raises(CannotCarry, match=f"^'{path}': more than 1048576 bytes"):
+        capture(repo)
+    assert time.monotonic() - started < 10
+
+
+def test_nor_one_that_is_only_in_the_index(repo):
+    commit(repo, "sub/.gitignore", "x" * 2_000)
+    commit(repo, "sub/x", "x")
+    git(repo, "update-index", "--skip-worktree", "sub/.gitignore")  # as a sparse checkout does
+    (repo / "sub/.gitignore").unlink()
+    capture(repo)
+    commit(repo, "small/.gitignore", "x" * 2_000)
+    (repo / "small/.gitignore").write_text("x")  # git reads this one
+    git(repo, "update-index", "--no-skip-worktree", "sub/.gitignore")
+    capture(repo, limits=Limits(git=GitLimits(settings_bytes=1_000)))
+    git(repo, "update-index", "--skip-worktree", "sub/.gitignore")
+    with pytest.raises(CannotCarry, match="a .gitignore of 2000 bytes"):
+        capture(repo, limits=Limits(git=GitLimits(settings_bytes=1_000)))
 
 
 UNPACK = """
 import resource, sys
 from pathlib import Path
+from miragen.migration.errors import CannotCarry
 from miragen.migration.secrets import SecretScan
 from miragen.migration.tree import capture
 
-capture(Path(sys.argv[1]), scan=SecretScan(), private=Path(sys.argv[2]))
-print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss >> 10)
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+try:
+    capture(Path(sys.argv[1]), scan=SecretScan(), private=Path(sys.argv[2]))
+    print("carried")
+except CannotCarry as exc:
+    print(exc)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss >> 10,
+      (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) >> 10)
 """
+
+
+def cost(repo: Path) -> tuple[str, int, int, float]:
+    """The answer, the memory that git had and that the search took, in MiB, and seconds."""
+    started = time.monotonic()
+    done = subprocess.run([sys.executable, "-c", UNPACK, repo, private(repo)], capture_output=True,
+                          text=True, check=True)
+    answer, _, memory = done.stdout.strip().rpartition("\n")
+    return answer, *map(int, memory.split()), time.monotonic() - started
 
 
 def test_git_does_not_unpack_a_large_file_in_memory(repo):
@@ -382,9 +588,86 @@ def test_git_does_not_unpack_a_large_file_in_memory(repo):
     git(repo, "commit", "-q", "-m", "zeros")
     git(repo, "gc", "-q")
     (repo / "zeros").unlink()
-    done = subprocess.run([sys.executable, "-c", UNPACK, repo, private(repo)], capture_output=True,
-                          text=True, check=True)
-    assert int(done.stdout) < 120  # MiB
+    answer, git_had, _, _ = cost(repo)
+    assert answer == "carried" and git_had < 120
+
+
+def test_a_large_file_stored_as_a_difference_is_not_put_together(repo):
+    # 15 KiB that git unpacks to 1.3 GiB, in memory.
+    zeros = b"\0" * (16 << 20)
+    assert add_pack(repo, ("blob", zeros), ("blob", [(0, len(zeros) - 1)] * 80)) < 20_000
+    answer, git_had, _, seconds = cost(repo)
+    assert "stored as a difference" in answer and git_had < 120 and seconds < 20
+
+
+def test_nor_is_a_small_one_whose_base_is_large(repo):
+    add_pack(repo, ("blob", b"\0" * 3_000_000), ("blob", [(0, 10), b"x"]))
+    capture(repo)
+    with pytest.raises(CannotCarry, match="stored as a difference"):
+        capture(repo, limits=Limits(git=GitLimits(delta_bytes=2_000_000)))
+    git(repo, "-c", "gc.pruneExpire=never", "repack", "-adkF", "--depth=0", "-q")  # as the answer says
+    capture(repo, limits=Limits(git=GitLimits(delta_bytes=2_000_000)))
+
+
+def test_large_directories_in_the_history_take_little_memory(repo):
+    # 1 MiB on the disk. As objects of Python they were 400 MiB.
+    lines = b"".join(b"40000 %07d\0" % number + b"\x11" * 20 for number in range((15 << 20) // 34))
+    more = [("tree", [*((at, min(0xFFFFFF, len(lines) - at)) for at in range(0, len(lines), 0xFFFFFF)),
+                      b"40000 z%06d\0" % number + b"\x11" * 20]) for number in range(3)]
+    assert add_pack(repo, ("tree", lines), *more) < 1_200_000
+    answer, _, search_took, _ = cost(repo)
+    assert answer == "carried" and search_took < 150
+
+
+def index_of_long_names(repo: Path, count: int) -> int:
+    """Names of 4,000 characters, each stored as what is different from the one before."""
+    oid = bytes.fromhex(git(repo, "rev-parse", ":tracked.txt").strip())
+    entry = b"\0" * 24 + (0o100644).to_bytes(4, "big") + b"\0" * 12 + oid + b"\x0f\xff"
+    prefix = "/".join(["d" * 199] * 20) + "/"
+    names = [f"{number:06}".encode() + b"\0" for number in range(count)]
+    body = b"DIRC" + (4).to_bytes(4, "big") + count.to_bytes(4, "big") + entry + b"\0" + prefix.encode()
+    body += names[0] + b"".join(entry + b"\x06" + name for name in names[1:])
+    (repo / ".git/index").write_bytes(body + hashlib.sha1(body).digest())
+    return len(body)
+
+
+def test_an_index_with_long_names_in_a_short_form(repo):
+    assert index_of_long_names(repo, 20_000) < 1_500_000
+    answer, _, search_took, _ = cost(repo)
+    assert "the names of its files are too many or too long" in answer and search_took < 100
+
+
+def test_git_has_little_memory(repo, monkeypatch):
+    # For whatever none of the limits above is for.
+    index_of_long_names(repo, 60_000)  # 240 MiB
+    monkeypatch.setattr(r, "_MEMORY", 100 << 20)
+    with pytest.raises(CannotCarry, match="git needs too much memory"):
+        capture(repo)
+    monkeypatch.setattr(r, "_MEMORY", 400 << 20)
+    with pytest.raises(CannotCarry, match="too many or too long"):
+        capture(repo)
+
+
+@pytest.mark.parametrize("levels", [1_000, 3_000])
+def test_directories_inside_each_other_end_early(repo, levels):
+    # 115 KiB on the disk. With every path written out they were 1.7 GiB.
+    tree, trees = hashlib.sha1(b"tree 0\0").digest(), []
+    for _ in range(levels):
+        body = b"40000 " + b"d" * 250 + b"\0" + tree
+        tree = hashlib.sha1(b"tree %d\0" % len(body) + body).digest()
+        trees.append(("tree", body))
+    loose_object(repo, "tree", b"")
+    add_pack(repo, *trees)
+    answer, _, search_took, seconds = cost(repo)
+    assert "a path that is too long" in answer and search_took < 40 and seconds < 20
+
+
+def test_the_deadline_is_also_one_for_the_way_through_the_history(repo):
+    trees = r._Trees(set(), 1_000)
+    trees.add(b"a" * 20, "tree", b"40000 x\0" + b"b" * 20)
+    late = r.Repository(repo / ".git", repo, "x", time.monotonic(), GitLimits())
+    with pytest.raises(CannotCarry, match="x: its history took too long"):
+        late._search_paths(trees, set(), r.Searched())
 
 
 # ── Settings ─────────────────────────────────────────────────────────────────
@@ -413,7 +696,7 @@ def test_only_harmless_settings_travel(repo, tmp_path):
     assert git(copy, "config", "user.name") == 'a "b" \\ c\td\ne\n'
     assert not marker.exists()
     dropped = {path.split(": ")[1] for path, why in left_out(captured).items() if why == "git_setting"}
-    assert dropped == {"core.fsmonitor", "core.sshcommand", "filter.x.clean", "include.path",
+    assert dropped == {"core.fsmonitor", "core.sshcommand", "filter.<...>.clean", "include.path",
                        "alias.st", "http.extraheader"}
 
 
@@ -469,7 +752,23 @@ def test_cleaning_twice_changes_nothing():
 def test_settings_that_are_not_utf8_travel_or_are_listed():
     cleaned, dropped = clean_config(b'[user]\n\tname = \xe4\n[alias "\xff"]\n\tx = y\n', "x")
     assert b"\xe4" in cleaned
-    assert dropped == ["alias.\\udcff.x"]
+    assert dropped == ["alias.<...>.x"]
+
+
+def test_of_a_dropped_setting_only_the_ends_of_its_name_are_listed(repo):
+    for name in (f"credential.{PASSWORD}.helper", "credential.two.helper", f"url.{PASSWORD}x.insteadOf"):
+        git(repo, "config", name, "x")
+    captured = capture(repo)
+    assert [item.path for item in captured.left_out if item.reason == "git_setting"] == [
+        ".git/config: credential.<...>.helper", ".git/config: url.<...>.insteadof"]
+    assert captured.findings == []
+
+
+def test_what_is_listed_of_it_is_searched_before_it_is_cut(repo):
+    live = "zx9" * 30
+    git(repo, "config", f"tool.{live}", "1")
+    captured = capture(repo, scan=SecretScan(LiveValues({"L_TOKEN": (live,)})))
+    assert found(captured) == [("L_TOKEN", ".git/config")]
 
 
 @pytest.mark.parametrize(("raw", "why"), [
@@ -564,18 +863,11 @@ def test_no_git_here_uses_the_network_or_a_helper(repo):
 
 
 def test_git_reads_the_copy_that_is_carried(repo, monkeypatch):
-    # A process that is still running changes an object after git has looked at it.
-    loose = next((repo / ".git/objects").glob("??/*"))
-    search = r.Repository.search
-
-    def late(*args):
-        result = search(*args)
-        loose.chmod(0o600)
-        loose.write_text(LIVE)
-        return result
-
-    monkeypatch.setattr(r.Repository, "search", late)
+    # Whoever writes later than the last look changes nothing any more.
     captured = capture(repo)
+    loose = next((repo / ".git/objects").glob("??/*"))
+    loose.chmod(0o600)
+    loose.write_text(LIVE)
     for opened in captured.open.values():
         with opened() as file:
             assert LIVE.encode() not in file.read()
@@ -598,6 +890,92 @@ def test_a_secret_in_a_commit_message_or_after_an_object_is_found(repo):
     loose.write_bytes(loose.read_bytes() + LIVE.encode())
     names = {name for name, _ in found(capture(repo))}
     assert names == {"anthropic_key", "X_TOKEN"}
+
+
+@pytest.mark.parametrize("version", ["2", "4"])
+def test_a_secret_in_the_name_of_a_staged_file_that_is_gone_is_found(repo, version):
+    # Version 4 leaves out what a name has in common with the one before it.
+    for name in ("live-value-42-first", LIVE):
+        (repo / name).write_text("x")
+        git(repo, "add", name)
+        (repo / name).unlink()
+    git(repo, "update-index", "--index-version", version)
+    assert (LIVE.encode() in (repo / ".git/index").read_bytes()) == (version == "2")
+    assert found(capture(repo)).count(("X_TOKEN", ".git/index")) == 1
+
+
+def test_what_is_ignored_now_and_was_committed_before_is_marked(repo):
+    commit(repo, "data/dump.sql", "x")
+    commit(repo, "data/kept.txt", "x")
+    commit(repo, ".ssh/config", "x")
+    commit(repo, ".ssh/notes.log", "x")
+    commit(repo, ".ssh/notes.txt", "x")
+    commit(repo, "sub/auth.json", "x")
+    commit(repo, "old/deep/file", "x")
+    git(repo, "rm", "-rq", "--cached", "data/dump.sql", ".ssh/notes.log", ".ssh/notes.txt",
+        "sub/auth.json", "old")
+    (repo / ".gitignore").write_text("*.sql\nold\n*.log\n")
+    commit(repo, ".gitignore", "*.sql\nold\n*.log\n")
+    (repo / "new.sql").write_text("x")
+    (repo / ".ssh/new").write_text("x")
+    (repo / "data/new.log").write_text("x")
+    assert {item.path: item.still_in_history for item in capture(repo).left_out if ".git" not in item.path} == {
+        "data/dump.sql": True, "old": True, ".ssh/notes.log": True, ".ssh/notes.txt": True,
+        "sub/auth.json": True, "new.sql": False, "data/new.log": False, ".ssh/new": False}
+
+
+def test_the_same_in_a_repository_inside_another(repo):
+    inner = repository(repo / "inner")
+    commit(inner, "auth.json", "x")
+    git(inner, "rm", "-q", "--cached", "auth.json")
+    commit(repo, "sub/auth.json", "x")
+    git(repo, "rm", "-q", "--cached", "sub/auth.json")
+    (inner / "sub").mkdir()
+    (inner / "sub/auth.json").write_text("x")  # only the outer one ever had this name
+    assert {item.path: item.still_in_history for item in capture(repo).left_out if ".git" not in item.path} == {
+        "inner/auth.json": True, "sub/auth.json": True, "inner/sub/auth.json": False}
+
+
+def test_a_directory_of_credentials_in_the_history_is_named_once(repo):
+    commit(repo, ".ssh/id_rsa", "x")
+    commit(repo, ".ssh/deep/id_rsa", "x")
+    places = [where for name, where in found(capture(repo)) if ", in commit" in where]
+    assert len(places) == 1 and places[0].startswith(".ssh, in commit")
+
+
+def test_a_place_does_not_show_a_secret_that_is_part_of_it(repo):
+    commit(repo, f"{LIVE}.pem", "x")
+    git(repo, "rm", "-q", "--cached", f"{LIVE}.pem")
+    git(repo, "commit", "-q", "-m", "gone")
+    commit(repo, f"two{LIVE}.pem", "x")
+    findings = found(capture(repo))
+    assert ("credential_file", "two<X_TOKEN>.pem") in findings
+    assert not any(LIVE in where for _, where in findings)
+
+
+def test_directories_that_many_commits_share_are_looked_at_once(repo, monkeypatch):
+    commit(repo, "a/b/x.pem", "x")
+    looks = []
+    below = r._Trees.below
+    monkeypatch.setattr(r._Trees, "below", lambda self, tree: looks.append(tree) or below(self, tree))
+    capture(repo)
+    once = len(looks)
+    for number in range(5):
+        git(repo, "commit", "-q", "--allow-empty", "-m", str(number))
+    looks.clear()
+    capture(repo)
+    assert len(looks) == once
+
+
+def test_git_that_fails_stops_it(repo, tmp_path, monkeypatch):
+    (tmp_path / "bin").mkdir()
+    fake = tmp_path / "bin/git"
+    fake.write_text(f'#!/bin/sh\nPATH={os.environ["PATH"]}\n'
+                    'case "$*" in *--others*) echo secret >&2; exit 3;; esac\nexec git "$@"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
+    with pytest.raises(CannotCarry, match=r"^'\.git': git failed \(exit 3\)$"):
+        capture(repo)
 
 
 def test_a_credential_file_in_the_history_is_named_with_its_commit(repo):

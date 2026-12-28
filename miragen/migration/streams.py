@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from typing import BinaryIO, Protocol
 
-from miragen.migration.errors import CannotCarry
+from miragen.migration.errors import CannotCarry, in_time
 
 CHUNK = 1 << 20
 
@@ -19,12 +20,14 @@ class Hashing:
     `out` on the way."""
 
     def __init__(self, source: Readable, *, limit: int, where: str,
-                 out: BinaryIO | None = None) -> None:
+                 out: BinaryIO | None = None, deadline: float = math.inf) -> None:
         self._source, self._limit, self._where, self._out = source, limit, where, out
+        self._deadline = deadline
         self._sha256 = hashlib.sha256()
         self.size = 0
 
     def read(self, size: int) -> bytes:
+        in_time(self._deadline, f"reading {self._where}")
         data = self._source.read(size)
         self.size += len(data)
         if self.size > self._limit:

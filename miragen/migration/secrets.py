@@ -147,6 +147,7 @@ class SecretScan:
                   for value in values for form in _forms(value)]
         # The longest first: of a value that is part of another, nothing is left.
         self._values = sorted(values, key=lambda value: -len(value[1]))
+        self._texts = [(name, form.decode(errors="surrogateescape")) for name, form in self._values]
         self._overlap = max([_OVERLAP, *(len(form) for _, form in self._values)])
 
     def with_addresses(self) -> SecretScan:
@@ -171,8 +172,8 @@ class SecretScan:
 
     def without_live_values(self, text: str) -> str:
         """For a message or a list: a file can have a secret as its name."""
-        for name, form in self._values:
-            text = text.replace(form.decode(errors="surrogateescape"), f"<{name}>")
+        for name, form in self._texts:
+            text = text.replace(form, f"<{name}>")
         return text
 
     def _search(self, data: bytes, *, last: bool) -> Iterator[tuple[str, str]]:

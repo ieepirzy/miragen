@@ -1,8 +1,10 @@
 """What the tests of tree.py, repository.py and bundle.py share."""
 
+import hashlib
 import itertools
 import os
 import subprocess
+import zlib
 from pathlib import Path
 
 from miragen.migration import tree
@@ -38,6 +40,62 @@ def commit(at: Path, name: str, content: str) -> None:
     (at / name).write_text(content)
     git(at, "add", "-f", name)
     git(at, "commit", "-q", "-m", f"add {name}")
+
+
+def loose_object(repo: Path, kind: str, content: bytes) -> Path:
+    whole = f"{kind} {len(content)}\0".encode() + content
+    name = hashlib.sha1(whole).hexdigest()
+    path = repo / ".git/objects" / name[:2] / name[2:]
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(zlib.compress(whole))
+    return path
+
+
+def add_pack(repo: Path, *objects: tuple[str, bytes | list[tuple[int, int] | bytes]]) -> int:
+    """A pack of (kind, content). Instead of its content an object can have pieces, which
+    are bytes, or (start, length) in the object before it: then it is stored as the
+    difference to that one. Returns the size of the pack."""
+    kinds = {"commit": 1, "tree": 2, "blob": 3}
+    pack = b"PACK" + (2).to_bytes(4, "big") + len(objects).to_bytes(4, "big")
+    starts, size = [], 0
+    for kind, content in objects:
+        starts.append(len(pack))
+        if isinstance(content, bytes):
+            size, number, base = len(content), kinds[kind], b""
+        else:
+            before, size = size, sum(len(piece) if isinstance(piece, bytes) else piece[1] for piece in content)
+            number, base = 6, _offset(starts[-1] - starts[-2])
+            content = _varint(before) + _varint(size) + b"".join(map(_step, content))
+        head = len(content)
+        first, rest = (number << 4) | (head & 15), head >> 4
+        pack += (bytes([first | 128]) + _varint(rest) if rest else bytes([first])) + base + zlib.compress(content)
+    pack += hashlib.sha1(pack).digest()
+    path = repo / f".git/objects/pack/pack-{pack[-20:].hex()}.pack"
+    path.write_bytes(pack)
+    git(repo, "index-pack", str(path))
+    return len(pack)
+
+
+def _varint(number: int) -> bytes:
+    out = b""
+    while number > 127:
+        out, number = out + bytes([number & 127 | 128]), number >> 7
+    return out + bytes([number])
+
+
+def _offset(number: int) -> bytes:
+    out = bytes([number & 127])
+    while number := number >> 7:
+        number -= 1
+        out = bytes([number & 127 | 128]) + out
+    return out
+
+
+def _step(piece: tuple[int, int] | bytes) -> bytes:
+    if isinstance(piece, bytes):
+        return b"".join(bytes([len(piece[at:at + 127])]) + piece[at:at + 127] for at in range(0, len(piece), 127))
+    start, length = piece
+    return b"\xff" + start.to_bytes(4, "little") + length.to_bytes(3, "little")
 
 
 def private(root: Path) -> Path:

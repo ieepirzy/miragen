@@ -171,6 +171,12 @@ def test_what_is_not_utf8_stops_it(work):
         capture(work)
 
 
+def test_a_message_does_not_show_a_file_name_that_is_a_secret(work):
+    os.mkfifo(work / f"{'x' * 45}{LIVE}")  # a message has room for 60 characters
+    with pytest.raises(CannotCarry, match="<X_TOKEN>': change this credential first, a file has it in its name"):
+        capture(work)
+
+
 def test_what_changes_kind_while_it_is_read_is_refused(work, tmp_path):
     # What a process that is still running can do between two looks.
     (tmp_path / "outside").mkdir()
@@ -226,6 +232,10 @@ def link(path: str, target: str) -> Entry:
     [folder(".git"), folder(".git/refs"), file(".git/refs/A"), file(".git/refs/a")],
     [folder(".GIT")], [folder(".g\u200cit")], [folder("git~1")], [folder(".git ")], [folder(".git.")],
     [folder(".git::$INDEX_ALLOCATION")],
+    [folder(".git"), folder(".git/rebase-merge")], [folder(".git"), folder(".git/REBASE-APPLY")],
+    [folder(".git"), folder(".git/sequencer"), file(".git/sequencer/opts")],
+    [folder(".git"), file(".git/config").model_copy(update={"size": (1 << 20) + 1})],
+    [folder(".git"), file(".git/index").model_copy(update={"size": (16 << 20) + 1})],
     [folder("b"), file("b/HEAD"), folder("b/objects"), folder("b/refs")],
     [file("HEAD"), folder("objects"), folder("refs")],
     [folder("b"), file("b/HEAD"), file("b/commondir")], [folder("b"), file("b/head"), file("b/CommonDir")],
@@ -286,18 +296,14 @@ def test_content_that_is_not_what_was_listed_is_refused(tmp_path, sent):
 
 
 CONFIG = b'[core]\n\tfsmonitor = "touch /tmp/x"\n'
-TODO = b"pick 1234567 one\n\texec touch /tmp/x\n"
 
 
-@pytest.mark.parametrize(("path", "raw"), [
-    (".git/config", CONFIG), (".git/rebase-merge/git-rebase-todo", TODO)])
 @pytest.mark.parametrize("twin", ["", "a", "z"])  # the same content under another name, also first
-def test_git_data_that_starts_programs_is_refused(path, raw, twin, tmp_path):
-    entries = [folder(".git"), folder(".git/rebase-merge"), file(path, raw)]
-    entries += [file(twin, raw)] if twin == "z" else []
-    made = Restore(Tree(entries=([file(twin, raw)] if twin == "a" else []) + entries), tmp_path / "t")
-    with pytest.raises(CannotCarry, match="do not travel|would run commands"):
-        made.blob(hashlib.sha256(raw).hexdigest(), io.BytesIO(raw))
+def test_a_git_config_that_starts_programs_is_refused(twin, tmp_path):
+    entries = [folder(".git"), file(".git/config", CONFIG)] + ([file(twin, CONFIG)] if twin == "z" else [])
+    made = Restore(Tree(entries=([file(twin, CONFIG)] if twin == "a" else []) + entries), tmp_path / "t")
+    with pytest.raises(CannotCarry, match="do not travel"):
+        made.blob(hashlib.sha256(CONFIG).hexdigest(), io.BytesIO(CONFIG))
 
 
 def test_a_file_that_only_looks_like_a_git_config_may_say_anything(tmp_path):

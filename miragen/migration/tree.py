@@ -22,15 +22,16 @@ from typing import Annotated, BinaryIO, Literal
 
 from pydantic import BaseModel, ConfigDict, FailFast, Field
 
+from miragen.migration.at_rest import AtRest
 from miragen.migration.errors import CannotCarry, quoted
 from miragen.migration.repository import (
     GitLimits,
     Repository,
-    check_content,
+    check_config,
     check_packs,
     clean_config,
-    has_content_rules,
     is_object,
+    largest,
     may_name_addresses,
     travels,
 )
@@ -66,6 +67,8 @@ class Limits:
     target_bytes: int = 4095
     depth: int = 100
     link_steps: int = 5_000_000  # to follow every link through the listing
+    seen: int = 1_000_000        # files and directories, with those that stay behind
+    seconds: float = 600         # for a whole capture
     git: GitLimits = field(default_factory=GitLimits)
 
 
@@ -143,7 +146,7 @@ def check(entries: Sequence[Entry], limits: Limits = DEFAULT_LIMITS, *,
         if (entry.kind == "file") != bool(entry.sha256) or (entry.kind == "link") != bool(entry.target) \
                 or (entry.kind != "file" and entry.size) or (entry.kind == "link" and entry.mode):
             raise CannotCarry(f"{path}: the listing contradicts itself")
-        in_git = _check_git(entry, git)
+        in_git = _check_git(entry, git, limits)
         folded = _fold(name)
         if folded in parent.folded and (ignores_case or in_git):
             raise CannotCarry(f"{path}: another name there differs only in case or accents")
@@ -191,7 +194,7 @@ def _bytes(text: str) -> int:
         raise CannotCarry(f"{quoted([text])}: this is not UTF-8") from None
 
 
-def _check_git(entry: Entry, git: dict[str, list[str]]) -> bool:
+def _check_git(entry: Entry, git: dict[str, list[str]], limits: Limits) -> bool:
     """Whether it is in a .git directory. Adds it to those of `git`, by that
     directory."""
     path = quoted([entry.path])
@@ -210,8 +213,10 @@ def _check_git(entry: Entry, git: dict[str, list[str]]) -> bool:
             continue
         if entry.kind == "link":
             raise CannotCarry(f"{path}: a link inside a .git directory")
-        if not travels(inside):
+        if not travels(inside, entry.path):
             raise CannotCarry(f"{path}: this part of a .git directory does not travel")
+        if (most := largest(inside, limits.git)) is not None and entry.size > most:
+            raise CannotCarry(f"{path}: more than {most} bytes")
         git.setdefault("/".join(parts[:index + 1]), []).append(inside)
     return in_git
 
@@ -278,14 +283,16 @@ def capture(root: Path, *, scan: SecretScan, private: Path,
 class _Reader:
     def __init__(self, root: Path, scan: SecretScan, private: Path, limits: Limits) -> None:
         self.root, self.scan, self.private, self.limits = root, scan, private, limits
-        self.deadline = time.monotonic() + limits.git.seconds
+        self.deadline = time.monotonic() + limits.seconds
         self.entries: list[Entry] = []
         self.left_out: list[LeftOut] = []
         self.findings: list[Finding] = []
         self.open: dict[str, Callable[[], BinaryIO]] = {}
         self.ignored: set[str] = set()
-        self.tracked_credentials: set[str] = set()
-        self.history: set[str] = set()  # every path there that names a credential
+        self.tracked_credentials: set[str] = set()  # and the directories they are in
+        self.credentials: set[str] = set()  # every path that looks like one
+        self.in_history: set[str] = set()
+        self.secret_name = ""  # of a file whose name has a live value in it
         self.repositories = 0
         self.linked: Counter[tuple[int, int]] = Counter()
         self.names: dict[tuple[int, int], tuple[str, int]] = {}
@@ -293,7 +300,44 @@ class _Reader:
 
     def read(self) -> Captured:
         with _directory(self.root, ()) as fd:
-            self._directory(fd, ())
+            try:
+                before = AtRest(self.root, most=self.limits.seen, deadline=self.deadline, look=self._look)
+                try:
+                    captured = self._read(fd)
+                except CannotCarry:
+                    if time.monotonic() < self.deadline:
+                        before.check()  # if it changed, then that is the reason
+                    raise
+                before.check()
+            except CannotCarry:
+                if self.secret_name:  # which any message about a file may quote
+                    raise CannotCarry(f"{quoted([self.secret_name])}: change this credential first, "
+                                      "a file has it in its name") from None
+                raise
+        return captured
+
+    def _look(self, path: str, info: os.stat_result) -> None:
+        """git reads a few files from the workspace itself, as a whole: what to ignore,
+        and whether a directory in it is another repository. For a pipe it would wait."""
+        if (shown := self.scan.without_live_values(path)) != path:
+            self.secret_name = shown
+        if is_credential_path(path):
+            self.credentials.add(path)
+        name = path.rpartition("/")[2].lower()
+        if name == ".git" and not stat.S_ISDIR(info.st_mode):
+            raise CannotCarry(f"{quoted([path])}: a worktree or submodule; its repository is elsewhere")
+        if name in (".gitignore", "head", "commondir"):
+            try:
+                info = os.stat(self.root / path)
+            except OSError:
+                return  # a link that leads nowhere
+            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                raise CannotCarry(f"{quoted([path])}: a socket, pipe or device")
+            if name != "head" and info.st_size > self.limits.git.settings_bytes:
+                raise CannotCarry(f"{quoted([path])}: more than {self.limits.git.settings_bytes} bytes")
+
+    def _read(self, fd: int) -> Captured:
+        self._directory(fd, ())
         for inode, (path, links) in self.names.items():
             if self.linked[inode] != links:
                 raise CannotCarry(f"{quoted([path])}: the same file has another name outside the workspace")
@@ -301,10 +345,11 @@ class _Reader:
         check(entries, self.limits)
         tree = Tree(entries=entries)
         for item in self.left_out:
-            item.still_in_history = any(f"{path}/".startswith(f"{item.path}/") for path in self.history)
+            item.still_in_history = item.path in self.in_history
         listed = [tree.model_dump_json(), *(item.model_dump_json() for item in self.left_out)]
         self.findings += self.scan.content("the names in the workspace", "\n".join(listed).encode())
-        return Captured(tree, self.left_out, self.findings, self.open)
+        # The index has a name twice: in its file, and in the names that git reads there.
+        return Captured(tree, self.left_out, list(dict.fromkeys(self.findings)), self.open)
 
     def _directory(self, fd: int, at: tuple[str, ...]) -> None:
         names = sorted(os.listdir(fd))
@@ -319,8 +364,7 @@ class _Reader:
     def _stays(self, path: str) -> bool:
         if path in self.ignored:
             return self._leave(path, "ignored_by_git")
-        if is_credential_path(path) and not any(
-                f"{kept}/".startswith(f"{path}/") for kept in self.tracked_credentials):
+        if path in self.credentials and path not in self.tracked_credentials:
             return self._leave(path, "credential_file")
         return False
 
@@ -354,7 +398,8 @@ class _Reader:
     def _file(self, fd: int, name: str, parts: tuple[str, ...]) -> None:
         path = "/".join(parts)
         with self._opened(fd, name, path, shared=False) as (source, mode):
-            reader = Hashing(source, limit=self.limits.bytes - self.bytes, where=quoted([path]))
+            reader = Hashing(source, limit=self.limits.bytes - self.bytes, where=quoted([path]),
+                             deadline=self.deadline)
             self.findings += self.scan.stream(path, reader)
         self._content(path, mode, reader, lambda: _reopen(self.root, parts))
 
@@ -380,36 +425,44 @@ class _Reader:
     def _repository(self, fd: int, at: tuple[str, ...]) -> None:
         info = os.stat(".git", dir_fd=fd, follow_symlinks=False)
         where = "/".join((*at, ".git"))
-        if not stat.S_ISDIR(info.st_mode):
-            raise CannotCarry(f"{quoted([where])}: a worktree or submodule; its repository is elsewhere")
         copy = self.private / str(self.repositories)
         self.repositories += 1
         copy.mkdir(mode=0o700)
         self._add(Entry(path=where, kind="dir", mode=_mode(info)))
         with _below(fd, ".git", where) as child:
             self._git_directory(child, where, (), copy)
-        work = self.root.joinpath(*at)
-        _check_for_pipes(work)
-        git = Repository(copy, work, quoted([where]), self.deadline, self.limits.git)
+        if (copy / "objects/pack").is_dir():
+            check_packs([f"objects/pack/{name}" for name in os.listdir(copy / "objects/pack")], quoted([where]))
+        git = Repository(copy, self.root.joinpath(*at), quoted([where]), self.deadline, self.limits.git)
+        git.check()
         prefix = "".join(part + "/" for part in at)
-        self.ignored |= {prefix + name for name in git.ignored()}
-        for name in git.tracked():
+        tracked = git.tracked()
+        # The file of the index can have a name in pieces.
+        self.findings += self.scan.content(f"{where}/index", os.fsencode("\n".join(tracked)))
+        for name in tracked:
             if is_credential_path(prefix + name):
                 # Left out, it would look deleted.
-                self.tracked_credentials.add(prefix + name)
-                self.findings.append(credential_file(prefix + name))
-        findings, history = git.search(self.scan)
-        self.findings += findings
-        for name, commit in sorted(history.items()):
-            self.history.add(prefix + name)
+                self.findings.append(self._credential_file(prefix + name))
+                parts = (prefix + name).split("/")
+                self.tracked_credentials |= {"/".join(parts[:end]) for end in range(1, len(parts) + 1)}
+        ignored = git.ignored()
+        self.ignored |= {prefix + name for name in ignored}
+        here = {path.removeprefix(prefix) for path in self.credentials if path.startswith(prefix)}
+        found = git.search(self.scan, here.union(ignored))
+        self.findings += found.findings
+        self.in_history |= {prefix + name for name in found.in_history}
+        for name, commit in sorted(found.credentials.items()):
             place = f"in commit {commit[:12]}" if commit else "in no commit, but among git's objects"
-            self.findings.append(credential_file(f"{prefix}{name}, {place}"))
+            self.findings.append(self._credential_file(f"{prefix}{name}, {place}"))
+
+    def _credential_file(self, where: str) -> Finding:
+        return credential_file(self.scan.without_live_values(where))
 
     def _git_directory(self, fd: int, where: str, at: tuple[str, ...], copy: Path) -> None:
         for name in sorted(os.listdir(fd)):
             parts = (*at, name)
             path, below = "/".join((where, *parts)), "/".join(parts)
-            if not travels(below):
+            if not travels(below, path):
                 self._leave(path, "git_hooks" if below == "hooks" else "git_other")
                 continue
             _check_path(path, self.limits)
@@ -429,35 +482,27 @@ class _Reader:
         with self._opened(fd, name, path, shared=is_object(below)) as (source, mode), \
                 copy.open("xb") as out:
             if below == "config":
-                raw = source.read(_MAX_CONFIG + 1)
-                if len(raw) > _MAX_CONFIG:
-                    raise CannotCarry(f"{quoted([path])}: more than {_MAX_CONFIG} bytes of settings")
+                raw = source.read(self.limits.git.settings_bytes + 1)
+                if len(raw) > self.limits.git.settings_bytes:
+                    raise CannotCarry(f"{quoted([path])}: more than {self.limits.git.settings_bytes} "
+                                      "bytes of settings")
                 config, dropped = clean_config(raw, quoted([path]))
+                self.findings += self.scan.content(path, "\n".join(dropped).encode())
                 for key in dropped:
-                    self._leave(f"{path}: {key}", "git_setting")
+                    self._leave(f"{path}: {quoted([key])[1:-1]}", "git_setting")
                 source = io.BytesIO(config)
-            reader = Hashing(source, limit=self.limits.bytes - self.bytes, where=quoted([path]), out=out)
+            limit = self.limits.bytes - self.bytes
+            if (most := largest(below, self.limits.git)) is not None:
+                limit = min(limit, most)
+            reader = Hashing(source, limit=limit, where=quoted([path]), out=out, deadline=self.deadline)
             self.findings += scan.stream(path, reader)
-        if has_content_rules(below):
-            check_content(below, copy.read_bytes(), quoted([path]))
+        if below == "config":
+            check_config(copy.read_bytes(), quoted([path]))
         self._content(path, mode, reader, lambda: copy.open("rb"))
-
-
-_MAX_CONFIG = 1 << 20
 
 
 def _mode(info: os.stat_result) -> int:
     return stat.S_IMODE(info.st_mode) & 0o777
-
-
-def _check_for_pipes(work: Path) -> None:
-    """git reads a few files from the workspace itself: what to ignore, and whether a
-    directory in it is another repository. From a pipe it would wait."""
-    for at, _, files in os.walk(work):
-        for name in {".gitignore", "HEAD", "commondir"}.intersection(files):
-            path = os.path.join(at, name)
-            if os.path.exists(path) and not os.path.isfile(path):
-                raise CannotCarry(f"{quoted([os.path.relpath(path, work)])}: a socket, pipe or device")
 
 
 def _open(name: str, flags: int, fd: int, path: str, mode: int = 0o600) -> int:
@@ -526,9 +571,9 @@ class Restore:
         self._write(first, source)
         for entry in (first, *others):
             inside = f"/{entry.path}".rpartition("/.git/")[2]  # begins with a / when it is outside
-            if has_content_rules(inside):
+            if inside == "config":
                 with self._opened(first) as file:
-                    check_content(inside, file.read(), quoted([entry.path]))
+                    check_config(file.read(), quoted([entry.path]))
         for other in others:
             with self._opened(first) as copy:
                 self._write(other, copy)

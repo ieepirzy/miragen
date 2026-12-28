@@ -41,11 +41,14 @@ files).
   build output. If one matters, add it to git or copy it.
 - Files whose name says that they hold credentials: `.env`, `auth.json`, `.netrc`,
   private keys and so on, and directories like `.ssh` and `.aws`. The list is in
-  `miragen/migration/secrets.py`. If git's history has such a file as well, the entry
-  says so, because the file has not stayed behind then.
+  `miragen/migration/secrets.py`.
 - Anything in `.git` that is not in the table below, hooks for example. That includes the
   store of git LFS: its files arrive as they are in the workspace, and git takes them for
   changed until LFS is set up at the target.
+
+If git's history has a file of that name, the entry says so (`still_in_history`): then an
+older version of it has not stayed behind. `dump.sql` can be ignored today and have been
+committed last year.
 
 **Listed, and carried all the same:**
 
@@ -65,26 +68,51 @@ A table names what may travel, not what may not. It is in
 
 | | |
 |---|---|
-| state | `HEAD` and the other `*_HEAD` files, `MERGE_MSG`, `MERGE_MODE`, `index`, `packed-refs`, `shallow`, `refs/`, `logs/`, `info/exclude`, `info/attributes`, `info/sparse-checkout`, the state of a merge, rebase or cherry-pick in progress |
+| state | `HEAD` and the other `*_HEAD` files, `MERGE_MSG`, `MERGE_MODE`, `index`, `packed-refs`, `shallow`, `refs/`, `logs/`, `info/exclude`, `info/attributes`, `info/sparse-checkout`. So a merge goes on at the target, and a single cherry-pick or revert |
 | objects | `<xx>/<hex>` and `pack/pack-<hex>` with a known ending |
-| `config` | rewritten: only settings that cannot start a program and hold no password. A setting that is dropped is listed, without the part of its name that could be an address |
+| `config` | rewritten: only settings that cannot start a program and hold no password. A setting that is dropped is listed by the ends of its name, as in `url.<...>.insteadof`: what is in the middle can be an address with a password |
 
 The files in `objects/info/` stay behind. git makes them again when it wants them.
 
 **git never runs on the agent's own `.git`.** What the table lets through is copied to a
 private directory first, with the rewritten `config`. git and the search read that copy,
 and the bundle is made from it. So there is no hook and no setting that could start
-something, and nobody can change an object between the search and the copy. To switch off
+something. To switch off
 the dangerous settings one by one would not do: there are too many, and a later version
 of git can have a new one. The copy needs as much room as the repository, until the
 bundle is written.
 
-git still reads three kinds of files from the workspace itself: `.gitignore`, and `HEAD`
-and `commondir` of a repository inside this one, to see that it is one. They are checked
-first, because git would wait for ever for a pipe. It starts nothing from there.
+git still reads a few files from the workspace itself: `.gitignore`, and `HEAD` and
+`commondir` of a repository inside this one, to see that it is one. They are looked at
+first, because git would wait for ever for a pipe, and reads a file of any size as a
+whole. A `.git` that is a file could lead it outside and stops the export. git starts
+nothing from there.
 
-Files outside `.git` are searched and hashed in one reading. When the bundle is written
-they are read again, and one that has changed since stops the export.
+**git ends with the export.** At the deadline, and when anything goes wrong, it is killed
+with whatever it started. On Linux the system kills it as well when miragen itself is
+killed (with `setpriv` from util-linux, which Debian always has). Without that, on a Mac
+for example, it would go on then, and could wait for ever for a pipe that somebody made
+after the look.
+
+## One state, or none
+
+A copy that never existed is worse than none. git writes objects first and then the
+branch that names them. A commit in the middle of an export, which reads one file after
+the other, would arrive as a branch without its commit.
+
+So the export notes the name, kind, inode, size and times of everything in the workspace
+before it reads the first file, and compares after the last one. That includes what stays
+behind. **If anything has changed, it stops and names it.** The instance is at rest then,
+so only something that was left running can cause this.
+
+- The bundle is written later. git's data comes from the private copy then. Other files
+  are read again, and one with another sha256 stops the export.
+- git itself then has to find every object that `HEAD`, a branch, a log, the index or a
+  commit names, in the private copy (`git fsck --connectivity-only`). A repository that
+  was broken before stops the export as well, and the answer says that. One thing that
+  git calls an error is fine: `origin/HEAD` for a branch that is gone at origin.
+- Not seen: a program that has a file mapped into memory and writes there. The system
+  notes the time of that late.
 
 ## What stops an export
 
@@ -98,19 +126,38 @@ With the path in the answer:
   without its index: their data is outside the directory, or cannot be searched.
 - A directory that is a git directory without being called `.git`, the workspace itself
   included. git would read its settings. Also a name that some system takes for `.git`.
-- **A rebase in progress whose list has `exec` lines.** They are commands, and
-  `git rebase --continue` would run them at the target. Finish or abort the rebase first.
+- **A rebase, a `git am` or a series of cherry-picks or reverts in progress.** Its files
+  hold commands and names of programs (`exec` lines, a merge strategy), and git would run
+  them at the target when it goes on. Finish or abort it first.
+- Something that changed meanwhile, and a repository with missing or broken objects.
+  Partial clones are among those.
 - Two names inside `.git` that differ only in case or in how an accent is written. In the
   rest of the workspace the target refuses that, when its file system does not tell them
   apart.
-- More than 1 GiB, 100,000 files and directories, 100 levels, or 5 minutes of git's work.
-  More than a million git objects, 16 GiB of them unpacked, a commit or directory object
-  over 16 MiB, or more than 1 MiB of settings.
+- Something over a limit.
+
+The limits are for one capture. A megabyte on the disk can be a gigabyte in memory: a
+file of zeros, a file in git that is stored as a difference to another, names in an index
+that are stored by what is different from the one before. So whatever git or the search
+has in memory as a whole has a limit of its own.
+
+| | |
+|---|---|
+| Time | 10 minutes for everything |
+| What travels | 1 GiB, 100,000 files and directories, 100 levels |
+| What is looked at | 1,000,000 files and directories, with those that stay behind; 100,000 names in the list of those |
+| git's objects | 1,000,000; 16 GiB unpacked; 16 MiB for one commit or directory |
+| A file in the history that is stored as a difference, and the file it is a difference to | 128 MiB. The answer says how to store them as a whole |
+| Paths in the history | 2,000,000 to look at, 100 levels, 1,024 bytes; 128 MiB for the directories |
+| `config`, each file in `info/`, a `.gitignore` | 1 MiB |
+| Any other file in `.git` that is no object: an index, a log | 16 MiB |
+| Names in the index | 64 MiB |
+| Findings in one history | 100,000 |
+| Memory of git, for whatever these do not cover | 1 GiB (Linux) |
 
 ## At the target
 
 The listing is treated as hostile, whoever sent it. All the rules above are checked
 again. Files are made in a new directory, without following links, and links are made
-last. Each file is checked against its sha256. `config` and the list of a rebase are read
-again. When all is in place the target captures the directory itself, and the result must
-be the same listing.
+last. Each file is checked against its sha256, and `config` is read again. When all is in
+place the target captures the directory itself, and the result must be the same listing.
