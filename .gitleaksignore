@@ -21,3 +21,6 @@ fa1f21034b7cbe9e7557bcd7eeac575ba8bab9af:tests/test_daemon_agents_host.py:generi
 # ever signed it. Replaced in a later commit by a plainly fake value; the
 # entry stops the push-delta scan resurfacing this commit's own patch.
 a36dce5be8d55a3a0e338a99a756bfadb2938825:tests/test_spoke_pull_mode.py:jwt:690
+# A made-up API key in a test of the search for secrets, on a branch that was
+# closed. The scheduled scan of all branches still finds its commit.
+7504386c6e911c97b8ed1fe817ec341d6612eafd:tests/migration/test_secrets.py:generic-api-key:54

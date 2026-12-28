@@ -15,5 +15,11 @@ _OPAQUE = re.compile(r"[A-Za-z0-9_\-+/=]{32,}")
 REDACTED = "[redacted]"
 
 
+def scrub_names(text: str) -> str:
+    """For names joined by dots (`spec.executor.model`), which `scrub` would
+    take for a JWT: only a long opaque run is replaced."""
+    return _OPAQUE.sub(REDACTED, text)
+
+
 def scrub(text: str) -> str:
     return _OPAQUE.sub(REDACTED, _JWT.sub(REDACTED, text))
