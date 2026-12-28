@@ -378,7 +378,8 @@ class ToolGateway:
         running took effect, and undoes nothing."""
         calls = [call for call in self._in_flight if call.log.run_id == run_id]
         for call in calls:
-            if call.log.stopped or call.task is None:
+            if call.log.stopped or call.task is None or (
+                    call.task.done() and not call.task.cancelled()):  # recorded already
                 continue
             call.log.calls.append(_unfinished(call))
             call.task.cancel()
@@ -739,6 +740,12 @@ class ToolGateway:
                     target.auth.invalidate()
                     timing["reauthorized"] = True
                     return await call()
+        except asyncio.CancelledError as exc:
+            if asyncio.current_task().cancelling():
+                raise  # the run was stopped, or whoever wants the result is gone
+            # Only what the tool waited for was cancelled. Passed on as it is,
+            # the call would never be answered.
+            raise RuntimeError("something the tool was waiting for was cancelled") from exc
         finally:
             _CURRENT.reset(token)
 
@@ -864,7 +871,10 @@ def _remember(entries: dict, key: str, value: Any) -> Any:
 
 
 def _args_json(arguments: dict) -> str:
-    return json.dumps(arguments, default=str)[:_ARGS_MAX]
+    try:
+        return json.dumps(arguments, default=str)[:_ARGS_MAX]
+    except Exception as exc:  # the call belongs on the record all the same
+        return json.dumps(f"could not be written down ({type(exc).__name__})")
 
 
 def approval_code(request_id: str) -> str:
@@ -907,7 +917,7 @@ def _result_status(result: types.CallToolResult) -> str | None:
     text = "".join(c.text for c in result.content if isinstance(c, types.TextContent))
     try:
         value = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested too deep to read
         return None
     status = value.get("status") if isinstance(value, dict) else None
     return status[:40] if isinstance(status, str) else None
