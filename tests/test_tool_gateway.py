@@ -436,6 +436,36 @@ async def test_listings_are_timed_per_upstream_with_cache_and_failure(seen):
     assert backing_off["ok"] is False and backing_off["backing_off"]
 
 
+async def test_an_optional_server_that_never_answers_does_not_hold_up_the_list(monkeypatch):
+    """A required one that is slower than that limit is still waited for."""
+    import asyncio
+
+    monkeypatch.setattr("miragen.harness.gateway._OPTIONAL_LISTING_S", 0.05)
+    up, cancelled = memory_client_factory(upstream_server(), []), []
+
+    @contextlib.asynccontextmanager
+    async def client(url, headers=None):
+        if "never" in url:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(url)
+        await asyncio.sleep(0.2)
+        async with up(url, headers) as streams:
+            yield streams
+
+    gw = ToolGateway(profile(tools=[], spec={
+        "model": "grok-build:x", "instructions": "i", "capabilities": [
+            {"MCP": {"name": "extra", "url": "http://never.invalid/", "optional": True}},
+            {"MCP": {"name": "home", "url": "http://slow.invalid/"}}]}),
+        env={}, upstream_client=client)
+    async with asyncio.timeout(5):
+        names = {t.name for t in await gw._list_tools()}
+    assert "home_lookup" in names and not any(n.startswith("extra_") for n in names)
+    assert cancelled == ["http://never.invalid/"]
+    assert [(e["upstream"], e["ok"]) for e in gw.listings] == [("extra", False), ("home", True)]
+
+
 async def test_tool_calls_are_timed_with_the_upstream_connect_apart(seen):
     gw = make(seen)
     with gw.turn("inst", "r") as log:
