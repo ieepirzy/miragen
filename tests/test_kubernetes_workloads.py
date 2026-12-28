@@ -3,6 +3,7 @@ the same pattern as test_kubernetes_spawn_driver.py: no cluster."""
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import ClassVar
 from urllib.parse import parse_qs
@@ -388,3 +389,65 @@ def test_the_spoke_refuses_a_bad_class_env_at_start(env):
     classes["ephemeral"].pop("env")
     assert _config(classes=classes).classes["persistent"].env == {
         "MIRADESIGN_URL": "https://d.invalid"}
+
+
+PEM = (b"-----BEGIN CERTIFICATE-----\nMIIBfake+/=\n-----END CERTIFICATE-----\n")
+KEY = b"-----BEGIN PRIVATE KEY-----\nMIIBfake\n-----END PRIVATE KEY-----\n"
+
+
+def _persistent(**body):
+    from tests.test_spoke_pull_mode import IMAGE, _config
+
+    return _config(classes={
+        "ephemeral": {"image": IMAGE, "service_account_name": "sa"},
+        "persistent": {"image": IMAGE, "service_account_name": "sa", "storage_size": "1Gi",
+                       **body}}).classes["persistent"]
+
+
+def test_a_class_env_can_carry_a_mounted_certificate(tmp_path):
+    ca = tmp_path / "ca.crt"
+    ca.write_bytes(PEM + b"\n" + PEM)
+    template = _persistent(env={"MIRADESIGN_URL": "https://d.invalid"},
+                           env_certificate_files={"ENGINEER_EXTRA_CA_B64": str(ca)})
+    assert template.env["MIRADESIGN_URL"] == "https://d.invalid"
+    assert base64.b64decode(template.env["ENGINEER_EXTRA_CA_B64"], validate=True) == ca.read_bytes()
+
+
+def test_without_certificate_files_a_class_is_as_before():
+    assert _persistent().env == {}
+
+
+@pytest.mark.parametrize("content", [
+    None, b"", b"not pem", KEY, PEM + KEY, KEY + PEM, b"token\n" + PEM, PEM * 2000])
+def test_the_spoke_refuses_a_file_that_is_not_only_certificates(tmp_path, content):
+    from miragen.daemon.spoke.config import SpokeConfigInvalid
+
+    ca = tmp_path / "ca.crt"
+    if content is not None:
+        ca.write_bytes(content)
+    with pytest.raises(SpokeConfigInvalid, match="env_certificate_files") as refused:
+        _persistent(env_certificate_files={"ENGINEER_EXTRA_CA_B64": str(ca)})
+    assert "MIIB" not in str(refused.value)
+
+
+@pytest.mark.parametrize("name, path, env, message", [
+    ("GH_TOKEN", None, {}, "credential"),
+    ("lower", None, {}, "not an environment variable name"),
+    ("EXTRA_CA", "relative/ca.crt", {}, "absolute path"),
+    ("EXTRA_CA", 1, {}, "absolute path"),
+    ("EXTRA_CA", None, {"EXTRA_CA": "x"}, "also set in env"),
+])
+def test_the_spoke_refuses_a_bad_certificate_setting(tmp_path, name, path, env, message):
+    from miragen.daemon.spoke.config import SpokeConfigInvalid
+
+    ca = tmp_path / "ca.crt"
+    ca.write_bytes(PEM)
+    with pytest.raises(SpokeConfigInvalid, match=message):
+        _persistent(env=env, env_certificate_files={name: path or str(ca)})
+
+
+def test_certificate_files_must_be_a_mapping():
+    from miragen.daemon.spoke.config import SpokeConfigInvalid
+
+    with pytest.raises(SpokeConfigInvalid, match="must be a mapping"):
+        _persistent(env_certificate_files=["/etc/ca/ca.crt"])

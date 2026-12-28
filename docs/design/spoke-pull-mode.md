@@ -420,6 +420,11 @@ hub.
     example `MIRADESIGN_URL` and `ENGINEER_PLUGIN_ON_FIRST_TURN: "1"` for the
     engineer image. Credential-looking names are refused, and anything the
     spoke sets itself wins.
+  - `env_certificate_files` in a class: the same, with the value read from a
+    file mounted into the spoke and passed on as base64, for a CA made in the
+    cluster (`ENGINEER_EXTRA_CA_B64: /etc/ca/ca.crt`). The file may hold PEM
+    certificates only. It is read once, when the spoke starts; a file that is
+    missing or holds anything else stops the spoke.
   - The engineer image runs as uid and gid 10000 and owns its `/run/engineer`,
     so its class also needs `run_as_user`, `run_as_group` and `fs_group` 10000
     (the default is 1000).
