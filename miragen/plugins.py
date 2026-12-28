@@ -43,7 +43,8 @@ class PluginError(ValueError):
 class Plugin:
     name: str
     api: int
-    # Called once per agent with a registrar: what the plugin adds, it adds there.
+    # Called with a registrar: what the plugin adds, it adds there. More than once in
+    # a process: to check a profile, and for the agent that runs with it.
     register: Callable[[Any], None]
     # The schema of the plugin's settings in the profile. None = it takes none.
     settings: type[BaseModel] | None = None
@@ -58,6 +59,7 @@ class Plugin:
 @dataclass(frozen=True)
 class Found:
     plugin: Plugin
+    package: str  # that it came from
     version: str  # of the package; "built-in" for miragen's own
     builtin: bool
 
@@ -121,18 +123,24 @@ def find(group: str, name: str, builtins: Mapping[str, str]) -> Found:
         # code. A profile only picks a name that is in it.
         plugin = bounded(lambda: getattr(importlib.import_module(module), attribute),  # nosemgrep: python.lang.security.audit.non-literal-import.non-literal-import
                          f"plugin '{name}': loading it")
-        return Found(checked(plugin, name), "built-in", True)
+        return Found(checked(plugin, name), "miragen", "built-in", True)
     if not installed:
         raise PluginError(f"plugin '{name}' is not installed (no package declares it in the "
                           f"entry-point group '{group}'). A profile cannot install one: add the "
                           "package to the image")
     if len(installed) > 1:
-        owners = sorted(ep.dist.name if ep.dist else "?" for ep in installed)
+        owners = sorted(_owner(entry)[0] for entry in installed)
         raise PluginError(f"plugin '{name}' is declared by more than one package: "
                           f"{', '.join(owners)}")
     entry = installed[0]
     plugin = bounded(entry.load, f"plugin '{name}': loading it")
-    return Found(checked(plugin, name), entry.dist.version if entry.dist else "?", False)
+    return Found(checked(plugin, name), *_owner(entry), False)
+
+
+def _owner(entry: metadata.EntryPoint) -> tuple[str, str]:
+    """The package and its version, as far as its metadata says them."""
+    about = entry.dist.metadata if entry.dist else None
+    return tuple(str((about and about[key]) or "?") for key in ("Name", "Version"))  # type: ignore[return-value]
 
 
 def checked(plugin: Any, name: str) -> Plugin:

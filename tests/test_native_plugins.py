@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import sys
+import time
 from pathlib import Path
 
 import pytest
 import yaml
+from pydantic import field_validator, model_validator
 
 from miragen import plugins as plugins_module
 from miragen.credentials import credential_plan
@@ -59,6 +62,8 @@ def test_a_name_has_one_owner(agent):
     agent.plugin("twice", nothing)
     install(agent.site, "twice", plug("twice", 1, nothing), package="other")
     refuses(agent, "more than one package: other, twice")
+    (agent.site / "other-1.0.dist-info" / "METADATA").unlink()
+    refuses(agent, r"more than one package: \?, twice")
     del agent.plugins["twice"]
     install(agent.site, "basics", plug("basics", 1, nothing), package="impostor")
     refuses(agent, "claims the name of a built-in")
@@ -152,12 +157,78 @@ def test_settings_are_shown_as_the_profile_has_them(agent, monkeypatch):
     agent.plugins["keyed"] = {"api_key": "${LAB_API_KEY}", "order": 3}
     profile = agent.profile
     assert parts.load(profile, agent.root).described()["keyed"] == {
-        "version": "1.0", "settings": {"api_key": "${LAB_API_KEY}", "order": 3}}
+        "package": "keyed", "version": "1.0", "from_env": ["api_key"],
+        "settings": {"api_key": "${LAB_API_KEY}", "order": 3}}
     # Not from a file: nobody can say what in it is a key.
     again = AgentProfile.model_validate(profile.model_dump())
     assert parts.load(again, agent.root).described()["keyed"]["settings"] == {
         "api_key": "(not shown)", "order": "(not shown)"}
     assert set(got) == {key}
+
+
+@pytest.mark.parametrize("written, named", [
+    ("x", False), (5, False), ("$${LIMIT}", False), ("${LIMIT}", True), ("a ${LIMIT:-5} b", True),
+    ({"max": ["${LIMIT}"]}, True), ({"max": [1]}, False)])
+def test_what_the_log_cannot_say_of_a_setting_it_names(agent, monkeypatch, written, named):
+    class Any(BaseModel, extra="allow"):
+        pass
+    monkeypatch.setenv("LIMIT", "500")
+    agent.plugin("lab", nothing, settings=Any)
+    agent.plugins["lab"] = {"limit": written}
+    assert parts.load(agent.profile, agent.root).described()["lab"]["from_env"] == (
+        ["limit"] if named else [])
+
+
+@pytest.mark.parametrize("raises", [KeyError, SystemExit])
+def test_reading_the_settings_can_neither_tell_them_nor_end_the_process(agent, raises):
+    class Keyed(BaseModel):
+        api_key: str
+
+        @field_validator("api_key")
+        @classmethod
+        def known(cls, key):
+            raise raises(key)
+    agent.plugin("keyed", nothing, settings=Keyed)
+    agent.plugins["keyed"] = {"api_key": "s3cret"}
+    with pytest.raises(PluginError) as caught:
+        agent.check()
+    assert f"plugin 'keyed': registering it failed: {raises.__name__} at " in str(caught.value)
+    assert "s3cret" not in str(caught.value)
+
+
+def test_reading_the_settings_has_the_limit_of_loading(agent, monkeypatch):
+    class Slow(BaseModel):
+        @model_validator(mode="after")
+        def slowly(self):
+            time.sleep(1)
+            return self
+    monkeypatch.setattr(plugins_module.bounded, "__defaults__", (0.1,))
+    agent.plugin("slow", nothing, settings=Slow)
+    refuses(agent, "did not finish within 0.1 s")
+
+
+def test_what_was_opened_to_check_a_profile_is_closed_again(agent, caplog):
+    open_ = []
+
+    def opens(close):
+        def register(r):
+            open_.append(r)
+            r.on_close(lambda: close(r))
+        return register
+
+    async def closes_later(r):
+        await asyncio.sleep(0)
+        open_.remove(r)
+    agent.plugin("a", opens(open_.remove))
+    agent.plugin("b", opens(closes_later))
+    agent.check()
+    assert open_ == []
+    agent.plugin("c", lambda r: 1 / 0)  # it is refused half-way
+    refuses(agent, "ZeroDivisionError")
+    assert open_ == []
+    agent.plugin("c", registering(("on_close", (lambda: 1 / 0,), {})))
+    agent.check()
+    assert open_ == [] and "plugin 'c': closing it failed: ZeroDivisionError" in caplog.text
 
 
 def test_a_model_is_needed(agent):

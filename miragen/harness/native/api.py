@@ -5,7 +5,10 @@ is like this.
 
 A plugin is a ``Plugin(name=..., api=1, register=register)`` that a package
 declares in the entry-point group ``miragen.native``. When a profile names it,
-``register`` is called once with a ``Registrar`` and adds what the plugin has.
+``register`` is called with a ``Registrar`` and adds what the plugin has. That
+happens more than once: when the profile is checked, and for the agent that runs.
+What each of these calls gave to ``on_close`` is called when its part is over, so
+open nothing at the top of the module.
 
 **A hook** is a function ``(state, event) -> Answer | None``, plain or async. It
 keeps nothing itself: the harness hands it a copy of its state, and writes the
@@ -16,7 +19,13 @@ takes effect. ``None`` means that it has nothing to say.
 may not), an observing one is skipped. One that changes or decides fails closed,
 unless it was registered with ``on_failure="open"``: the call does not run, the
 result is withheld, the turn does not go on or does not end as a success. A
-hook that did not answer in time counts as failed for the rest of the turn.
+hook that did not answer in time counts as failed for the rest of the turn, also
+when the answer comes after all.
+
+**Never block in an async function** (``time.sleep``, ``subprocess.run``, a slow
+library), nor in what you give to ``Call.update``: the whole agent then stands
+still, with every other conversation, and no time limit works. A plain function
+runs in a thread of its own and may block.
 
 **Exceptions.** Of what a plugin raises, only the type and the line it came from
 are written down, never the text, which may hold what the plugin was to remove.
@@ -112,8 +121,9 @@ class ToolStarting(Event):
     refusal ends the row, so not every hook sees every call.
 
     `args` is what the tool gets, not the text the model wrote: a list that came
-    as a string is a list here, and an argument the tool does not have is gone. A
-    call whose arguments do not fit never comes this far.
+    as a string is a list here, and an argument the tool does not have is gone. What
+    a hook changes is read in the same way before the next hook sees it. A call
+    whose arguments do not fit never comes this far, or ends there.
 
     **Look at `defaults` too.** For `delete(path, recursive=True)` a model can write
     `{"path": "x"}`: then `recursive` is not in `args`, and is in `defaults`. They
@@ -134,8 +144,8 @@ class ToolStarting(Event):
     call_id: str
     tool: str
     args: dict[str, Any]
-    # What was left out and what the tool will take for it: MADE_ANEW for what is
-    # another value each time, such as an id or the time.
+    # What was left out and what the tool will take for it: MADE_ANEW for what was
+    # another value when it was read twice, such as an id or the time.
     defaults: dict[str, Any] = field(default_factory=dict)
     parent_id: str | None = None  # the call that made this one. Reserved: always None now
 
@@ -406,7 +416,7 @@ class Registrar(ABC):
         Its arguments are read, written as JSON for hooks and people to judge, and
         read again. A call for which the two do not mean the same is refused, so some
         types never work: `SecretStr`, which hides its value, or a validator that
-        cannot read what it made (`"a,b"` into a list)."""
+        does not leave its own result as it is (`"a,b"` into a list)."""
 
     @abstractmethod
     def prompt(self, text: str, *, order: int = 0) -> None:
@@ -440,7 +450,8 @@ class Registrar(ABC):
 
     @abstractmethod
     def on_close(self, fn: Callable[[], Any]) -> None:
-        """Called once when the agent shuts down, for at most 10 s."""
+        """Called once when the agent shuts down, or when the check of the profile that
+        `register` was called for is over, for at most 10 s."""
 
 
 def cut_middle(text: str, limit: int, note: str) -> str:
