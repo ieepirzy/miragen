@@ -241,16 +241,28 @@ class SpokeConfig:
         own = self.principal_class(workload_class, organization_id, principal)
         return self.network_label_keys | (own.network_label_keys if own else frozenset())
 
-    def allows(self, namespace: str, workload_class: str, organization_id: UUID,
-               principal: str | None = None) -> str | None:
-        """None when allowed; otherwise why not, for the `refused` report."""
+    def allows_ending(self, namespace: str, workload_class: str,
+                      organization_id: UUID) -> str | None:
+        """None when a workload may be stopped or deleted. Only whose it is
+        counts: what this file no longer lets run must still be ended."""
         policy = self.namespaces.get(namespace)
         if policy is None:
             return "namespace is not served by this spoke"
-        if workload_class not in policy.classes:
+        if workload_class not in WORKLOAD_CLASSES:
             return f"class '{workload_class}' is not allowed in this namespace"
         if organization_id not in policy.organizations:
             return "this namespace does not serve the intent's organization"
+        return None
+
+    def allows(self, namespace: str, workload_class: str, organization_id: UUID,
+               principal: str | None = None) -> str | None:
+        """None when it may run; otherwise why not, for the `refused` report."""
+        reason = self.allows_ending(namespace, workload_class, organization_id)
+        if reason is not None:
+            return reason
+        policy = self.namespaces[namespace]
+        if workload_class not in policy.classes:
+            return f"class '{workload_class}' is not allowed in this namespace"
         template = self.template_for(workload_class, organization_id, principal)
         if template is None:
             return f"no template for class '{workload_class}'"

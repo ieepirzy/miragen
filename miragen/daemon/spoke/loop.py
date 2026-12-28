@@ -796,7 +796,10 @@ class Spoke:
                 self.pending_acks.pop(intent.intent_id, None)
                 self._unforeseen("ack", intent.intent_id)
 
-    def _labels(self, intent: ClaimedIntent) -> dict[str, str] | str:
+    def _labels(self, intent: ClaimedIntent, *, running: bool) -> dict[str, str] | str:
+        """The pod's labels, or why not. The hub repeats an intent's network
+        labels on every generation, so one that ends a workload may carry a
+        label this spoke no longer allows. It is left out, and ends it still."""
         labels = {
             INTENT_LABEL: intent.intent_id.hex,
             ORGANIZATION_LABEL: intent.organization_id.hex,
@@ -806,6 +809,8 @@ class Spoke:
         allowed = self.config.label_keys_for(
             intent.workload_class, intent.organization_id, intent.principal)
         for key, value in intent.network_labels.items():
+            if key not in allowed and not running:
+                continue
             if key not in allowed:
                 return f"network label '{key}' is not allowed by this spoke"
             if not _LABEL_VALUE.fullmatch(value) or len(value) > 63:
@@ -869,8 +874,13 @@ class Spoke:
             self._report_status(tracked)
 
     def handle_intent(self, intent: ClaimedIntent) -> None:
-        reason = self.config.allows(intent.namespace, intent.workload_class,
-                                    intent.organization_id, intent.principal)
+        running = intent.desired_state == "running" and intent.instance_count > 0
+        if running:
+            reason = self.config.allows(intent.namespace, intent.workload_class,
+                                        intent.organization_id, intent.principal)
+        else:
+            reason = self.config.allows_ending(intent.namespace, intent.workload_class,
+                                               intent.organization_id)
         if reason is not None:
             self._refuse(intent, reason)
             return
@@ -879,13 +889,11 @@ class Spoke:
             return
         template = self.config.template_for(
             intent.workload_class, intent.organization_id, intent.principal)
-        assert template is not None  # allows() has checked it
-        labels = self._labels(intent)
+        labels = self._labels(intent, running=running)
         if isinstance(labels, str):
             self._refuse(intent, labels)
             return
         name = workload_name(intent.intent_id)
-        running = intent.desired_state == "running" and intent.instance_count > 0
         ephemeral = intent.workload_class == "ephemeral"
         earlier = self.workloads.get(intent.intent_id) if ephemeral else None
 
@@ -916,11 +924,17 @@ class Spoke:
                 return
         if ephemeral and not self._drain_runs(intent.intent_id):
             return  # not acknowledged: the hub offers it again
+        annotations = {
+            INTENT_ANNOTATION: str(intent.intent_id),
+            ORGANIZATION_ANNOTATION: str(intent.organization_id),
+            ATTEMPT_ANNOTATION: str(intent.attempt),
+            PRINCIPAL_ANNOTATION: intent.principal,
+        }
         token = (
             self.driver.internal_token(intent.namespace, name, intent.workload_class)
             or self.new_token()
         )
-        workload = Workload(
+        workload = template and Workload(
             name=name,
             namespace=intent.namespace,
             workload_class=intent.workload_class,
@@ -930,12 +944,7 @@ class Spoke:
             running=running,
             internal_token=token,
             labels=labels,
-            annotations={
-                INTENT_ANNOTATION: str(intent.intent_id),
-                ORGANIZATION_ANNOTATION: str(intent.organization_id),
-                ATTEMPT_ANNOTATION: str(intent.attempt),
-                PRINCIPAL_ANNOTATION: intent.principal,
-            },
+            annotations=annotations,
             env={
                 **self.credentials.environment(intent),
                 "MIRARUN_INTENT_ID": str(intent.intent_id),
@@ -945,7 +954,10 @@ class Spoke:
             deadline_seconds=deadline_seconds if ephemeral else None,
         )
         try:
-            self.driver.apply(workload)
+            if workload is None:  # only to be stopped: `allows` checks the rest
+                self.driver.stop_as_it_is(intent.namespace, name, intent.generation, annotations)
+            else:
+                self.driver.apply(workload)
         except SpawnOperationFailed as exc:
             self._apply_failed(intent, str(exc))
             return

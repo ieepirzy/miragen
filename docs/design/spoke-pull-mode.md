@@ -271,6 +271,11 @@ Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
   refused. Every other agent keeps its base class's template. A class that
   names no agent, an agent with two such classes, or a label that others may
   carry too stops the spoke at start.
+
+  A change of class takes effect with the agent's next generation, and then
+  whole: nothing of the old pod template stays. `storage_size` and
+  `storage_class_name` count only when its volume is first made. An agent
+  whose class, label or template is gone can still be stopped and deleted.
 - **`namespaces.<name>`**: `classes` and `organizations`.
 - **`network_label_keys`**.
 - **`poll`**: `interval_seconds`, `max_backoff_seconds`, `claim_limit`.

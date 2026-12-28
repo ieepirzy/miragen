@@ -536,17 +536,38 @@ class KubernetesWorkloadDriver:
             and (existing.get("spec") or {}).get("replicas") == body["spec"]["replicas"]
         ):
             return
-        patch = {
-            "metadata": {"annotations": body["metadata"]["annotations"]},
-            "spec": {"replicas": body["spec"]["replicas"], "template": body["spec"]["template"]},
-        }
+        # The template whole, never merged: what the new one leaves out (a pod
+        # label, a node selector, the RuntimeClass) must not stay.
+        self._patch_statefulset(workload.namespace, workload.name, {
+            "/metadata/labels": body["metadata"]["labels"],
+            "/metadata/annotations": {**annotations, **body["metadata"]["annotations"]},
+            "/spec/replicas": body["spec"]["replicas"],
+            "/spec/template": body["spec"]["template"],
+        })
+
+    def _patch_statefulset(self, namespace: str, name: str, values: dict[str, Any]) -> None:
         response = self._request(
             "PATCH",
-            self._path(workload.namespace, "statefulsets", workload.name),
-            json=patch,
-            headers={"Content-Type": "application/merge-patch+json"},
+            self._path(namespace, "statefulsets", name),
+            # `add` on a member that is there replaces it.
+            json=[{"op": "add", "path": path, "value": value} for path, value in values.items()],
+            headers={"Content-Type": "application/json-patch+json"},
         )
-        self._expect(response, (200,), f"patching statefulset/{workload.name}")
+        self._expect(response, (200,), f"patching statefulset/{name}")
+
+    def stop_as_it_is(self, namespace: str, name: str, generation: int,
+                      annotations: Mapping[str, str]) -> None:
+        """Stop a persistent workload whose template is no longer known: no
+        pod, and everything else left as it was."""
+        existing = self._get(namespace, "statefulsets", name)
+        if existing is None:
+            return
+        known = (existing.get("metadata") or {}).get("annotations") or {}
+        self._patch_statefulset(namespace, name, {
+            "/metadata/annotations": {
+                **known, **annotations, GENERATION_ANNOTATION: str(generation)},
+            "/spec/replicas": 0,
+        })
 
     def delete(self, namespace: str, name: str, workload_class: str, *, volumes: bool = False) -> None:
         if workload_class == "ephemeral":

@@ -259,6 +259,86 @@ def test_the_hub_cannot_ask_for_a_class_by_its_name(principal, asked):
     assert world.hub.reports[0][1]["phase"] == "refused"
 
 
+def _next(world, intent, config, **changes):
+    """The hub's next generation of the intent, offered to a spoke that
+    started again on another configuration."""
+    world.spoke.config = config
+    intent = dict(intent, generation=intent["generation"] + 1, **changes)
+    world.hub.intents.append(intent)
+    world.spoke.tick()
+    return intent
+
+
+def _labelled_builder(changes):
+    world = World(**changes)
+    intent = world.offer(workload_class="persistent", principal=BUILDER,
+                         network_labels={OWN_LABEL: "granted"})
+    world.spoke.tick()
+    assert _image(_applied(world, intent)) == OWN_IMAGE
+    return world, intent
+
+
+def _without_own(**more):
+    changes = _with_own()
+    del changes["classes"]["builder"]
+    changes.update(more)
+    return changes
+
+
+@pytest.mark.parametrize("left", [
+    _without_own(),
+    _without_own(classes={"ephemeral": _with_own()["classes"]["ephemeral"]}),
+    _without_own(namespaces={NS: {"classes": ["ephemeral"], "organizations": [str(TENANT)]}}),
+], ids=["its class is gone", "no template is left", "the namespace no longer runs any"])
+@pytest.mark.parametrize("ends", ["stopped", "deleted"])
+def test_an_agent_taken_out_of_its_class_can_still_be_ended(left, ends):
+    world, intent = _labelled_builder(_with_own())
+    name = workload_name(UUID(intent["intent_id"]))
+    _next(world, intent, _config(**left), desired_state=ends, instance_count=0)
+    unit = world.k8s.objects["statefulsets"].get(name)
+    if ends == "deleted":
+        assert unit is None
+    else:
+        assert unit["spec"]["replicas"] == 0
+        assert unit["metadata"]["annotations"]["miragen.io/generation"] == "2"
+    assert "refused" not in [body["phase"] for _, body in world.hub.reports]
+
+
+def test_ending_is_still_only_for_the_namespaces_own_tenants():
+    world, intent = _labelled_builder(_with_own())
+    elsewhere = _without_own(namespaces={NS: {"classes": ["persistent"],
+                                              "organizations": [str(OTHER)]}})
+    _next(world, intent, _config(**elsewhere), desired_state="stopped", instance_count=0)
+    assert world.k8s.objects["statefulsets"][workload_name(UUID(intent["intent_id"]))][
+        "spec"]["replicas"] == 1
+    assert world.hub.reports[-1][1]["phase"] == "refused"
+
+
+def test_an_agent_that_changes_class_keeps_nothing_of_the_old_template():
+    own = _own(runtime_class_name="gvisor", node_selector={"pool": "own"})
+    with_own, without = _config(**_with_own(own)), _config(**_without_own())
+    world = World(**_with_own(own))
+    intent = world.offer(workload_class="persistent", principal=BUILDER,
+                         network_labels={OWN_LABEL: "granted"})
+    world.spoke.tick()
+    first = _applied(world, intent)
+    assert first["spec"]["nodeSelector"] == {"pool": "own"}
+
+    intent = _next(world, intent, without, network_labels={})
+    plain = _applied(world, intent)
+    assert _image(plain) == IMAGE
+    assert OWN_LABEL not in plain["metadata"]["labels"]
+    assert "nodeSelector" not in plain["spec"] and "runtimeClassName" not in plain["spec"]
+
+    without.classes["persistent"].node_selector["pool"] = "plain"
+    intent = _next(world, intent, without)
+    assert _applied(world, intent)["spec"]["nodeSelector"] == {"pool": "plain"}
+    intent = _next(world, intent, with_own, network_labels={OWN_LABEL: "granted"})
+    again = _applied(world, intent)
+    assert again["spec"]["nodeSelector"] == {"pool": "own"} and _image(again) == OWN_IMAGE
+    assert again["metadata"]["labels"][OWN_LABEL] == "granted"
+
+
 def test_after_a_restart_an_agents_own_class_says_whether_it_has_a_model_token():
     changes = _with_own(_own(model_gateway_url="https://gateway.example"))
     world = World(**changes)
