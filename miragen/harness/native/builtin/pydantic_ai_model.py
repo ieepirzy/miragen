@@ -1,9 +1,9 @@
 """pydantic-ai: any model PydanticAI can call, or a compatible endpoint.
 
 A reply goes back to the provider exactly as it came, with its signed reasoning.
-When a view plugin edits a reply, the provider gets its text and calls only. That
-has a price for the very last reply: the edit loses the signed reasoning, and a
-provider that wants it with the results of its calls refuses the request. The
+When a view plugin edits a reply, the provider gets its text and calls only. For
+the very last reply that has a downside: the edit loses the signed reasoning, and
+a provider that wants it with the results of its calls refuses the request. The
 harness then undoes the edit (`RequestRejected`).
 """
 
