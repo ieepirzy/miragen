@@ -507,17 +507,6 @@ async def test_a_key_in_a_setting_stays_a_name(tmp_path, monkeypatch, caplog):
 
 # ── files that are links ─────────────────────────────────────────────────────
 
-async def test_a_log_that_is_a_link_is_not_followed(agent, tmp_path):
-    await agent.run(reply("one"))
-    log, elsewhere = agent.folder / "log-0001.jsonl", tmp_path / "elsewhere"
-    log.rename(elsewhere)
-    log.symlink_to(elsewhere)
-    before = elsewhere.read_bytes()
-    with pytest.raises(OSError, match="symbolic link"):
-        await agent.run(reply("two"))
-    assert elsewhere.read_bytes() == before
-
-
 async def test_a_session_that_is_a_link_is_forgotten_and_what_it_points_to_is_kept(agent, tmp_path):
     await agent.run(reply("one"))
     elsewhere = tmp_path / "elsewhere"

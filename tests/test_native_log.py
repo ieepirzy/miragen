@@ -4,10 +4,7 @@ time, and a log that something else changed."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
-import os
-import resource
 import shutil
 import signal
 import subprocess
@@ -27,6 +24,7 @@ from miragen.harness.native import loop
 from miragen.harness.native.api import Answer, Call
 from miragen.harness.native.log import Log
 from tests.native_fakes import Agent, Approver, call, registering, reply
+from tests.test_native_log_file import fail, full_disk
 
 
 @pytest.fixture
@@ -291,17 +289,6 @@ async def test_who_owns_it_comes_before_whether_it_was_changed(agent):
     assert (await agent.run(reply("three"))).output == "three"
 
 
-def test_each_process_starts_with_a_higher_number_even_if_the_counter_is_lost(tmp_path):
-    first, second = logs.next_start(tmp_path), logs.next_start(tmp_path)
-    assert first < second
-    (tmp_path / "starts").write_text(f"{second + 1000}\n")  # a clock that ran ahead
-    assert logs.next_start(tmp_path) == second + 1001
-    (tmp_path / "starts").unlink()
-    assert logs.next_start(tmp_path) >= first
-    (tmp_path / "starts").write_text("junk")
-    assert logs.next_start(tmp_path) >= first
-
-
 async def test_a_rotation_goes_on_with_the_owner_and_the_count(agent):
     await agent.run(reply("one"))
     agent.restart()
@@ -376,17 +363,6 @@ async def test_a_log_of_another_format_is_left_alone(agent):
 
 
 # ── the harness is no stranger to its own log ────────────────────────────────
-
-@contextlib.contextmanager
-def full_disk(path, room):
-    """Writes to a file fail when it is `room` bytes longer than `path` is now."""
-    before = resource.getrlimit(resource.RLIMIT_FSIZE)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (path.stat().st_size + room, before[1]))
-    try:
-        yield
-    finally:
-        resource.setrlimit(resource.RLIMIT_FSIZE, before)
-
 
 @pytest.mark.parametrize("room", range(0, 700, 70))
 @pytest.mark.parametrize("cut_back", [True, False])
@@ -491,23 +467,6 @@ async def test_a_turn_cancelled_while_its_log_is_read_leaves_the_session_free(ag
         with pytest.raises(asyncio.CancelledError):
             await turn
     assert (await agent.run(reply("two"))).output == "two"
-
-
-async def test_a_child_that_was_forked_does_not_keep_the_session(agent):
-    def fork() -> str:
-        """Fork."""
-        agent.child = os.fork()
-        if not agent.child:
-            time.sleep(60)
-            os._exit(0)
-        return "forked"
-    agent.tool(fork)
-    try:
-        await agent.run(reply("", call("fork")), reply("one"))
-        assert (await agent.run(reply("two"))).output == "two"
-    finally:
-        os.kill(agent.child, signal.SIGKILL)
-        os.waitpid(agent.child, 0)
 
 
 async def test_what_is_known_of_a_session_is_not_read_again(agent, monkeypatch):
@@ -632,21 +591,3 @@ async def test_a_session_another_process_deleted_starts_again(agent):
     shutil.rmtree(agent.folder)
     assert (await agent.run(reply("two"))).output == "two"
     assert agent.sent() == ["go"]
-
-
-def fail(error):
-    raise error
-
-
-def test_a_log_is_read_back_as_it_was_written(tmp_path):
-    log = Log(tmp_path / "s", 7)
-    log.append("setup", system="x", tools=[], plugins={})
-    log.append("turn", run_id="r1")
-    first = log.entry("user", "höpö \u2028 \x85 \n höpö")  # characters some call line ends
-    log.append("hook", plugin="p", hook="p", event="e", state="p/x", version=3, value=None)
-    log.append("view", ids=[first], by="p")
-    log.close()
-    story = logs.read(log.path)
-    for name in ("n", "generation", "start", "entries", "view", "states", "setup", "open", "turns"):
-        assert getattr(story, name) == getattr(log, name), name
-    assert story.states == {"p/x": (3, None)}
