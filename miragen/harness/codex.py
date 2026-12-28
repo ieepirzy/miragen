@@ -54,7 +54,7 @@ from typing import Any
 
 from miragen.harness.base import (
     HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, TurnPartial,
-    cuttable, parse_harness_model,
+    cuttable, parse_harness_model, turn_timed_out,
 )
 from miragen.harness.gateway import ToolGateway, _capability_entries
 from miragen.harness.grok_lifecycle import (
@@ -775,8 +775,7 @@ class CodexHarness(MiraRunEnv):
                         break
         except TimeoutError:
             await self._cut(agent, turn_id)
-            raise CodexHarnessError(
-                f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
+            raise turn_timed_out(CodexHarnessError, self.settings.turn_timeout_s) from None
         except asyncio.CancelledError:
             # The caller went away: stop the turn in codex too, so it doesn't
             # keep running (and calling tools) unattended.
@@ -838,12 +837,11 @@ class CodexHarness(MiraRunEnv):
                         await self._drive(agent, instance, "turn/start", self._turn_params(
                             agent, self._compose(turn, handoff=handoff)), on_text, out,
                             turn.partial)
-                    except asyncio.CancelledError:
+                    finally:  # however it ends: all there is of a failed or cut turn
                         turn.partial.result = HarnessResult(
-                            output=out.text, tool_calls=list(log.calls),
+                            output=out.text, tool_calls=self.gateway.calls_so_far(log),
                             usage=(_usage(out.turn_usage(), requests=out.requests)
                                    if out.requests else None))
-                        raise
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:

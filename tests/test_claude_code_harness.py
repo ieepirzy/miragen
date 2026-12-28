@@ -39,7 +39,7 @@ class FakeClient:
     instances: list["FakeClient"] = []
 
     # What get_mcp_status reports for every client: [{"name", "status"}].
-    mcp_servers: tuple[dict, ...] = ()
+    mcp_servers: tuple[dict, ...] = ({"name": "gw", "status": "connected"},)
 
     def __init__(self, options, home: Path, script):
         self.options, self.home, self.script = options, home, script

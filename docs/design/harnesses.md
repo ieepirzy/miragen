@@ -253,6 +253,7 @@ without any change on the client side.
   - `can_use_tool` allows only `mcp__gw__*` and the enabled web tools; permission mode is `default` (never `bypassPermissions`, which would skip the callback).
   - Tool search is off (`ENABLE_TOOL_SEARCH=false`): it would defer gateway tools behind a built-in the harness removes.
   - Prompts are delivered verbatim (no `@path` expansion, no slash commands).
+- **Tools before the turn.** If the profile has tools, a turn first asks Claude Code for its MCP status (`get_mcp_status`). It fails, with nothing sent to the model, when `gw` isn't connected within 30 s or is connected with an empty tool list. Before it fails on an empty list, the gateway asks the servers that failed once more, whatever their backoff. A profile with no tools, or only `optional` MCP servers, is not checked. An `optional` server gets 5 s to list its tools, so one that never answers doesn't hold up the others. The gateway turn is open before a new process starts, so its first list is made with the turn's own credential. The gateway keeps a list, its age and the backoff per credential, until the turn ends. If only some of the MCP servers behind the gateway are down, the turn runs with the tools of the others. Claude Code's tool-list cache is off (`MCP_DISCOVERY_CACHE=0`): with it, a healthy server stays `pending` until its first call. What the check found goes to the log and, as one `tools.listed` event per turn, to the run's events: the number of tools and their names (at most 200, 80 characters each), nothing else about them. Claude Code's own web tools are not in it.
 - **Subscription only.** The SDK merges the parent environment into the child's, so the CLI is launched through an exec wrapper (`<claude_home>/miragen-claude`) that keeps an allowlist. The child sees `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or a login in `CLAUDE_CONFIG_DIR`, and never `ANTHROPIC_API_KEY`, a base URL or the deployment's upstream MCP secrets.
 - **Sessions.** `<claude_home>/miragen-instances.json` maps each instance to its Claude Code session. It is separate from Grok's, so swapping back resumes Grok's own sessions. A (re)started process resumes with `--resume`. A missing session file starts a new session and reports `fresh`.
 - **Per-turn context** (the memory packet) rides the prompt. The system prompt is `spec.instructions` (plus voice guidance) and stays byte-stable, so the prompt cache holds. An instructions change takes effect when the process next starts: Claude Code takes the system prompt per launch, not per session.
@@ -364,14 +365,25 @@ byte-for-byte by `tests/fixtures/claude_code_locked_options.json`):
 
 | | locked | engineer |
 |---|---|---|
-| Built-in tools | none (`--tools ""`, plus enabled web tools) | Claude Code's default set (`--tools default`): Bash, Read, Edit, Write, Glob, Grep, Agent, TodoWrite, WebFetch, WebSearch… |
+| Built-in tools | none (`--tools ""`, plus enabled web tools) | Claude Code's default set (`--tools default`): Bash, Read, Edit, Write, Glob, Grep, Agent, TodoWrite… WebFetch and WebSearch only when the profile's `capabilities` name them; otherwise a deny rule in the flag settings removes them. See "Web tools" below for what this does not stop |
 | Permissions | `default` + `can_use_tool` (gateway tools only) | `bypassPermissions`, no `can_use_tool` (it is never consulted under bypass); enforcement is hooks |
 | System prompt | `spec.instructions` only | Claude Code's preset + `spec.instructions` appended |
-| Settings | none (`--setting-sources=`) | `user` only: `<CLAUDE_CONFIG_DIR>/settings.json`, plus flag settings `{"disableAllHooks": false}`; never the repository's `.claude/settings.json` |
+| Settings | none (`--setting-sources=`) | `user` only: `<CLAUDE_CONFIG_DIR>/settings.json`, plus flag settings (`disableAllHooks: false`, and the deny rule above); never the repository's `.claude/settings.json` |
 | Skills / plugins | none | `skills="all"`; `plugin_dirs` as SDK local plugins, plus plugins enabled in the user settings |
 | MCP | the gateway only (`--strict-mcp-config`) | the gateway (`gw`) plus plugin/settings MCP servers |
 | Working directory | `<workdirs>/<instance>` | the instance's worktree (one repo) or `<workdirs>/<instance>` holding one worktree per repo |
 | `MIRAGEN_WORKER` | always `1` | `1` only when the profile has `memory:` (miragen captures); otherwise unset so the miragen-memory plugin's hooks capture |
+
+**Web tools.** The deny rule decides which tools the agent is given. Settings
+files, settings hooks and subagents cannot take it back, but it is not a lock:
+
+- It is no network boundary: Bash can still reach whatever the container can.
+- A second `claude` process started from Bash does not get the flag settings,
+  so it has the web tools.
+- Plugin code that runs inside Claude Code may be able to approve a denied call
+  where no managed settings are installed; this has not been tested.
+
+To keep an agent off the web, limit the container's network.
 
 **Approvals.** `approval_required` still gates gateway tools (the gateway
 enforces it), but the built-in tools never pass through the gateway: a glob
@@ -459,6 +471,19 @@ environment or its hosts file. `ca_bundle` sets `GIT_SSL_CAINFO` and
 system roots for Python and Go tools. Leave it unset when the broker's CA is
 in the image's trust store. `gh pr …` uses GraphQL, which the broker refuses
 for v1 (ADR-041 §7.3). Pull request operations are the broker's MCP tools.
+
+A turn may bring its own broker credential: `MIRARUN_BROKER_CREDENTIAL` in its
+`secret_env`, which MiraRun mints for a lane engineer's turn on a spoke. It is
+used instead of `credential_file`, for that instance only, from a 0600 file
+beside the MiraDesign run token that is removed when the turn ends. Because gh
+reads its token at process start, a turn with another credential than the
+running process has starts a new process and resumes the conversation.
+
+A pod on a spoke starts with no credential, so the engineer image cannot fetch
+the MiraDesign plugin at start there. With `ENGINEER_PLUGIN_ON_FIRST_TURN=1`
+the harness installs it before its first session, with that turn's MiraDesign
+run token. The token only fetches the bundle and is never stored. If it fails,
+the turn fails and the next one tries again.
 
 *Follow-up:* the credential is per container in v1. ADR-041 binds it to (lane,
 session). To get there, the supervisor mints one per session and the harness
@@ -670,8 +695,8 @@ against accidental rewrites: the same uid can `chmod` them back.
 - Keep miragen's container environment free of anything a lane must not see:
   upstream MCP secrets, other lanes' credentials, the MiraDesign token if the
   agent should not hold it.
-- A per-session broker credential (above), so a leaked one is scoped to one
-  session.
+- A per-session broker credential wherever MiraRun does not mint one per turn
+  (above), so a leaked one is scoped to one session.
 
 ### Swapping harnesses
 

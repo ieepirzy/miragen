@@ -104,6 +104,22 @@ class WorkloadTemplate:
     model_gateway_url: str | None = None
     model_connection: str | None = None
     model_token_dir: str = "/run/miragen/model"
+    # Plain settings every pod of this class starts with (e.g. MIRADESIGN_URL
+    # for the engineer image). From the spoke's own configuration, never from
+    # the hub; what the spoke sets itself wins; never a credential.
+    env: Mapping[str, str] = field(default_factory=dict)
+
+
+def env_problem(env: Mapping[str, Any]) -> str | None:
+    """Why this environment may not go into a pod's spec, or None."""
+    for key, value in env.items():
+        if not isinstance(key, str) or not _ENV_NAME.fullmatch(key):
+            return f"'{key}' is not an environment variable name"
+        if _CREDENTIAL_NAME.search(key):
+            return f"'{key}' looks like a credential; credentials never go into a pod spec"
+        if not isinstance(value, str):
+            return f"'{key}' must be a string"
+    return None
 
 
 @dataclass(frozen=True)
@@ -127,13 +143,10 @@ class Workload:
                 raise SpawnOperationFailed(f"{what} '{value}' is not a Kubernetes name")
         if self.workload_class not in WORKLOAD_CLASSES:
             raise SpawnOperationFailed(f"unknown workload class '{self.workload_class}'")
-        for key in self.env:
-            if not _ENV_NAME.fullmatch(key):
-                raise SpawnOperationFailed(f"'{key}' is not an environment variable name")
-            if _CREDENTIAL_NAME.search(key):
-                raise SpawnOperationFailed(
-                    f"'{key}' looks like a credential; credentials never go into a pod spec"
-                )
+        for env in (self.env, self.template.env):
+            problem = env_problem(env)
+            if problem is not None:
+                raise SpawnOperationFailed(problem)
         if self.workload_class == "persistent" and not self.template.storage_size:
             raise SpawnOperationFailed("a persistent workload needs storage_size in its template")
         if self.deadline_seconds is not None and self.deadline_seconds < 1:
@@ -153,6 +166,9 @@ class WorkloadStatus:
     pod_uid: str | None = None
     pod_ip: str | None = None
     reason: str | None = None
+    # An ephemeral workload's pods that are not its Job's own and have not
+    # ended, by name: deleting a Job does not wait for its pod.
+    earlier_pods: tuple[str, ...] = ()
 
     @property
     def terminal(self) -> bool:
@@ -315,6 +331,7 @@ class KubernetesWorkloadDriver:
     def _pod_spec(self, workload: Workload, *, restart_policy: str) -> dict:
         template = workload.template
         env = {
+            **dict(template.env),
             **dict(workload.env),
             "AGENT_PROFILE": f"{PROFILE_DIR}/{PROFILE_KEY}",
             _INTERNAL_TOKEN_ENV: workload.internal_token,
@@ -519,17 +536,38 @@ class KubernetesWorkloadDriver:
             and (existing.get("spec") or {}).get("replicas") == body["spec"]["replicas"]
         ):
             return
-        patch = {
-            "metadata": {"annotations": body["metadata"]["annotations"]},
-            "spec": {"replicas": body["spec"]["replicas"], "template": body["spec"]["template"]},
-        }
+        # The template whole, never merged: what the new one leaves out (a pod
+        # label, a node selector, the RuntimeClass) must not stay.
+        self._patch_statefulset(workload.namespace, workload.name, {
+            "/metadata/labels": body["metadata"]["labels"],
+            "/metadata/annotations": {**annotations, **body["metadata"]["annotations"]},
+            "/spec/replicas": body["spec"]["replicas"],
+            "/spec/template": body["spec"]["template"],
+        })
+
+    def _patch_statefulset(self, namespace: str, name: str, values: dict[str, Any]) -> None:
         response = self._request(
             "PATCH",
-            self._path(workload.namespace, "statefulsets", workload.name),
-            json=patch,
-            headers={"Content-Type": "application/merge-patch+json"},
+            self._path(namespace, "statefulsets", name),
+            # `add` on a member that is there replaces it.
+            json=[{"op": "add", "path": path, "value": value} for path, value in values.items()],
+            headers={"Content-Type": "application/json-patch+json"},
         )
-        self._expect(response, (200,), f"patching statefulset/{workload.name}")
+        self._expect(response, (200,), f"patching statefulset/{name}")
+
+    def stop_as_it_is(self, namespace: str, name: str, generation: int,
+                      annotations: Mapping[str, str]) -> None:
+        """Stop a persistent workload whose template is no longer known: no
+        pod, and everything else left as it was."""
+        existing = self._get(namespace, "statefulsets", name)
+        if existing is None:
+            return
+        known = (existing.get("metadata") or {}).get("annotations") or {}
+        self._patch_statefulset(namespace, name, {
+            "/metadata/annotations": {
+                **known, **annotations, GENERATION_ANNOTATION: str(generation)},
+            "/spec/replicas": 0,
+        })
 
     def delete(self, namespace: str, name: str, workload_class: str, *, volumes: bool = False) -> None:
         if workload_class == "ephemeral":
@@ -543,15 +581,49 @@ class KubernetesWorkloadDriver:
     def _pods(self, namespace: str, name: str) -> list[dict]:
         return self._list(namespace, "pods", f"{WORKLOAD_LABEL}={name}")
 
+    def left_of(self, namespace: str, name: str,
+                workload_class: str) -> tuple[str | None, str | None]:
+        """What a workload that was deleted still has in the cluster: its Job's
+        or StatefulSet's uid, and what to wait for, in words. (None, None) when
+        nothing is left.
+
+        Everything with the workload's name or label counts, whoever owns it: a
+        name that was deleted never comes back, so whatever has it is to go. A
+        pod stays in the list while it shuts down, and for as long as its node
+        does not answer."""
+        kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
+        unit = self._get(namespace, kind, name)
+        pods = self._pods(namespace, name)
+        uid = unit["metadata"]["uid"] if unit is not None else None
+        if pods:
+            return uid, _waiting_for(pods)
+        return uid, f"waiting for {kind}/{name} to go" if unit is not None else None
+
+    def live_pods(self, namespace: str, name: str) -> tuple[str, ...]:
+        """The workload's pods that have not ended, by name, whichever Job
+        they belong to. A Job can outlast its deletion too."""
+        return tuple(pod["metadata"]["name"] for pod in self._pods(namespace, name)
+                     if not _ended(pod))
+
     def status(self, namespace: str, name: str, workload_class: str) -> WorkloadStatus:
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
         unit = self._get(namespace, kind, name)
-        if unit is None:
-            return WorkloadStatus(phase="absent")
-        annotations = (unit.get("metadata") or {}).get("annotations") or {}
-        raw_generation = annotations.get(GENERATION_ANNOTATION)
-        generation = int(raw_generation) if raw_generation and raw_generation.isdigit() else None
         pods = self._pods(namespace, name)
+        earlier: tuple[str, ...] = ()
+        if workload_class == "ephemeral":
+            pods, others = _by_job(pods, unit)
+            earlier = tuple(pod["metadata"]["name"] for pod in others if not _ended(pod))
+        if unit is None:
+            return WorkloadStatus(phase="absent", earlier_pods=earlier)
+        generation = _generation(unit)
+        waits: str | None = None
+        if workload_class == "persistent" and (unit.get("spec") or {}).get("replicas", 0):
+            # A changed StatefulSet keeps its pod until the controller has
+            # seen the change and the pod has shut down. Until then nothing
+            # of this generation runs, however ready that pod is.
+            own = [pod for pod in pods if _generation(pod) == generation and not _going(pod)]
+            waits = _waiting_for(pods) if pods and not own else None
+            pods = own
         pod = pods[0] if pods else None
         pod_uid = (pod or {}).get("metadata", {}).get("uid")
         pod_ip = (pod or {}).get("status", {}).get("podIP")
@@ -568,15 +640,15 @@ class KubernetesWorkloadDriver:
                 phase = "pending"
         else:
             if (unit.get("spec") or {}).get("replicas", 0) == 0:
-                phase = "stopped"
-            elif (unit.get("status") or {}).get("readyReplicas"):
-                phase = "running"
+                waits = _stopping(unit, pods)
+                phase = "stopping" if waits else "stopped"
             else:
-                phase = "pending"
+                phase = "running" if _ready(pod) else "pending"
         terminated = container.get("terminated") or {}
         exit_code = terminated.get("exitCode")
         reason = (
-            (terminated.get("reason") or _job_failure_reason(unit)) if phase == "failed" else None
+            (terminated.get("reason") or _job_failure_reason(unit)) if phase == "failed"
+            else waits
         )
         return WorkloadStatus(
             phase=phase,
@@ -588,14 +660,37 @@ class KubernetesWorkloadDriver:
             pod_uid=pod_uid,
             pod_ip=pod_ip,
             reason=reason,
+            earlier_pods=earlier,
         )
 
     def endpoint(self, namespace: str, name: str) -> str | None:
-        for pod in self._pods(namespace, name):
-            ip = (pod.get("status") or {}).get("podIP")
-            if ip and (pod.get("status") or {}).get("phase") == "Running":
-                return f"http://{ip}:{AGENT_PORT}"
-        return None
+        """Where the workload's agent answers, of whichever generation: to
+        read what it did, or to end it. Work goes to `work_endpoint`."""
+        return _address(self._reachable(namespace, name))
+
+    def work_endpoint(self, namespace: str, name: str, workload_class: str,
+                      generation: int | None) -> str | None:
+        """Where work meant for `generation` goes; None while no pod of it
+        takes any. Without a generation, the unit's own counts.
+
+        The pod itself must say so: a StatefulSet's old pod runs on after the
+        change, with the same address and token as before. The ConfigMap must
+        agree, because it is written before the unit: when the unit could not
+        be changed, it holds a profile that no pod was started for."""
+        if generation is None:
+            kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
+            generation = _generation(self._get(namespace, kind, name))
+        profile = self._get(namespace, "configmaps", profile_configmap_name(name))
+        if generation is None or _generation(profile) != generation:
+            return None
+        return _address([pod for pod in self._reachable(namespace, name)
+                         if _generation(pod) == generation and not _going(pod)])
+
+    def _reachable(self, namespace: str, name: str) -> list[dict]:
+        pods = self._pods(namespace, name)
+        if any(_controller(pod).get("kind") != "StatefulSet" for pod in pods):
+            pods, _ = _by_job(pods, self._get(namespace, "jobs", name))
+        return pods
 
     def internal_token(self, namespace: str, name: str, workload_class: str) -> str | None:
         """The agent API guard the spoke set, read back from the unit's own
@@ -609,6 +704,18 @@ class KubernetesWorkloadDriver:
             if item.get("name") == _INTERNAL_TOKEN_ENV:
                 return item.get("value")
         return None
+
+    def runtime_class(self, namespace: str, name: str, workload_class: str) -> str | None:
+        """The RuntimeClass the unit's own pod template names, or None."""
+        kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
+        unit = self._get(namespace, kind, name)
+        return unit["spec"]["template"]["spec"].get("runtimeClassName") if unit else None
+
+    def profile_yaml(self, namespace: str, name: str) -> str | None:
+        """The profile the unit's agent runs, as its ConfigMap holds it."""
+        configmap = self._get(namespace, "configmaps", profile_configmap_name(name))
+        value = ((configmap or {}).get("data") or {}).get(PROFILE_KEY)
+        return value if isinstance(value, str) else None
 
     def list_managed(self, namespace: str) -> list[ManagedWorkload]:
         selector = f"{MANAGED_BY}={MANAGED_BY_VALUE}"
@@ -626,6 +733,76 @@ class KubernetesWorkloadDriver:
                     )
                 )
         return found
+
+
+def _generation(item: dict | None) -> int | None:
+    """The generation an object was made for, as the spoke wrote it there. A
+    pod has it from the template it was started from."""
+    value = (((item or {}).get("metadata") or {}).get("annotations") or {}).get(
+        GENERATION_ANNOTATION)
+    return int(value) if value and value.isdigit() else None
+
+
+def _going(pod: dict) -> bool:
+    return bool((pod.get("metadata") or {}).get("deletionTimestamp"))
+
+
+def _ready(pod: dict | None) -> bool:
+    conditions = ((pod or {}).get("status") or {}).get("conditions") or []
+    return any(item.get("type") == "Ready" and item.get("status") == "True"
+               for item in conditions)
+
+
+def _address(pods: Sequence[dict]) -> str | None:
+    for pod in pods:
+        status = pod.get("status") or {}
+        if status.get("podIP") and status.get("phase") == "Running":
+            return f"http://{status['podIP']}:{AGENT_PORT}"
+    return None
+
+
+def _waiting_for(pods: Sequence[dict]) -> str:
+    names = sorted(pod["metadata"]["name"] for pod in pods)
+    more = f" and {len(names) - 1} more" if len(names) > 1 else ""
+    return f"waiting for pod {names[0]}{more} to go"
+
+
+def _stopping(unit: dict, pods: Sequence[dict]) -> str | None:
+    """Why a StatefulSet without replicas has not stopped yet, None when it
+    has. Scaling down does not wait for the pod, which stays in the list while
+    it shuts down and for as long as its node does not answer. Until the
+    controller has seen the new spec, it may still make one."""
+    if pods:
+        return _waiting_for(pods)
+    seen = (unit.get("status") or {}).get("observedGeneration") or 0
+    if seen < (unit["metadata"].get("generation") or 0):
+        return "waiting for the controller to scale down"
+    return None
+
+
+def _controller(pod: dict) -> dict:
+    """The owner that made the pod and looks after it, {} without one."""
+    for owner in (pod.get("metadata") or {}).get("ownerReferences") or []:
+        if owner.get("controller"):
+            return owner
+    return {}
+
+
+def _by_job(pods: Sequence[dict], job: dict | None) -> tuple[list[dict], list[dict]]:
+    """The Job's own pods, and the others. By the Job's uid: every generation
+    has a Job of the same name, and a pod is marked as going only some time
+    after its Job was deleted."""
+    uid = ((job or {}).get("metadata") or {}).get("uid")
+    own: list[dict] = []
+    others: list[dict] = []
+    for pod in pods:
+        (own if uid and _controller(pod).get("uid") == uid else others).append(pod)
+    return own, others
+
+
+def _ended(pod: dict) -> bool:
+    """All its containers have terminated, and none starts again."""
+    return (pod.get("status") or {}).get("phase") in ("Succeeded", "Failed")
 
 
 def _container_state(pod: dict | None) -> dict:

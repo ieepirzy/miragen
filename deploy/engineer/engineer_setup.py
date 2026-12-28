@@ -29,6 +29,11 @@ Runs as the unprivileged agent user every time the container starts, before
    Options (URL, token) go through ``claude plugin configure --values-stdin``,
    so no token is ever on a command line. MiraDesign's idle wake is turned
    off: MiraRun's lane supervisor is the only thing that starts turns.
+   With ``ENGINEER_PLUGIN_ON_FIRST_TURN=1`` (an engineer on a spoke, which
+   starts with no credential at all) the miradesign plugin is not fetched
+   here. The harness runs this script again with ``--miradesign-plugin``
+   before its first session, with that turn's MiraDesign run token on stdin.
+   The token only fetches the bundle; it is never stored as a plugin option.
 4. Every remaining credential value in the environment (``*_TOKEN``,
    ``*_API_KEY``, ``*_SECRET``) becomes a file and a ``NAME_FILE`` path, so
    PID 1's environment (``/proc/1/environ``) holds no secret. miragen reads
@@ -104,6 +109,9 @@ SYSTEM_ROOTS = Path("/etc/ssl/certs/ca-certificates.crt")
 MIRAGEN_MARKETPLACE = Path(os.environ.get(
     "ENGINEER_MIRAGEN_MARKETPLACE", "/opt/engineer/marketplaces/miragen"))
 BUNDLE_PATH = "/v1/harness/cloud/plugin.tar.gz"
+# Tells the harness which script installs the plugin on the first turn
+# (miragen/harness/claude_code.py reads it).
+PLUGIN_SETUP_ENV = "MIRAGEN_ENGINEER_PLUGIN_SETUP"
 MAX_BUNDLE_BYTES = 20 * 1024 * 1024
 CLI_TIMEOUT_S = 90
 
@@ -455,25 +463,58 @@ def setup_plugins(environ: Mapping[str, str], secrets: Mapping[str, Path], cli: 
 
     design_url = (environ.get("MIRADESIGN_URL") or "").strip().rstrip("/")
     design_token = secrets.get("MIRADESIGN_API_KEY")
-    if design_url:
-        marketplace = marketplace_dir / "miradesign"
+    if design_url and plugin_on_first_turn(environ):
+        status["miradesign"] = {"installed": False, "deferred": "to the first turn"}
+    elif design_url:
         try:
-            data = fetch_bundle(design_url, design_token.read_text() if design_token else None,
-                                opener=opener)
-            unpack_marketplace(data, marketplace, "miradesign")
-            source = "daemon"
-            options: dict[str, object] = {"daemon_url": design_url, "wake_idle_sessions": "false"}
-            if design_token:
-                options["token"] = design_token.read_text()
-            install_plugin(cli, marketplace, "miradesign@miradesign", options)
+            token = design_token.read_text() if design_token else None
+            version = install_miradesign(design_url, token, cli, marketplace_dir, opener=opener,
+                                         keep_token=True)
             status["miradesign"] = {
-                "installed": True, "source": source,
-                "version": plugin_version(marketplace, "miradesign"), "token": bool(design_token)}
+                "installed": True, "source": "daemon", "version": version,
+                "token": bool(design_token)}
         except Exception as exc:  # noqa: BLE001
             status["miradesign"] = {"installed": False, "configured": True, "error": str(exc)}
     else:
         status["miradesign"] = {"installed": False, "error": "MIRADESIGN_URL unset"}
     return status
+
+
+def plugin_on_first_turn(environ: Mapping[str, str]) -> bool:
+    return environ.get("ENGINEER_PLUGIN_ON_FIRST_TURN") == "1"
+
+
+def install_miradesign(design_url: str, token: str | None, cli: ClaudeCLI, marketplace_dir: Path,
+                       *, opener: Callable, keep_token: bool) -> str | None:
+    """Fetch the daemon's plugin bundle with ``token`` and install it.
+    ``keep_token``: also store it as the plugin's own (a static grant, never
+    a turn's run token). Returns the version."""
+    marketplace = marketplace_dir / "miradesign"
+    unpack_marketplace(fetch_bundle(design_url, token, opener=opener), marketplace, "miradesign")
+    options: dict[str, object] = {"daemon_url": design_url, "wake_idle_sessions": "false"}
+    if token and keep_token:
+        options["token"] = token
+    install_plugin(cli, marketplace, "miradesign@miradesign", options)
+    return plugin_version(marketplace, "miradesign")
+
+
+def first_turn_main(environ: Mapping[str, str], token: str, *,
+                    opener: Callable = _NO_REDIRECT_OPENER.open,
+                    run: Callable = subprocess.run) -> None:
+    """``--miradesign-plugin``: the harness's call before its first session."""
+    design_url = (environ.get("MIRADESIGN_URL") or "").strip().rstrip("/")
+    if not design_url or not token:
+        raise SystemExit("engineer-setup: the plugin needs MIRADESIGN_URL and a run token")
+    cli = ClaudeCLI(environ.get("CLAUDE_BIN") or "claude",
+                    Path(environ.get("MIRAGEN_CLAUDE_HOME", "/agent/claude-home")),
+                    secrets=(token,), run=run)
+    try:
+        version = install_miradesign(design_url, token, cli, RUN_DIR / "marketplaces",
+                                     opener=opener, keep_token=False)
+    except Exception as exc:  # noqa: BLE001 - one line for the harness, never the token
+        detail = str(exc).replace(token, "<redacted>")
+        raise SystemExit(f"engineer-setup: miradesign plugin not set up: {detail}") from None
+    log(f"miradesign plugin {version} installed for the first turn")
 
 
 def fatal_failures(plugins: Mapping[str, dict], environ: Mapping[str, str]) -> list[str]:
@@ -501,6 +542,9 @@ def main(argv: list[str]) -> None:
         secrets=tuple(p.read_text() for p in secrets.values()),
     )
     plugins = setup_plugins(environ, secrets, cli)
+    environ.pop(PLUGIN_SETUP_ENV, None)
+    if "deferred" in plugins["miradesign"]:
+        environ[PLUGIN_SETUP_ENV] = str(Path(__file__).resolve())
 
     moved = secrets_to_files(environ, RUN_DIR)
     status = {
@@ -520,4 +564,7 @@ def main(argv: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    if sys.argv[1:] == ["--miradesign-plugin"]:
+        first_turn_main(os.environ, sys.stdin.read().strip())
+    else:
+        main(sys.argv[1:])

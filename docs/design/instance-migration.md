@@ -1,10 +1,10 @@
 # Moving an agent instance between runtimes
 
-**Status:** design for #177, tier 1 (one instance, between two miragen
-runtimes), with the findings of a small tier 2 test. Second version, after a
-review. The model tier is built in the pull requests stacked on this one, behind
-a switch that is off by default. Nothing here moves a Claude Code, Codex or Grok
-Build session yet.
+**Status:** design for #177, tier 1: one instance, between two miragen runtimes.
+Third version, after two reviews. The model tier is built in the pull requests
+stacked on this one, behind a switch that is off by default. Nothing here moves a
+Claude Code, Codex or Grok Build session yet. Files have a document of their own,
+`instance-files.md`, in the pull request that carries them.
 
 One instance's conversation moves from one runtime to another, for example from a
 cloud container to a desktop, and its files too where the harness has them. The
@@ -37,7 +37,7 @@ behind, or makes the move **refuse**. There is no fourth answer.
 |---|---|---|---|
 | Conversation | `/agent/histories/<instance>.json`; written only after a turn succeeds | moves | the file is all there is to go on from (C, T) |
 | Message count per run | `/agent/histories/<instance>.runs.jsonl` | moves | `GET /history?run_id=` needs it (C) |
-| The instance's run records: usage, idempotency keys, provenance | `/agent/runs/*.json` | moves, as a copy | the daily budget and launch deduplication read them (C) |
+| The instance's run records: usage, idempotency keys, provenance, what a failed turn had before it | `/agent/runs/*.json` | moves, as a copy | the daily budget and launch deduplication read them (C) |
 | Resolved environment of a launch | `/agent/runs/snapshots/<run>.json` | moves, as a copy | it holds secret names only (C) |
 | Run events, spoken audio | `/agent/runs/<run>.events.jsonl`, `/agent/runs/<run>/audio/` | listed | not needed to go on. They stay readable at the source (C) |
 | A running turn, also one that waits for an approval | memory of the process | refuses | the turn has to end first (C) |
@@ -62,7 +62,7 @@ to move.
 | miragen's mapping | one entry in `<home>/miragen-instances.json`, which all instances share: session id, sequence, compactions; and one in `served.json` (C) | an entry in the same file: thread id, tools, handoff (C) | an entry in the same file: session id, instructions hash, handoff (C) |
 | Conversation | `<home>/projects/<working directory>/<session>.jsonl` and a directory beside it (C, D) | `<home>/sessions/**/rollout-*-<thread>.jsonl`; SQLite indexes beside it (C, T) | `<home>/sessions/<working directory>/<session>` (C) |
 | Files | `<home>/workspaces/<instance>` (C); engineer posture: worktrees whose repository is outside that directory, so they refuse (C) | `<home>/workspaces/<instance>` (C) | `/agent/workspaces/<instance>` (C) |
-| **Credentials in the same home** | `.credentials.json`, `settings.json` (C) | `auth.json` (C) | `auth.json` (C) |
+| **Credentials in the same home** | `.credentials.json`, `settings.json`; during a turn also `run-tokens/`, with the run token and broker credential it brought (C) | `auth.json` (C) | `auth.json` (C) |
 | Can the session file leave? | yes, one file (T) | yes, one file (T) | not tried, no binary here (?) |
 | Does another home go on from it? | yes. The CLI resumed the copied file in another home and another directory, and sent the whole conversation. The directory's name must be made again from the new path (T, 2.1.316) | yes. The same with the copied rollout file and no index files (T, 0.159.0) | the path contains the absolute working directory, so at least that must match (C). The rest is unknown (?) |
 | What breaks it | the CLI refuses when the file is absent (T). miragen then starts an empty session and marks it `lost` (C) | the same (T, C). Compacted history can hold content encrypted by the provider (C); if another account can read it is unknown (?). The tools are fixed when the thread starts (C) | miragen starts a new session (C) |
@@ -89,14 +89,11 @@ manifest.json              what is in it, by sha256
 conversation/history.json  the stored conversation, byte for byte
 conversation/runs.jsonl    which run saved what, byte for byte
 runs.json                  the instance's run records and their environments
-harness/state.json         a small document of the harness's own (below)
-files.json                 every path in the workspace: kind, mode, sha256, link target
-blobs/<sha256>             file contents, each once
 ```
 
-The model tier has the first four. `harness/state.json` is for a harness whose
-instance is an entry in a file that all instances share. The last two are for one
-that has a workspace.
+A harness with a workspace or a state of its own adds parts (`instance-files.md`).
+**A target refuses a bundle with a part it does not know.** So a new kind of part
+needs no new format, and is never left behind in silence.
 
 **The conversation is not converted.** The files that miragen stored are what
 travels, so nothing can be lost on the way, and a key that a newer version adds to
@@ -115,9 +112,9 @@ The **bundle's id is the sha256 of `manifest.json`**, which names every other pa
 by its sha256. One suspend gives one bundle: exporting again gives the same id. Only
 if something under it has changed, say because the agent was restarted with another
 profile, is there a new id. An import of the old one is then not accepted any more.
-Paths, links and modes are only in the JSON listing. The tar has nothing but plain
-files whose names follow from the manifest, and the reader computes each expected
-header and compares bytes. There is no compression, so there is nothing to expand.
+The tar has nothing but plain files whose names follow from the manifest, and the
+reader computes each expected header and compares bytes. There is no compression, so
+there is nothing to expand.
 
 The manifest holds:
 
@@ -129,13 +126,17 @@ The manifest holds:
 | `source`, `source_runtime_id` | miragen, pydantic-ai and Python versions, OS and architecture |
 | `grant_key` | the public key that the grant must be signed with (below) |
 | `requirements` | harness, format of the conversation, and what the target must have (below) |
-| `environment` | the environment ids and hash that the last launched run recorded, copied |
-| `left_out`, `left_behind` | every path, and every kind of state, that stays, and why |
-| `accepted` | the hash of the list of findings that an operator accepted, and their kinds |
+| `environment` | the environment ids and hash that the last launched run recorded, copied. They say what was asked for. What the agent runs is in `requirements` |
+| `left_behind` | every kind of state that stays, and why |
 | `parts` | name, sha256 and size of each part |
 
 A record or field that the target's version does not know is refused, at every
 level, unless its value is null.
+
+An environment's hash cannot stand in for `requirements`. An agent runs the profile
+it was started with, and when a launch names an environment, miragen and the spoke
+compare the two on a few fields only: the spoke on the model
+(`spoke-pull-mode.md`). So the target compares profiles.
 
 ### Always encrypted for its target
 
@@ -147,19 +148,32 @@ is meant for, and there is no way to get it unencrypted.**
    id and the public key. The private key stays in that process's memory. It is
    deleted when the import claims it, when a new check for the same instance comes,
    after an hour, or with the process.
-2. The **export** takes that answer and encrypts for the key.
+2. The **export** takes that answer and encrypts for the key. The import id travels
+   beside the encrypted part, in the clear.
 3. Only that process can open the result, and only once. After a restart, or for
    another target, the driver checks and exports again. The bundle inside is the
    same one, with the same id.
 
+**An import that is sent again is recognised by its import id**, since the key is
+gone by then. The target answers with the acceptance it gave, and opens nothing.
+
+**While an import is `importing` or `prepared`, a check for that instance is
+refused**, with the import id in the answer. A check needs only the internal token,
+and nobody with only that should be able to disturb an import that has begun. Before
+that they still can: a new check deletes the key that the last one made, and the
+bundle on its way then opens nowhere. That costs another export and nothing else.
+
 The construction is HPKE (RFC 9180) as the `cryptography` package has it since
 version 47: X25519, HKDF-SHA256 and ChaCha20-Poly1305, one message. Nothing in it
 is our own. Its `info` input names the bundle, the move, the import and both
-runtimes, so a result meant for one import does not open as another.
+runtimes, so a result meant for one import does not open as another. miragen gets
+`cryptography` only through `pyjwt[crypto]` today, in whatever version that brings.
+The pull request that encrypts declares `cryptography>=47` itself.
 
 HPKE's one message is held in memory as a whole. An agent's container often has
-512 MB, so v1 stops at 64 MiB, which is plenty for conversations. Workspaces need
-more. How to split them is decided in the pull request for files.
+512 MB, so v1 stops at 64 MiB for all parts together, looked at before anything is
+built. That is plenty for conversations. A workspace needs more, in pieces; that is
+decided with the first harness that has one.
 
 What this does and does not give:
 
@@ -180,14 +194,14 @@ What this does and does not give:
 |---|---|---|---|
 | Source | memory, while it is built and sent. The conversation rests where it always was | whoever could read the conversation | with the request |
 | On the way | with the one who carries it. `miragen migrate` writes no file | nobody but the target | with the request |
-| Target | opened: `.migration/incoming/<instance>/`, mode 0600 | the agent's user, and so the agent's tools | moves into place at activation; at a discard; at the next start if the import was not finished |
+| Target | opened: `.migration/incoming/<instance>/`, mode 0600 | the agent's user, and so the agent's tools | moves into place at activation; at a discard; at the next start if the import was not finished; 24 hours after it was prepared |
 | Old copy at the source | `.migration/kept/<instance>/` | the same | when an operator deletes it (below), or when the instance has moved back and is active |
 
 **A bundle goes from one runtime to the other and nowhere else** in v1. It may not
-wait in a control plane, an artifact store or a bucket, although it could be
-stored now without being read: its key lives in one process of a target that is
-running. Moving to a machine that is switched off needs a longer-lived key, and
-somebody who says how long the bundle is kept. That is a question for the owner.
+wait in a control plane, an artifact store or a bucket. Its key lives in one process
+of a target that is running, so nobody could open it later anyway. Later it may
+wait, encrypted, for at most 24 hours, for a machine that is switched off or a hub
+that never connects into a cluster. That needs a key that outlives the process.
 
 **`.migration` stays on its volume.** It holds conversations of instances that have
 left, and signing keys. miragend's `export_agent` packs an agent's whole directory
@@ -203,8 +217,8 @@ A run's captured conversation (#289) leaves the runtime to be read by people, so
 it is redacted first, and secrets and personal data are replaced. A bundle is not
 that. It goes to a runtime that takes the first one's place, and an agent that
 goes on from a redacted conversation goes on from another one. So **a move changes
-nothing and refuses instead** when a credential is in the way (see "Secrets").
-Personal data travels, as it must, and is one more reason to encrypt.
+nothing, and refuses when a credential that is in use is in the way** (see
+"Secrets"). Personal data travels, as it must, and is one more reason to encrypt.
 
 ## Can the target run it?
 
@@ -226,7 +240,9 @@ filled in, so the description holds names and never values.
 | versions, OS and architecture | noted |
 
 Every field of the profile has to be in one of these groups. A test fails when a
-new field is in none.
+new field is in none. The answer names each field that differs. One hash of the
+whole profile (`profile_canonical_sha256`, #313) ties a run to a profile and does not
+say what is different, so it is not used here.
 
 The target compares three times: at the check, at the import, and **again at
 activate**, because it may have been restarted with another profile in between. If
@@ -259,8 +275,8 @@ Each runtime keeps one record per instance, next to the conversation it guards
 
 Every way to start work for an instance goes through one function in
 `miragen/app.py`: turns, launches, schedules, `POST /instances/{name}/rotate`, and
-an approved call that runs after its turn. (`POST /runs` with a history and no
-instance belongs to `default`; #296 makes it say so.) The function
+an approved call that runs after its turn. Today the last two do not go through it.
+(`POST /runs` with a history and no instance belongs to `default`.) The function
 
 1. takes the instance's lock, a lock file that every process on the volume shares;
 2. **then** reads the record, and refuses unless the state is `active`;
@@ -288,13 +304,19 @@ A conversation lies where miragen looks for it only on the side that may run it:
   has handed over.
 - At the target it stays in `.migration/incoming/` until the grant is there.
 
-So a lost record, an older miragen without this check, or a reverted one finds no
-conversation to go on with. When there is a conversation in `.migration/` and no
-record for it, the name is refused until an operator has looked.
+So a lost record does not wake a second copy. When there is a conversation in
+`.migration/` and no record for it, the name is refused until an operator has looked.
 
-The order is always **files first, then the record**, also when an import is undone
-or an old copy deleted. After a crash in between, the record says where the
-conversation belongs, and whoever takes the lock next puts it there first.
+**Files first, then the record**, also when an import is undone or an old copy
+deleted. After a crash in between, the record says where the conversation belongs,
+and whoever takes the lock next puts it there first.
+
+**A kept copy is never overwritten, by anything.** An older miragen, or a reverted
+one, does not know these rules. Where it finds no conversation it starts an empty one
+under the same name. The record has the sha256 of the instance's own conversation, so
+the next start of the new version sees that this is another one. It moves it to
+`.migration/stray/<instance>/<time>/`, and refuses every step for the instance until
+an operator has looked. `status` says what is there. Only the operator deletes it.
 
 ### Handing over
 
@@ -327,9 +349,37 @@ the grant also removes the key and locks the source for good. The grant names th
 target's runtime and that one import, so a second copy of the bundle on another
 machine cannot use it. An import id is used once, also when the import failed.
 
-Every step can be repeated after a lost answer. It then gives the same answer:
-the same bundle id, the same acceptance, the same grant, the same receipt. Suspend and rollback carry
-the migration id, so a late copy of a request cannot stop another move.
+**Whatever a side signs or answers leaves only after the state it rests on is safely
+on the disk** (`fsync`, of each file and its directory). That goes for all of them:
+
+- the acceptance, after `prepared`: lost, nobody could ever run the instance;
+- the grant, after `handed_over`: lost, both sides could run it;
+- the receipt "dead", after the discard: lost, the target could still activate after
+  the source has taken the instance back;
+- the receipt "active", after `active`: lost, the source's copy could be deleted while
+  the target has forgotten that it started.
+
+**When a target accepts an import.** Only if the name is unused there: no record, no
+conversation, nothing in `kept/`, `incoming/` or `stray/`. Or if its record is
+`handed_over`, with the same uid and a lower epoch: the instance comes back. Anything
+else under that name is another instance, whose only copy may be the one kept here. A
+receipt of an earlier import is no obstacle: after a discard the same target can be
+tried again, with a new import id.
+
+**When a source accepts an acceptance.** Only if it names this suspend and the last
+bundle that was exported, **and the conversation still has the sha256 that it had in
+that bundle**. An older miragen may have added a turn in between, which would
+otherwise be lost without a word. Then the source refuses, and the driver exports
+again.
+
+**Every step can be repeated after a lost answer, and gives the same answer.** For
+that, each side keeps what it has signed, and `status` shows it again: the target its
+acceptance while the import is prepared, the source its grant for as long as its
+record says `handed_over`, and the target its receipts in
+`.migration/receipts/<instance>/<import id>.json`. A receipt outlives the record of
+its import. Without that, a receipt lost on the way would leave the source waiting for
+ever. Suspend and rollback carry the migration id, so a late copy of a request cannot
+stop another move.
 
 ### States
 
@@ -356,17 +406,21 @@ The issue's states, as the two records show them:
 - **Rollback** works until release. It deletes the key, so a prepared copy can
   never start. After release it is refused.
 - **Discard** at the target first sets the record back to `importing`, from which
-  nothing can activate it. Then the files go, and the target signs "import X is
-  dead". It keeps that and shows it again when asked.
+  nothing can activate it. Then the files go, the target signs "import X is dead",
+  and the record goes last. For an instance that was coming back it does not go: the
+  `handed_over` record from before the import returns, and the kept copy is still there.
+- **A prepared import that nobody uses is discarded** after 24 hours
+  (`MIRAGEN_MIGRATION_PREPARED_HOURS`). It holds private text and blocks the name.
+  Discarding is safe at any moment. miragen looks when it starts, and every hour.
 - **Taking back** after release needs that receipt. With it the source knows that its
   grant can never be used, and is `active` again under a *new* epoch.
 - **If the target is lost for good** before it activates, there is no receipt, and
   nobody runs the instance. The source still has the conversation. In v1 a person
   has to copy it out by hand, and what goes on from it is a fork, not this instance.
 - **Deleting the old copy** needs the target's receipt "import X is active", since
-  until then the source may have the only complete copy. It also frees the name.
-  Deleting without the receipt is a call of its own, `--force`, that says what is
-  lost.
+  until then the source may have the only complete copy. The conversation goes. The
+  small record stays, so a late caller is still told "moved", and not given an empty
+  conversation. The name stays taken for everything but this instance coming back.
 - **Moving back** to a runtime that had it works. The old copy there is deleted at
   activation.
 
@@ -379,11 +433,13 @@ its acceptance. It signs one of the two, never both.
 |---|---|---|
 | `suspended`, `importing`, `prepared` | 503 with `Retry-After`, code `instance_suspended` | nothing ran; try again |
 | `handed_over` | 409, code `instance_moved`, with the new runtime's id | final |
+| any, while an operator has to look: a stray conversation, a record that is gone or cannot be read | 409, code `instance_unclear`, with the reason | nothing ran. A person has to look, and then send it again |
 
 The difference matters to the spoke, which settles a 4xx as rejected for good. It
 leaves a turn that got a 5xx open, and the hub offers it again. (Only a kind that
 may be sent once at most is settled `uncertain` after a 5xx. No such kind reaches
-an instance's turns.) A launch whose idempotency key is known already is answered
+an instance's turns.) So what waits for a person must not be a 503, or the hub would
+offer the turn for ever. A launch whose idempotency key is known already is answered
 with its first run in every state, since nothing runs.
 
 ### What protects each harness
@@ -410,17 +466,22 @@ at that time.
 ### The model
 
 `tests/migration/handover_model.py` is a model of all this: two or three hosts, one
-or two processes on each, turns, crashes, lost records, and messages that arrive
-late, twice or never. It visits every state these can lead to and asks:
+or two processes on each, turns, crashes, lost records, an older miragen in between,
+and messages that arrive late, twice or never. It visits every state these can lead to
+and asks:
 
 - **S1**: can two hosts run the instance at once?
 - **S2**: is there a state from which no host can ever run it again?
-- **S3**: can a finished turn be missing where the instance goes on?
+- **S3**: can a finished turn be missing where the instance goes on, or a conversation
+  be gone that nobody has looked at?
 - **S4**: is an epoch given out twice?
 
-As written here, all four are "no". (With lost records the second is not claimed: a
-grant that is lost with its record is gone for good.) Each rule is a field of `Rules` in that file.
-The test turns one off at a time and expects the answer to change:
+As written here, all four are "no". **When a record is lost, only S1 and S3 are
+claimed.** A grant that is lost with its record is gone for good (S2), and a side that
+has forgotten its record starts counting again (S4).
+
+Each rule is a field of `Rules` in that file. The test turns one off at a time and
+expects the answer to change:
 
 | Rule | Field | Without it |
 |---|---|---|
@@ -428,32 +489,58 @@ The test turns one off at a time and expects the answer to change:
 | a turn locks first, then reads the record | `lock_before_read` | S1 |
 | no overlap with a version without the lock | `lockless` | S1 |
 | an import holds the lock until `prepared` | `import_holds_lock` | S1: another process's start undoes it |
-| files before the record, and the "dead" receipt after the files | `files_first` | S1: a dead import wakes when its record goes |
 | the source's conversation goes out of sight at release | `aside_at_release` | S1 when the record is lost |
 | the target's stays out of sight until the grant | `staged_until_active` | S1 when the record is lost |
+| a conversation in `.migration/` without a record: refused | `unknown_refused` | S1 when the record is lost and an older version ran |
+| a kept copy is never overwritten | `kept_never_overwritten` | S3 when an older version ran |
+| an acceptance of an earlier suspend is refused | `acceptance_names_suspend` | S4: a turn between the two suspends is lost, too |
+| an acceptance of a bundle that is out of date is refused | `acceptance_names_bundle` | S3 when an older version ran |
+| `handed_over` is written before the grant leaves | `record_before_grant` | S1 |
 | one grant for each suspend | `one_grant` | S1: two targets |
 | the grant names one import | `grant_names_import` | S1 |
 | an import id is used once | `import_id_once` | S1: a dead import comes back |
 | a discard first sets the record back to `importing` | `discard_marks_first` | S2: the grant arrives in the middle, and activates an empty instance |
+| the files of a dead import go before its record | `files_before_record` | S1: it wakes when its record goes |
 | a dead import leaves a receipt | `dead_receipt` | S2 |
+| the receipt is signed before the record goes | `dead_before_record_goes` | S2: a crash in between |
+| receipts are kept | `receipts_kept` | S2 when messages are lost for good |
+| each side shows again what it holds | `shown_again` | S2 when messages are lost for good |
 | the old copy goes only after the "active" receipt | `active_receipt` | S2 |
 | taking back gives a new epoch | `new_epoch_on_return` | S4 |
 
-It is a model of the rules, not of the code. That the code follows them is for the
-tests of the code, with a crash at each step.
+What it does not show:
+
+- It is a model of the rules, not of the code. That the code follows them is for the
+  tests of the code, with a crash at each step.
+- It knows one instance. That another one with the same name is refused is for those
+  tests as well.
+- It takes every write as durable at once. What a power cut can undo is for the rule
+  above, that nothing leaves before its state is on the disk.
+- Three rules can be switched off in it and no question notices: that the small record
+  stays after the old copy is deleted, that an import is refused when something unknown
+  lies in `kept/` or `incoming/`, and that the receipt "active" is kept. Neither does one
+  notice when a discard drops the earlier `handed_over` record. The tests of the code
+  check these four.
+- Nothing in it needs the comparison of epochs at an import: the single grant is what
+  keeps two sides from running. The comparison stays, for an observer outside.
 
 ### What this cannot prevent
 
 - **Copied volumes.** Two runtimes started from one disk image have the same id
   and the same records. Restoring an old backup of the source brings back a
   record from before the move. Neither can be seen from inside. Whoever restores
-  a backup has to check, or an outside authority has to keep the epochs.
+  a backup has to check. MiraRun can notice it (below).
 - **A dead source.** Without its answer nobody can release. This is on purpose:
-  "dead" and "not reachable from here" look the same. Automatic takeover needs a
-  lease that ends by itself, held by a third party.
-- **An older miragen while an instance is suspended.** Its conversation is still in
-  place then, for the rollback. Before going back to a version without the check,
-  finish or roll back every move.
+  "dead" and "not reachable from here" look the same. The spoke's `deleted` is no
+  proof either: a pod that was removed by force counts as gone although its machine
+  may still run it (`spoke-pull-mode.md`). Automatic takeover needs a lease that ends
+  by itself, held by a third party.
+- **An older miragen in the middle of a move.** While an instance is suspended, its
+  conversation is in place, for the rollback, and an older version goes on with it.
+  Such a turn is not lost: the next export has it, and an acceptance from before does
+  not count. In the middle of an activation or a take-back the conversation is in
+  place as well, before the record says so. **Before going back to a version without
+  the check, finish or roll back every move.**
 - **The agent itself.** Its tools run as the same user as miragen. One with a shell
   can read what is in `.migration`, change a record, or copy its own conversation.
 - **Effects outside.** A tool that started something in the outside world, or a
@@ -461,62 +548,9 @@ tests of the code, with a crash at each step.
 
 ## Files
 
-This part is for the first harness that has a workspace. The model tier has none, so
-nothing here runs for it. It has a pull request of its own.
-
-`MIRAGEN_INSTANCE_WORKSPACES`, `/agent/workspaces` unless set, has one directory per
-instance. No directory means that there is nothing to carry.
-
-**What is carried.** Everything in it: changes that are not committed, files git
-does not track, empty directories, permission bits (not the setuid, setgid or
-sticky bit). Not kept, and said so in the answer: times, owners, extended
-attributes, the mode of the top directory, comments in git's `config`, and that two
-files were hard links to each other (both arrive, as two files).
-
-**What is left out, and listed:**
-
-- Files git ignores, by git's own rules for the repository they are in. They are
-  mostly build output. If one matters, add it to git or copy it.
-- Files whose name says that they hold credentials: `.env`, `auth.json`,
-  `.netrc`, private keys and so on, and directories like `.ssh` and `.aws`. The
-  list is in the code. If git's history has such a file as well, the entry says
-  "still in the history", because the file has not stayed behind then.
-- Anything in `.git` that is not in the table below, hooks for example.
-
-**Inside `.git` a table names what may travel**, not what may not:
-
-| | |
-|---|---|
-| state | `HEAD` and the other `*_HEAD` files, `MERGE_MSG`, `MERGE_MODE`, `index`, `packed-refs`, `shallow`, `refs/`, `logs/`, `info/exclude`, `info/attributes`, `info/sparse-checkout`, the state of a merge or rebase in progress |
-| objects | only names that git itself gives: `<xx>/<hex>`, `pack/pack-<hex>` with a known ending, the known files in `info/` |
-| `config` | rewritten: only settings that cannot start a program and hold no password. A setting that is dropped is listed, without the part of its name that could be an address |
-
-**What stops the export,** with the path in the answer:
-
-- A link that points outside the directory, directly or through other links.
-- Sockets, pipes and devices, looked for before git runs. A file with a second name
-  outside the directory.
-- Names that are not UTF-8. More bytes or files than the limits. More time than the
-  limit, for all of git's work together.
-- Worktrees, submodules, repositories that borrow objects from elsewhere, and a pack
-  without its index: their real data is outside the directory, or cannot be searched.
-- A directory that is a git directory without being called `.git`, the workspace
-  itself included. Git would read its settings.
-- **A rebase in progress whose list has `exec` lines.** They are commands, and
-  `git rebase --continue` would run them at the target. Finish or abort the rebase
-  first.
-- Two names inside `.git` that differ only in case or in how an accent is written.
-  In the rest of the workspace that is refused when the target's file system does
-  not tell them apart.
-
-What is copied is what was searched: git and the search for secrets both read the
-private copy, not the directory, so a file that changes meanwhile cannot slip by.
-
-**At the target the bundle is treated as hostile**, whoever sent it. All the
-rules above are checked again on the listing. Files are made in a new directory,
-without following links, and links are made last. Each file is checked against its
-sha256. When all is in place the target captures the directory again, and the
-result must be the same listing.
+The model tier has no workspace. For a harness that has one, `instance-files.md` says
+what travels, what stays behind and is listed, and what stops an export. That document
+comes with the code (#318).
 
 ## Secrets
 
@@ -529,38 +563,27 @@ file can contain anything that a command printed or a person pasted. Encryption
 covers the way. **At both ends, protect what was in a bundle like the workspace and
 the conversation themselves.**
 
-There are three checks against accidents:
+**Live values stop an export.** The values that the agent has now, in variables whose
+name says that they are secrets, are searched for in every part. "Searched" means the
+whole value and each secret in it: the entries of a list, strings in JSON, a password
+in an address, the lines of a private key. A variable that ends in `_FILE` counts with
+what the file holds. The rules are in `miragen/migration/secret_parts.py` (#316).
 
-1. **By name**, as above. If git *tracks* such a file, leaving it out would look
-   like a deletion, so it is a finding. A credential file **in the history** is a
-   finding too, with its path and one commit that has it, whatever is in the
-   directory now.
-2. **Live values.** The values that the agent has now, in variables whose name says
-   that they are secrets, are searched for in every part, also inside git's
-   compressed objects, in names and in link targets. An address with a password in
-   it counts with that password. A variable that ends in `_FILE` counts with what
-   the file holds. The list of names is in the code, and the answer names every
-   variable that was searched for.
-   - Values under 12 characters, and plain words, are **not** searched for:
-     `postgres` is in half of all repositories. The answer names these variables too.
-   - Not searched for either: credentials that a turn brought along, and the model
-     token. They are gone from the environment by then.
-   - A hit stops the export, and nobody can accept it. **The way on is to change that
-     credential**, and the answer says which variable it is. The old value is then
-     no longer live.
-3. **Known shapes**: private keys and the usual provider and GitHub tokens, from
-   the list that already cleans error reports (`miragen/observability.py`). #289
-   brings a longer list. The two should become one, and this check then uses it.
-   It takes only the shapes that hardly ever mean anything else, because a
-   repository is full of examples of the others.
+- **Nobody can accept a hit. The way on is to change that credential**, and the answer
+  says which variable it is. The old value is then no longer live. The conversation is
+  not changed for it.
+- Some values are not searched for: under 12 characters, plain words, the parts of a
+  value that its own names say are no secret. The answer names every such variable.
+- A secret in a variable with an ordinary name is not found and not named. Neither is
+  one that is encoded or split, and neither are credentials that a turn brought along
+  or the model token, which are gone from the environment by then.
 
-A finding stops the export and says where it is and what kind, never the value.
-Test data can look like a key. So the answer has the whole list and its hash, and the
-operator can repeat the export with that hash: the list is accepted as it stands or
-not at all, and a list that has changed needs a new look. The manifest records it.
-
-A secret that has no known shape and is not in the agent's environment is not
-found. Neither is one that is encoded or split.
+**What only looks like a credential is listed, and the export goes on.** Private keys,
+the usual provider and GitHub tokens, files with a credential's name: the answer says
+where and what kind, never the text. The bundle is encrypted for one known target, and
+test data can look like a key. The list of shapes is the one that already cleans error
+reports (`miragen/observability.py`). #289 brings a longer one. The two should become
+one, and this check then uses it.
 
 ## Budget and repeated launches
 
@@ -583,19 +606,21 @@ The source keeps its records, so moving does not give the source its budget back
 | | Token | Why |
 |---|---|---|
 | status, check, suspend, roll back before release | the agent's internal token | it can already read the conversation, start turns and delete the instance |
-| export, release, import, activate, discard, take back, delete the old copy | also the operator token | they take the whole state out, bring foreign state in, or decide where an instance lives |
+| export, release, import, activate, discard, take back, delete the old copy, say that a stray conversation was looked at | also the operator token | they take the whole state out, bring foreign state in, or decide where an instance lives |
 
 The internal token is shared by everything that talks to the agent, and unless
 miragend is set up to isolate its agents, they all have the same one. So it cannot
 mean "operator", and it must not be enough to take another agent's state away. For
 the same reason `DELETE /instances/{name}`, which needs only the internal token, is
-refused in every state but `active`: 503 or 409, as for a turn.
+refused wherever a turn is: 503 or 409, with the same codes.
 
 **The agent's environment has only the sha256 of the operator token**,
 `MIRAGEN_MIGRATION_OPERATOR_SHA256`. The agent's own tools can read their
 environment, and so learn nothing they could use. The token must be random and long
 (`openssl rand -hex 32`), or its hash gives it away. The name has none of the words
-that the spoke refuses in a pod's environment.
+that the spoke refuses in a pod's environment, so an agent on a spoke can get it from
+the `env` of its pod template. A template can be for one named agent alone
+(`spoke-pull-mode.md`), so this need not be the same for all.
 
 With the switch on and either of the two missing, the routes answer 503. There is no
 open mode.
@@ -605,9 +630,9 @@ open mode.
 Each step writes one line to miragen's log, on the side where it happens, with the
 names from #177: `migration.suspend.completed`, `.export.completed`,
 `.import.started`, `.restore.completed`, `.cutover.started`, `.completed`, `.failed`,
-`.rolled_back`, and `.discarded`, `.taken_back`. Each has the migration id, instance,
-uid, epoch, both runtime ids and the tier, and never any content. The records
-decide; a line can be missing after a crash.
+`.rolled_back`, and `.discarded`, `.taken_back`, `.stray_found`. Each has the
+migration id, instance, uid, epoch, both runtime ids and the tier, and never any
+content. The records decide; a line can be missing after a crash.
 
 `migration.requested` and `.transfer.started` belong to whoever drives the move.
 
@@ -629,7 +654,8 @@ everything that depends on the harness (`miragen/migration/state.py`):
 `close` and `reopen` can be repeated, and are repeated after a crash. `can_migrate`
 answers with the reason for a harness that has no such object.
 
-Which harness gets one first is open (see the questions). What each still needs:
+Which harness gets one first is open (see the question at the end). What each still
+needs:
 
 | | Claude Code | Native harness |
 |---|---|---|
@@ -639,26 +665,6 @@ Which harness gets one first is open (see the questions). What each still needs:
 | Workspace | `locked` posture: one directory, so the files part applies. `engineer`: worktrees, so it refuses | one directory |
 | Second copy | `close` moves the transcript away. Someone who made a copy before can still resume it | the closing line |
 | Not known | whether the real provider accepts a moved session | whether it is on `main` in time |
-
-## Side question, fork, rotation, move
-
-| | Side question (#267) | Fork (#267) | Rotation (#272) | Move (#177) |
-|---|---|---|---|---|
-| What it is | ask about a copy | a second conversation | the same instance, new context | the same instance, another runtime |
-| Original goes on | yes | yes | no, its context is closed | no |
-| Identity | none, thrown away | new uid, epoch 1, "forked from" | the same | the same, next epoch |
-| Gets | the snapshot | the snapshot, and files if wanted | a bounded handoff, **not** the messages | the stored files as they are, and everything else here |
-| Tools | none | as the profile says | as before | as before |
-| Budget and records | charged to the instance | starts its own; the original's are not copied | go on; a rotation resets nothing | go with it |
-| Needs the original to stop | no | no | yes, between turns | yes, for good |
-| Needs a grant | no | no | no | yes |
-
-All four read the same stored conversation. The first two through the shared
-snapshot, so that they agree on where a conversation can be cut. A move cuts
-nothing.
-
-If two copies of a conversation go on, one of them is a fork. A bundle says
-`move`, and nothing but its grant can start it.
 
 ## What MiraRun asks for, what miragen decides
 
@@ -674,76 +680,45 @@ If two copies of a conversation go on, one of them is a fork. A bundle says
 The runtimes do not have to reach each other. A desktop behind a home router can
 take part, as long as whoever drives the move reaches both.
 
-MiraRun keeps the placement. miragen's record is what stops a second copy when
-that placement is out of date. If MiraRun also stores the highest epoch it has
-seen for each uid, it can notice a restored backup.
+**The runtimes' records are the rule for who owns an instance.** MiraRun keeps the
+placement, and miragen's record is what stops a second copy when that placement is out
+of date. MiraRun may store the highest epoch it has seen for each uid, only to notice a
+restored backup.
 
-## Tier 2: a process tree with everything in it (#249)
+An agent on a spoke cannot take part in v1. The spoke makes the pod's internal token
+and keeps it, the hub never connects into the cluster, and the spoke passes on turns
+and not migration steps. It takes the waiting bundle above, and a kind of delivery
+for each step.
 
-Tried on one Linux machine (6.18, x86-64, root) with CRIU 4.3 and runc 1.5.3. No
-Docker daemon was involved.
+If two copies of a conversation go on, one of them is a fork. A bundle says `move`, and
+nothing but its grant can start it. How a side question, a fork, a rotation and a move
+differ belongs in the document of the shared snapshot (#285).
 
-**Proven there:**
+## Tier 2: a process tree with everything in it
 
-- `criu check` passes. `criu check --all` reports no dirty-page tracking, so each
-  checkpoint writes all memory; there are no cheap repeated ones.
-- A process with an open file and a running child went on at the next number after
-  a restore. The same worked for a container made by runc.
-- A live Claude Code process, its driver and a background job (against a fake API)
-  went on after a restore and answered the next message in the same session. The
-  images were 100 MB.
-- **The images held the API key and a value that existed only in memory, in plain
-  text.** No check on the bundle's level can find or remove these.
-- A connected TCP socket stops the dump, and the process goes on. With
-  `--tcp-established` it works on the same machine with the same peer. With
-  `--tcp-close` the program sees a broken connection.
-- A terminal whose other end is outside the tree stops the dump. With the terminal
-  broker *inside* the tree, both come back.
-- If a program or library is missing at the same path, the restore fails. If an open
-  file grew meanwhile, it depends on how the file was opened. Opened only for
-  appending, the restore succeeds and says nothing. Otherwise it fails with "has bad
-  size".
-- CRIU does not stop a second restore. While the original runs, only the taken
-  process ids are in the way, and in a new container they are free. **Only the
-  epoch rule above makes it safe.**
-
-**Known only from documentation or not at all:** a restore on another kernel or
-CPU (needs the same instruction set features, or masking), macOS and Windows (CRIU
-is for Linux only), GPU state, `io_uring`, running it without root.
-
-**What #249 needs a real workstation for:** two different machines and kernels, a
-desktop session, a harness with its real account and open provider connections, a
-terminal that a person is using, and a stop in the middle of a real tool call.
-
-**What this suggests for #249:** run the harness and its terminals under one broker
-from the start, keep provider connections restartable, and treat a checkpoint as a
-secret. It has to be encrypted for the target and deleted after use. Use the
-handover above unchanged. When a restore is not possible, offer tier 1 and say so.
+CRIU could stop a live Claude Code process with a background job and start it again on
+the same machine. Its images hold every secret in plain text, and nothing in CRIU stops
+a second restore, so it needs the handover above as well. What was tried, and what needs
+two real machines, is on
+[#249](https://github.com/ieepirzy/miragen/issues/249#issuecomment-8168023977).
 
 ## Not in v1
 
 - Claude Code, Codex and Grok Build sessions, and the native harness.
+- Agents on a spoke.
 - Schedules and triggers of the instance, `loimi` and `bridge` memory, run events and
   audio.
 - Forks, and a new name at the target.
 - A lease that ends by itself, or an outside authority for the epoch.
-- A bundle that waits for a target that is switched off.
+- A bundle that waits for a target that is switched off. Later: encrypted, at most 24
+  hours.
+- Deleting the only copy without the target's receipt.
+- Redacting a conversation. A credential in it is changed instead.
 
-## Questions for the owner
+The CPU architecture may differ: it is noted, and nothing in v1 is compiled.
 
-1. **Which harness moves first?** Claude Code in its `locked` posture is closest: its
-   copied transcript was resumed in the test above, and it is in use today. The native
-   harness is easier to move and better protected, but not on `main` yet.
-2. **May a bundle wait** outside the two runtimes, for example for a desktop that is
-   switched off now? Then the target needs a key that outlives its process, and
-   somebody has to say how long a bundle is kept. The same goes for a hub that never
-   connects into a cluster (`docs/design/spoke-pull-mode.md`): whatever passes
-   through it rests there between two polls.
-3. **Is there an authority for the epoch?** With MiraRun as the keeper, a restored
-   backup and a dead source can be handled. Without it, a move works between any
-   two runtimes. Both can be true, but which one is the rule?
-4. **A credential in the conversation itself.** Today it has to be changed before the
-   move. Should there also be a way to redact it? Then the moved conversation is no
-   longer the same one, and says so.
-5. **May the CPU architecture differ?** It is only noted, because a cloud machine
-   and a laptop often differ. Files that were compiled would then not run.
+## Question for the owner
+
+**Which harness moves after the model tier?** Claude Code in its `locked` posture is
+recommended: its copied transcript was resumed in the test above, and it is in use
+today. The native harness is easier to move and better protected, but not on `main` yet.
