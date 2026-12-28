@@ -825,6 +825,7 @@ def test_events_a_proxy_swallowed_are_sent_again():
     with pytest.raises(HubUnavailable):
         world.spoke.relay()
     world.spoke.events = sink
+    world.spoke.monotonic = lambda: 10.0  # after the pause a failed page gets
     world.spoke.tick()
     assert _relayed(world) == [1]
 

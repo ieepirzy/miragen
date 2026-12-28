@@ -51,6 +51,7 @@ from uuid import UUID
 import httpx
 
 from miragen.daemon.spoke.redact import scrub
+from miragen.daemon.spoke.wire import Unsendable, encode
 
 logger = logging.getLogger(__name__)
 
@@ -258,8 +259,17 @@ class HubClient:
     def _post(self, path: str, body: dict[str, Any], *, lease: bool = False,
               timeout: float | None = None) -> httpx.Response:
         try:
+            content, replaced = encode(body)
+        except Unsendable as exc:
+            raise HubRefused(422, "not sent: the body cannot be written as JSON") from exc
+        if replaced:
+            # The path names the run or the delivery.
+            logger.warning("body for %s: replaced %d characters or numbers that JSON cannot carry",
+                           path, replaced)
+        try:
             response = self._client.post(
-                path, json=body, **({} if timeout is None else {"timeout": timeout}))
+                path, content=content, headers={"Content-Type": "application/json"},
+                **({} if timeout is None else {"timeout": timeout}))
         except httpx.HTTPError as exc:
             raise HubUnavailable(type(exc).__name__) from exc
         self._seen(response)
