@@ -166,7 +166,8 @@ _ITEM_REFUSALS = frozenset({404, 409, 422})
 _MODEL_REFRESH_MARGIN = timedelta(minutes=5)
 _MODEL_MINT_INTERVAL = timedelta(seconds=60)
 _MODEL_PUSH_RETRY = timedelta(seconds=15)
-_ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopped", "deleted"})
+# Phases in which a workload needs no model token any more.
+_ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopping", "stopped", "deleted"})
 # Two of the hub's leases. It offers a generation again when the lease ends, so
 # one that was not offered for this long was acknowledged, if only by a spoke
 # that has restarted since. The time counts only while no offer can have been
@@ -813,6 +814,7 @@ class Spoke:
             logger.warning("deleting intent %s: %s", intent.intent_id, exc)
             left, failed = str(exc)[:255], True
         if left is not None:
+            deletion.ended = False  # something came back: look at every tick
             # Nearly every pod is there at first: that needs no reason.
             reason = left if deletion.told or failed else None
             if not deletion.told or (offered and reason != deletion.reason):

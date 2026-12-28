@@ -558,11 +558,10 @@ class KubernetesWorkloadDriver:
         does not answer."""
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
         unit = self._get(namespace, kind, name)
-        pods = sorted(pod["metadata"]["name"] for pod in self._pods(namespace, name))
+        pods = self._pods(namespace, name)
         uid = unit["metadata"]["uid"] if unit is not None else None
         if pods:
-            more = f" and {len(pods) - 1} more" if len(pods) > 1 else ""
-            return uid, f"waiting for pod {pods[0]}{more} to go"
+            return uid, _waiting_for(pods)
         return uid, f"waiting for {kind}/{name} to go" if unit is not None else None
 
     def live_pods(self, namespace: str, name: str) -> tuple[str, ...]:
@@ -588,6 +587,7 @@ class KubernetesWorkloadDriver:
         pod_uid = (pod or {}).get("metadata", {}).get("uid")
         pod_ip = (pod or {}).get("status", {}).get("podIP")
         container = _container_state(pod)
+        stopping: str | None = None
         if workload_class == "ephemeral":
             status = unit.get("status") or {}
             if status.get("succeeded"):
@@ -600,7 +600,8 @@ class KubernetesWorkloadDriver:
                 phase = "pending"
         else:
             if (unit.get("spec") or {}).get("replicas", 0) == 0:
-                phase = "stopped"
+                stopping = _stopping(unit, pods)
+                phase = "stopping" if stopping else "stopped"
             elif (unit.get("status") or {}).get("readyReplicas"):
                 phase = "running"
             else:
@@ -608,7 +609,8 @@ class KubernetesWorkloadDriver:
         terminated = container.get("terminated") or {}
         exit_code = terminated.get("exitCode")
         reason = (
-            (terminated.get("reason") or _job_failure_reason(unit)) if phase == "failed" else None
+            (terminated.get("reason") or _job_failure_reason(unit)) if phase == "failed"
+            else stopping
         )
         return WorkloadStatus(
             phase=phase,
@@ -662,6 +664,25 @@ class KubernetesWorkloadDriver:
                     )
                 )
         return found
+
+
+def _waiting_for(pods: Sequence[dict]) -> str:
+    names = sorted(pod["metadata"]["name"] for pod in pods)
+    more = f" and {len(names) - 1} more" if len(names) > 1 else ""
+    return f"waiting for pod {names[0]}{more} to go"
+
+
+def _stopping(unit: dict, pods: Sequence[dict]) -> str | None:
+    """Why a StatefulSet without replicas has not stopped yet, None when it
+    has. Scaling down does not wait for the pod, which stays in the list while
+    it shuts down and for as long as its node does not answer. Until the
+    controller has seen the new spec, it may still make one."""
+    if pods:
+        return _waiting_for(pods)
+    seen = (unit.get("status") or {}).get("observedGeneration") or 0
+    if seen < (unit["metadata"].get("generation") or 0):
+        return "waiting for the controller to scale down"
+    return None
 
 
 def _controller(pod: dict) -> dict:

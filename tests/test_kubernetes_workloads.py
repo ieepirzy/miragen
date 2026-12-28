@@ -44,6 +44,8 @@ class FakeKubernetes:
         # them as going a moment after the Job is gone.
         self.pods_linger = False
         self.pods_marked = True
+        # Whether the StatefulSets' controller has seen a changed spec yet.
+        self.controller_sees = True
 
     def _parse(self, path: str) -> tuple[str, str]:
         for kind, group in self.KINDS.items():
@@ -93,6 +95,11 @@ class FakeKubernetes:
                 patch.get("metadata", {}).get("annotations", {})
             )
             obj["spec"].update(patch.get("spec", {}))
+            if kind == "statefulsets":
+                generation = obj["metadata"].get("generation", 1) + 1
+                obj["metadata"]["generation"] = generation
+                if self.controller_sees:
+                    obj.setdefault("status", {})["observedGeneration"] = generation
             return httpx.Response(200, json=obj)
         if request.method == "DELETE":
             gone = store.pop(name, None)

@@ -916,6 +916,23 @@ def test_a_pod_on_a_silent_node_is_deleting_for_as_long_as_it_takes():
     assert world.hub.acks[-1][1]["attempt"] == 32  # under the lease it holds now
 
 
+def test_what_comes_back_after_the_end_is_looked_at_every_tick():
+    world, intent, _ = _deleting()
+    pods = world.k8s.objects["pods"]
+    kept = dict(pods)
+    pods.clear()
+    world.hub.fail["ack"] = 409
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting", "deleted"], [1])
+    pods.update(kept)
+    world.hub.intents.append(dict(intent, attempt=3))
+    world.spoke.tick()
+    assert _said(world) == ["deleting", "deleted", "deleting"]
+    pods.clear()
+    world.spoke.tick()  # without another offer
+    assert (_said(world)[-1], _acked(world)) == ("deleted", [1, 2])
+
+
 @pytest.mark.parametrize("workload_class", ["persistent", "ephemeral"])
 def test_a_workload_made_again_during_its_deletion_counts_and_is_deleted_too(workload_class):
     world, intent, pod = _deleting(workload_class)

@@ -589,12 +589,81 @@ def test_a_job_that_someone_else_removed_is_absent_when_its_pod_is():
     assert _reports(world, 1)[-1] == ("absent", None)
 
 
-def test_a_persistent_workload_is_confirmed_as_before():
+def _persistent() -> tuple[World, dict]:
     world = World()
     intent = world.running(workload_class="persistent", deadline_at=None)
+    world.spoke.tick()
+    return world, intent
+
+
+def _phases(world: World) -> list[str]:
+    return [phase for phase, _ in _reports(world, 2)]
+
+
+@pytest.mark.parametrize("phase", ["Running", "Failed", "Unknown"])
+def test_a_persistent_workload_is_stopped_only_when_its_pod_is_gone(phase):
+    """However long that takes, as on a node that does not answer."""
+    world, intent = _persistent()
+    pod = world.k8s.objects["pods"][f"{_name(intent)}-pod-uid-1"]
+    pod["status"]["phase"] = phase
+    pod["metadata"]["deletionTimestamp"] = "2026-10-23T10:00:00Z"
     _offer(world, intent, 2, STOPPED)
-    assert _acked(world)[-1] == (2, 1)
-    assert [said for said, _ in _reports(world, 2)] == ["stopped"]
+    for _ in range(30):
+        world.hub.now += timedelta(days=1)
+        world.spoke.tick()
+    assert (_acked(world)[-1], _phases(world)) == ((2, 1), ["stopping"])
+    assert f"{_name(intent)}-pod-uid-1" in world.hub.reports[-1][1]["reason"]
+    _pod_goes(world, intent)
+    world.spoke.tick()
+    assert _phases(world) == ["stopping", "stopped"]
+    assert world.hub.reports[-1][1].get("reason") is None
+
+
+def test_a_persistent_workload_is_not_stopped_before_its_controller_knows():
+    """It may still make a pod, from what it knew before."""
+    world, intent = _persistent()
+    world.k8s.objects["pods"].clear()
+    world.k8s.controller_sees = False
+    _offer(world, intent, 2, STOPPED)
+    world.spoke.tick()
+    assert _phases(world) == ["stopping"]
+    (unit,) = world.k8s.objects["statefulsets"].values()
+    unit["status"] = {"observedGeneration": unit["metadata"]["generation"]}
+    world.spoke.tick()
+    assert _phases(world) == ["stopping", "stopped"]
+
+
+@pytest.mark.parametrize("path", ["/pods", "/statefulsets"])
+def test_an_api_error_leaves_a_persistent_workload_stopping(path):
+    world, intent = _persistent()
+    _offer(world, intent, 2, STOPPED)
+    _pod_goes(world, intent)
+    world.k8s_fail.add(path)
+    world.spoke.tick()
+    assert _phases(world) == ["stopping"]
+    world.k8s_fail.clear()
+    world.spoke.tick()
+    assert _phases(world) == ["stopping", "stopped"]
+
+
+def test_a_restarted_spoke_goes_on_with_a_persistent_workload_that_stops():
+    world, intent = _persistent()
+    _offer(world, intent, 2, STOPPED)
+    _restart(world)
+    world.spoke.tick()
+    assert _phases(world) == ["stopping", "stopping"]
+    _pod_goes(world, intent)
+    world.spoke.tick()
+    assert _phases(world)[-1] == "stopped"
+
+
+def test_a_workload_that_is_stopping_gets_no_new_model_token():
+    world, intent = _persistent()
+    _offer(world, intent, 2, STOPPED)
+    (tracked,) = world.spoke.workloads.values()
+    tracked.model_expires_at = world.hub.now
+    world.spoke.tick()
+    assert (world.hub.minted, world.agent.model_tokens) == ({}, [])
 
 
 def test_a_persistent_workload_is_confirmed_without_a_look_at_its_pods():

@@ -87,6 +87,13 @@ listed in §6, which the spoke's own driver does not have.
    that hang use up the time for this in a tick, so the claimed intents of slow
    agents are handled last. Another workload may then wait for one more offer.
 
+   **A persistent workload that is stopped** is scaled to zero, which does not
+   wait for its pod either. The spoke reports `stopping` with the pod as the
+   reason, and `stopped` once the StatefulSet's controller has seen the change
+   and no pod is left. There is no time limit, and an API error leaves it at
+   `stopping`. The generation is acknowledged at once: the StatefulSet stays,
+   so a spoke that restarts finds it and goes on.
+
    **The end is reported before it is acknowledged:** `stopped` of an ephemeral
    workload, and any `deleted`. If the report is lost, the generation stays
    unacknowledged and is offered again.
