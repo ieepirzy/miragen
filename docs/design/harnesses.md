@@ -365,7 +365,7 @@ byte-for-byte by `tests/fixtures/claude_code_locked_options.json`):
 
 | | locked | engineer |
 |---|---|---|
-| Built-in tools | none (`--tools ""`, plus enabled web tools) | Claude Code's default set (`--tools default`): Bash, Read, Edit, Write, Glob, Grep, Agent, TodoWrite… WebFetch and WebSearch only when the profile's `capabilities` name them; otherwise a deny rule in the flag settings removes them. This is no network boundary: Bash can still reach whatever the container can |
+| Built-in tools | none (`--tools ""`, plus enabled web tools) | Claude Code's default set (`--tools default`): Bash, Read, Edit, Write, Glob, Grep, Agent, TodoWrite… WebFetch and WebSearch only when the profile's `capabilities` name them; otherwise a deny rule in the flag settings removes them. See "Web tools" below for what this does not stop |
 | Permissions | `default` + `can_use_tool` (gateway tools only) | `bypassPermissions`, no `can_use_tool` (it is never consulted under bypass); enforcement is hooks |
 | System prompt | `spec.instructions` only | Claude Code's preset + `spec.instructions` appended |
 | Settings | none (`--setting-sources=`) | `user` only: `<CLAUDE_CONFIG_DIR>/settings.json`, plus flag settings (`disableAllHooks: false`, and the deny rule above); never the repository's `.claude/settings.json` |
@@ -373,6 +373,17 @@ byte-for-byte by `tests/fixtures/claude_code_locked_options.json`):
 | MCP | the gateway only (`--strict-mcp-config`) | the gateway (`gw`) plus plugin/settings MCP servers |
 | Working directory | `<workdirs>/<instance>` | the instance's worktree (one repo) or `<workdirs>/<instance>` holding one worktree per repo |
 | `MIRAGEN_WORKER` | always `1` | `1` only when the profile has `memory:` (miragen captures); otherwise unset so the miragen-memory plugin's hooks capture |
+
+**Web tools.** The deny rule decides which tools the agent is given. Settings
+files, settings hooks and subagents cannot take it back, but it is not a lock:
+
+- It is no network boundary: Bash can still reach whatever the container can.
+- A second `claude` process started from Bash does not get the flag settings,
+  so it has the web tools.
+- Plugin code that runs inside Claude Code may be able to approve a denied call
+  where no managed settings are installed; this has not been tested.
+
+To keep an agent off the web, limit the container's network.
 
 **Approvals.** `approval_required` still gates gateway tools (the gateway
 enforces it), but the built-in tools never pass through the gateway: a glob
