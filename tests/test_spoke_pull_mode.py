@@ -482,7 +482,10 @@ def test_a_stop_with_no_time_left_waits_for_the_hubs_next_offer():
     assert len(world.hub.acks) == acks and world.k8s.objects["jobs"]
     world.spoke._new_turns()
     world.spoke.handle_intent(stop)
-    assert len(world.hub.acks) == acks + 1 and not world.k8s.objects["jobs"]
+    assert not world.k8s.objects["jobs"]
+    world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert len(world.hub.acks) == acks + 1
 
 
 def test_an_at_most_once_delivery_is_sent_even_when_the_time_is_spent():
@@ -851,7 +854,258 @@ def test_a_deleted_intent_removes_everything_including_the_volume():
     world.spoke.tick()
     assert world.k8s.objects["statefulsets"] == {}
     assert world.k8s.objects["persistentvolumeclaims"] == {}
+    # No pod was there, but its controller may still have been making one.
+    assert world.hub.reports[-1][1]["phase"] == "deleting"
+    world.spoke.tick()
     assert world.hub.reports[-1][1]["phase"] == "deleted"
+
+
+def _deleting(workload_class: str = "persistent") -> tuple[World, dict, dict]:
+    """A running workload whose deletion was claimed, its intent as offered,
+    and its pod: the cluster took the request, the pod is shutting down."""
+    world = World()
+    world.k8s.pods_linger = True
+    changes = {"deadline_at": None} if workload_class == "persistent" else {}
+    intent = world.running(workload_class=workload_class, **changes)
+    (pod,) = world.k8s.objects["pods"].values()
+    world.spoke.tick()
+    intent = dict(intent, generation=2, desired_state="deleted", instance_count=0, attempt=2)
+    world.hub.intents.append(intent)
+    world.spoke.tick()
+    pod["metadata"]["deletionTimestamp"] = "2026-10-23T12:00:00Z"
+    return world, intent, pod
+
+
+def _said(world: World) -> list[str]:
+    return [body["phase"] for _, body in world.hub.reports if body["generation"] == 2]
+
+
+def _reasons(world: World) -> list[str | None]:
+    return [body.get("reason") for _, body in world.hub.reports if body["generation"] == 2]
+
+
+def _acked(world: World) -> list[int]:
+    return [body["generation"] for _, body in world.hub.acks]
+
+
+@pytest.mark.parametrize("workload_class", ["persistent", "ephemeral"])
+def test_a_workload_is_deleted_only_when_its_pod_is_gone(workload_class):
+    world, _, _ = _deleting(workload_class)
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting"], [1])
+    world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting", "deleted"], [1, 2])
+    world.spoke.tick()
+    assert _said(world) == ["deleting", "deleted"]
+
+
+def test_a_pod_on_a_silent_node_is_deleting_for_as_long_as_it_takes():
+    world, intent, _ = _deleting()
+    now = [0.0]
+    world.spoke.monotonic = lambda: now[0]
+    for attempt in range(3, 33):  # the hub offers it again when its lease ends
+        now[0] += 86_400
+        world.hub.now += timedelta(days=1)
+        world.hub.intents.append(dict(intent, attempt=attempt))
+        world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting"] * 2, [1])  # again with the reason
+    world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert _said(world) == ["deleting", "deleting", "deleted"]
+    assert world.hub.acks[-1][1]["attempt"] == 32  # under the lease it holds now
+
+
+def test_what_comes_back_after_the_end_is_looked_at_every_tick():
+    world, intent, _ = _deleting()
+    pods = world.k8s.objects["pods"]
+    kept = dict(pods)
+    pods.clear()
+    world.hub.fail["ack"] = 409
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting", "deleted"], [1])
+    pods.update(kept)
+    world.hub.intents.append(dict(intent, attempt=3))
+    world.spoke.tick()
+    assert _said(world) == ["deleting", "deleted", "deleting"]
+    pods.clear()
+    world.spoke.tick()  # without another offer
+    assert (_said(world)[-1], _acked(world)) == ("deleted", [1, 2])
+
+
+@pytest.mark.parametrize("workload_class", ["persistent", "ephemeral"])
+def test_a_workload_made_again_during_its_deletion_counts_and_is_deleted_too(workload_class):
+    world, intent, pod = _deleting(workload_class)
+    name = workload_name(UUID(intent["intent_id"]))
+    units = world.k8s.objects["jobs" if workload_class == "ephemeral" else "statefulsets"]
+    pod["metadata"].update(uid="pod-uid-2", ownerReferences=[
+        {"uid": "another-unit", "controller": True}])
+    units[name] = {"metadata": {"name": name, "uid": "another-unit"}}
+    world.spoke.tick()
+    assert (units, _said(world)) == ({}, ["deleting"])
+    world.spoke.tick()
+    assert _said(world) == ["deleting"]  # its pod is still there
+    world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert _said(world) == ["deleting", "deleted"]
+
+
+def test_a_unit_made_again_without_a_pod_is_looked_at_once_more():
+    world, intent, _ = _deleting()
+    name = workload_name(UUID(intent["intent_id"]))
+    world.k8s.objects["pods"].clear()
+    world.k8s.objects["statefulsets"][name] = {"metadata": {"name": name, "uid": "another-unit"}}
+    world.spoke.tick()
+    assert (world.k8s.objects["statefulsets"], _said(world)) == ({}, ["deleting"])
+    world.spoke.tick()
+    assert _said(world) == ["deleting", "deleted"]
+
+
+def test_a_unit_that_is_going_is_asked_only_once():
+    world, intent, _ = _deleting()
+    name = workload_name(UUID(intent["intent_id"]))
+    asked = world.spoke.deletions[UUID(intent["intent_id"])].unit_uid
+    world.k8s.objects["statefulsets"][name] = {"metadata": {"name": name, "uid": asked}}
+    deletes = [call for call in world.k8s.calls if call[0] == "DELETE"]
+    world.spoke.tick()
+    assert [call for call in world.k8s.calls if call[0] == "DELETE"] == deletes
+
+
+@pytest.mark.parametrize("late_pod", [True, False])
+def test_it_looks_twice_even_when_the_first_look_finds_nothing(late_pod):
+    world = World()
+    intent = world.offer(generation=2, desired_state="deleted", instance_count=0,
+                         workload_class="persistent", deadline_at=None)
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting"], [])
+    if late_pod:
+        name = workload_name(UUID(intent["intent_id"]))
+        world.k8s.objects["pods"]["late"] = {
+            "metadata": {"name": "late", "labels": {"miragen.io/workload": name}},
+            "status": {"phase": "Pending"}}
+        world.spoke.tick()
+        assert _said(world) == ["deleting"]
+        world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting", "deleted"], [2])
+
+
+def test_deleting_says_why_only_when_it_does_not_move_on():
+    world, intent, pod = _deleting()
+    world.spoke.tick()
+    assert _reasons(world) == [None]
+    for attempt in (3, 4):
+        world.hub.intents.append(dict(intent, attempt=attempt))
+        world.spoke.tick()
+    waiting = f"waiting for pod {pod['metadata']['name']} to go"
+    assert _reasons(world) == [None, waiting]
+    world.k8s_fail.add("/pods")
+    world.hub.intents.append(dict(intent, attempt=5))
+    world.spoke.tick()
+    assert "listing pods failed: 500" in _reasons(world)[-1]
+    assert set(_said(world)) == {"deleting"}
+
+
+def test_an_end_that_was_reported_is_not_followed_by_deleting():
+    """Its lease ran out before the ack, so the hub offers it once more."""
+    world, intent, _ = _deleting()
+    world.k8s.objects["pods"].clear()
+    world.hub.fail["ack"] = 409
+    world.spoke.tick()
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting", "deleted"], [1])
+    world.hub.intents.append(dict(intent, attempt=3))
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting", "deleted", "deleted"], [1, 2])
+    assert world.spoke.deletions == {}
+
+
+def test_a_pod_its_own_controller_made_again_is_still_the_workload():
+    world, _, pod = _deleting()
+    pod["metadata"]["uid"] = "pod-uid-2"
+    world.spoke.tick()
+    assert _said(world) == ["deleting"]
+
+
+def test_a_pod_that_an_earlier_generations_job_left_behind_counts():
+    world = World()
+    world.k8s.pods_linger = True
+    intent = world.running()
+    (job,) = world.k8s.objects["jobs"].values()
+    world.hub.intents.append(dict(intent, generation=2, attempt=2))
+    world.spoke.tick()
+    (second,) = world.k8s.objects["jobs"].values()
+    assert second["metadata"]["uid"] != job["metadata"]["uid"]
+    world.hub.intents.append(dict(intent, generation=3, desired_state="deleted", attempt=3))
+    for _ in range(3):
+        world.spoke.tick()
+    assert world.hub.reports[-1][1]["phase"] == "deleting"
+    world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert world.hub.reports[-1][1]["phase"] == "deleted"
+
+
+def test_a_unit_that_outlasts_its_deletion_is_not_deleted():
+    world, intent, _ = _deleting("ephemeral")
+    name = workload_name(UUID(intent["intent_id"]))
+    world.k8s.objects["pods"].clear()
+    world.k8s.objects["jobs"][name] = {"metadata": {"name": name, "uid": "jobs-uid-2"}}
+    assert world.spoke.deletions[UUID(intent["intent_id"])].unit_uid == "jobs-uid-2"
+    world.spoke.tick()
+    assert _said(world) == ["deleting"]
+
+
+@pytest.mark.parametrize("path", ["/pods", "/statefulsets"])
+def test_an_api_error_leaves_it_deleting(path):
+    world, _, _ = _deleting()
+    world.k8s.objects["pods"].clear()
+    world.k8s_fail.add(path)
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting"], [1])
+    world.k8s_fail.clear()
+    world.spoke.tick()
+    assert _said(world) == ["deleting", "deleted"]
+
+
+def test_a_delete_the_api_refused_is_asked_again():
+    world = World()
+    intent = world.running(workload_class="persistent", deadline_at=None)
+    world.k8s_fail.add("/statefulsets")
+    world.hub.intents.append(dict(intent, generation=2, desired_state="deleted", attempt=2))
+    world.spoke.tick()
+    assert _said(world) == ["deleting"] and world.k8s.objects["statefulsets"]
+    assert "failed: 500" in _reasons(world)[0]
+    world.k8s_fail.clear()
+    world.spoke.tick()
+    assert _said(world) == ["deleting"] and not world.k8s.objects["statefulsets"]
+    world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert _said(world) == ["deleting", "deleted"]
+
+
+def test_a_restarted_spoke_does_not_take_a_missing_unit_for_a_missing_pod():
+    world, intent, _ = _deleting()
+    world.spoke.deletions.clear()
+    world.spoke.workloads.clear()
+    world.spoke.recover()
+    world.hub.intents.append(dict(intent, attempt=3))
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting", "deleting"], [1])
+    world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert (_said(world)[-1], _acked(world)) == ("deleted", [1, 2])
+
+
+def test_a_lost_report_of_the_end_is_not_acknowledged():
+    world, intent, _ = _deleting()
+    world.k8s.objects["pods"].clear()
+    world.hub.fail["observations"] = 503
+    with pytest.raises(HubUnavailable):
+        world.spoke.tick()
+    assert _acked(world) == [1]
+    world.hub.intents.append(dict(intent, attempt=3))
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting", "deleted"], [1, 2])
 
 
 # -- deliveries -------------------------------------------------------------
