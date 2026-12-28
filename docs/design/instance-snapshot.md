@@ -225,6 +225,11 @@ memory packet the run was given**. Whoever redacts a snapshot must treat
 
 ## Side question, fork, rotation, move
 
+These are the designs of #267, #272 and #177, not what exists. Today there is
+the snapshot above, and a rotation for the subscription harnesses only (Codex and
+Grok Build with a handoff note, Claude Code without). #293 explains "epoch",
+"grant" and "bundle".
+
 | | Side question (#267) | Fork (#267) | Rotation (#272) | Move (#177) |
 |---|---|---|---|---|
 | What it is | ask about a copy | a second conversation | the same instance, new context | the same instance, another runtime |
@@ -236,7 +241,7 @@ memory packet the run was given**. Whoever redacts a snapshot must treat
 | Needs the original to stop | no | no | yes, between turns | yes, for good |
 | Needs a grant | no | no | no | yes |
 
-All four read the same stored conversation. The first two through the shared
+All but a rotation read the same stored conversation. The first two through the shared
 snapshot, so that they agree on where a conversation can be cut. A move cuts
 nothing.
 
