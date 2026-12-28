@@ -754,6 +754,7 @@ async def test_a_rotation_starts_over_and_keeps_the_old_log(agent):
     assert len(list(agent.folder.glob("log-*.jsonl"))) == 2
     assert await agent.harness.forget("a") == ["session"] and not agent.folder.exists()
     assert agent.harness.session_info("a") is None and await agent.harness.forget("a") == []
+    assert agent.harness._known == {}
 
 
 async def test_in_the_app_a_stopped_run_says_why(tmp_path, monkeypatch):

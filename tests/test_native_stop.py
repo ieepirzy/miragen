@@ -201,14 +201,14 @@ async def test_an_approval_that_comes_after_the_stop_runs_nothing(agent, how):
 
 async def test_a_stop_that_was_caught_before_the_first_request_asks_no_model(agent, monkeypatch):
     agent.harness
-    listing = agent.gateway._list_tools
+    listing = agent.gateway.tools_for
 
-    async def lists():
+    async def lists(instance):
         agent.started.set()
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:
-            return await listing()
-    monkeypatch.setattr(agent.gateway, "_list_tools", lists)
+            return await listing(instance)
+    monkeypatch.setattr(agent.gateway, "tools_for", lists)
     await stop(agent, HOW[1])
     assert agent.requests == []

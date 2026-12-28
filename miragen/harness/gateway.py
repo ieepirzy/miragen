@@ -538,9 +538,13 @@ class ToolGateway:
                 yield session
 
     async def _list_tools(self) -> list[types.Tool]:
-        caller = self._caller_instance()
-        with self._listing_for(caller):
-            return await self._list_tools_for(caller)
+        return await self.tools_for(self._caller_instance())
+
+    async def tools_for(self, instance: str | None) -> list[types.Tool]:
+        """The tools this instance's turn gets, listed with its credential. A
+        harness in this process asks here, because it makes no MCP request."""
+        with self._listing_for(instance):
+            return await self._list_tools_for(instance)
 
     async def _list_tools_for(self, caller: str | None) -> list[types.Tool]:
         out: list[types.Tool] = []

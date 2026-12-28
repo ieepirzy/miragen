@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 import miragen.app as app_module
 from miragen.factory import register_approval_handler
@@ -23,6 +25,7 @@ from miragen.harness.native import log as logs
 from miragen.harness.native import loop
 from miragen.harness.native.api import Answer, Call
 from miragen.harness.native.log import Log
+from miragen.runs import RunStore
 from tests.native_fakes import Agent, Approver, call, registering, reply
 from tests.test_native_log_file import fail, full_disk
 
@@ -557,6 +560,21 @@ async def test_the_number_of_a_session_is_not_read_from_its_log(agent, monkeypat
     assert agent.harness.session_seq("a") == 2
     agent.harness.served.mark("a", "another", 5)
     assert agent.harness.session_seq("a") == 6
+
+
+async def test_the_app_asks_for_the_number_in_that_way(agent, monkeypatch):
+    agent.over = {"memory": {"backend": "bridge", "project": "example/docs"}}
+    path = agent.root / "agent.yaml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(yaml.safe_dump(agent.document))
+    monkeypatch.setenv("LOIMI_MEMORY_URL", "http://bridge.invalid")
+    monkeypatch.setenv("AGENT_PROFILE", str(path))
+    monkeypatch.setattr(app_module, "RunStore", lambda **kw: RunStore(root=agent.root))
+    for name in ("_harness", "_profile", "_gateway", "_run_store", "_bridge_memory"):
+        monkeypatch.setattr(app_module, name, None)
+    monkeypatch.setattr(app_module, "_scheduler", AsyncIOScheduler())
+    async with app_module.lifespan(app_module.app):
+        assert app_module._bridge_memory.session_seq == app_module._harness.session_seq
 
 
 async def test_a_rotation_first_ends_what_a_crash_left_open(agent):

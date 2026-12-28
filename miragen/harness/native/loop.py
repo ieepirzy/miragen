@@ -139,7 +139,8 @@ class Turn:
         await self.catch_up()
         before = self.log.setup or {}
         setup = {"system": self.system, "plugins": self.parts.described(),
-                 "tools": await calls.list_tools(self.gateway, before.get("tools", []))}
+                 "tools": await calls.list_tools(self.gateway, self.instance,
+                                                 before.get("tools", []))}
         if any(before.get(key) != value for key, value in setup.items()):
             self.log.append("setup", **setup)
         self.tools = tuple(ToolSpec(**t) for t in setup["tools"])
