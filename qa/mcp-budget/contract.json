@@ -1,0 +1,59 @@
+{
+  "id": "miragen-mcp-budget",
+  "goal": "Every tool of the memory bridge's MCP servers returns a response that fits the Claude clients' tool-result limits, so an agent never acts on a cut-off result.",
+  "task_class": "mcp-response-budget",
+  "criteria": [
+    {
+      "id": "mcp",
+      "kind": "constraint",
+      "text": "Every tool of the bridge MCP (miragend /mcp) and the run memory MCP (/mcp/memory) is measured on seeded fixture data, and each response fits the claude_code and claude_ai budgets.",
+      "check": {
+        "checker": "mcp_response_budget",
+        "params": {
+          "servers": [
+            "bridge",
+            "memory"
+          ],
+          "exempt": [
+            {
+              "tool": "bridge/bridge_sessions",
+              "rule": "budget",
+              "reason": "138k chars at 200 sessions: over budget at its largest realistic input; paged/capped under the budget by miragen#265, exempt until it merges",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "bridge/memory_recall",
+              "rule": "budget",
+              "reason": "118k chars at 50 full records: over budget at its largest realistic input; paged/capped under the budget by miragen#265, exempt until it merges",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "bridge/store_search",
+              "rule": "budget",
+              "reason": "64k chars at 200 hits: over budget at its largest realistic input; paged/capped under the budget by miragen#265, exempt until it merges",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "bridge/store_get_artifact",
+              "rule": "budget",
+              "reason": "46k chars for a 45,000-character document: over budget at its largest realistic input; paged/capped under the budget by miragen#265, exempt until it merges",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "bridge/store_run_tree",
+              "rule": "budget",
+              "reason": "548k chars for a 252-artifact run: over budget at its largest realistic input; paged/capped under the budget by miragen#265, exempt until it merges",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "bridge/store_put_artifact",
+              "rule": "budget",
+              "reason": "~46k chars: the store echoes a 45,000-character write whole; shortened in the answer by miragen#265, exempt until it merges",
+              "until": "2027-01-31"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
