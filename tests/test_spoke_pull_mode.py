@@ -548,6 +548,120 @@ def test_a_kept_page_is_dropped_when_the_hub_names_another_position():
     assert (run.after, run.page) == (3, None)
 
 
+def _with_runs(count: int, *, hosts: int = 1) -> tuple[World, list[str], list[str]]:
+    """As `_fleet`, with `count` runs on the first workload."""
+    world, names, addresses = _fleet(hosts)
+    first = {"organization_id": str(TENANT),
+             "intent_id": str(next(iter(world.spoke.workloads)))}
+    for _ in range(count - 1):
+        world.deliver(first, kind="launch")
+    world.spoke.tick()
+    assert len(world.spoke.runs) == count + hosts - 1
+    return world, names, addresses
+
+
+def _ended(world: World) -> set[str]:
+    return {path for path, page in world.hub.pages
+            if page["run"]["status"] == "succeeded" and not page["events"]["events"]}
+
+
+@pytest.mark.parametrize("delay", [0.1, 1.0, 2.3, 3.0, 4.0])
+@pytest.mark.parametrize("count", [2, 5])
+def test_every_run_of_an_ending_workload_reaches_its_end(count, delay):
+    world, names, hosts = _with_runs(count)
+    agents = SlowAgents(world, {hosts[0]: delay})
+    world.agent.events = [{"seq": 1, "type": "e"}]
+    world.agent.status = "succeeded"
+    world.k8s.objects["jobs"][names[0]]["status"] = {"failed": 1}
+    for _ in range(40):
+        before = agents.now
+        world.spoke.tick()
+        assert agents.now - before <= _TICK_LIMIT
+        if not world.k8s.objects["jobs"]:
+            break
+    assert not world.k8s.objects["jobs"]
+    assert len(_ended(world)) == count
+
+
+def test_a_run_that_could_not_be_asked_for_lack_of_time_is_kept():
+    """The time can run out between the check and the request, in a call to
+    the cluster API."""
+    world, _, hosts = _with_runs(1)
+    agents = SlowAgents(world, {})
+    endpoint = world.spoke.driver.endpoint
+
+    def slowly(*args):
+        agents.now += 11.0
+        return endpoint(*args)
+
+    world.spoke.driver.endpoint = slowly
+    (intent_id,) = world.spoke.workloads
+    assert not world.spoke._drain_runs(intent_id)
+    assert len(world.spoke.runs) == 1
+
+
+def test_a_finished_turn_is_posted_beside_agents_that_never_answer():
+    world, _, hosts = _fleet(3, kind="turn")
+    for intent_id in world.spoke.workloads:
+        world.deliver({"organization_id": str(TENANT), "intent_id": str(intent_id)},
+                      kind="launch")
+    world.spoke.tick()
+    agents = SlowAgents(world, {hosts[0]: 29.0, hosts[1]: 29.0, hosts[2]: 0.6})
+    for turn_id in world.agent.turn_status:
+        world.agent.turn_status[turn_id] = "succeeded"
+    honest = list(world.spoke.workloads)[2]
+    for _ in range(10):
+        before = agents.now
+        world.spoke.tick()
+        assert agents.now - before <= _TICK_LIMIT
+    assert honest not in {p.intent_id for p in world.spoke.pending_results.values()}
+
+
+def test_every_run_of_one_busy_workload_is_relayed():
+    world, _, hosts = _with_runs(8)
+    agents = SlowAgents(world, {hosts[0]: 1.0})
+    world.hub.pages.clear()
+    for n in range(1, 25):
+        # New events all the time, so that no run ever has nothing to say.
+        world.agent.events += [{"seq": s, "type": "e"} for s in range(n * 500 - 499, n * 500 + 1)]
+        world.spoke.tick()
+    assert len({path for path, _ in world.hub.pages}) == 8
+    assert agents.answered
+
+
+def test_a_short_remainder_does_not_cost_an_item_its_place():
+    world, _, hosts = _with_runs(2)
+    SlowAgents(world, {hosts[0]: 1.0})
+    first, second = world.spoke.runs.values()
+    first.asked_at, second.asked_at = 1.0, 2.0
+    world.spoke._turns.spent[first.intent_id] = 9.5
+    world.spoke.relay()
+    assert (first.asked_at, second.asked_at) == (1.0, 2.0)
+
+
+@pytest.mark.parametrize("ending", [False, True])
+def test_the_hubs_limit_holds_inside_a_run_and_a_drain(ending):
+    world, names, _ = _with_runs(1)
+    agents = SlowAgents(world, {})
+    world.agent.events = [{"seq": n, "type": "e"} for n in range(1, 5_001)]
+    push = world.spoke.events.push_events
+
+    def slowly(*page):
+        agents.now += 9.0
+        return push(*page)
+
+    world.spoke.events = SimpleNamespace(push_events=slowly)
+    if ending:
+        world.agent.status = "succeeded"
+        world.k8s.objects["jobs"][names[0]]["status"] = {"failed": 1}
+    for _ in range(12):
+        before = agents.now
+        world.spoke.tick()
+        assert agents.now - before <= 30  # 20, and the push that was under way
+    assert len(_relayed(world)) == 5_000
+    assert (not world.k8s.objects["jobs"]) is ending
+
+
 def test_a_page_without_an_answer_is_asked_for_in_smaller_parts_for_a_while():
     world, _, hosts = _fleet(1)
     agents = SlowAgents(world, {hosts[0]: 29.0})
@@ -706,7 +820,7 @@ def test_events_a_proxy_swallowed_are_sent_again():
         lambda request: httpx.Response(200, content=b"<html>")))
     world.spoke.events = proxied
     with pytest.raises(HubUnavailable):
-        world.spoke.pump_events()
+        world.spoke.relay()
     world.spoke.events = sink
     world.spoke.tick()
     assert _relayed(world) == [1]

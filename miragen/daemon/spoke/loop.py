@@ -24,6 +24,7 @@ One tick:
    by cursor, to the hub with the run's record (`EventSink`). Once a run
    has stopped and nothing is left to read, its final record goes up once
    more, so the hub sees the terminal status even with no new event.
+   Finished turns' records are posted in the same pass (`relay`).
 
 One tick handles its workloads one after another, so what agents may take of
 it is limited: per request, per workload, and for all of them together
@@ -134,9 +135,10 @@ _SLOW_SECONDS = 0.5
 # it all, and all of those together this long.
 _PROMPT_SECONDS = 1.0
 _PROMPTS_SECONDS = 10.0
-# The last events of a workload that is about to go: this long in a tick, and
-# in all ticks together. It starts only with its whole share, so all such
-# workloads take at most _DRAINS_SECONDS in a tick.
+# The last events of a workload that is about to go: this long in a tick for
+# all its runs, and in all ticks together for each run. It starts only with
+# its whole share, so all such workloads take at most _DRAINS_SECONDS in a
+# tick.
 _DRAIN_SECONDS = 10.0
 _DRAIN_TOTAL_SECONDS = 30.0
 _DRAINS_SECONDS = 20.0
@@ -187,8 +189,6 @@ class TrackedWorkload:
     # in, and when it last had its whole share.
     slow: bool = False
     served_at: float = 0.0
-    # Seconds spent on its last events so far, now that it is about to go.
-    draining: float = 0.0
 
 
 @dataclass
@@ -205,6 +205,10 @@ class TrackedRun:
     page: dict[str, Any] | None = None     # events the hub does not have
     caught_up: bool = False                # the last page was empty
     stopped: dict[str, Any] | None = None  # the record, read stopped after that
+    asked_at: float = 0.0  # when it last had its turn among its workload's items
+    # Seconds spent on its last events so far, now that its workload is about
+    # to go.
+    draining: float = 0.0
 
 
 @dataclass
@@ -227,6 +231,7 @@ class PendingTurnResult:
     intent_id: UUID
     instance: str
     turn_id: str
+    asked_at: float = 0.0  # as on `TrackedRun`
 
 
 @dataclass(frozen=True)
@@ -357,11 +362,11 @@ class Spoke:
     # -- agents' time -----------------------------------------------------------
 
     @contextmanager
-    def _turn(self, intent_id: UUID, kind: str = "work") -> Iterator[None]:
+    def _turn(self, intent_id: UUID, kind: str = "work") -> Iterator[float]:
         """This workload's share of the tick for the calls in the block: for
         ordinary `work`, a `drain`, or a delivery sent only `once`.
         _NoTimeLeft, before anything is sent, when there is none. The hub's
-        time in the block (`_by_hub`) does not count."""
+        time in the block (`_by_hub`) does not count. Yields the seconds."""
         tracked = self.workloads.get(intent_id)
         turns = self._turns
         pool = {"drain": "drains", "once": "onces"}.get(kind, "work")
@@ -385,7 +390,7 @@ class Spoke:
         self._turn_ends = started + seconds
         try:
             with self.agents.within(seconds):
-                yield
+                yield seconds
         finally:
             now = self.monotonic()
             took = max(0.0, now - started - (hub_before - turns.hub))
@@ -394,8 +399,6 @@ class Spoke:
                 turns.spent[intent_id] = turns.spent.get(intent_id, 0.0) + took
             turns.total[intent_id] = turns.total.get(intent_id, 0.0) + took
             if tracked is not None:
-                if kind == "drain":
-                    tracked.draining += took
                 tracked.slow = tracked.slow or turns.total[intent_id] > _SLOW_SECONDS
                 if seconds >= share:
                     # Given less than its share, it keeps its place in line.
@@ -411,6 +414,10 @@ class Spoke:
             self._turns.hub -= took
             self._turn_ends += took
             self.agents.allow(took)
+
+    def _turn_over(self) -> bool:
+        """Whether the turn's time, or the hub's in this tick, is spent."""
+        return self.monotonic() >= self._turn_ends or self._turns.hub <= 0
 
     def _new_turns(self) -> None:
         for intent_id, took in self._turns.total.items():
@@ -476,8 +483,7 @@ class Spoke:
         # Tokens first: an agent whose token expires stops working, while an
         # event relayed one tick later is only late.
         self.refresh_model_tokens()
-        self.pump_events()
-        self.pump_turn_results()
+        self.relay()
         self._say_what_waits()
         return busy
 
@@ -949,7 +955,7 @@ class Spoke:
         for _ in range(_MAX_STEPS_PER_TICK):
             if not self._relay_step(endpoint, token, key, run):
                 return False
-            if self.monotonic() >= self._turn_ends:
+            if self._turn_over():
                 break
         return True
 
@@ -1022,29 +1028,55 @@ class Spoke:
         run.page_limit = min(run.page_limit * 2, run.page_limit_max)
         return True
 
-    def pump_events(self) -> None:
-        for key, run in sorted(self.runs.items(),
-                               key=lambda item: self._slow_last(item[1].intent_id)):
+    def relay(self) -> None:
+        """Relay events and post finished turns' records, in one pass: a
+        prompt workload before a slow one, and within a workload the item
+        that has waited longest first. No run waits for good behind another
+        run, and no result behind events."""
+        items: list[tuple[UUID, TrackedRun | PendingTurnResult, Callable[[], None]]] = [
+            (run.intent_id, run, functools.partial(self._relay_run, key, run))
+            for key, run in self.runs.items()]
+        items += [
+            (pending.intent_id, pending, functools.partial(self._post_result, pending))
+            for pending in self.pending_results.values()]
+        for intent_id, _, handle in sorted(
+                items, key=lambda item: (*self._slow_last(item[0]), item[1].asked_at)):
             if self._turns.hub <= 0:
-                self._turns.left_out.add(run.intent_id)
+                self._turns.left_out.add(intent_id)
                 continue
+            handle()
+
+    @contextmanager
+    def _item_turn(self, item: TrackedRun | PendingTurnResult) -> Iterator[None]:
+        """The workload's turn, spent on one of its items. An item whose
+        request was cut short by a small remainder keeps its place in line."""
+        with self._turn(item.intent_id) as seconds:
+            before, item.asked_at = item.asked_at, self.monotonic()
             try:
-                with self._turn(run.intent_id):
-                    self._pump(key, run)
-            except _NoTimeLeft:
-                continue
-            except HubUnavailable:
+                yield
+            except (AgentOutcomeUnknown, AgentUnreachable):
+                if seconds < self.config.agent_timeout_seconds:
+                    item.asked_at = before
                 raise
-            except HubRefused as exc:
-                if exc.status_code == 404:
-                    # The hub has no such run for this spoke: stop relaying it.
-                    self.runs.pop(key, None)
-                elif exc.status_code not in _ITEM_REFUSALS:
-                    raise
-                logger.warning("relaying events of %s: %s", run.agent_run_id, exc)
-            except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
-                    SpawnOperationFailed) as exc:
-                logger.warning("relaying events of %s failed: %s", run.agent_run_id, exc)
+
+    def _relay_run(self, key: str, run: TrackedRun) -> None:
+        try:
+            with self._item_turn(run):
+                self._pump(key, run)
+        except _NoTimeLeft:
+            return
+        except HubUnavailable:
+            raise
+        except HubRefused as exc:
+            if exc.status_code == 404:
+                # The hub has no such run for this spoke: stop relaying it.
+                self.runs.pop(key, None)
+            elif exc.status_code not in _ITEM_REFUSALS:
+                raise
+            logger.warning("relaying events of %s: %s", run.agent_run_id, exc)
+        except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
+                SpawnOperationFailed) as exc:
+            logger.warning("relaying events of %s failed: %s", run.agent_run_id, exc)
 
     def refresh_model_tokens(self) -> None:
         """Refresh each live workload's model token before it expires and
@@ -1102,75 +1134,77 @@ class Spoke:
                 logger.warning("model access hand-over to %s failed: %s",
                                tracked.name, type(exc).__name__)
 
-    def pump_turn_results(self) -> None:
-        """Post each finished turn's record. A turn still running stays; one
-        the agent or the hub no longer knows (404, 409) is dropped."""
-        for delivery_id, pending in sorted(
-                self.pending_results.items(),
-                key=lambda item: self._slow_last(item[1].intent_id)):
-            if self._turns.hub <= 0:
-                self._turns.left_out.add(pending.intent_id)
-                continue
-            tracked = self.workloads.get(pending.intent_id)
-            if tracked is None:
+    def _post_result(self, pending: PendingTurnResult) -> None:
+        """Post a finished turn's record. A turn still running stays; one the
+        agent or the hub no longer knows (404, 409) is dropped."""
+        delivery_id = pending.delivery_id
+        tracked = self.workloads.get(pending.intent_id)
+        if tracked is None:
+            self.pending_results.pop(delivery_id, None)
+            return
+        try:
+            endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
+            token = self.driver.internal_token(tracked.namespace, tracked.name,
+                                               tracked.workload_class)
+            if endpoint is None or token is None:
+                return
+            with self._item_turn(pending):
+                record = self.agents.get_turn(endpoint, token, instance=pending.instance,
+                                              turn_id=pending.turn_id)
+            if record is None:
                 self.pending_results.pop(delivery_id, None)
-                continue
-            try:
-                endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
-                token = self.driver.internal_token(tracked.namespace, tracked.name,
-                                                   tracked.workload_class)
-                if endpoint is None or token is None:
-                    continue
-                with self._turn(pending.intent_id):
-                    record = self.agents.get_turn(endpoint, token, instance=pending.instance,
-                                                  turn_id=pending.turn_id)
-                if record is None:
-                    self.pending_results.pop(delivery_id, None)
-                    continue
-                if record.get("status") == "running":
-                    continue
-                self._by_hub(functools.partial(self.hub.post_turn_result, delivery_id, record))
+                return
+            if record.get("status") == "running":
+                return
+            self._by_hub(functools.partial(self.hub.post_turn_result, delivery_id, record))
+            self.pending_results.pop(delivery_id, None)
+        except _NoTimeLeft:
+            return
+        except HubUnavailable:
+            raise
+        except HubRefused as exc:
+            if exc.status_code in (404, 409):
                 self.pending_results.pop(delivery_id, None)
-            except _NoTimeLeft:
-                continue
-            except HubUnavailable:
+            elif exc.status_code not in _ITEM_REFUSALS:
                 raise
-            except HubRefused as exc:
-                if exc.status_code in (404, 409):
-                    self.pending_results.pop(delivery_id, None)
-                elif exc.status_code not in _ITEM_REFUSALS:
-                    raise
-                logger.warning("turn result for %s: %s", delivery_id, exc)
-            except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
-                    SpawnOperationFailed) as exc:
-                logger.warning("reading turn %s failed: %s", pending.turn_id, exc)
+            logger.warning("turn result for %s: %s", delivery_id, exc)
+        except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
+                SpawnOperationFailed) as exc:
+            logger.warning("reading turn %s failed: %s", pending.turn_id, exc)
 
     def _drain_runs(self, intent_id: UUID) -> bool:
         """Before a workload goes, relay what its runs still have: nothing can
         read it afterwards. False when that needs a later tick, and the
-        workload must wait for it. True when nothing is left, the agent can no
-        longer be asked, or it has had `_DRAIN_TOTAL_SECONDS`."""
+        workload must wait for it. True when nothing is left: each run was
+        relayed to its end, can no longer be asked for, or has had
+        `_DRAIN_TOTAL_SECONDS`."""
         runs = [(key, run) for key, run in self.runs.items() if run.intent_id == intent_id]
         if not runs:
             return True
+        if self._turns.hub <= 0:
+            self._turns.left_out.add(intent_id)
+            return False
+        waiting = False
         try:
             with self._turn(intent_id, "drain"):
-                waiting = [run for key, run in runs if not self._drain_run(key, run)]
+                for key, run in runs:
+                    if self._turn_over():
+                        return False  # the rest was not asked: a later tick
+                    started, hub_before = self.monotonic(), self._turns.hub
+                    if self._drain_run(key, run):
+                        continue
+                    run.draining += max(
+                        0.0, self.monotonic() - started - (hub_before - self._turns.hub))
+                    run.draining += 1.0  # one that fails at once is not asked for good
+                    if run.draining < _DRAIN_TOTAL_SECONDS:
+                        waiting = True
+                        continue
+                    logger.warning("draining events of %s: given up at event %s",
+                                   run.agent_run_id, run.after)
+                    self.runs.pop(key, None)
         except _NoTimeLeft:
             return False
-        tracked = self.workloads.get(intent_id)
-        if not waiting:
-            return True
-        if tracked is not None:
-            tracked.draining += 1.0  # an agent that fails at once is not asked for good
-            if tracked.draining < _DRAIN_TOTAL_SECONDS:
-                return False
-        for run in waiting:
-            logger.warning("draining events of %s: given up at event %s",
-                           run.agent_run_id, run.after)
-        for key, _ in runs:
-            self.runs.pop(key, None)
-        return True
+        return not waiting
 
     def _drain_run(self, key: str, run: TrackedRun) -> bool:
         """True when nothing more will come of the run here."""
@@ -1181,7 +1215,7 @@ class Spoke:
                 position = (run.after, run.page_limit)
                 if not self._pump(key, run):
                     break
-                if self.monotonic() >= self._turn_ends:
+                if self._turn_over():
                     return False
         except HubRefused as exc:
             # 413: one event is too large even alone. Raised, it would keep
@@ -1193,6 +1227,8 @@ class Spoke:
             logger.warning("draining events of %s: %s", run.agent_run_id, exc)
             return False
         except (AgentRejected, AgentUnreachable, SpawnOperationFailed) as exc:
+            if isinstance(exc, AgentUnreachable) and self._turn_over():
+                return False  # out of time, which says nothing about the agent
             logger.warning("draining events of %s failed: %s", run.agent_run_id, exc)
         self.runs.pop(key, None)
         return True

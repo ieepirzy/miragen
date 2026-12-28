@@ -40,8 +40,8 @@ listed in §6, which the spoke's own driver does not have.
      final report, with a 204 answer. Its runs' events are relayed before
      that report, because on it the hub ends every run still open there as
      `interrupted`. The relay goes on until nothing is left, for at most 30
-     seconds. With many workloads ending at once, some wait for a later tick,
-     and are reported ended then. If the pod is already gone, what it had not relayed is
+     seconds per run. With many workloads or runs ending at once, some wait for
+     a later tick, and the workload is reported ended then. If the pod is already gone, what it had not relayed is
      lost, and a run that had finished stays `interrupted` too.
      The Job's `ttlSecondsAfterFinished` is a backstop of days, for a spoke
      that dies in between.
@@ -100,7 +100,7 @@ limits, one that answers slowly holds up every other agent, the hub's
 | One workload in one tick | 10 |
 | All workloads in one tick | 20 |
 | Together for workloads that answered promptly last time, once those 20 are spent | 10, at most 1 each |
-| Last events of one workload that is about to go | 10 in a tick, 30 in all |
+| Last events of one workload that is about to go | 10 in a tick; 30 in all for each run |
 | The same, for all such workloads in one tick | 20 |
 | One delivery that may be sent only once | 7 |
 | All such deliveries in one tick | 14 |
@@ -108,6 +108,12 @@ limits, one that answers slowly holds up every other agent, the hub's
 
 - A workload that took over half a second goes last in the next tick, the one
   that has waited longest first. The hub's time does not count.
+- Events and turn results are relayed in one pass over the workloads. Within a
+  workload, the run or result that has waited longest goes first, so none waits
+  for good behind another.
+- The hub's 20 seconds are checked after every request, inside a run too. One
+  request to the hub that has already started is finished. The last events of
+  a workload that is about to go use the same 20 seconds.
 - What finds no time is left for a later tick: a relay, a result and a token
   are kept, and a delivery is offered again by the hub. A delivery that may be
   sent only once waits in the spoke; if its lease ends first, it is settled
