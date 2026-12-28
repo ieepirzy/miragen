@@ -4,6 +4,7 @@ import json
 import os
 import uuid
 from collections.abc import Sequence
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +32,12 @@ _ARGS_MAX = 2_000
 # How long a finished run's caller has to read its end before a prune may
 # take the record. MiraRun reads within seconds; an hour covers an outage.
 _READ_WITHIN = timedelta(hours=1)
+
+
+# Calls of the turn whose approval failed: tool_call_id -> why. PydanticAI's
+# messages say only that such a call was refused, as for a person's no.
+approval_failures: ContextVar[dict[str, str] | None] = ContextVar(
+    "miragen_approval_failures", default=None)
 
 
 class AmbiguousRunIdError(Exception):
@@ -490,11 +497,14 @@ def extract_run_details(result: Any) -> tuple[RunUsage, list[ToolCallRecord]]:
             elif kind == "retry-prompt" and part.tool_call_id in calls:
                 outcomes[part.tool_call_id] = False
 
+    unapproved = approval_failures.get() or {}
     tool_calls = [
         ToolCallRecord(
             tool_name=call["tool_name"],
             args=call["args"][:_ARGS_MAX],
-            ok=outcomes.get(call_id, True),
+            ok=outcomes.get(call_id, True) and call_id not in unapproved,
+            outcome="not_run" if call_id in unapproved else None,
+            reason=unapproved.get(call_id),
         )
         for call_id, call in calls.items()
     ]
