@@ -260,7 +260,8 @@ async def test_engineer_options_open_the_tool_set_and_load_settings(env, monkeyp
     assert argv[argv.index("--tools") + 1] == "default"
     # User settings only: a worktree's .claude/settings.json is never loaded.
     assert "--setting-sources=user" in argv
-    assert json.loads(argv[argv.index("--settings") + 1]) == {"disableAllHooks": False}
+    assert json.loads(argv[argv.index("--settings") + 1]) == {
+        "disableAllHooks": False, "permissions": {"deny": ["WebFetch", "WebSearch"]}}
     assert "--strict-mcp-config" not in argv
     assert "--append-system-prompt" in argv and "You are Mira." in argv
     assert json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["gw"]["headers"] == {
@@ -294,6 +295,21 @@ async def test_engineer_options_open_the_tool_set_and_load_settings(env, monkeyp
     for name, mode in (("miragen-claude", 0o500), (GITCONFIG_FILE, 0o400),
                        ("miragen-git-credential", 0o500)):
         assert (env.home / name).stat().st_mode & 0o777 == mode, name
+
+
+@pytest.mark.parametrize("capabilities, denied", [
+    (None, ["WebFetch", "WebSearch"]),
+    (["WebFetch"], ["WebSearch"]),
+    (["WebSearch"], ["WebFetch"]),
+    (["WebSearch", "WebFetch"], None),
+])
+async def test_web_tools_are_denied_unless_the_profile_names_them(env, capabilities, denied):
+    extra = {"capabilities": capabilities} if capabilities else {}
+    prof = snap.profile(extra, harness={"posture": "engineer"})
+    await env.harness(prof).run(turn("hi"))
+    settings = json.loads(FakeClient.instances[0].options.settings)
+    assert settings["disableAllHooks"] is False
+    assert settings.get("permissions") == ({"deny": denied} if denied else None)
 
 
 async def test_each_instance_registers_as_its_own_miradesign_actor(env):
@@ -975,6 +991,145 @@ async def test_each_instance_and_one_off_run_has_its_own_token_file(env):
     paths = {c.options.env["MIRADESIGN_RUN_FILE"] for c in FakeClient.instances}
     assert len(paths) == 3
     assert not any(Path(p).exists() for p in paths)
+
+
+def _broker_env(client) -> tuple[str, str]:
+    """What git's helper and gh would use: (the helper's file, gh's token)."""
+    env = client.options.env
+    path = Path(env["MIRAGEN_BROKER_CREDENTIAL_FILE"])
+    return (path.read_text() if path.exists() else ""), env.get("GH_ENTERPRISE_TOKEN", "")
+
+
+async def test_a_turn_brings_its_own_broker_credential(env, tmp_path):
+    """MiraRun mints a lane engineer's broker credential per turn. git reads
+    it from a file and gh from the environment its process started with, so
+    both must be this turn's, and nothing of it outlives the turn on disk."""
+    seen: list[tuple[str, str]] = []
+
+    def script(client, prompt):
+        seen.append(_broker_env(client))
+        yield from _echo(client, prompt)
+
+    env.script = script
+    prof = engineer_profile(git_broker={"host": "b", "credential_file": str(tmp_path / "none")})
+    h = env.harness(prof)
+    for n, value in enumerate(["mrbk_1", "mrbk_2", "mrbk_2"]):
+        await h.run(turn(f"p{n}", instance="lane-a-engineer-1", run_id=f"r{n}",
+                         secret_env={"MIRARUN_BROKER_CREDENTIAL": value}))
+    assert seen == [("mrbk_1", "mrbk_1"), ("mrbk_2", "mrbk_2"), ("mrbk_2", "mrbk_2")]
+    # A new credential is a new process, resuming the same conversation; the
+    # same credential reuses the process.
+    first, second = FakeClient.instances
+    assert first.disconnected and second.options.resume == first.session_id
+    path = Path(second.options.env["MIRAGEN_BROKER_CREDENTIAL_FILE"])
+    assert not path.exists() and list(path.parent.iterdir()) == []
+
+
+def _plugin_script(tmp_path, monkeypatch, body: str) -> Path:
+    script = tmp_path / "setup.py"
+    script.write_text("import sys, pathlib\n"
+                      f"log = pathlib.Path({str(tmp_path / 'calls')!r})\n"
+                      "token = sys.stdin.read()\n"
+                      "with log.open('a') as f: f.write(sys.argv[1] + ' ' + token + '\\n')\n" + body)
+    monkeypatch.setenv("MIRAGEN_ENGINEER_PLUGIN_SETUP", str(script))
+    return tmp_path / "calls"
+
+
+async def test_the_miradesign_plugin_is_installed_once_before_the_first_session(
+        env, monkeypatch, tmp_path):
+    calls = _plugin_script(tmp_path, monkeypatch, "")
+    at_start: list[bool] = []
+
+    def script(client, prompt):
+        at_start.append(calls.exists())
+        yield from _echo(client, prompt)
+
+    env.script = script
+    h = env.harness(engineer_profile())
+    await h.run(turn("no token", instance="chat"))  # a person's own conversation: no plugin
+    assert at_start == [False]
+    for n in (1, 2):
+        await h.run(turn("work", instance="lane-a-engineer-1", run_id=f"w{n}",
+                         secret_env={"MIRADESIGN_TOKEN": f"rt-{n}"}))
+    assert at_start == [False, True, True]
+    assert calls.read_text() == "--miradesign-plugin rt-1\n"
+
+
+async def test_a_process_from_before_the_plugin_is_replaced(env, monkeypatch, tmp_path):
+    """The same instance, first without a run token: its process has no
+    plugin, so the turn that brings a token needs another process."""
+    _plugin_script(tmp_path, monkeypatch, "")
+    h = env.harness(engineer_profile())
+    await h.run(turn("hello", instance="lane-a-engineer-1"))
+    for n in (1, 2):
+        await h.run(turn("work", instance="lane-a-engineer-1", run_id=f"w{n}",
+                         secret_env={"MIRADESIGN_TOKEN": f"rt-{n}"}))
+    first, second = FakeClient.instances
+    assert first.prompts and first.disconnected and len(second.prompts) == 2
+    assert second.options.resume == first.session_id
+
+
+async def test_a_plugin_setup_that_hangs_leaves_nothing_running(env, monkeypatch, tmp_path):
+    monkeypatch.setattr("miragen.harness.claude_code.PLUGIN_SETUP_TIMEOUT_S", 2.0)
+    pid = tmp_path / "pid"
+    _plugin_script(tmp_path, monkeypatch,
+                   "import subprocess\n"
+                   "child = subprocess.Popen(['sleep', '60'])\n"
+                   f"pathlib.Path({str(pid)!r}).write_text(str(child.pid))\n"
+                   "child.wait()\n")
+    h = env.harness(engineer_profile())
+    with pytest.raises(ClaudeCodeHarnessError, match="timed out"):
+        await h.run(turn("work", instance="lane-a-engineer-1",
+                         secret_env={"MIRADESIGN_TOKEN": "rt-1"}))
+    stat = Path("/proc") / pid.read_text() / "stat"
+    for _ in range(50):  # killed at once; whoever inherits it reaps it
+        if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+            return
+        await asyncio.sleep(0.1)
+    pytest.fail("the script's own child still runs")
+
+
+async def test_a_failed_plugin_setup_fails_the_turn_and_is_tried_again(env, monkeypatch, tmp_path):
+    calls = _plugin_script(tmp_path, monkeypatch, "sys.exit('no bundle for ' + token)\n")
+    h = env.harness(engineer_profile())
+    for _ in range(2):
+        with pytest.raises(ClaudeCodeHarnessError, match="no bundle for <redacted>"):
+            await h.run(turn("work", instance="lane-a-engineer-1",
+                             secret_env={"MIRADESIGN_TOKEN": "rt-1"}))
+    assert FakeClient.instances == []  # no engineer started that MiraDesign cannot see
+    assert len(calls.read_text().splitlines()) == 2
+
+
+async def test_the_workspace_is_cloned_with_the_turns_broker_credential(env, monkeypatch, tmp_path):
+    used: list[str | None] = []
+
+    async def provision(home, instance_dir, profile, locks, credential_file=None):
+        used.append(credential_file.read_text() if credential_file else None)
+        instance_dir.mkdir(parents=True, exist_ok=True)
+        return instance_dir
+
+    monkeypatch.setattr("miragen.harness.claude_code.provision_workspace", provision)
+    h = env.harness(engineer_profile(
+        git_broker={"host": "b", "credential_file": str(tmp_path / "none")}))
+    await h.run(turn("one", instance="lane-a-engineer-1",
+                     secret_env={"MIRARUN_BROKER_CREDENTIAL": "mrbk_1"}))
+    await h.run(turn("two", instance="lane-b-engineer-1", run_id="r2"))
+    assert used == ["mrbk_1", None]
+
+
+async def test_a_broker_credential_without_a_broker_never_touches_disk(env):
+    seen: list[list[str]] = []
+
+    def script(client, prompt):
+        root = env.home / "run-tokens"
+        seen.append([p.name for p in root.iterdir()] if root.exists() else [])
+        yield from _echo(client, prompt)
+
+    env.script = script
+    h = env.harness(engineer_profile())
+    await h.run(turn("one", secret_env={"MIRARUN_BROKER_CREDENTIAL": "mrbk_1"}))
+    assert seen == [[]]
+    assert "mrbk_1" not in repr(FakeClient.instances[0].options)
 
 
 async def test_a_failed_turn_still_removes_the_run_token(env):
