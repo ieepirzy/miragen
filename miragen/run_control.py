@@ -25,6 +25,9 @@ from miragen.models import RunRecord
 STOPPED_STATUS = "abandoned"
 STOPPED_EXIT_REASON = "cancelled"
 STOPPED_ERROR = "the run was stopped on request"
+# Errors of runs nobody stopped.
+NOT_STOPPED = "something the run was waiting for was cancelled"
+ENDING_UNKNOWN = "the run is over, but how it ended could not be written down"
 # How long the endpoint waits for the turn to wind down before it answers
 # "requested, still running". Below the spoke's 30 s client timeout.
 STOP_WAIT_S = 5.0
@@ -86,7 +89,8 @@ class LiveRun:
     async def step(self, coro: Coroutine[Any, Any, Any]) -> Any:
         """Await one part of the run. Raises RunCancelled if the run was cut
         before it began or during it; a part that completed anyway returns its
-        result (the natural ending won). Never returns while it still runs."""
+        result (the natural ending won). A CancelledError from it is only ever
+        our own caller's. Never returns while it still runs."""
         run_id = self.record.run_id if self.record is not None else None
         if self.cut or self.requested:
             coro.close()
@@ -111,7 +115,11 @@ class LiveRun:
         except asyncio.CancelledError as exc:
             if self.cut:
                 raise RunCancelled(run_id, exc) from None
-            raise
+            # Nobody stopped it: what it waited for was cancelled, a tool's own
+            # future say. Passed on as it is, no one would write an ending.
+            error = RuntimeError(NOT_STOPPED)
+            error.timings = getattr(exc, "timings", None)  # type: ignore[attr-defined]
+            raise error from exc
         except Exception as exc:
             if self.cut:  # the harness reported being cut as its own error
                 raise RunCancelled(run_id, exc) from exc

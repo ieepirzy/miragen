@@ -358,3 +358,30 @@ async def test_events_endpoint_after_restart_replays_from_any_cursor(model_clien
         f"/runs/{run_id}/events", params={"after": checkpoint, "limit": 1000}
     )).json()
     assert [e["seq"] for e in resumed["events"]] == [e["seq"] for e in full["events"][3:]]
+
+
+async def test_half_a_surrogate_pair_leaves_the_run_readable(model_client):
+    """Tool output and model text hold one now and then. It has no UTF-8
+    form, so the answer that carried it could not be sent."""
+    app_module._agent.run.return_value.output = "before \ud83d after \U0001f600"
+    resp = await model_client.post("/run", json={"prompt": "go"})
+    (summary,) = app_module._run_store.list()
+    run_id = summary.run_id
+    root = app_module._run_store.root
+    with EventWriter(run_events.events_path(root, run_id)) as sink:
+        sink.write({"type": "tool.output", "\udc00key": ["x\ud83d", {"n": 1}]})
+    # A line an earlier version wrote.
+    with run_events.events_path(root, run_id).open("a") as stream:
+        stream.write(json.dumps({"type": "old", "seq": 99, "text": "y\ud83d"}) + "\n")
+
+    page = await model_client.get(f"/runs/{run_id}/events", params={"after": 0})
+    assert page.status_code == 200
+    events = page.json()["events"]
+    assert events[-2]["\ufffdkey"] == ["x\ufffd", {"n": 1}]
+    assert events[-1]["text"] == "y\ufffd"
+    record = await model_client.get(f"/runs/{run_id}")
+    assert record.status_code == 200
+    assert record.json()["status"] == "succeeded"
+    assert record.json()["output"] == "before \ufffd after \U0001f600"
+    assert resp.status_code == 200
+    assert "\\ud83d\"" not in run_events.events_path(root, run_id).read_text().splitlines()[-2]

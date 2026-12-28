@@ -6,12 +6,16 @@ import hmac
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import uuid
-from collections.abc import Callable
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from collections.abc import Callable, Iterator
+from contextlib import (
+    AbstractContextManager, asynccontextmanager, contextmanager, nullcontext, suppress,
+)
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
@@ -49,6 +53,7 @@ from miragen.harness import (
     pydantic_ai_model,
 )
 from miragen.harness import procs
+from miragen.harness.base import EXIT_ERROR
 from miragen.harness.threads import TrackedPool
 from miragen.load import load_profile
 from miragen.profile_contract import SUPPORTED_PROFILE_CONTRACTS
@@ -59,6 +64,7 @@ from miragen.models import (
     ApprovalResponse,
     CronTrigger as ProfileCronTrigger,
     IntervalTrigger as ProfileIntervalTrigger,
+    LoadedHistory,
     MiraRunRefs,
     RunProvenance,
     RunRecord,
@@ -76,6 +82,7 @@ from miragen.runs import (
     tokens_used_since,
 )
 from miragen.run_control import (
+    ENDING_UNKNOWN,
     STOP_WAIT_S,
     STOPPED_ERROR,
     STOPPED_EXIT_REASON,
@@ -89,6 +96,7 @@ from miragen.schedules import (
     ScheduleSpec,
     ScheduleStore,
 )
+from miragen.snapshot import HistoryUnreadable, has_start, read_history, read_saves
 from miragen.telemetry import MiragenTelemetry, telemetry_from_env
 from miragen.memory import MemoryClient, MemoryLifecycle
 from miragen.runtime_tools.scheduling import (
@@ -290,11 +298,30 @@ def _load_history_messages(instance: str) -> list:
         return []
 
 
+def _load_run_history(instance: str, run_id: str | None) -> list:
+    """The history a run continues from, noted on its record: only a run that
+    succeeds saves a history that shows it."""
+    messages = _cap_history(_load_history_messages(instance))
+    try:
+        live = _live_runs.get(run_id) if run_id else None
+        if live is not None and live.record is not None and _run_store is not None:
+            live.record.loaded_history = LoadedHistory(
+                messages_run_id=messages[-1].run_id if messages else None,
+                message_count=len(messages))
+            _run_store.save(live.record)
+    except Exception:
+        # Raised further, it would cost the run its conversation.
+        logger.warning("Failed to note a run's history on its record", exc_info=True)
+    return messages
+
+
 def _save_history_messages(instance: str, messages: list, run_id: str | None) -> None:
     path = _history_file(instance)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # The line first: after a crash in between, a line without messages is
+    # harmless, and messages without a line belong to no known run.
+    _append_history_sidecar(instance, run_id, messages)
     path.write_bytes(ModelMessagesTypeAdapter.dump_json(messages))
-    _append_history_sidecar(instance, run_id, len(messages))
 
 
 def _guidance_kwargs() -> dict:
@@ -340,22 +367,22 @@ def _model_harness() -> Harness:
             extra_instructions=extra_instructions,
             **_guidance_kwargs(),
         ),
-        load_history=lambda instance: _cap_history(_load_history_messages(instance)),
+        load_history=_load_run_history,
         save_history=_save_history_messages,
     )
 
 
-def _sidecar_message_count(instance: str, run_id: str) -> int | None:
+def _sidecar_entry(instance: str, run_id: str) -> dict | None:
     """
-    message_count recorded in the instance's sidecar the last time `run_id`
-    saved history, or None if that run never appears there. History only ever
-    grows by appending, so that count is also the prefix length of the current
+    The line the instance's sidecar got the last time `run_id` saved history,
+    or None if that run never appears there. History only ever grows by
+    appending, so its message_count is also the prefix length of the current
     history at save time.
     """
     sidecar = _history_sidecar(instance)
     if not sidecar.exists():
         return None
-    count = None
+    found = None
     for line in sidecar.read_text().splitlines():
         line = line.strip()
         if not line:
@@ -365,8 +392,8 @@ def _sidecar_message_count(instance: str, run_id: str) -> int | None:
         except ValueError:
             continue
         if entry.get("run_id") == run_id:
-            count = entry.get("message_count")
-    return count
+            found = entry
+    return found
 
 
 def _migrate_legacy_history() -> None:
@@ -536,19 +563,27 @@ def _runtime_extra_tools() -> list[Callable] | None:
 
 # ── Agent runner ──────────────────────────────────────────────────────────────────
 
-def _append_history_sidecar(instance: str, run_id: str | None, message_count: int) -> None:
+def _append_history_sidecar(instance: str, run_id: str | None, messages: list) -> None:
     """Correlate a history save with the run that produced it (best effort —
     a failed sidecar write logs a warning, never fails the run)."""
     try:
         line = json.dumps({
             "run_id": run_id,
             "saved_at": datetime.now(timezone.utc).isoformat(),
-            "message_count": message_count,
+            "message_count": len(messages),
+            # The run_id PydanticAI put on this turn's messages; the last one
+            # is always the turn's own. Counts move when old messages are
+            # dropped, this does not.
+            "messages_run_id": messages[-1].run_id if messages else None,
         })
         sidecar = _history_sidecar(instance)
         sidecar.parent.mkdir(parents=True, exist_ok=True)
-        with open(sidecar, "a") as f:
-            f.write(line + "\n")
+        with open(sidecar, "ab+") as f:
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":  # a line that a crash cut short
+                    line = "\n" + line
+            f.write((line + "\n").encode())
     except Exception:
         logger.warning("Failed to append history sidecar entry")
 
@@ -569,8 +604,11 @@ _live_runs: dict[str, LiveRun] = {}
 
 
 def _start_run(**fields) -> RunRecord:
-    """Persist a new run and make it stoppable from that moment on."""
-    record = _run_store.start(**fields)
+    """Persist a new run, with the profile it starts with, and make it
+    stoppable from that moment on."""
+    record = _run_store.start(
+        model=budget_model(_profile),
+        profile_canonical_sha256=_profile.canonical_sha256, **fields)
     _live_runs[record.run_id] = LiveRun(record, _run_store.save)
     return record
 
@@ -622,6 +660,75 @@ def _cut_run(run_id: str) -> None:
     get_broker().withdraw_run(run_id)
 
 
+@contextmanager
+def _logging_errors(run_id: str | None) -> Iterator[None]:
+    """For a step of ending a failed run: an error in it is logged, and
+    neither stops the other steps nor hides why the run failed."""
+    try:
+        yield
+    except Exception:
+        logger.error("could not write down all of how run %s ended", run_id, exc_info=True)
+
+
+async def _record_unfinished(
+    record: RunRecord, live: LiveRun, *, ending: dict[str, str], outcome: str,
+    output: str | None, step: Callable[[], AbstractContextManager] = nullcontext, **finish: Any,
+) -> str | None:
+    """End a run that has no result, keeping what it had done as far as its
+    harness knows: output, usage and tool calls. What the harness does not say
+    stays unknown (None), never 0. `outcome` is the memory's word for the
+    ending. Each step is done inside `step()`. Returns the output kept."""
+    partial = live.turn.partial.result if live.turn is not None else None
+    calls = partial.tool_calls if partial is not None else []
+    output = output or (partial.output if partial is not None else None) or None
+    usage = partial.usage if partial is not None else None
+    if _run_store is not None:
+        with step():
+            _finish_run(
+                record, **ending, output=output, usage=usage, tool_calls=calls,
+                tool_call_count=len(calls) if partial is not None else None,
+                tool_call_failures=(sum(1 for c in calls if not c.ok)
+                                    if partial is not None else None),
+                **finish,
+            )
+            # The last event says what the record says. A stop asked for too
+            # late to cut the turn has not ended it.
+            _write_model_run_events(record.run_id, tool_calls=calls, usage=usage, output=output,
+                                    error=ending["error"],
+                                    cancelled=ending["status"] == STOPPED_STATUS)
+            _record_audio_artifacts(record.run_id)
+    if _memory is not None:
+        with step():
+            await _memory.finish_turn(
+                instance=record.instance, run_id=record.run_id, trigger=record.trigger,
+                status=outcome, error=ending["error"],
+                # A failure is remembered as its error.
+                summary=output if outcome != "failed" else None,
+            )
+    return output
+
+
+async def _record_failed(
+    record: RunRecord | None, live: LiveRun, exc: Exception, *,
+    instance: str | None, output: str | None = None,
+) -> None:
+    """End a run that ended with an error. Raises none of its own: the caller
+    raises `exc`."""
+    run_id = record.run_id if record is not None else None
+    if record is not None:
+        output = await _record_unfinished(
+            record, live, outcome="failed", output=output,
+            step=lambda: _logging_errors(run_id),
+            ending={"status": "failed", "error": str(exc),
+                    "exit_reason": getattr(exc, "exit_reason", None) or EXIT_ERROR},
+            timings=getattr(exc, "timings", None),
+            session_rotated=getattr(exc, "session_rotated", None))
+    if _bridge_memory is not None:
+        with _logging_errors(run_id):
+            await _bridge_memory.finish(instance=instance, run_id=run_id,
+                                        output=output, status="failed")
+
+
 async def _record_cut(
     record: RunRecord | None, live: LiveRun, *, output: str | None = None,
     timings: dict | None = None,
@@ -637,31 +744,15 @@ async def _record_cut(
     if record.still_alive:
         # Only when shutting down cut the wait short: it has not stopped.
         return
-    partial = live.turn.partial.result if live.turn is not None else None
-    calls = partial.tool_calls if partial is not None else []
-    output = output or (partial.output if partial is not None else None) or None
-    usage = partial.usage if partial is not None else None
     if live.requested:
         ending = {"status": STOPPED_STATUS, "exit_reason": STOPPED_EXIT_REASON,
                   "error": STOPPED_ERROR}
     else:
         ending = {"status": "interrupted", "exit_reason": "client_disconnected",
                   "error": "the client this run was streaming to went away"}
-    if _run_store is not None:
-        _finish_run(
-            record, **ending, output=output, usage=usage, tool_calls=calls,
-            tool_call_count=len(calls), tool_call_failures=sum(1 for c in calls if not c.ok),
-            timings=timings,
-        )
-        _write_model_run_events(record.run_id, tool_calls=calls, usage=usage, output=output,
-                                error=ending["error"], cancelled=live.requested)
-        _record_audio_artifacts(record.run_id)
     status = "cancelled" if live.requested else "interrupted"
-    if _memory is not None:
-        await _memory.finish_turn(
-            instance=record.instance, run_id=record.run_id, trigger=record.trigger,
-            status=status, summary=output, error=ending["error"],
-        )
+    output = await _record_unfinished(record, live, ending=ending, outcome=status,
+                                      output=output, timings=timings)
     if _bridge_memory is not None:
         await _bridge_memory.finish(instance=record.instance, run_id=record.run_id,
                                     output=output, status=status)
@@ -762,6 +853,9 @@ async def _run_live(
     except RunCancelled:
         await _record_cut(record, live)
         raise
+    except Exception as e:
+        await _record_failed(record, live, e, instance=instance)
+        raise
 
     history_instance = instance or DEFAULT_INSTANCE
     turn = HarnessTurn(
@@ -807,20 +901,7 @@ async def _run_live(
         await _record_cut(record, live, timings=e.timings)
         raise
     except Exception as e:
-        if record is not None and _run_store is not None:
-            _finish_run(record, status="failed", error=str(e),
-                        timings=getattr(e, "timings", None),
-                        session_rotated=getattr(e, "session_rotated", None))
-            _write_model_run_events(record.run_id, error=str(e))
-            _record_audio_artifacts(record.run_id)
-            if _memory is not None:
-                await _memory.finish_turn(
-                    instance=instance, run_id=record.run_id, trigger=record.trigger,
-                    status="failed", error=str(e),
-                )
-        if _bridge_memory is not None:
-            await _bridge_memory.finish(instance=instance, run_id=record.run_id if record else None,
-                                        output=None, status="failed")
+        await _record_failed(record, live, e, instance=instance)
         raise
     finally:
         _current_run_id.reset(run_id_token)
@@ -880,10 +961,16 @@ def _append_run_event(run_id: str, event: dict) -> None:
         logger.warning("Failed to write a run event", exc_info=True)
 
 
-def _daily_budget_status() -> tuple[int, int] | None:
-    """(used, limit) today (UTC) if profile.limits.tokens_per_day is configured, else None.
+def _connect_run_events(harness: Any) -> None:
+    """Let a harness that reports events of its own add them to the run's stream."""
+    if hasattr(harness, "on_run_event"):
+        harness.on_run_event = _append_run_event
 
-    `used` folds in a reservation for runs still `running`, not just usage
+
+def _daily_budget() -> tuple[int, int, int] | None:
+    """(spent, held, limit) today (UTC) if profile.limits.tokens_per_day is configured, else None.
+
+    `held` is a reservation for runs still `running`, on top of the usage
     already recorded by `finish()` — otherwise concurrent run requests issued
     before any of them complete each see the same total and all pass. See
     reserved_tokens_in_flight and miragen#58."""
@@ -894,22 +981,43 @@ def _daily_budget_status() -> tuple[int, int] | None:
     midnight_utc = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     limit = _profile.limits.tokens_per_day
     model = budget_model(_profile)
-    used = tokens_used_since(_run_store, midnight_utc, model)
-    still_remaining = limit - used
-    used += reserved_tokens_in_flight(
-        _run_store, midnight_utc, _profile.limits.tokens_per_run, still_remaining, model)
-    return used, limit
+    spent = tokens_used_since(_run_store, midnight_utc, model)
+    held = reserved_tokens_in_flight(
+        _run_store, midnight_utc, _profile.limits.tokens_per_run, limit - spent, model)
+    return spent, held, limit
 
 
-async def _notify_budget_exceeded(used: int, limit: int) -> None:
+def _daily_budget_status() -> tuple[int, int] | None:
+    """(used, limit) today: what is held for running runs counts as used."""
+    budget = _daily_budget()
+    if budget is None:
+        return None
+    spent, held, limit = budget
+    return spent + held, limit
+
+
+async def _notify_budget_exceeded(why: str) -> None:
     """Dispatch through on_complete.notify only — this isn't a run output, just a heads-up."""
     if not _profile or not _profile.on_complete or not _profile.on_complete.notify:
         return
     handlers = registered_handlers()
     handler = handlers.get(_profile.on_complete.notify)
     if handler is not None:
-        message = f"[{_profile.name}] scheduled run skipped: daily token budget exceeded ({used}/{limit})."
-        await handler(_profile.name, message)
+        await handler(_profile.name, f"[{_profile.name}] scheduled run skipped: {why}.")
+
+
+def _tokens_spent_on_day_of(moment: datetime) -> int:
+    """What the runs of that UTC day have recorded so far; nothing held for running ones."""
+    midnight = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    return tokens_used_since(_run_store, midnight, budget_model(_profile))
+
+
+class SkippedRun(Enum):
+    """Why a scheduled run was not started."""
+
+    OVER_BUDGET = "daily budget spent"
+    BUDGET_HELD = "daily budget held for running runs"
+    BUSY = "instance busy or no free run slot"
 
 
 async def run_agent_scheduled(
@@ -919,7 +1027,8 @@ async def run_agent_scheduled(
     provenance: RunProvenance | None = None,
     stamp: bool = True,
     instance: str | None = None,
-) -> None:
+    notify_held: bool = True,
+) -> SkippedRun | None:
     """Scheduler-triggered run (cron, interval, startup, or a managed
     binding). Handles on_complete side effects — for managed fires too, by
     decision: uniform with profile fires. The daily budget applies to every
@@ -929,26 +1038,38 @@ async def run_agent_scheduled(
     `instance` (a trigger's / binding's opt-in) makes the fire a turn of that
     named instance — serialized on it, and conversing with its history on the
     model tier. Admission overflow skips the fire with a warning, exactly like
-    a budget-exceeded skip: the next fire will try again."""
+    a budget-exceeded skip: the next fire will try again.
+
+    Returns why the run was skipped, or None when it was started, however it
+    ended. `notify_held=False`: that running runs hold the budget was already
+    reported today."""
     assert _profile is not None
     logger.info(f"[{_profile.name}] scheduled run triggered ({trigger})")
 
     budget = _daily_budget_status()
     if budget is not None and budget[0] >= budget[1]:
         used, limit = budget
-        logger.warning(f"[{_profile.name}] daily token budget exceeded ({used}/{limit}) — skipping scheduled run")
-        if _profile.limits.on_exceeded == "notify":
+        spent = _tokens_spent_on_day_of(datetime.now(timezone.utc))
+        held = spent < limit
+        why = (
+            f"the daily token budget is held for running runs ({spent} spent and "
+            f"{used - spent} held, of {limit}); a later try can start once one has ended"
+            if held
+            else f"daily token budget exceeded ({used}/{limit})"
+        )
+        logger.warning(f"[{_profile.name}] {why} — skipping scheduled run")
+        if _profile.limits.on_exceeded == "notify" and (notify_held or not held):
             try:
-                await _notify_budget_exceeded(used, limit)
+                await _notify_budget_exceeded(why)
             except Exception as e:
                 logger.error(f"[{_profile.name}] budget-exceeded notify failed: {e}", exc_info=True)
-        return
+        return SkippedRun.BUDGET_HELD if held else SkippedRun.OVER_BUDGET
 
     try:
         release = _acquire_run_slot(instance)
     except RunBusy as e:
         logger.warning(f"[{_profile.name}] scheduled run skipped: {e}")
-        return
+        return SkippedRun.BUSY
 
     if stamp and _profile.inject_timestamp:
         prompt = _stamp_prompt(prompt)
@@ -976,10 +1097,10 @@ async def run_agent_scheduled(
         logger.info(f"[{_profile.name}] scheduled run complete")
     except RunCancelled:
         logger.info(f"[{_profile.name}] scheduled run stopped on request")
-        return
+        return None
     except Exception as e:
         logger.error(f"[{_profile.name}] scheduled run failed: {e}", exc_info=True)
-        return
+        return None
     finally:
         release()
 
@@ -995,12 +1116,13 @@ async def run_agent_scheduled(
                 f"[{_profile.name}] scheduled run ended in status '{final.status}', "
                 "not 'succeeded' — skipping on_complete"
             )
-            return
+            return None
 
     try:
         await _handle_on_complete(output, run_id=record.run_id if record else None)
     except Exception as e:
         logger.error(f"[{_profile.name}] on_complete failed: {e}", exc_info=True)
+    return None
 
 
 # Alias — kept so existing imports of `run_agent_cron` (e.g. in tests) don't break.
@@ -1014,8 +1136,23 @@ run_agent_cron = run_agent_scheduled
 # never collide. Design record: docs/design/managed-schedules.md.
 
 
+# A one-shot whose run is skipped is put off: no later fire makes up for it.
+ONE_SHOT_RETRY = timedelta(minutes=5)  # on average; a run in the way ends by itself
+ONE_SHOT_RESET_SPREAD_S = 300  # so that not every agent starts at 00:00 sharp
+ONE_SHOT_GIVES_UP = timedelta(days=7)  # after the first try
+
+# (name, booked time) of the one-shots being fired. A change through the API
+# books the job anew, but the same wake-up must not start twice.
+_firing: set[tuple[str, datetime]] = set()
+
+
 def _managed_job_id(name: str) -> str:
     return f"managed:{name}"
+
+
+def _booked_for(spec: ScheduleSpec) -> datetime:
+    """A one-shot's own time; one without a zone is UTC."""
+    return spec.at if spec.at.tzinfo else spec.at.replace(tzinfo=timezone.utc)
 
 
 def _apscheduler_trigger(spec: ScheduleSpec):
@@ -1026,15 +1163,19 @@ def _apscheduler_trigger(spec: ScheduleSpec):
     if spec.at is not None:
         # One-shot: a past `at` fires promptly rather than being silently
         # dropped by a misfire window.
-        run_date = spec.at if spec.at.tzinfo else spec.at.replace(tzinfo=timezone.utc)
         floor = datetime.now(timezone.utc) + timedelta(seconds=2)
-        return DateTrigger(run_date=max(run_date, floor))
+        return DateTrigger(run_date=max(_booked_for(spec), floor))
     return APIntervalTrigger(seconds=spec.every_s)
 
 
-async def _run_managed_schedule(name: str) -> None:
+async def _run_managed_schedule(
+    name: str, first_try: datetime | None = None, told: bool = False,
+) -> None:
     """One fire of a managed binding. Reads the binding fresh so a
-    just-disabled or just-deleted binding never fires stale."""
+    just-disabled or just-deleted binding never fires stale.
+
+    For a one-shot that was put off: when it was first tried, and whether
+    its owner was told today that running runs hold the budget."""
     if _schedule_store is None:
         return
     binding = _schedule_store.get(name)
@@ -1047,14 +1188,41 @@ async def _run_managed_schedule(name: str) -> None:
     prov["fired_at"] = datetime.now(timezone.utc).isoformat()
     if binding.metadata:
         prov["schedule_metadata"] = dict(binding.metadata)
-    await run_agent_scheduled(
-        binding.prompt,
-        trigger="managed",
-        provenance=RunProvenance.model_validate(prov),
-        stamp=False,  # completed prompt, dispatched verbatim
-        instance=binding.instance,
-    )
     if binding.schedule.one_shot:
+        # Next to fired_at, this shows a wake-up that came late.
+        booked_for = _booked_for(binding.schedule)
+        prov["scheduled_for"] = booked_for.isoformat()
+        wakeup = (name, booked_for)
+        if wakeup in _firing:
+            return
+        _firing.add(wakeup)
+    try:
+        skipped = await run_agent_scheduled(
+            binding.prompt,
+            trigger="managed",
+            provenance=RunProvenance.model_validate(prov),
+            stamp=False,  # completed prompt, dispatched verbatim
+            instance=binding.instance,
+            notify_held=not told,
+        )
+    finally:
+        if binding.schedule.one_shot:
+            _firing.discard(wakeup)
+    if not binding.schedule.one_shot:
+        return
+    current = _schedule_store.get(name)
+    if (
+        current is None
+        or not current.schedule.one_shot
+        or _booked_for(current.schedule) != booked_for
+    ):
+        # Cancelled, or booked again under its name for another time: that
+        # is another wake-up, with a job of its own.
+        return
+    if isinstance(skipped, SkippedRun):
+        if current.fires_here:
+            _put_off_one_shot(current, skipped, first_try, told)
+    else:
         # Fired once: the binding removes itself, mirroring the tool
         # contract ("fires once, then deletes"). Best-effort — a crash
         # between fire and delete re-fires promptly on restart, which the
@@ -1067,18 +1235,71 @@ async def _run_managed_schedule(name: str) -> None:
         _drop_managed_job(name)
 
 
+def _next_try(skipped: SkippedRun, now: datetime) -> datetime:
+    """When a skipped one-shot is worth trying again."""
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if (
+        skipped is SkippedRun.OVER_BUDGET
+        # Asked again: a new day may have begun since.
+        and _tokens_spent_on_day_of(now) >= _profile.limits.tokens_per_day
+    ):
+        return today + timedelta(days=1, seconds=random.uniform(0, ONE_SHOT_RESET_SPREAD_S))
+    # A run is in the way. Spread, or every try could meet the same point of
+    # a recurring run.
+    return now + ONE_SHOT_RETRY * random.uniform(0.5, 1.5)
+
+
+def _put_off_one_shot(
+    binding: ScheduleBinding, skipped: SkippedRun, first_try: datetime | None, told: bool,
+) -> None:
+    """Try a skipped one-shot again later. Only its job moves: the file keeps
+    the time it was booked for, so after a restart it is tried at once."""
+    now = datetime.now(timezone.utc)
+    again = _next_try(skipped, now)
+    # Not counted from the booked time: after a long stop every wake-up is
+    # overdue, and all but the first may find the agent busy.
+    first_try = first_try or now
+    if again > first_try + ONE_SHOT_GIVES_UP:
+        logger.error(
+            f"wake-up '{binding.name}' was due {_booked_for(binding.schedule).isoformat()} and "
+            f"its run could still not start ({skipped.value}) — giving up; the binding is "
+            "kept, disabled"
+        )
+        _schedule_store.save(
+            binding.model_copy(update={"enabled": False, "version": binding.version + 1})
+        )
+        _drop_managed_job(binding.name)
+        return
+    logger.warning(
+        f"wake-up '{binding.name}' put off to {again.isoformat()} ({skipped.value})"
+    )
+    told = (told or skipped is SkippedRun.BUDGET_HELD) and again.date() == now.date()
+    _add_managed_job(binding, DateTrigger(run_date=again), first_try=first_try, told=told)
+
+
+def _add_managed_job(binding: ScheduleBinding, trigger, **put_off) -> None:
+    options = {}
+    if binding.schedule.one_shot:
+        # By default the scheduler drops a fire that is a second late, or that
+        # comes while an earlier run under the same name is still going.
+        options = {"misfire_grace_time": None, "max_instances": 100}
+    _scheduler.add_job(
+        _run_managed_schedule,
+        trigger,
+        args=[binding.name],
+        kwargs=put_off,
+        id=_managed_job_id(binding.name),
+        replace_existing=True,
+        **options,
+    )
+
+
 def _reconcile_managed_job(binding: ScheduleBinding) -> None:
     """Make the scheduler match one binding: enabled → (re)registered job,
     disabled or externally fired → no job. Raises on scheduler failure
     (callers roll back)."""
     if binding.fires_here:
-        _scheduler.add_job(
-            _run_managed_schedule,
-            _apscheduler_trigger(binding.schedule),
-            args=[binding.name],
-            id=_managed_job_id(binding.name),
-            replace_existing=True,
-        )
+        _add_managed_job(binding, _apscheduler_trigger(binding.schedule))
     else:
         _drop_managed_job(binding.name)
 
@@ -1306,6 +1527,7 @@ async def lifespan(app: FastAPI):
             system_guidance=_speak_guidance,
             session_key_for=_bridge_memory.session_key if _bridge_memory is not None else None,
         )
+        _connect_run_events(_harness)
         _gateway_mount.inner = _gateway.asgi
         if _profile.watch:
             from miragen.watch import Inbox
@@ -1583,6 +1805,9 @@ class HistoryResponse(BaseModel):
     message_count: int
     messages: list[dict]
     run_id: Optional[str] = None
+    # With run_id: whether the messages go back to the start of the
+    # conversation. None: it cannot be told.
+    from_start: Optional[bool] = None
 
 
 def _apply_trigger_prompt(prompt: str) -> str:
@@ -1721,13 +1946,21 @@ async def health():
 
 
 def _raise_if_daily_budget_exceeded() -> None:
-    budget = _daily_budget_status()
-    if budget is not None and budget[0] >= budget[1]:
-        used, limit = budget
-        raise HTTPException(
-            status_code=429,
-            detail=f"daily token budget exceeded ({used}/{limit} tokens), resets at 00:00 UTC",
-        )
+    budget = _daily_budget()
+    if budget is None:
+        return
+    spent, held, limit = budget
+    if spent + held < limit:
+        return
+    in_the_way = ""
+    if spent < limit:
+        in_the_way = (f", {held} of them held for running runs: "
+                      "a retry can work once one has ended")
+    raise HTTPException(
+        status_code=429,
+        detail=f"daily token budget exceeded ({spent + held}/{limit} tokens{in_the_way}), "
+        "resets at 00:00 UTC",
+    )
 
 
 @app.post("/run", response_model=RunResponse, dependencies=[_internal_auth])
@@ -1761,7 +1994,8 @@ async def run(request: RunRequest):
             output = await run_agent(
                 prompt, use_history=request.use_history, record=record, instance=instance
             )
-            return RunResponse(output=output, run_id=record.run_id if record else None)
+            return RunResponse(output=run_events.well_formed(output),
+                               run_id=record.run_id if record else None)
         except RunCancelled as e:
             raise _stopped_409(e) from None
         except Exception as e:
@@ -2054,7 +2288,8 @@ class RunLaunchRequest(BaseModel):
     # Base-tier launches only: the named instance the run converses with,
     # and whether it continues that instance's conversation (instances/v1).
     # A durable, idempotent launch *into a conversation* — what a control
-    # plane driving a persistent agent needs (Mira).
+    # plane driving a persistent agent needs (Mira). With use_history and no
+    # name, that conversation is `default`, as on /run.
     instance: Optional[str] = Field(default=None, pattern=INSTANCE_NAME_PATTERN)
     use_history: bool = False
     edf: Optional[dict] = None
@@ -2071,6 +2306,9 @@ class RunLaunchRequest(BaseModel):
     # This run's reasoning effort (see TurnRequest.effort). Not persisted:
     # it shapes the one dispatch, like the prompt's rendering does.
     effort: Effort | None = None
+
+    def effective_instance(self) -> Optional[str]:
+        return self.instance or (DEFAULT_INSTANCE if self.use_history else None)
 
 
 def _edf_compatibility(resolved: ResolvedEDF) -> dict | None:
@@ -2324,6 +2562,10 @@ async def _launch_run(
 
     existing = _run_store.find_by_idempotency_key(request.idempotency_key)
     if existing is not None:
+        if existing.status == "running" and existing.run_id not in _live_runs:
+            # Nothing of it runs; its ending could not be written. Raises while
+            # it still can't be: the key must not answer `running`.
+            existing = _run_store.finish(existing, status="interrupted", error=ENDING_UNKNOWN)
         response.status_code = 200
         return {
             "run_id": existing.run_id,
@@ -2371,11 +2613,12 @@ async def _launch_run(
         }
     )
 
-    # Launches carry no named instance but still occupy a run slot, claimed
-    # synchronously so an over-capacity launch answers 429 BEFORE the durable
+    # The run slot, and the turn of the conversation this run uses, claimed
+    # synchronously so a launch that cannot run now answers 429 BEFORE the durable
     # acceptance point — a 429 must never leave a record behind. Claimed after
     # validation on purpose: an invalid EDF deserves its 4xx even at capacity.
-    release = _admit_or_429(request.instance)
+    instance = request.effective_instance()
+    release = _admit_or_429(instance)
 
     # Durable acceptance point — no awaits between the idempotency lookup
     # above and this write, so a same-key race cannot slip between them
@@ -2389,16 +2632,20 @@ async def _launch_run(
             snapshot_sha256=resolved.sha256 if resolved is not None else None,
             provenance=provenance,
             use_history=request.use_history,
-            instance=request.instance,
+            instance=instance,
         )
         if resolved is not None:
             _run_store.write_snapshot(
                 record.run_id,
                 build_run_snapshot(resolved, run_id=record.run_id, created_at=record.started_at.isoformat()),
             )
-    except Exception:
+    except Exception as e:
         release()
         if record is not None:
+            # Accepted and never started: it must not read as running.
+            with _logging_errors(record.run_id):
+                _finish_run(record, status="failed", error=str(e), exit_reason=EXIT_ERROR,
+                            tool_call_count=0, tool_call_failures=0)
             _retire_run(record.run_id)
         raise
 
@@ -2426,7 +2673,7 @@ async def _launch_run(
                 record=record,
                 mcp_secret_env=mcp_secret_env or None,
                 use_history=request.use_history,
-                instance=request.instance,
+                instance=instance,
                 effort=request.effort,
             )
         except RunCancelled:
@@ -2583,6 +2830,16 @@ async def delete_schedule(name: str, expected_version: Optional[int] = None):
     return {"deleted": removed.model_dump(mode="json")}
 
 
+def _history_has_start(instance: str) -> bool | None:
+    try:
+        return has_start(
+            read_history(_history_file(instance)),
+            _run_store.of_instance(instance) if _run_store is not None else [],
+            read_saves(_history_sidecar(instance)))
+    except HistoryUnreadable:
+        return None
+
+
 @app.get("/history", response_model=HistoryResponse, dependencies=[_internal_auth])
 async def get_history(
     limit: int = 20, run_id: Optional[str] = None, instance: str = DEFAULT_INSTANCE
@@ -2592,22 +2849,31 @@ async def get_history(
     (default: the `default` instance — the pre-instance contract).
 
     Without run_id: newest `limit` messages (default 20, max 200).
-    With run_id: the message slice the history held right after that run saved
-    it, recovered via the instance's sidecar. 404 if that run never saved
-    history there.
+    With run_id: the history up to that run's last message, recovered via the
+    instance's sidecar, and whether its start is still there. 404 if that run
+    never saved history there, or its messages are not in it.
     """
     _check_instance_name(instance)
     messages = _load_history_messages(instance)
 
     if run_id is not None:
-        message_count = _sidecar_message_count(instance, run_id)
-        if message_count is None:
+        entry = _sidecar_entry(instance, run_id)
+        if entry is None or entry.get("message_count") is None:
             raise HTTPException(status_code=404, detail={"error": f"no history entry for run_id '{run_id}'"})
-        sliced = messages[:message_count]
+        # The count is only for a line that names no messages: it moves when
+        # older ones are dropped or two requests are joined.
+        mark = entry.get("messages_run_id")
+        ends = [i for i, message in enumerate(messages, 1) if message.run_id == mark] \
+            if mark else [entry["message_count"]]
+        if not ends:  # dropped or overwritten since, or never written after their line
+            raise HTTPException(status_code=404, detail={
+                "error": f"the messages of run_id '{run_id}' are not in the history"})
+        sliced = messages[:ends[-1]]
         return HistoryResponse(
             message_count=len(sliced),
             messages=simplify_history_messages(sliced),
             run_id=run_id,
+            from_start=_history_has_start(instance) if mark else None,
         )
 
     capped = max(0, min(limit, 200))
@@ -2833,6 +3099,7 @@ async def run_stream(request: RunRequest):
     """
     if not _model_ready():
         raise HTTPException(status_code=503, detail="Agent not ready")
+    _raise_if_daily_budget_exceeded()
 
     instance = request.effective_instance()
     # Held for the life of the stream: the generator below releases it, and
@@ -2864,6 +3131,9 @@ async def run_stream(request: RunRequest):
         except RunCancelled as e:
             await _record_cut(record, live)
             raise _stopped_409(e) from None
+        except Exception as e:
+            await _record_failed(record, live, e, instance=instance)
+            raise
         turn = HarnessTurn(
             prompt=prompt,
             instance=history_instance,
@@ -2912,17 +3182,8 @@ async def run_stream(request: RunRequest):
                     await _record_cut(record, live, output="".join(chunks), timings=e.timings)
                     raise
                 except Exception as e:
-                    if record is not None and _run_store is not None:
-                        _finish_run(record, status="failed", error=str(e),
-                                    output="".join(chunks) or None,
-                                    timings=getattr(e, "timings", None),
-                                    session_rotated=getattr(e, "session_rotated", None))
-                        _write_model_run_events(record.run_id, error=str(e))
-                        if _memory is not None:
-                            await _memory.finish_turn(
-                                instance=instance, run_id=record.run_id,
-                                trigger="http", status="failed", error=str(e),
-                            )
+                    await _record_failed(record, live, e, instance=instance,
+                                         output="".join(chunks))
                     raise
                 output = "".join(chunks)
                 if record is not None and _run_store is not None:
@@ -2941,6 +3202,7 @@ async def run_stream(request: RunRequest):
                     _write_model_run_events(
                         record.run_id, tool_calls=tool_calls, usage=usage, output=output
                     )
+                    _record_audio_artifacts(record.run_id)
                     if _memory is not None:
                         await _memory.finish_turn(
                             instance=instance, run_id=record.run_id,

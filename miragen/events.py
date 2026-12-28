@@ -21,6 +21,7 @@ importers.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +44,24 @@ LEGACY_EVENT_SCHEMAS = {
 EVENTS_SUFFIX = ".events.jsonl"
 
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def well_formed(value: Any) -> Any:
+    """`value` with every half of a surrogate pair in its strings (object
+    keys included) replaced by U+FFFD. Tool output and model text hold one
+    now and then. JSON can escape it, but it has no UTF-8 form, so an answer
+    with it cannot be sent: one such event would make every page that holds
+    it, and the run's own record, unreadable for good."""
+    if isinstance(value, str):
+        return _LONE_SURROGATE.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {well_formed(key): well_formed(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [well_formed(item) for item in value]
+    return value
+
+
 def events_path(root: Path, run_id: str) -> Path:
     """The run's event stream file. Both tiers use the run store root, so
     executor- and model-tier streams live in the same namespace."""
@@ -61,7 +80,9 @@ def iter_event_lines(path: Path) -> Iterator[tuple[int, dict[str, Any] | None]]:
                 continue
             line_no += 1
             try:
-                yield line_no, json.loads(line)
+                event = json.loads(line)
+                # Lines written before the writer replaced these itself.
+                yield line_no, well_formed(event) if "\\ud" in line.lower() else event
             except ValueError:
                 yield line_no, None
 
@@ -93,7 +114,11 @@ class EventWriter:
         payload.setdefault("ts", datetime.now(timezone.utc).isoformat())
         payload["seq"] = self._last_seq
         payload["schema"] = EVENT_SCHEMA
-        self._fh.write(json.dumps(payload, default=str) + "\n")
+        line = json.dumps(payload, default=str)
+        if "\\ud" in line:
+            # Parsed again: `default=str` may have made strings of its own.
+            line = json.dumps(well_formed(json.loads(line)))
+        self._fh.write(line + "\n")
         self._fh.flush()
 
     def __enter__(self) -> "EventWriter":
@@ -196,9 +221,12 @@ def write_model_turn_events(
 ) -> None:
     """Write one model-tier turn into the run's event stream. `error` set
     means the turn failed (turn.failed instead of turn.completed);
-    `cancelled`, that it was stopped on request (turn.cancelled), and
+    `cancelled`, that it was stopped on request (turn.cancelled). For both,
     tool_calls, usage and output are what it had by then."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    # The RunUsage fields (inclusive input_tokens, cache reads and writes,
+    # per-request calls) minus `requests`.
+    spent = usage.model_dump(mode="json", exclude={"requests"}) if usage else None
     with EventWriter(path) as sink:
         for call in tool_calls:
             sink.write({
@@ -208,27 +236,21 @@ def write_model_turn_events(
                     "name": call.tool_name,
                     "args": call.args,
                     "status": "completed" if call.ok else "failed",
-                    # A call a stop left without a result (ToolCallRecord.outcome).
+                    # A call without a result, or whose approval failed
+                    # (ToolCallRecord.outcome).
                     **({"outcome": call.outcome} if call.outcome else {}),
+                    **({"reason": call.reason} if call.reason else {}),
                 },
             })
         if output is not None:
             sink.write({
                 "type": "item.completed",
                 "item": {"type": "agent_message", "text": output,
-                         **({"partial": True} if cancelled else {})},
+                         **({"partial": True} if cancelled or error is not None else {})},
             })
         if cancelled:
-            sink.write({
-                "type": "turn.cancelled",
-                "usage": usage.model_dump(mode="json", exclude={"requests"}) if usage else None,
-            })
+            sink.write({"type": "turn.cancelled", "usage": spent})
         elif error is not None:
-            sink.write({"type": "turn.failed", "error": {"message": error}})
+            sink.write({"type": "turn.failed", "error": {"message": error}, "usage": spent})
         else:
-            sink.write({
-                "type": "turn.completed",
-                # The RunUsage fields (inclusive input_tokens, cache reads and
-                # writes, per-request calls) minus `requests`.
-                "usage": usage.model_dump(mode="json", exclude={"requests"}) if usage else None,
-            })
+            sink.write({"type": "turn.completed", "usage": spent})

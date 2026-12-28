@@ -61,7 +61,7 @@ def harness(agent, **kw):
         built.append((secret_env, extra))
         return _agent("rebuilt"), None
     h = PydanticAIHarness(agent, None, build_run_agent=build,
-                          load_history=kw.get("load", lambda i: []),
+                          load_history=kw.get("load", lambda i, r: []),
                           save_history=lambda i, m, r: saved.append((i, r)))
     return h, built, saved
 
@@ -90,9 +90,9 @@ async def test_per_run_agent_for_credentials_or_memory_packet(turn_kw):
 async def test_history_loaded_and_saved_only_with_use_history():
     loads = []
     agent = _agent()
-    h, _, saved = harness(agent, load=lambda i: loads.append(i) or ["m"])
+    h, _, saved = harness(agent, load=lambda i, r: loads.append((i, r)) or ["m"])
     await h.run(HarnessTurn(prompt="p", instance="inst", use_history=True, run_id="r1"))
-    assert loads == ["inst"] and saved == [("inst", "r1")]
+    assert loads == [("inst", "r1")] and saved == [("inst", "r1")]
     assert agent.run.call_args.kwargs["message_history"] == ["m"]
 
 

@@ -15,7 +15,9 @@ from miragen.profile_contract import format_api_version, parse_api_version
 # only the *_API_KEY family miragend forwards, never an arbitrary daemon
 # variable such as MIRAGEN_INTERNAL_TOKEN or CLAUDE_CODE_OAUTH_TOKEN.
 GRANTABLE_CREDENTIAL_PATTERN = r"^[A-Z][A-Z0-9_]*_API_KEY$"
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, HttpUrl, PrivateAttr, field_validator, model_validator,
+)
 
 
 # ── Approval flow ────────────────────────────────────────────────────────────
@@ -49,11 +51,16 @@ class ToolCallRecord(BaseModel):
     # The result's own "status" field when it is a JSON object that has one
     # (e.g. a memory write's "accepted"); never the result's content.
     result_status: str | None = None
-    # Set only on a call a stopped run left without a result (run-cancel/v1).
-    # `unknown`: it was running when the run was stopped, so it may or may
+    # Set only on a call left without a result, by a run that was stopped
+    # (run-cancel/v1) or failed. `unknown`: it was running, so it may or may
     # not have taken effect; nothing was undone. `not_run`: it was still
     # waiting for approval and never ran.
+    # `not_run` with a `reason`, on any run: asking for the call's approval
+    # failed, so it was refused without anybody's decision.
     outcome: Literal["unknown", "not_run"] | None = None
+    # What kind of failure stopped the call, in miragen's own words: never the
+    # failure's own text, which can hold a secret.
+    reason: str | None = None
 
 
 # Instance names share the agent-name grammar: they key filesystem paths
@@ -581,6 +588,15 @@ class TargetOperationProvenance(BaseModel):
     approval_ref: Optional[str] = None
 
 
+class LoadedHistory(BaseModel):
+    """The conversation a run was given before its own input."""
+
+    # Which turn it continued from: the `messages_run_id` that this turn's line
+    # in `<instance>.runs.jsonl` has.
+    messages_run_id: Optional[str] = None
+    message_count: int  # 0: it was empty
+
+
 class RunRecord(BaseModel):
     @model_validator(mode="before")
     @classmethod
@@ -625,6 +641,10 @@ class RunRecord(BaseModel):
     # adds its own recent transcript.
     session_rotated: Optional[str] = None
     use_history: bool = False
+    # Kept for the runs that never save a history of their own. None: the run
+    # used no history, its harness keeps its own session, or the record is
+    # from before the field.
+    loaded_history: Optional[LoadedHistory] = None
     # The named instance this run belongs to (instance model ADR). None =
     # an ephemeral run with no persistent state scope — the default for
     # scheduled fires and stateless HTTP runs, and what every pre-instance
@@ -633,7 +653,8 @@ class RunRecord(BaseModel):
     # Executor-tier fields (None for model-tier runs). The thread handle lives
     # on the agent-run record, not any job record — resume re-opens the thread
     # bound to this run. exit_reason qualifies non-succeeded terminal states
-    # (e.g. 'budget', 'crash', 'abandoned').
+    # (e.g. 'budget', 'crash', 'abandoned'); a failed model-tier run has
+    # 'usage_limit', 'timeout' or, for anything else, 'error'.
     thread_id: Optional[str] = None
     workspace: Optional[str] = None
     exit_reason: Optional[str] = None
@@ -645,7 +666,11 @@ class RunRecord(BaseModel):
     # outside POST /runs. snapshot_sha256 is the canonical EDF hash;
     # the full snapshot document lives beside the record (RunStore snapshots).
     executor: Optional[str] = None
+    # The profile's model when the run started (budget_model), and which profile
+    # that was (AgentProfile.canonical_sha256). None: from before they were
+    # recorded for every run.
     model: Optional[str] = None
+    profile_canonical_sha256: Optional[str] = None
     snapshot_sha256: Optional[str] = None
     provenance: Optional[RunProvenance] = None
     repositories: Optional[list[RepositoryRevision]] = None
@@ -1228,7 +1253,8 @@ class HarnessSpec(_ProfileModel):
             "engineer (mirarun ADR-041 §4) — built-in tools with bypassPermissions "
             "(the container is the boundary), user settings (not the repository's) and plugins, a "
             "git worktree per instance, broker-wired git/gh, subagent depth limit, "
-            "and the ask_human gateway tool."
+            "and the ask_human gateway tool. WebFetch and WebSearch only when "
+            "spec.capabilities names them."
         ),
     )
     subagent_depth: int = Field(
@@ -1528,6 +1554,8 @@ class WatchSource(BaseModel):
 class AgentProfile(_ProfileModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
+    _canonical_sha256: Optional[str] = PrivateAttr(default=None)
+
     api_version: Optional[str] = Field(
         default=None,
         alias="apiVersion",
@@ -1744,6 +1772,11 @@ class AgentProfile(_ProfileModel):
         if "agent_type" in self.model_fields_set:
             return 3
         return 1
+
+    @property
+    def canonical_sha256(self) -> Optional[str]:
+        """Which profile this is (load_profile). None: not loaded from a document."""
+        return self._canonical_sha256
 
     def required_contract(self) -> int:
         """The effective requirement miragend checks the runtime against:
