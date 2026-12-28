@@ -1072,7 +1072,14 @@ class Spoke:
         if tracked is None:
             self._settle(delivery, "rejected", "no workload for this intent on this spoke")
             return
-        endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
+        works = delivery.kind in (*_TURN_KINDS, "resume")
+        if works:
+            # Only to a pod of the generation it is meant for. The hub may
+            # know a later one than this spoke was given.
+            endpoint = self.driver.work_endpoint(tracked.namespace, tracked.name,
+                                                 tracked.workload_class, delivery.generation)
+        else:
+            endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
         token = self.driver.internal_token(tracked.namespace, tracked.name,
                                            tracked.workload_class)
         if endpoint is None or token is None:
@@ -1086,7 +1093,7 @@ class Spoke:
             # template it had: it gets no work until it is applied again.
             actual = self.driver.runtime_class(tracked.namespace, tracked.name,
                                                tracked.workload_class)
-            if actual != policy.runtime_class and delivery.kind in (*_TURN_KINDS, "resume"):
+            if actual != policy.runtime_class and works:
                 self._settle(delivery, "rejected",
                              "refused: the agent does not run under RuntimeClass"
                              f" '{policy.runtime_class}', which its namespace requires")

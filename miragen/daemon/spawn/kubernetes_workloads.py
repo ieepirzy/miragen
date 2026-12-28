@@ -580,14 +580,19 @@ class KubernetesWorkloadDriver:
             earlier = tuple(pod["metadata"]["name"] for pod in others if not _ended(pod))
         if unit is None:
             return WorkloadStatus(phase="absent", earlier_pods=earlier)
-        annotations = (unit.get("metadata") or {}).get("annotations") or {}
-        raw_generation = annotations.get(GENERATION_ANNOTATION)
-        generation = int(raw_generation) if raw_generation and raw_generation.isdigit() else None
+        generation = _generation(unit)
+        waits: str | None = None
+        if workload_class == "persistent" and (unit.get("spec") or {}).get("replicas", 0):
+            # A changed StatefulSet keeps its pod until the controller has
+            # seen the change and the pod has shut down. Until then nothing
+            # of this generation runs, however ready that pod is.
+            own = [pod for pod in pods if _generation(pod) == generation and not _going(pod)]
+            waits = _waiting_for(pods) if pods and not own else None
+            pods = own
         pod = pods[0] if pods else None
         pod_uid = (pod or {}).get("metadata", {}).get("uid")
         pod_ip = (pod or {}).get("status", {}).get("podIP")
         container = _container_state(pod)
-        stopping: str | None = None
         if workload_class == "ephemeral":
             status = unit.get("status") or {}
             if status.get("succeeded"):
@@ -600,17 +605,15 @@ class KubernetesWorkloadDriver:
                 phase = "pending"
         else:
             if (unit.get("spec") or {}).get("replicas", 0) == 0:
-                stopping = _stopping(unit, pods)
-                phase = "stopping" if stopping else "stopped"
-            elif (unit.get("status") or {}).get("readyReplicas"):
-                phase = "running"
+                waits = _stopping(unit, pods)
+                phase = "stopping" if waits else "stopped"
             else:
-                phase = "pending"
+                phase = "running" if _ready(pod) else "pending"
         terminated = container.get("terminated") or {}
         exit_code = terminated.get("exitCode")
         reason = (
             (terminated.get("reason") or _job_failure_reason(unit)) if phase == "failed"
-            else stopping
+            else waits
         )
         return WorkloadStatus(
             phase=phase,
@@ -626,14 +629,33 @@ class KubernetesWorkloadDriver:
         )
 
     def endpoint(self, namespace: str, name: str) -> str | None:
+        """Where the workload's agent answers, of whichever generation: to
+        read what it did, or to end it. Work goes to `work_endpoint`."""
+        return _address(self._reachable(namespace, name))
+
+    def work_endpoint(self, namespace: str, name: str, workload_class: str,
+                      generation: int | None) -> str | None:
+        """Where work meant for `generation` goes; None while no pod of it
+        takes any. Without a generation, the unit's own counts.
+
+        The pod itself must say so: a StatefulSet's old pod runs on after the
+        change, with the same address and token as before. The ConfigMap must
+        agree, because it is written before the unit: when the unit could not
+        be changed, it holds a profile that no pod was started for."""
+        if generation is None:
+            kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
+            generation = _generation(self._get(namespace, kind, name))
+        profile = self._get(namespace, "configmaps", profile_configmap_name(name))
+        if generation is None or _generation(profile) != generation:
+            return None
+        return _address([pod for pod in self._reachable(namespace, name)
+                         if _generation(pod) == generation and not _going(pod)])
+
+    def _reachable(self, namespace: str, name: str) -> list[dict]:
         pods = self._pods(namespace, name)
         if any(_controller(pod).get("kind") != "StatefulSet" for pod in pods):
             pods, _ = _by_job(pods, self._get(namespace, "jobs", name))
-        for pod in pods:
-            ip = (pod.get("status") or {}).get("podIP")
-            if ip and (pod.get("status") or {}).get("phase") == "Running":
-                return f"http://{ip}:{AGENT_PORT}"
-        return None
+        return pods
 
     def internal_token(self, namespace: str, name: str, workload_class: str) -> str | None:
         """The agent API guard the spoke set, read back from the unit's own
@@ -676,6 +698,32 @@ class KubernetesWorkloadDriver:
                     )
                 )
         return found
+
+
+def _generation(item: dict | None) -> int | None:
+    """The generation an object was made for, as the spoke wrote it there. A
+    pod has it from the template it was started from."""
+    value = (((item or {}).get("metadata") or {}).get("annotations") or {}).get(
+        GENERATION_ANNOTATION)
+    return int(value) if value and value.isdigit() else None
+
+
+def _going(pod: dict) -> bool:
+    return bool((pod.get("metadata") or {}).get("deletionTimestamp"))
+
+
+def _ready(pod: dict | None) -> bool:
+    conditions = ((pod or {}).get("status") or {}).get("conditions") or []
+    return any(item.get("type") == "Ready" and item.get("status") == "True"
+               for item in conditions)
+
+
+def _address(pods: Sequence[dict]) -> str | None:
+    for pod in pods:
+        status = pod.get("status") or {}
+        if status.get("podIP") and status.get("phase") == "Running":
+            return f"http://{status['podIP']}:{AGENT_PORT}"
+    return None
 
 
 def _waiting_for(pods: Sequence[dict]) -> str:

@@ -108,6 +108,9 @@ listed in §6, which the spoke's own driver does not have.
    workload, and any `deleted`. If the report is lost, the generation stays
    unacknowledged and is offered again.
 2. **Watch.** The spoke reports a tracked workload's phase when it changes.
+   - A persistent workload is `running` once a pod of its own generation is
+     ready. Until then it is `pending`, with the old pod as the reason while
+     that one is still there.
    - An ephemeral Job that has ended is deleted only after the hub took its
      final report, with a 204 answer. Its runs' events are relayed before
      that report, because on it the hub ends every run still open there as
@@ -135,6 +138,21 @@ listed in §6, which the spoke's own driver does not have.
    | `discard` | `DELETE /instances/{instance}` (idempotent) | left unsettled |
    | `resume` | `POST /runs/{run_id}/resume` (no key) | settled `uncertain`, never sent again |
    | `abandon` | `POST /runs/{run_id}/abandon` (no key) | settled `uncertain`, never sent again |
+
+   **Work goes only to a pod of the generation it is meant for.** The hub names
+   the workload's current generation in each delivery. A `launch`, `turn`,
+   `answer` or `resume` is forwarded only if the pod was started for that
+   generation, is not being deleted, and the profile's ConfigMap is of the same
+   generation. A StatefulSet's old pod runs on after a change until it has shut
+   down, and a claim that waits can return work for a generation that the spoke
+   has not been given yet.
+
+   - Otherwise nothing is sent. The delivery is left for its next offer, and an
+     at-most-once one is settled `rejected`.
+   - If the hub names no generation, the Job's or StatefulSet's own counts. That
+     does not cover a change the spoke has not been given yet.
+   - `discard` and `abandon`, and reading events and results, still reach the
+     old pod: they end or read what runs there.
 
    If the connection never opened, nothing was delivered. An at-most-once
    delivery is then settled `rejected`. An agent's 4xx is settled

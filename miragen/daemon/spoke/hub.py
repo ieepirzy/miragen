@@ -146,10 +146,14 @@ class ClaimedDelivery:
     # A launch's run-scoped credentials, minted by the hub for this claim
     # only. Forwarded to the agent's turn, never stored, never in repr.
     credentials: dict[str, Any] | None = field(default=None, repr=False)
+    # The workload's generation when the hub handed this over. None from a
+    # hub that does not say.
+    generation: int | None = None
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> ClaimedDelivery:
         run_intent = item.get("run_intent_id")
+        generation = item.get("generation")
         credentials = item.get("credentials")
         lease = item.get("lease_expires_at")
         return cls(
@@ -165,6 +169,7 @@ class ClaimedDelivery:
             attempt=int(item["attempt"]),
             lease_expires_at=_timestamp(lease) if lease else None,
             credentials=dict(credentials) if isinstance(credentials, dict) else None,
+            generation=int(generation) if generation is not None else None,
         )
 
 
