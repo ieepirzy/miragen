@@ -20,6 +20,7 @@ from miragen.harness.claude_code import (  # noqa: E402
     ClaudeCodeHarness, ClaudeCodeHarnessError, ClaudeCodeSettings, bundled_cli,
 )
 from miragen.harness.gateway import ToolGateway  # noqa: E402
+from tests import claude_code_snapshot as snap  # noqa: E402
 from tests.test_claude_code_harness import Env, FakeClient, env, profile, turn  # noqa: E402, F401
 from tests.test_tool_gateway import memory_client_factory, upstream_server  # noqa: E402
 
@@ -383,6 +384,39 @@ async def served(app):
     finally:
         server.should_exit = True
         await task
+
+
+@pytest.mark.skipif(bundled_cli() is None, reason="no CLI bundled with claude-agent-sdk")
+@pytest.mark.parametrize("posture", ["engineer", "locked"])
+@pytest.mark.parametrize("capabilities", [[], ["WebFetch", "WebSearch"]])
+async def test_the_real_cli_has_only_the_web_tools_the_profile_names(
+        tmp_path, monkeypatch, posture, capabilities):
+    """The CLI's own word, from the first message of a session: `tools.listed`
+    holds the gateway's tools only. The prompt reaches no model."""
+    for name in ("HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    prof = snap.profile({"capabilities": capabilities} if capabilities else {},
+                        harness={"posture": posture})
+    gateway = ToolGateway(prof, native_capabilities=ClaudeCodeHarness.native_capabilities)
+    async with gateway.running(), served(gateway.asgi) as url:
+        h = ClaudeCodeHarness(prof, gateway, ClaudeCodeSettings(
+            claude_home=tmp_path / "home", workdirs=tmp_path / "work", gateway_url=url))
+        agent = await h._agent_for("chat", ephemeral=False)
+        try:
+            async with asyncio.timeout(30):
+                await agent.client.query("hi")
+                async for message in agent.client.receive_messages():
+                    if isinstance(message, sdk.SystemMessage) and message.subtype == "init":
+                        break
+        finally:
+            agent.reserved -= 1
+            await h._drop("chat")
+            await h.aclose()
+    tools = set(message.data["tools"])
+    assert tools & {"WebFetch", "WebSearch"} == set(capabilities)
+    assert ("Bash" in tools) is (posture == "engineer")
 
 
 @pytest.mark.skipif(bundled_cli() is None, reason="no CLI bundled with claude-agent-sdk")
