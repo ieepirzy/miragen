@@ -317,6 +317,7 @@ def test_what_is_kept_has_an_end(project, monkeypatch):
     for path in paths[:-1]:
         os.utime(path, (1, 1)) if path.exists() else None
     assert sum(path.stat().st_size for path in service.spill.root.iterdir()) <= 25_000 and paths[-1].exists()
+    assert service.spill("x" * 25_001) is None and paths[-1].exists()  # not at the price of all others
     old = service.spill.root / "old.txt"
     old.write_text("")
     os.utime(old, (1, 1))

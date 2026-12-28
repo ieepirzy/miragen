@@ -207,26 +207,26 @@ Known limits:
 
 ### What it costs and saves
 
-The definition of `run_graph` is 506 tokens (535 with title and annotations; one more
+The definition of `run_graph` is 485 tokens (514 with title and annotations; one more
 line for each command). Counted with `o200k_base` on compact JSON; another
 provider's tokenizer gives other numbers.
 
 `benchmarks/orient.py` counts one scripted task, getting to know a repository:
-a listing, two files, the log, the status, a search, and the start of the four
-files it found. Run on this repository:
+a listing, the start of two files, a search, and the start of the four files it
+found. Run on this repository:
 
 | | requests | definitions | written by the model | results | input sent, all requests |
 |---|---|---|---|---|---|
-| one call at a time | 11 | 290 | 184 | 2,460 | 17,182 |
-| side by side, then the reads | 3 | 290 | 184 | 2,460 | 4,830 |
-| one graph, nothing cut | 2 | 506 | 170 | 2,417 | 3,599 |
-| one graph, as shipped | 2 | 506 | 170 | 2,104 | 3,286 |
+| one call at a time | 9 | 206 | 150 | 2,228 | 12,224 |
+| side by side, then the reads | 3 | 206 | 150 | 2,228 | 4,046 |
+| one graph, nothing cut | 2 | 485 | 128 | 2,175 | 3,273 |
+| one graph, as shipped | 2 | 485 | 128 | 2,064 | 3,162 |
 
 No model took part. The numbers say what a graph saves **if** the model writes
 it, and correctly at the first attempt; how often models do was not measured.
 Input that a provider has cached costs less than these totals suggest. Compared
 with a model that already sends independent calls side by side, a graph saves
-one request here, not nine.
+one request here, not seven.
 
 ## Tests
 
