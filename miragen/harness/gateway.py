@@ -37,6 +37,7 @@ import collections
 import contextlib
 import contextvars
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -68,6 +69,9 @@ _UPSTREAM_TOOLS_TTL_S = 300.0
 # A server that failed to list its tools isn't asked again for this long, so
 # an unreachable (e.g. not yet deployed) server doesn't slow every turn.
 _UPSTREAM_BACKOFF_S = 120.0
+# Per server: listings kept for turn credentials, and instances whose tool
+# names are remembered.
+_LISTINGS_MAX = 64
 # How long an `optional` server may take to list its tools. The servers are
 # listed in turn, and a harness waits only so long for the whole list: an
 # optional one that never answers must not cost it the others.
@@ -96,6 +100,21 @@ class GatewayConfigError(ValueError):
 
 
 @dataclass
+class _Listing:
+    """What an upstream last listed for one credential."""
+
+    tools: list[types.Tool] = field(default_factory=list)  # kept when a later listing fails
+    listed: bool = False
+    fresh_until: float = 0.0
+    failed_until: float = 0.0
+    asked_at: float = 0.0  # when list_again was last done
+
+    @property
+    def fresh(self) -> bool:
+        return time.monotonic() < self.fresh_until
+
+
+@dataclass
 class _Upstream:
     name: str
     url: str
@@ -109,14 +128,16 @@ class _Upstream:
     # bridge binds its memory_*/store_* tools to a session this way).
     bridge_session: bool = False
     optional: bool = False
-    tools: list[types.Tool] = field(default_factory=list)
-    fetched_at: float = 0.0
-    failed_until: float = 0.0
-    # list_again: one caller asks at a time; when it was done, and a hash of
-    # the turn credential it used.
-    asking: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
-    asked_at: float = 0.0
-    asked_with: int | None = None
+    # An upstream may show each credential other tools, or refuse one: a
+    # listing holds only for the credential it was made with. `shared` is for
+    # turns without one of their own, `own` for the others, by digest, until
+    # the turn ends.
+    shared: _Listing = field(default_factory=_Listing)
+    own: dict[str, _Listing] = field(default_factory=dict)
+    # instance -> the tool names it was last given from `own`. They outlive
+    # the turn: its process still goes by them in the next one.
+    shown: dict[str, frozenset[str]] = field(default_factory=dict)
+    asking: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)  # list_again
 
 
 @dataclass
@@ -329,6 +350,9 @@ class ToolGateway:
             yield log
         finally:
             self._active.pop(instance, None)
+            for up in self._upstreams.values():
+                if token := (log.secret_env or {}).get(up.token_env or ""):
+                    up.own.pop(_digest(token), None)
             if log.secret_env:
                 log.secret_env.clear()
             log.secret_env = None
@@ -384,9 +408,20 @@ class ToolGateway:
         local tool or an MCP server that isn't `optional`."""
         return bool(self._local) or any(not up.optional for up in self._upstreams.values())
 
-    def upstreams_without_tools(self) -> list[str]:
-        """The MCP servers that have not listed any tool so far."""
-        return [up.name for up in self._upstreams.values() if not up.tools]
+    def upstreams_without_tools(self, instance: str) -> list[str]:
+        """The MCP servers with no tools for this instance's turn now."""
+        with self._listing_for(instance):
+            listings = {up.name: self._listing(up) for up in self._upstreams.values()}
+        return [name for name, listing in listings.items()
+                if not (listing.fresh and listing.tools)]
+
+    def _listing(self, up: _Upstream) -> _Listing:
+        """The listing that goes with the calling turn's credential."""
+        token = self._turn_token(up)
+        if token is None:
+            return up.shared
+        digest = _digest(token)
+        return _remember(up.own, digest, up.own.get(digest) or _Listing())
 
     async def list_again(self, instance: str) -> bool:
         """Ask the required upstreams whose listing failed once more, without
@@ -397,39 +432,53 @@ class ToolGateway:
         began = time.monotonic()
 
         async def ask(up: _Upstream) -> None:
-            credential = hash(self._turn_token(up))
+            listing = self._listing(up)
             async with up.asking:
-                if up.tools or (up.asked_at >= began and up.asked_with == credential):
+                # Fresh, not merely there: old tools stay after a failure.
+                if listing.fresh or listing.asked_at >= began:
                     return
                 try:
                     await self._upstream_tools(up, again=True)
                 except Exception as exc:  # the caller says what is missing
                     logger.warning("gateway: listing %s again failed: %s",
                                    up.name, type(exc).__name__)
-                up.asked_at, up.asked_with = time.monotonic(), credential
+                listing.asked_at = time.monotonic()
 
         with self._listing_for(instance):
-            await asyncio.gather(*(ask(up) for up in self._upstreams.values()
-                                   if up.failed_until and not up.tools and not up.optional))
-        return any(up.tools for up in self._upstreams.values())
+            await asyncio.gather(*(ask(up) for up in self._upstreams.values() if not up.optional))
+        return len(self.upstreams_without_tools(instance)) < len(self._upstreams)
 
     async def _upstream_tools(self, up: _Upstream, *, again: bool = False) -> list[types.Tool]:
-        if up.tools and time.monotonic() - up.fetched_at < _UPSTREAM_TOOLS_TTL_S:
-            return up.tools
-        if not again and time.monotonic() < up.failed_until:
+        listing = self._listing(up)
+        if listing.tools and listing.fresh:
+            self._show(up, listing)
+            return listing.tools
+        if not again and time.monotonic() < listing.failed_until:
             raise RuntimeError(f"{up.name} unreachable recently; backing off")
         try:
             async with asyncio.timeout(_OPTIONAL_LISTING_S if up.optional else None):
                 async with self._session(up) as session:
                     listed = await session.list_tools()
         except Exception:
-            up.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
+            listing.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
             if up.auth is not None:
                 up.auth.invalidate()
             raise
         tools = [t for t in listed.tools if up.allowed is None or t.name in up.allowed]
-        up.tools, up.fetched_at = tools, time.monotonic()
+        listing.tools, listing.listed = tools, True
+        listing.fresh_until = time.monotonic() + _UPSTREAM_TOOLS_TTL_S
+        self._show(up, listing)
         return tools
+
+    def _show(self, up: _Upstream, listing: _Listing) -> None:
+        """Remember which tools the calling instance gets, for _resolve."""
+        instance = _CURRENT.get()[1]
+        if instance is None:
+            return
+        if listing is up.shared:
+            up.shown.pop(instance, None)
+        else:
+            _remember(up.shown, instance, frozenset(t.name for t in listing.tools))
 
     def _turn_token(self, up: _Upstream) -> str | None:
         """The calling turn's own credential for this upstream, if it has one."""
@@ -481,6 +530,11 @@ class ToolGateway:
                 yield session
 
     async def _list_tools(self) -> list[types.Tool]:
+        caller = self._caller_instance()
+        with self._listing_for(caller):
+            return await self._list_tools_for(caller)
+
+    async def _list_tools_for(self, caller: str | None) -> list[types.Tool]:
         out: list[types.Tool] = []
         for local in self._local.values():
             t = local.fn_tool
@@ -489,16 +543,15 @@ class ToolGateway:
         # Fetch every upstream first: whether a name is shadowed depends on
         # what the other upstreams actually serve (see _resolve).
         listed: list[tuple[_Upstream, list[types.Tool]]] = []
-        caller = self._caller_instance()
         for up in self._upstreams.values():
             start = time.monotonic()
-            cached = bool(up.tools) and start - up.fetched_at < _UPSTREAM_TOOLS_TTL_S
-            backing_off = not cached and start < up.failed_until
+            listing = self._listing(up)
+            cached = bool(listing.tools) and listing.fresh
+            backing_off = not cached and start < listing.failed_until
             entry = {"upstream": up.name, "instance": caller, "start": start, "cached": cached,
                      "backing_off": backing_off}
             try:
-                with self._listing_for(caller):
-                    listed.append((up, await self._upstream_tools(up)))
+                listed.append((up, await self._upstream_tools(up)))
                 entry["ok"] = True
             except Exception as exc:  # one dead upstream must not hide the rest
                 entry.update(ok=False, error=type(exc).__name__)
@@ -508,7 +561,7 @@ class ToolGateway:
         for up, tools in listed:
             for t in tools:
                 name = f"{up.name}_{t.name}"
-                if self._resolve(name)[1] is not up:
+                if self._resolve(name, caller)[1] is not up:
                     # Shadowed: a local tool or a longer upstream prefix that
                     # serves this name owns it; a call would never get here.
                     if (up.name, t.name) not in self._shadow_warned:
@@ -519,8 +572,9 @@ class ToolGateway:
                 out.append(t.model_copy(update={"name": name}))
         return out
 
-    def _resolve(self, name: str) -> tuple[str, Any, str]:
-        """(kind, target, raw_name) for a gateway tool name."""
+    def _resolve(self, name: str, instance: str | None = None) -> tuple[str, Any, str]:
+        """(kind, target, raw_name) for a gateway tool name, going by the
+        tools that ``instance`` was given."""
         if name in self._local:
             return "local", self._local[name], name
         # Longest prefix first: with upstreams 'github' and 'github_issues',
@@ -534,7 +588,10 @@ class ToolGateway:
                 raw = name[len(prefix):]
                 if up.allowed is not None and raw not in up.allowed:
                     continue
-                if up.fetched_at and raw not in {t.name for t in up.tools}:
+                names = up.shown.get(instance) if instance else None
+                if names is None and up.shared.listed:
+                    names = {t.name for t in up.shared.tools}
+                if names is not None and raw not in names:
                     continue
                 return "upstream", up, raw
         raise KeyError(name)
@@ -585,7 +642,7 @@ class ToolGateway:
     async def _serve_call(self, log: TurnLog, call: _InFlight, instance: str) -> types.CallToolResult:
         name, arguments = call.name, call.arguments
         try:
-            kind, target, raw = self._resolve(name)
+            kind, target, raw = self._resolve(name, instance)
         except KeyError:
             return self._record(log, name, arguments, ok=False,
                                 result=_error(f"unknown tool '{name}'"))
@@ -765,6 +822,19 @@ class ToolGateway:
                 await send({"type": "http.response.body", "body": body})
                 return
         await self._manager.handle_request(scope, receive, send)
+
+
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _remember(entries: dict, key: str, value: Any) -> Any:
+    """Store it as the newest entry, and drop the oldest beyond the limit."""
+    entries.pop(key, None)
+    entries[key] = value
+    while len(entries) > _LISTINGS_MAX:
+        del entries[next(iter(entries))]
+    return value
 
 
 def _args_json(arguments: dict) -> str:

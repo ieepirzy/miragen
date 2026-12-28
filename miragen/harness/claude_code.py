@@ -765,7 +765,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                 f"could not read the tool server's status: {exc}; stderr: "
                 f"{' | '.join(list(agent.stderr)[-5:])}; no turn was started") from exc
         agent.dead = True
-        silent = self.gateway.upstreams_without_tools()
+        silent = self.gateway.upstreams_without_tools(agent.instance)
         raise ClaudeCodeHarnessError(
             f"the tool server '{GATEWAY_SERVER}' is connected but lists no tools"
             + (f" (none from: {', '.join(silent)})" if silent else "")
