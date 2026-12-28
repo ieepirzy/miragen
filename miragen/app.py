@@ -94,6 +94,7 @@ from miragen.schedules import (
     ScheduleSpec,
     ScheduleStore,
 )
+from miragen.snapshot import HistoryUnreadable, has_start, read_history, read_saves
 from miragen.telemetry import MiragenTelemetry, telemetry_from_env
 from miragen.memory import MemoryClient, MemoryLifecycle
 from miragen.runtime_tools.scheduling import (
@@ -369,17 +370,17 @@ def _model_harness() -> Harness:
     )
 
 
-def _sidecar_message_count(instance: str, run_id: str) -> int | None:
+def _sidecar_entry(instance: str, run_id: str) -> dict | None:
     """
-    message_count recorded in the instance's sidecar the last time `run_id`
-    saved history, or None if that run never appears there. History only ever
-    grows by appending, so that count is also the prefix length of the current
+    The line the instance's sidecar got the last time `run_id` saved history,
+    or None if that run never appears there. History only ever grows by
+    appending, so its message_count is also the prefix length of the current
     history at save time.
     """
     sidecar = _history_sidecar(instance)
     if not sidecar.exists():
         return None
-    count = None
+    found = None
     for line in sidecar.read_text().splitlines():
         line = line.strip()
         if not line:
@@ -389,8 +390,8 @@ def _sidecar_message_count(instance: str, run_id: str) -> int | None:
         except ValueError:
             continue
         if entry.get("run_id") == run_id:
-            count = entry.get("message_count")
-    return count
+            found = entry
+    return found
 
 
 def _migrate_legacy_history() -> None:
@@ -1668,6 +1669,9 @@ class HistoryResponse(BaseModel):
     message_count: int
     messages: list[dict]
     run_id: Optional[str] = None
+    # With run_id: whether the messages go back to the start of the
+    # conversation. None: it cannot be told.
+    from_start: Optional[bool] = None
 
 
 def _apply_trigger_prompt(prompt: str) -> str:
@@ -2682,6 +2686,16 @@ async def delete_schedule(name: str, expected_version: Optional[int] = None):
     return {"deleted": removed.model_dump(mode="json")}
 
 
+def _history_has_start(instance: str) -> bool | None:
+    try:
+        return has_start(
+            read_history(_history_file(instance)),
+            _run_store.of_instance(instance) if _run_store is not None else [],
+            read_saves(_history_sidecar(instance)))
+    except HistoryUnreadable:
+        return None
+
+
 @app.get("/history", response_model=HistoryResponse, dependencies=[_internal_auth])
 async def get_history(
     limit: int = 20, run_id: Optional[str] = None, instance: str = DEFAULT_INSTANCE
@@ -2691,22 +2705,31 @@ async def get_history(
     (default: the `default` instance — the pre-instance contract).
 
     Without run_id: newest `limit` messages (default 20, max 200).
-    With run_id: the message slice the history held right after that run saved
-    it, recovered via the instance's sidecar. 404 if that run never saved
-    history there.
+    With run_id: the history up to that run's last message, recovered via the
+    instance's sidecar, and whether its start is still there. 404 if that run
+    never saved history there, or its messages are not in it.
     """
     _check_instance_name(instance)
     messages = _load_history_messages(instance)
 
     if run_id is not None:
-        message_count = _sidecar_message_count(instance, run_id)
-        if message_count is None:
+        entry = _sidecar_entry(instance, run_id)
+        if entry is None or entry.get("message_count") is None:
             raise HTTPException(status_code=404, detail={"error": f"no history entry for run_id '{run_id}'"})
-        sliced = messages[:message_count]
+        # The count is only for a line that names no messages: it moves when
+        # older ones are dropped or two requests are joined.
+        mark = entry.get("messages_run_id")
+        ends = [i for i, message in enumerate(messages, 1) if message.run_id == mark] \
+            if mark else [entry["message_count"]]
+        if not ends:  # dropped or overwritten since, or never written after their line
+            raise HTTPException(status_code=404, detail={
+                "error": f"the messages of run_id '{run_id}' are not in the history"})
+        sliced = messages[:ends[-1]]
         return HistoryResponse(
             message_count=len(sliced),
             messages=simplify_history_messages(sliced),
             run_id=run_id,
+            from_start=_history_has_start(instance) if mark else None,
         )
 
     capped = max(0, min(limit, 200))

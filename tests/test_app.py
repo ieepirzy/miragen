@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import sys
@@ -522,7 +523,8 @@ class TestHistoryEndpoint:
         resp = await client.get("/history")
 
         assert resp.status_code == 200
-        assert resp.json() == {"message_count": 0, "messages": [], "run_id": None}
+        assert resp.json() == {
+            "message_count": 0, "messages": [], "run_id": None, "from_start": None}
 
     async def test_returns_newest_limit_messages(self, client, tmp_path, monkeypatch):
         history_path = tmp_path / "default.json"
@@ -575,6 +577,25 @@ class TestHistoryEndpoint:
         assert data["message_count"] == 4
         assert data["run_id"] == "run-b"
         assert [m["role"] for m in data["messages"]] == ["user", "assistant", "user", "assistant"]
+
+    async def test_a_run_whose_messages_are_not_there_returns_404(
+        self, client, tmp_path, monkeypatch
+    ):
+        """Its line was written and its messages were not, or they are gone since."""
+        monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
+        saved = self._messages(2)
+        for message, run in zip(saved, "aabb", strict=True):
+            message.run_id = f"messages-{run}"
+        app_module._save_history_messages("default", saved[:2], "run-a")
+        app_module._save_history_messages("default", saved, "run-b")
+        app_module._append_history_sidecar("default", "run-c", saved + [
+            dataclasses.replace(message, run_id="messages-c") for message in self._messages(1)])
+
+        status = {}
+        for run_id in ("run-a", "run-b", "run-c"):
+            resp = await client.get("/history", params={"run_id": run_id})
+            status[run_id] = (resp.status_code, resp.json().get("message_count"))
+        assert status == {"run-a": (200, 2), "run-b": (200, 4), "run-c": (404, None)}
 
     async def test_unknown_run_id_returns_404(self, client, tmp_path, monkeypatch):
         monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)

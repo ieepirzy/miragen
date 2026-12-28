@@ -14,6 +14,7 @@ from pydantic_core import PydanticSerializationError
 
 from miragen.events import well_formed
 from miragen.models import (
+    DEFAULT_INSTANCE,
     CallUsage,
     RunProvenance,
     RunRecord,
@@ -26,7 +27,7 @@ from miragen.models import (
     run_timing,
 )
 
-_PROMPT_MAX = 20_000
+PROMPT_MAX = 20_000
 _OUTPUT_MAX = 100_000
 _ARGS_MAX = 2_000
 # How long a finished run's caller has to read its end before a prune may
@@ -46,6 +47,11 @@ class AmbiguousRunIdError(Exception):
     def __init__(self, candidates: list[str]):
         self.candidates = candidates
         super().__init__(f"ambiguous run_id prefix, {len(candidates)} candidates: {candidates}")
+
+
+def as_utc(moment: datetime) -> datetime:
+    """A time without a zone is read as UTC."""
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 class RunStore:
@@ -79,7 +85,7 @@ class RunStore:
             agent_name=agent_name,
             trigger=trigger,
             status="running",
-            prompt=prompt[:_PROMPT_MAX],
+            prompt=prompt[:PROMPT_MAX],
             started_at=datetime.now(timezone.utc),
             use_history=use_history,
             instance=instance,
@@ -211,6 +217,13 @@ class RunStore:
             if len(summaries) >= limit:
                 break
         return summaries
+
+    def of_instance(self, instance: str) -> list[RunRecord]:
+        """The runs that took part in the instance's conversation, oldest first."""
+        # File names only order to the second.
+        return sorted((record for record in self._iter_records() if record.use_history
+                       and (record.instance or DEFAULT_INSTANCE) == instance),
+                      key=lambda record: as_utc(record.started_at))
 
     def sweep_interrupted(self) -> int:
         """Rewrite any record still `running` (from a killed process) as `interrupted`."""
