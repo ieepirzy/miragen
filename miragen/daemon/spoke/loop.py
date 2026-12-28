@@ -22,6 +22,12 @@ One tick:
      key. A failure where nothing or anything may have arrived is left
      unsettled, so the hub offers it again and the agent deduplicates.
      `discard` is idempotent by nature;
+   - `resolve` needs no agent: the EDF is checked against the namespace's
+     `edf` allowlist and resolved here (`spoke/resolve.py`), and the
+     outcome (`resolved` with the canonical result and hash, or `invalid`
+     with the errors) goes up with the settle. A `launch` that carries the
+     EDF and its hash is re-resolved first, and refused if either changed or
+     the agent's own profile names another model;
    - `resume`, `abandon` are forwarded at most once. If the outcome is
      unknown, they are settled `uncertain` and never sent again. If nothing
      was sent (the connection never opened), they are settled `rejected`.
@@ -73,6 +79,7 @@ import logging
 import random
 import re
 import secrets
+import socket
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
@@ -104,6 +111,13 @@ from miragen.daemon.spoke.hub import (
     LeaseLost,
     Observation,
     OpenRun,
+)
+from miragen.daemon.spoke.resolve import (
+    EdfRefused,
+    profile_model,
+    resolution_result,
+    resolve_allowed,
+    source_sha256,
 )
 
 logger = logging.getLogger(__name__)
@@ -166,6 +180,10 @@ _ITEM_REFUSALS = frozenset({404, 409, 422})
 _MODEL_REFRESH_MARGIN = timedelta(minutes=5)
 _MODEL_MINT_INTERVAL = timedelta(seconds=60)
 _MODEL_PUSH_RETRY = timedelta(seconds=15)
+# How often a hub that answered 404 to the heartbeat is asked again. Not
+# never: a hub upgraded after the spoke started, or a 404 from a proxy during
+# a rollout, would otherwise cost the `resolve` capability until a restart.
+_HEARTBEAT_RECHECK_SECONDS = 300.0
 # Phases in which a workload needs no model token any more.
 _ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopping", "stopped", "deleted"})
 # Two of the hub's leases. It offers a generation again when the lease ends, so
@@ -173,6 +191,20 @@ _ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopping", "stopped
 # that has restarted since. The time counts only while no offer can have been
 # missed (`Spoke._offers_known_since`).
 _UNOFFERED_SECONDS = 120.0
+
+
+def spoke_version() -> str:
+    """`miragen <version>`, and the image's build commit when it has one."""
+    try:
+        from importlib.metadata import version
+
+        installed = version("miragen")
+    except Exception:  # noqa: BLE001 - a version is a nicety, never a failure
+        installed = "unknown"
+    from miragen.observability import read_build_revision
+
+    revision = read_build_revision()
+    return f"miragen {installed}" + (f" ({revision[:12]})" if revision else "")
 
 
 def workload_name(intent_id: UUID) -> str:
@@ -325,6 +357,15 @@ class Spoke:
     monotonic: Callable[[], float] = time.monotonic
     _next_resync: float = 0.0
     _open_runs_supported: bool = True
+    # The heartbeat (MiraRun ADR-050 Decision 3): at start, then every
+    # `heartbeat.interval_seconds`, or rarely while the hub answers 404.
+    _next_heartbeat: float = 0.0
+    _heartbeat_supported: bool = True
+    # What the heartbeat reports beyond the base contract.
+    capabilities: tuple[str, ...] = ("resolve",)
+    version: str = field(default_factory=lambda: spoke_version())
+    host_name: Callable[[], str] = socket.gethostname
+    started_at: datetime | None = None
     _turns: _Turns = field(default_factory=_Turns)
     _turn_ends: float = float("inf")
     # Claimed deliveries that may be sent only once and wait for a tick.
@@ -338,6 +379,8 @@ class Spoke:
     def __post_init__(self) -> None:
         if self.events is None:
             self.events = self.hub
+        if self.started_at is None:
+            self.started_at = self.clock()
 
     # -- start-up ---------------------------------------------------------------
 
@@ -345,7 +388,8 @@ class Spoke:
         """Pick up the workloads this spoke already runs, from their labels
         and annotations. Event cursors are not recovered (see the design
         note): a run's relay restarts only when the hub delivers to it again."""
-        for namespace in self.config.namespaces:
+        for namespace, policy in self.config.namespaces.items():
+            unpinned = []
             for item in self.driver.list_managed(namespace):
                 try:
                     intent_id = UUID(item.annotations[INTENT_ANNOTATION])
@@ -370,6 +414,14 @@ class Spoke:
                                       and template.model_gateway_url else None),
                     offered_at=self.monotonic(),
                 )
+                if policy.runtime_class is not None and self.driver.runtime_class(
+                        namespace, item.name, item.workload_class) != policy.runtime_class:
+                    unpinned.append(item.name)
+            if unpinned:
+                logger.warning(
+                    "%s: %s do not run under RuntimeClass '%s', which the namespace requires;"
+                    " they get no work until they are applied again",
+                    namespace, ", ".join(sorted(unpinned)), policy.runtime_class)
         self.resync_open_runs()
 
     def resync_open_runs(self) -> None:
@@ -389,6 +441,39 @@ class Spoke:
             raise
         for open_run in open_runs:
             self._adopt_run(open_run)
+
+    def send_heartbeat(self) -> None:
+        """Say what this spoke is. Never stops the loop: a hub without the
+        route (404) is asked again only now and then, and any other failure
+        is retried at the next interval. Claims stamp the hub's last-seen
+        clock anyway."""
+        self._next_heartbeat = self.monotonic() + self.config.heartbeat_seconds
+        assert self.started_at is not None
+        body = {
+            "version": self.version[:255],
+            "address": (self.config.heartbeat_address or self.host_name())[:255],
+            "namespaces": self.config.served_namespaces(),
+            "capabilities": list(self.capabilities),
+            "started_at": self.started_at.isoformat(),
+        }
+        try:
+            self.hub.heartbeat(body)
+            self._heartbeat_supported = True
+        except HubRefused as exc:
+            if exc.status_code == 404:
+                recheck = max(self.config.heartbeat_seconds, _HEARTBEAT_RECHECK_SECONDS)
+                self._next_heartbeat = self.monotonic() + recheck
+                if self._heartbeat_supported:
+                    logger.warning("the hub has no heartbeat route; asking again every %.0fs",
+                                   recheck)
+                self._heartbeat_supported = False
+            elif exc.status_code == 401:
+                raise
+            else:
+                logger.warning("the hub refused the heartbeat: %s", exc)
+        except HubUnavailable as exc:
+            logger.warning("heartbeat not delivered (%s); retrying in %.0fs",
+                           exc, self.config.heartbeat_seconds)
 
     def _adopt_run(self, open_run: OpenRun) -> None:
         key = f"{open_run.intent_id}/{open_run.agent_run_id}"
@@ -495,6 +580,9 @@ class Spoke:
         """One pass. True when anything was claimed, so the caller polls
         again at once instead of sleeping."""
         self._new_turns()
+        # First, and like a resolve on none of the agents' time (`_Turns`).
+        if self.monotonic() >= self._next_heartbeat:
+            self.send_heartbeat()
         if self.monotonic() >= self._next_resync:
             self.resync_open_runs()
         for deletion in [d for d in self.deletions.values() if not d.ended]:
@@ -526,9 +614,11 @@ class Spoke:
             while deliveries:
                 # At-most-once ones first: their leases are the ones that must
                 # not run out. Then the agents that answer promptly, as known
-                # by now.
+                # by now. Resolves last: no EDF holds up an agent's launch or
+                # turn.
                 delivery = min(deliveries.values(), key=lambda d: (
-                    not d.at_most_once, *self._slow_last(d.intent_id)))
+                    not d.at_most_once, d.kind == "resolve",
+                    *self._slow_last(d.intent_id)))
                 del deliveries[delivery.delivery_id]
                 busy = True
                 self._contained("delivery", delivery.delivery_id, self.handle_delivery, delivery)
@@ -970,6 +1060,10 @@ class Spoke:
             # the hub may already count it uncertain.
             self._settle(delivery, "rejected", "lease_expired")
             return
+        if delivery.kind == "resolve":
+            # Needs no agent: resolved here, against this spoke's allowlist.
+            self._resolve(delivery)
+            return
         if delivery.kind == "launch" and delivery.credentials is None:
             self._settle(delivery, "rejected",
                          "refused: a launch is never forwarded without its credentials")
@@ -986,9 +1080,23 @@ class Spoke:
                 self._settle(delivery, "rejected", "the agent is not running; not forwarded")
             # Otherwise leave it: the hub offers it again once the lease ends.
             return
+        policy = self.config.namespaces.get(tracked.namespace)
+        if policy is not None and policy.runtime_class is not None:
+            # A unit applied before the namespace was pinned keeps the pod
+            # template it had: it gets no work until it is applied again.
+            actual = self.driver.runtime_class(tracked.namespace, tracked.name,
+                                               tracked.workload_class)
+            if actual != policy.runtime_class and delivery.kind in (*_TURN_KINDS, "resume"):
+                self._settle(delivery, "rejected",
+                             "refused: the agent does not run under RuntimeClass"
+                             f" '{policy.runtime_class}', which its namespace requires")
+                return
         try:
+            # Before the turn: resolving is the spoke's own time, no agent's.
+            snapshot = (self._check_environment(delivery, tracked)
+                        if delivery.kind == "launch" else None)
             with self._turn(delivery.intent_id, "once" if delivery.at_most_once else "work"):
-                forwarded = self._forward(delivery, tracked, endpoint, token)
+                forwarded = self._forward(delivery, tracked, endpoint, token, snapshot)
         except _NoTimeLeft:
             # Offered again by the hub, except one that may be sent only once:
             # that one waits here while its lease lasts.
@@ -1026,6 +1134,74 @@ class Spoke:
             return
         self._settle(delivery, "accepted", forwarded.detail, forwarded.result)
 
+    def _resolve(self, delivery: ClaimedDelivery) -> None:
+        """A `resolve` (MiraRun ADR-050 Decision 4): check the EDF against the
+        namespace's `edf` allowlist, then resolve it with miragen's own
+        resolver. Settled `accepted` with the outcome either way; `rejected`
+        only when the delivery itself is unusable."""
+        payload = delivery.payload
+        tracked = self.workloads.get(delivery.intent_id)
+        # The tracked workload's namespace when there is one; otherwise the
+        # one the hub names, only if this spoke serves it for that tenant.
+        namespace = tracked.namespace if tracked is not None else payload.get("namespace")
+        policy = self.config.namespaces.get(namespace) if isinstance(namespace, str) else None
+        if policy is None or delivery.organization_id not in policy.organizations:
+            self._settle(delivery, "rejected",
+                         "the namespace is not served by this spoke for this tenant")
+            return
+        document = payload.get("edf")
+        expected = payload.get("source_sha256")
+        instructions = payload.get("instructions")
+        if not isinstance(document, dict) or not isinstance(expected, str):
+            self._settle(delivery, "rejected", "payload.edf or payload.source_sha256 is missing")
+            return
+        if source_sha256(document) != expected:
+            # Echoing the hub's hash is the spoke's word that it resolved this
+            # very document (the change reviewer's credential rests on it).
+            self._settle(delivery, "rejected", "the EDF does not match its source_sha256")
+            return
+        try:
+            result = resolution_result(
+                resolve_allowed(
+                    document, policy.edf,
+                    instructions=instructions if isinstance(instructions, str) else None),
+                expected)
+        except EdfRefused as exc:
+            self._settle(delivery, "accepted", f"invalid: {exc}"[:1024],
+                         {"resolution": "invalid", "errors": exc.errors})
+            return
+        self._settle(delivery, "accepted", f"resolved {result['resolved']['sha256'][:12]}",
+                     result)
+
+    def _check_environment(self, delivery: ClaimedDelivery, tracked: TrackedWorkload) -> str | None:
+        """A launch's `environment` (ADR-050 D4): re-resolve its EDF under the
+        workload's namespace allowlist as it is now, and refuse the launch if
+        it is no longer allowed or resolves to another hash. The agent runs
+        its own profile, not the EDF's, so the launch is also refused when the
+        two name different models, as the daemon's run-launch route does
+        (`contract._compatibility`). The resolved hash goes back as the
+        launch's snapshot. A hub from before this sends none, and nothing is
+        checked."""
+        environment = delivery.payload.get("environment")
+        if environment is None:
+            return None
+        if not isinstance(environment, dict):
+            raise _Invalid("payload.environment is not an object")
+        document, expected = environment.get("edf"), environment.get("resolved_sha256")
+        if not isinstance(document, dict) or not isinstance(expected, str):
+            raise _Invalid("payload.environment needs edf and resolved_sha256")
+        policy = self.config.namespaces.get(tracked.namespace)
+        try:
+            resolved = resolve_allowed(document, policy.edf if policy is not None else None)
+        except EdfRefused as exc:
+            raise _Invalid(f"refused: the EDF is no longer allowed here: {exc}") from exc
+        if resolved.sha256 != expected:
+            raise _Invalid("refused: the EDF resolves to a different hash than the hub expects")
+        model = profile_model(self.driver.profile_yaml(tracked.namespace, tracked.name))
+        if model != resolved.resolved_profile["spec"]["model"]:
+            raise _Invalid("refused: the agent's own profile does not name the EDF's model")
+        return resolved.sha256
+
     def _remember(self, delivery: ClaimedDelivery, status: str, detail: str | None) -> None:
         self.sent_once[delivery.delivery_id] = (status, detail)
         while len(self.sent_once) > _SENT_ONCE_MEMORY:
@@ -1033,10 +1209,12 @@ class Spoke:
         self._settle(delivery, status, detail)
 
     def _forward(
-        self, delivery: ClaimedDelivery, tracked: TrackedWorkload, endpoint: str, token: str
+        self, delivery: ClaimedDelivery, tracked: TrackedWorkload, endpoint: str, token: str,
+        snapshot: str | None = None,
     ) -> _Forwarded:
         """Forward one delivery: the settle detail, a `launch`'s `result` for
-        the hub, and a turn's (instance, id) to collect its record later."""
+        the hub (with the `snapshot` hash its environment was checked to), and
+        a turn's (instance, id) to collect its record later."""
         payload = delivery.payload
         if delivery.kind in _TURN_KINDS:
             if len(delivery.idempotency_key) > TURN_KEY_MAX:
@@ -1071,6 +1249,9 @@ class Spoke:
                     "status": str(accepted.get("status") or "running"),
                     "duplicate": bool(accepted.get("duplicate", False)),
                 }
+                if snapshot is not None:
+                    # The hub compares it with the hash it resolved.
+                    result["snapshot_sha256"] = snapshot
             return _Forwarded(detail, result, (instance, turn_id))
         if delivery.kind == "discard":
             instance = payload.get("instance")

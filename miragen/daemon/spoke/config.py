@@ -32,16 +32,28 @@ and templates this file names. Nothing here ever comes from the hub.
       agents-tenant-a:
         classes: [ephemeral]
         organizations: [<tenant uuid>]
+        runtime_class: gvisor             # every pod here must use this RuntimeClass
+        edf:                              # what an EDF resolved here may name;
+          presets: [mirarun-default]      # without this section, none resolves
+          tool_servers:                   # MCP server URLs: exact, or a prefix
+            - https://tools.example/mcp/  #   when the entry ends with "/"
+          targets: [staging]
     network_label_keys:                   # hub labels the spoke will set on a pod
       - access.mirarun.io/loimi
+    heartbeat:                            # optional
+      interval_seconds: 30
+      address: spoke.example:8080         # shown by the hub, never dialled;
+                                          # default: this pod's host name
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import yaml
@@ -49,8 +61,20 @@ import yaml
 from miragen.daemon.spawn.kubernetes_workloads import WORKLOAD_CLASSES, WorkloadTemplate
 from miragen.model_token import gateway_url_allowed
 
+logger = logging.getLogger(__name__)
+
 _DNS1123 = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _LABEL_KEY = re.compile(r"^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
+
+
+# What may follow a prefix entry in a tool server URL: plain path segments. No
+# `.` or `..` segment, escape, query or backslash, which a client or a server
+# could read as a path outside the prefix.
+_PLAIN_PATH = re.compile(r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+)*/?")
+_TOP_KEYS = frozenset({"hub", "poll", "images", "classes", "namespaces", "network_label_keys",
+                       "agent_timeout_seconds", "heartbeat"})
+_NAMESPACE_KEYS = frozenset({"classes", "organizations", "edf", "runtime_class"})
+_EDF_KEYS = ("presets", "tool_servers", "targets")
 
 
 class SpokeConfigInvalid(Exception):
@@ -63,9 +87,34 @@ MAX_CLAIM_LIMIT = 8
 
 
 @dataclass(frozen=True)
+class EdfPolicy:
+    """What an EDF resolved for a namespace may name (MiraRun ADR-050
+    Decision 4). The hub cannot widen it: it comes from this file only. An
+    EDF v1alpha1 names no image (the class template's image is the one
+    that runs, and `images` already bounds that)."""
+
+    presets: frozenset[str] = frozenset()
+    tool_servers: tuple[str, ...] = ()
+    targets: frozenset[str] = frozenset()
+
+    def allows_tool_server(self, url: str) -> bool:
+        return any(
+            url == entry
+            or (entry.endswith("/") and url.startswith(entry)
+                and _PLAIN_PATH.fullmatch(url[len(entry):]) is not None)
+            for entry in self.tool_servers
+        )
+
+
+@dataclass(frozen=True)
 class NamespacePolicy:
     classes: frozenset[str]
     organizations: frozenset[UUID]
+    # None: this namespace resolves no EDF at all (fails closed).
+    edf: EdfPolicy | None = None
+    # The RuntimeClass every pod rendered into this namespace must use (a
+    # sandbox such as gVisor). None: not pinned here.
+    runtime_class: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +140,10 @@ class SpokeConfig:
     # One agent request as a whole, its answer included. At most the 10
     # seconds one workload gets in a tick (loop.py).
     agent_timeout_seconds: float = MAX_AGENT_TIMEOUT_SECONDS
+    # The heartbeat (MiraRun ADR-050 Decision 3): how often, and the address
+    # it reports. None: the host name, as the spoke sees itself.
+    heartbeat_seconds: float = 30.0
+    heartbeat_address: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def token(self) -> str:
@@ -101,6 +154,14 @@ class SpokeConfig:
         if not value:
             raise SpokeConfigInvalid("the spoke token file is empty")
         return value
+
+    def served_namespaces(self) -> list[dict[str, Any]]:
+        """What the heartbeat reports: each namespace and its classes."""
+        return [
+            {"namespace": name, "classes": sorted(policy.classes),
+             **({"runtime_class": policy.runtime_class} if policy.runtime_class else {})}
+            for name, policy in sorted(self.namespaces.items())
+        ]
 
     def allows(self, namespace: str, workload_class: str, organization_id: UUID) -> str | None:
         """None when allowed; otherwise why not, for the `refused` report."""
@@ -113,6 +174,9 @@ class SpokeConfig:
             return "this namespace does not serve the intent's organization"
         if workload_class not in self.classes:
             return f"no template for class '{workload_class}'"
+        required = policy.runtime_class
+        if required is not None and self.classes[workload_class].runtime_class_name != required:
+            return f"class '{workload_class}' does not run under RuntimeClass '{required}'"
         return None
 
 
@@ -127,6 +191,12 @@ def load_config(path: str | Path) -> SpokeConfig:
 
 
 def parse_config(raw: dict[str, Any]) -> SpokeConfig:
+    unknown = set(raw) - _TOP_KEYS
+    if unknown:
+        # A warning only: nothing up here narrows what may run, and a config
+        # may be ahead of the image. But `heartbeats:` must not go unnoticed.
+        logger.warning("spoke config: ignoring unknown keys %s",
+                       sorted(str(k) for k in unknown))
     hub = _mapping(raw, "hub")
     url = str(hub.get("url") or "")
     if not url.startswith("https://") and not url.startswith("http://"):
@@ -167,6 +237,13 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
     for name, body in _mapping(raw, "namespaces").items():
         if not _DNS1123.fullmatch(name):
             raise SpokeConfigInvalid(f"namespaces.{name}: not a Kubernetes name")
+        if not isinstance(body, dict):
+            raise SpokeConfigInvalid(f"namespaces.{name} must be a mapping")
+        unknown = set(body) - _NAMESPACE_KEYS
+        if unknown:
+            # A misspelt `runtime_class` must not read as "not pinned".
+            raise SpokeConfigInvalid(
+                f"namespaces.{name}: unknown keys {sorted(str(k) for k in unknown)}")
         allowed = frozenset(body.get("classes") or ())
         if not allowed or not allowed <= set(WORKLOAD_CLASSES):
             raise SpokeConfigInvalid(f"namespaces.{name}.classes must name workload classes")
@@ -176,15 +253,36 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
             raise SpokeConfigInvalid(f"namespaces.{name}.organizations: {exc}") from exc
         if not organizations:
             raise SpokeConfigInvalid(f"namespaces.{name}.organizations must not be empty")
-        namespaces[name] = NamespacePolicy(classes=allowed, organizations=organizations)
+        runtime_class = body.get("runtime_class")
+        if runtime_class is not None and (
+                not isinstance(runtime_class, str) or not _DNS1123.fullmatch(runtime_class)):
+            raise SpokeConfigInvalid(f"namespaces.{name}.runtime_class: not a RuntimeClass name")
+        namespaces[name] = NamespacePolicy(
+            classes=allowed, organizations=organizations, edf=_edf_policy(name, body.get("edf")),
+            runtime_class=runtime_class,
+        )
     if not namespaces:
         raise SpokeConfigInvalid("namespaces: at least one is required")
+    for name, policy in namespaces.items():
+        for workload_class in policy.classes & set(classes):
+            if (policy.runtime_class is not None
+                    and classes[workload_class].runtime_class_name != policy.runtime_class):
+                raise SpokeConfigInvalid(
+                    f"namespaces.{name}.runtime_class is '{policy.runtime_class}' but"
+                    f" classes.{workload_class} runs under"
+                    f" '{classes[workload_class].runtime_class_name}'")
 
     label_keys = frozenset(str(k) for k in raw.get("network_label_keys") or ())
     for key in label_keys:
         if not _LABEL_KEY.fullmatch(key):
             raise SpokeConfigInvalid(f"network_label_keys: '{key}' is not a label key")
 
+    heartbeat = raw.get("heartbeat") or {}
+    if not isinstance(heartbeat, dict):
+        raise SpokeConfigInvalid("heartbeat must be a mapping")
+    address = heartbeat.get("address")
+    if address is not None and (not isinstance(address, str) or not 0 < len(address) <= 255):
+        raise SpokeConfigInvalid("heartbeat.address must be a string of at most 255 characters")
     agent_timeout = float(raw.get("agent_timeout_seconds", MAX_AGENT_TIMEOUT_SECONDS))
     if not 0 < agent_timeout <= MAX_AGENT_TIMEOUT_SECONDS:
         raise SpokeConfigInvalid(
@@ -207,6 +305,42 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         kube_outage_exit_seconds=float(poll.get("kube_outage_exit_seconds", 300)),
         hub_unauthorized_exit_seconds=float(poll.get("hub_unauthorized_exit_seconds", 300)),
         agent_timeout_seconds=agent_timeout,
+        heartbeat_seconds=max(5.0, min(float(heartbeat.get("interval_seconds", 30)), 300.0)),
+        heartbeat_address=address,
+    )
+
+
+def _edf_policy(namespace: str, raw: Any) -> EdfPolicy | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise SpokeConfigInvalid(f"namespaces.{namespace}.edf must be a mapping")
+    unknown = set(raw) - set(_EDF_KEYS)
+    if unknown:
+        raise SpokeConfigInvalid(
+            f"namespaces.{namespace}.edf: unknown keys {sorted(str(k) for k in unknown)}")
+    lists: dict[str, list[str]] = {}
+    for key in _EDF_KEYS:
+        value = raw.get(key) or []
+        if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+            raise SpokeConfigInvalid(f"namespaces.{namespace}.edf.{key} must be a list of strings")
+        lists[key] = value
+    for url in lists["tool_servers"]:
+        # A host is required: "https://" alone would be a prefix of every URL.
+        try:
+            parsed = urlsplit(url)
+            usable = (url.startswith(("https://", "http://")) and bool(parsed.hostname)
+                      and "@" not in parsed.netloc)
+        except ValueError:
+            usable = False
+        if not usable:
+            raise SpokeConfigInvalid(
+                f"namespaces.{namespace}.edf.tool_servers: every entry must be an http(s) URL"
+                " with a host and no user info")
+    return EdfPolicy(
+        presets=frozenset(lists["presets"]),
+        tool_servers=tuple(lists["tool_servers"]),
+        targets=frozenset(lists["targets"]),
     )
 
 

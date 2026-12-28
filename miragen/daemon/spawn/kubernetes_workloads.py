@@ -648,6 +648,18 @@ class KubernetesWorkloadDriver:
                 return item.get("value")
         return None
 
+    def runtime_class(self, namespace: str, name: str, workload_class: str) -> str | None:
+        """The RuntimeClass the unit's own pod template names, or None."""
+        kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
+        unit = self._get(namespace, kind, name)
+        return unit["spec"]["template"]["spec"].get("runtimeClassName") if unit else None
+
+    def profile_yaml(self, namespace: str, name: str) -> str | None:
+        """The profile the unit's agent runs, as its ConfigMap holds it."""
+        configmap = self._get(namespace, "configmaps", profile_configmap_name(name))
+        value = ((configmap or {}).get("data") or {}).get(PROFILE_KEY)
+        return value if isinstance(value, str) else None
+
     def list_managed(self, namespace: str) -> list[ManagedWorkload]:
         selector = f"{MANAGED_BY}={MANAGED_BY_VALUE}"
         found: list[ManagedWorkload] = []
