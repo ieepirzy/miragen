@@ -91,7 +91,8 @@ listed in §6, which the spoke's own driver does not have.
      creation was not answered. The next offer decides then, also when
      nothing was there to delete.
    - The same goes for a generation that takes the place of a Job whose pod
-     was never seen.
+     was never seen. And a Job that is gone before its pod was seen is
+     reported `absent` only one lease later, if no pod has come by then.
    - A generation that is refused is acknowledged at once. `refused` says
      nothing about the pods of the earlier ones: they run on.
    - If the pod is still there when the generation is offered again, one
@@ -359,6 +360,21 @@ older hub), and a `turn`, are not checked against an EDF at all.
 
 The heartbeat advertises the `resolve` capability, and the hub offers
 `resolve` only to a spoke that does.
+
+It advertises `ack-after-pods-gone` too. That promises, of the generations of
+an ephemeral workload that the spoke has acknowledged:
+
+- "When I report a generation as `stopped`, `absent` or `succeeded`, no pod of
+  it or of an earlier generation is left, and none can still come."
+- "When I report it as `pending`, `running` or `failed`, that is so of the
+  earlier generations." A pod of the `failed` one itself may still be shutting
+  down: Kubernetes counts a Job's pod as failed as soon as it is to be deleted,
+  as at the Job's deadline or when its node is drained.
+- "`refused` says nothing about earlier pods."
+
+"Left" is what the API lists, with the limit named in §2. "None can still come"
+is what one more look a lease later has shown, or the pod that the spoke saw: a
+Job here makes only one.
 
 The file is mounted by the cluster's GitOps. Nothing in it comes from the
 hub.

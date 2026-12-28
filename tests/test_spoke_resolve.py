@@ -69,7 +69,7 @@ def _settle(world: World, delivery: dict) -> dict:
 def test_the_heartbeat_advertises_resolve():
     world = _world()
     world.spoke.tick()
-    assert world.hub.heartbeats[0]["capabilities"] == ["resolve"]
+    assert "resolve" in world.hub.heartbeats[0]["capabilities"]
 
 
 def test_an_allowed_edf_is_resolved_with_no_agent_running():

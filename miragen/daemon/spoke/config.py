@@ -243,19 +243,19 @@ class SpokeConfig:
         return self.network_label_keys | (own.network_label_keys if own else frozenset())
 
     def allows_ending(self, namespace: str, workload_class: str, organization_id: UUID,
-                      is_theirs: Callable[[], bool] = lambda: False) -> str | None:
+                      not_theirs: Callable[[], str | None] = lambda: "") -> str | None:
         """None when a workload may be stopped or deleted. Only whose it is
         counts: what this file no longer lets run must still be ended. For an
-        organization that is no longer named here, `is_theirs` says whether
-        the workload in the cluster is its own."""
+        organization that is not named here, `not_theirs` says why the
+        workload in the cluster is not its own, None when it is."""
         policy = self.namespaces.get(namespace)
         if policy is None:
             return "namespace is not served by this spoke"
         if workload_class not in WORKLOAD_CLASSES:
             return f"class '{workload_class}' is not allowed in this namespace"
-        if organization_id not in policy.organizations and not is_theirs():
-            return "this namespace does not serve the intent's organization"
-        return None
+        if organization_id in policy.organizations or (why := not_theirs()) is None:
+            return None
+        return "this namespace does not serve the intent's organization" + why
 
     def allows(self, namespace: str, workload_class: str, organization_id: UUID,
                principal: str | None = None) -> str | None:

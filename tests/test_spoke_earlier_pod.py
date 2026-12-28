@@ -709,6 +709,8 @@ def test_a_new_generation_past_its_deadline_is_still_refused():
 def test_a_job_is_never_made_again_for_an_offer_after_its_deadline():
     """On a lost node for days: its Job ended, and the TTL removed it."""
     world, intent = _world()
+    now = [1000.0]
+    world.spoke.monotonic = lambda: now[0]
     _offer(world, intent, 2, NEXT)
     for attempt in range(2, 5):
         world.k8s.objects["jobs"].clear()
@@ -719,6 +721,8 @@ def test_a_job_is_never_made_again_for_an_offer_after_its_deadline():
     world.spoke.tick()
     _offer(world, intent, 2, NEXT, attempt=5)
     assert (_acked(world)[-1], _jobs_created(world)) == ((2, 5), 2)
+    now[0] += 60  # nobody saw its own pod
+    world.spoke.tick()
     assert _reports(world, 2) == [("apply_failed", None), ("absent", None)]
     assert world.spoke.workloads == {}
 

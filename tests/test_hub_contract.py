@@ -44,6 +44,7 @@ from miragen.daemon.spoke.hub import (
     HubRefused,
     Observation,
 )
+from miragen.daemon.spoke.loop import Spoke
 from miragen.runs import RunStore
 
 pytestmark = pytest.mark.hub_contract
@@ -314,7 +315,7 @@ def test_the_spokes_heartbeat_is_what_the_hub_parses(world):
             "version": "miragen 0.2.0 (abc123def456)",
             "address": "spoke-pod-1:8080",
             "namespaces": config.served_namespaces(),
-            "capabilities": ["resolve"],
+            "capabilities": list(Spoke.capabilities),
             "started_at": NOW.isoformat(),
             "something_newer": {"ignored": True},
         })
@@ -325,7 +326,7 @@ def test_the_spokes_heartbeat_is_what_the_hub_parses(world):
     assert answer["heartbeat_seconds"] == 30
     (kind, sent), = [c for c in service.calls if c[0] == "heartbeat"]
     assert sent["address"] == "spoke-pod-1:8080"
-    assert sent["capabilities"] == ("resolve",)
+    assert sent["capabilities"] == Spoke.capabilities
     assert [n.namespace for n in sent["namespaces"]] == ["agents-sandbox"]
 
 

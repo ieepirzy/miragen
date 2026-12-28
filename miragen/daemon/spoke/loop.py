@@ -214,6 +214,9 @@ _ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopping", "stopped
 # that has restarted since. The time counts only while no offer can have been
 # missed (`Spoke._offers_known_since`).
 _UNOFFERED_SECONDS = 120.0
+# One lease. For so long an ephemeral workload that is gone before its pod was
+# seen is not reported `absent`: a stop waits for its next offer as long.
+_LOOK_AGAIN_SECONDS = 60.0
 
 
 def spoke_version() -> str:
@@ -263,6 +266,7 @@ class TrackedWorkload:
     # Whether it took the place of a Job whose pod was never seen, until its
     # next offer.
     after_unseen: bool = False
+    absent_since: float | None = None  # when its Job was first found gone
 
 
 @dataclass
@@ -389,8 +393,9 @@ class Spoke:
     # `heartbeat.interval_seconds`, or rarely while the hub answers 404.
     _next_heartbeat: float = 0.0
     _heartbeat_supported: bool = True
-    # What the heartbeat reports beyond the base contract.
-    capabilities: tuple[str, ...] = ("resolve",)
+    # What the heartbeat reports beyond the base contract
+    # (docs/design/spoke-pull-mode.md §3).
+    capabilities: tuple[str, ...] = ("resolve", "ack-after-pods-gone")
     version: str = field(default_factory=lambda: spoke_version())
     host_name: Callable[[], str] = socket.gethostname
     started_at: datetime | None = None
@@ -829,22 +834,23 @@ class Spoke:
             if not _LABEL_VALUE.fullmatch(value) or len(value) > 63:
                 return f"network label '{key}' has an invalid value"
             labels[key] = value
-        # Last: whose a workload is, the hub's labels never decide (`_is_theirs`).
+        # Last: whose a workload is, the hub's labels never decide (`_not_theirs`).
         return {**labels, **own}
 
-    def _is_theirs(self, intent: ClaimedIntent) -> bool:
-        """Whether the workload is the intent's organization's: everything the
-        cluster has under its name says so. When nothing is left, what it said
-        before counts: ending a workload takes several looks."""
+    def _not_theirs(self, intent: ClaimedIntent) -> str | None:
+        """Why the workload is not the intent's organization's. It is, None,
+        when everything the cluster has under its name says so. When nothing
+        is left, what it said before counts: an end takes several looks."""
         workload = (intent.namespace, intent.organization_id, intent.intent_id)
         found = self.driver.labels_of(intent.namespace, workload_name(intent.intent_id),
                                       intent.workload_class)
         if not found:
-            return workload in self._theirs
+            return None if workload in self._theirs else (
+                ", and nothing is there under the workload's name to show whose it is")
         if any(labels.get(ORGANIZATION_LABEL) != intent.organization_id.hex for labels in found):
-            return False
+            return ", and what is there under the workload's name lacks its label"
         self._theirs.add(workload)
-        return True
+        return None
 
     def _apply_failed(self, intent: ClaimedIntent, reason: str) -> None:
         """Not acknowledged: the hub offers this generation again when the
@@ -930,7 +936,7 @@ class Spoke:
         else:
             reason = self.config.allows_ending(
                 intent.namespace, intent.workload_class, intent.organization_id,
-                functools.partial(self._is_theirs, intent))
+                functools.partial(self._not_theirs, intent))
         if reason is not None:
             self._refuse(intent, reason)
             return
@@ -1027,7 +1033,8 @@ class Spoke:
             attempt=intent.attempt,
             offered_at=self.monotonic(),
             after_unseen=not (earlier is not None and earlier.pod_seen) and (
-                replaced or (looked is not None and looked.generation != intent.generation)),
+                replaced or (earlier is not None if looked is None
+                             else looked.generation != intent.generation)),
         )
         # Tracked before the ack: if the ack's answer is lost, the workload is
         # still watched, and the ack is retried.
@@ -1091,8 +1098,15 @@ class Spoke:
         # here if the Job is gone: without either it would be started again.
         since = max(tracked.offered_at, self._offers_known_since)
         acked = tracked.acked or self.monotonic() - since >= _UNOFFERED_SECONDS
-        if status.phase == "absent" and tracked.workload_class == "ephemeral" and not acked:
-            return False
+        if status.phase != "absent":
+            tracked.absent_since = None
+        elif tracked.workload_class == "ephemeral":
+            if tracked.absent_since is None:
+                tracked.absent_since = self.monotonic()
+            # As in `_end`: the cluster may still make a pod nobody has seen.
+            if not acked or not tracked.pod_seen and (
+                    self.monotonic() - tracked.absent_since < _LOOK_AGAIN_SECONDS):
+                return False
         ended = status.terminal and acked
         if status.phase == tracked.last_phase:
             return ended

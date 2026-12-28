@@ -14,6 +14,8 @@ from tests.test_spoke_earlier_pod import DELETED, STOPPED, _acked, _offer, _repo
 from tests.test_spoke_pull_mode import OTHER, TENANT, World, _config
 
 CLASSES = ["ephemeral", "persistent"]
+NOTHING_THERE = ("this namespace does not serve the intent's organization, and nothing is"
+                 " there under the workload's name to show whose it is")
 
 
 def _taken_off(workload_class: str) -> tuple[World, dict, str]:
@@ -99,6 +101,9 @@ def test_what_is_not_shown_to_be_its_own_is_not_ended(workload_class, desired, s
     before = len(world.timeline)
     _offer(world, intent, 2, desired)
     assert _phases(world, 2) == ["refused"] and _untouched(world, name, before)
+    assert world.hub.reports[-1][1]["reason"] == (
+        "this namespace does not serve the intent's organization, and what is there"
+        " under the workload's name lacks its label")
 
 
 @pytest.mark.parametrize("workload_class", CLASSES)
@@ -124,6 +129,18 @@ def test_nothing_there_under_that_name_is_refused(desired):
     world.offer(organization_id=str(OTHER), **desired)
     world.spoke.tick()
     assert _phases(world, 1) == ["refused"]
+    assert world.hub.reports[-1][1]["reason"] == NOTHING_THERE
+
+
+def test_an_end_that_a_restarted_spoke_refuses_says_why():
+    """It forgot whose the workload was, and nothing is left to show it."""
+    world, intent, _ = _taken_off("ephemeral")
+    _offer(world, intent, 2, STOPPED)
+    _restart(world)
+    world.k8s.objects["pods"].clear()
+    _offer(world, intent, 2, STOPPED, attempt=2)
+    assert _phases(world, 2) == ["refused"]
+    assert world.hub.reports[-1][1]["reason"] == NOTHING_THERE
 
 
 @pytest.mark.parametrize("changes", [{"namespace": "kube-system"}, {"workload_class": "builder"}])
