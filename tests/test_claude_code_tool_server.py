@@ -99,6 +99,40 @@ async def test_a_status_that_cannot_be_read_ends_the_run(env, statuses):  # noqa
     assert FakeClient.instances[0].prompts == []
 
 
+@pytest.mark.parametrize("during", ["the pause", "a status request", "the second listing"])
+async def test_a_stop_during_the_wait(env, statuses, monkeypatch, during):  # noqa: F811
+    """At once, with nothing sent to the model, and the next turn runs."""
+    monkeypatch.setattr(claude_code, "TOOL_SERVER_WAIT_S", 30.0)
+    asked = statuses({**CONNECTED, "tools": []} if during == "the second listing" else PENDING)
+    h, waiting = env.harness(profile(TOOLS)), asyncio.Event()
+
+    async def hang(*args, **kwargs):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patch:
+        if during == "the pause":
+            patch.setattr(claude_code, "TOOL_SERVER_POLL_S", 30.0)
+        elif during == "a status request":
+            patch.setattr(FakeClient, "get_mcp_status", hang)
+        else:
+            h.gateway._upstreams["docs"].failed_until = 1.0
+            patch.setattr(h.gateway, "_upstream_tools", hang)
+        run = asyncio.create_task(h.run(turn("hi")))
+        async with asyncio.timeout(5):
+            while not (asked if during == "the pause" else waiting.is_set()):
+                await asyncio.sleep(0.01)
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+    assert FakeClient.instances[0].prompts == [] and not h.gateway._active
+    asked.clear()
+    statuses(CONNECTED)
+    async with asyncio.timeout(5):
+        assert (await h.run(turn("again", run_id="r2"))).output == "echo: again"
+    assert [p for c in FakeClient.instances for p in c.prompts] == ["again"]
+
+
 async def test_a_connected_server_without_tools_ends_the_run(env, statuses):  # noqa: F811
     statuses({**CONNECTED, "tools": []})
     with pytest.raises(ClaudeCodeHarnessError, match=r"lists no tools \(none from: docs\)"):
