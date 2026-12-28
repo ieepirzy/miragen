@@ -1658,6 +1658,9 @@ class Spoke:
             else:
                 self._hold("result", delivery_id)
             logger.warning("turn result for %s: %s", delivery_id, exc)
+        except AgentAnswerTooLarge as exc:
+            self._hold("result", delivery_id)
+            logger.warning("reading turn %s failed: %s", pending.turn_id, exc)
         except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
                 SpawnOperationFailed) as exc:
             logger.warning("reading turn %s failed: %s", pending.turn_id, exc)
@@ -1725,7 +1728,9 @@ class Spoke:
         except HubUnavailable:
             raise
         except Exception:  # noqa: BLE001 - one item's, whatever it is
+            # Tried again, for as long as `_drain_runs` gives a run.
             self._unforeseen("run", key)
+            return False
         self.runs.pop(key, None)
         return True
 

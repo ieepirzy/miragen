@@ -274,6 +274,40 @@ def test_a_deletion_that_fails_is_tried_less_and_less_often():
     assert _relayed(world, agents.good)
 
 
+def test_a_turns_record_too_large_to_read_is_asked_for_less_and_less_often():
+    world, _, hosts = _fleet(2)
+    agents = Agents(world, hosts, lambda path, text: text)
+    _finished_turn(world)
+    tried: list[float] = []
+
+    def too_large(*args, **kwargs):
+        tried.append(agents.now)
+        raise AgentAnswerTooLarge("over the limit")
+
+    world.spoke.agents.get_turn = too_large
+    _run(world, agents, ticks=20)
+    assert 3 <= len(tried) <= 7
+    assert _relayed(world, agents.good)
+
+
+def test_last_events_survive_one_unforeseen_failure():
+    world, _, hosts = _fleet(1)
+    (key, run), = world.spoke.runs.items()
+    before = len(world.hub.pages)
+    world.agent.events = [{"seq": 1, "type": "e"}]
+    pump = world.spoke._pump
+
+    def failing(*args):
+        world.spoke._pump = pump
+        raise ZeroDivisionError
+
+    world.spoke._pump = failing
+    assert not world.spoke._drain_run(key, run)
+    assert key in world.spoke.runs
+    assert world.spoke._drain_run(key, run)
+    assert len(world.hub.pages) > before and world.spoke.runs == {}
+
+
 # -- size -------------------------------------------------------------------
 
 def test_pages_kept_for_a_later_tick_have_a_limit_together(monkeypatch):
