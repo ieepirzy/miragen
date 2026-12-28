@@ -68,6 +68,10 @@ _UPSTREAM_TOOLS_TTL_S = 300.0
 # A server that failed to list its tools isn't asked again for this long, so
 # an unreachable (e.g. not yet deployed) server doesn't slow every turn.
 _UPSTREAM_BACKOFF_S = 120.0
+# How long an `optional` server may take to list its tools. The servers are
+# listed in turn, and a harness waits only so long for the whole list: an
+# optional one that never answers must not cost it the others.
+_OPTIONAL_LISTING_S = 5.0
 # Capabilities a gateway harness can carry. Others (WebSearch, Thinking, Peer,
 # custom PydanticAI capabilities) configure PydanticAI itself and mean
 # nothing to a foreign harness; a profile naming them fails loudly.
@@ -415,8 +419,9 @@ class ToolGateway:
         if not again and time.monotonic() < up.failed_until:
             raise RuntimeError(f"{up.name} unreachable recently; backing off")
         try:
-            async with self._session(up) as session:
-                listed = await session.list_tools()
+            async with asyncio.timeout(_OPTIONAL_LISTING_S if up.optional else None):
+                async with self._session(up) as session:
+                    listed = await session.list_tools()
         except Exception:
             up.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
             if up.auth is not None:
