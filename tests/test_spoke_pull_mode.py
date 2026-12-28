@@ -73,7 +73,7 @@ class World:
             if request.method != "GET":
                 self.timeline.append(("k8s", f"{request.method} {request.url.path}"))
             for fragment in self.k8s_fail:
-                if fragment in request.url.path:
+                if fragment in f"{request.method} {request.url.path}":
                     return httpx.Response(500, json={"message": "injected"})
             return original(request)
 

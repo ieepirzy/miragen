@@ -120,15 +120,20 @@ class FakeKubernetes:
         kind = "jobs" if workload in self.objects["jobs"] else "statefulsets"
         owner = self.objects[kind][workload]
         name = f"{workload}-{uid}"
+        template = owner["spec"]["template"]["metadata"]
         self.objects["pods"][name] = {
             "metadata": {"name": name, "uid": uid,
                          "labels": {"miragen.io/workload": workload},
+                         # As they are now: a later change is for the next pod.
+                         "annotations": dict(template["annotations"]),
                          "ownerReferences": [{"kind": owner["kind"], "name": workload,
                                               "uid": owner["metadata"]["uid"],
                                               "controller": True}]},
             "status": {
                 "phase": phase,
                 "podIP": ip,
+                "conditions": [{"type": "Ready",
+                                "status": "True" if phase == "Running" else "False"}],
                 "containerStatuses": [{"name": "agent", "state": state or {}}],
             },
         }

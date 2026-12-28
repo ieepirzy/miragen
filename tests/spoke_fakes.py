@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -99,6 +100,8 @@ class StrictHub:
         # False: a hub from before the heartbeat route (MiraRun ADR-050), 404.
         self.heartbeat_route = True
         self.heartbeats: list[dict] = []
+        # What happens at the hub while a claim of deliveries waits for one.
+        self.while_waiting: Callable[[], None] | None = None
 
     def _injected(self, kind: str) -> int | None:
         planned = self.fail.get(kind)
@@ -168,6 +171,9 @@ class StrictHub:
         if path == "intents/claim":
             out, self.intents = self.intents[:limit], self.intents[limit:]
             return httpx.Response(200, json={"intents": out})
+        if self.while_waiting is not None:
+            happens, self.while_waiting = self.while_waiting, None
+            happens()
         out, self.deliveries = self.deliveries[:limit], self.deliveries[limit:]
         for item in out:
             self.claimed[item["delivery_id"]] = item
