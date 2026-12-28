@@ -13,7 +13,7 @@ from typing import Any
 from graph_exec import filters
 from graph_exec.limits import DEFAULT
 
-BUILT_IN = ("read", "list", "search")
+BUILT_IN = ("read", "list", "search", "git")
 MAX_ARG = 200
 _UP = re.compile(r"(?<!\.)\.\.(?:/|\Z)")  # not "./...", nor "main..topic"
 

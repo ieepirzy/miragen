@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from graph_exec.limits import DEFAULT, Limits
-from graph_exec.local import files, procs
+from graph_exec.local import files, git, procs
 from graph_exec.local.config import Command, Config, ConfigError
 from graph_exec.local.paths import Paths, Refused, Wrong
 from graph_exec.protocol import ToolCall, ToolResult, ToolTraits
@@ -32,6 +33,8 @@ _ABOUT = {
     "list": "list {path?, glob?, depth?}: files and folders/",
     "search": "search {pattern, path?, glob?, files?, ignore_case?, context?}: ripgrep, "
               "path:line:text; files: true gives only paths",
+    "git": f"git {{args, cwd?}}: read-only {', '.join(git.COMMANDS)}; e.g. "
+           '{"args":["log","--oneline","-5"]}',
 }
 
 
@@ -44,9 +47,9 @@ class LocalTools:
             if file and self.paths.holds(file):
                 raise ConfigError(f"{file} is in a folder the agent works in, or leads through one, "
                                   "so the agent could change it: move it out of there")
-        self._rg = shutil.which("rg")
-        if self._rg and self.paths.holds(Path(self._rg)):
-            self._rg = None  # a project's own .venv/bin can be on the PATH
+        self._rg, self._git = self._program("rg"), self._program("git")
+        if self.paths.holds(Path(tempfile.gettempdir()) / "x"):
+            self._git = None  # its private folder would not be private
         self._log = config.log
         # For all graphs together; each one has a limit of its own, too.
         self._programs = asyncio.Semaphore(limits.max_parallel)
@@ -55,9 +58,17 @@ class LocalTools:
                         "list": ToolTraits(read_only=True, parameters=files.LIST)}
         if self._rg:
             self._traits["search"] = ToolTraits(read_only=True, parameters=files.SEARCH)
+        if self._git:
+            self._traits["git"] = ToolTraits(read_only=True, parameters=git.SCHEMA)
         for one in self.commands.values():
             self._traits[one.name] = ToolTraits(
                 read_only=one.read_only, parameters=_COMMAND if one.args or one.flags else _NO_ARGS)
+
+    def _program(self, name: str) -> str | None:
+        """Where it is; not if that is in a folder the agent works in: a
+        project's own .venv/bin can be on the PATH."""
+        found = shutil.which(name)
+        return found if found and not self.paths.holds(Path(found)) else None
 
     @property
     def names(self) -> list[str]:
@@ -117,6 +128,9 @@ class LocalTools:
         async with self._programs:
             if tool == "search" and self._rg:
                 return await files.search(self.paths, self._rg, self._env, args, keep)
+            if tool == "git" and self._git:
+                return await git.git(self.paths, self._git, _strings(args.get("args")),
+                                     str(args.get("cwd") or "."), keep)
             if (command := self.commands.get(tool)) is not None:
                 return await self._command(command, _strings(args.get("args")), keep)
         raise Refused(f"there is no tool '{tool}' here")

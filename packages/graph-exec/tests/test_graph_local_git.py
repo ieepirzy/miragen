@@ -1,0 +1,835 @@
+"""The git tool reads the repository it was given, starts nothing, and never
+shows git the repository's own settings."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+from graph_exec import ToolCall, run_graph
+from graph_exec.local import git as git_tool
+from graph_exec.local.config import Config
+from graph_exec.local.git import COMMANDS
+from graph_exec.local.tools import LocalTools
+
+SECRET = "hunter2"
+ENV = {"PATH": os.environ["PATH"], "HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": os.devnull,
+       "GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.com", "GIT_COMMITTER_NAME": "A",
+       "GIT_COMMITTER_EMAIL": "a@example.com", "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+       "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
+
+
+def sh(folder: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=folder, env=ENV, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def make(folder: Path) -> Path:
+    folder.mkdir(parents=True)
+    sh(folder, "init", "-q", "-b", "main")
+    (folder / "a.py").write_text("first\n")
+    (folder / ".env").write_text("KEY=hunter2\n")
+    (folder / "docs").mkdir()
+    (folder / "docs/x.md").write_text("x\n")
+    sh(folder, "add", "-A")
+    sh(folder, "commit", "-qm", "start")
+    (folder / "a.py").write_text("first\nsecond\n")
+    (folder / ".env").write_text("KEY=hunter3\n")
+    sh(folder, "commit", "-qam", "both")
+    (folder / ".env").write_text("KEY=hunter4\n")
+    sh(folder, "commit", "-qam", "only the secret")
+    return folder
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return make(tmp_path / "project")
+
+
+@pytest.fixture
+def tools(repo):
+    return LocalTools(Config(roots=(repo,)))
+
+
+async def git(tools, *args, **more):
+    return await tools.call(ToolCall("git", {"args": list(args), **more}, "g", "n", None, ""))
+
+
+async def ok(tools, *args, **more):
+    result = await git(tools, *args, **more)
+    assert result.status == "ok", (args, result)
+    return result.text
+
+
+async def test_the_usual_questions(tools, repo):
+    assert [line[8:] for line in (await ok(tools, "log", "--oneline", "-2")).splitlines()] \
+        == ["only the secret", "both"]
+    assert len((await ok(tools, "log", "-n", "1", "--format", "%H")).strip()) == 40
+    assert "+second" in await ok(tools, "show", "HEAD~1")
+    assert "a.py | 1 +" in await ok(tools, "diff", "--stat", "HEAD~2..HEAD")
+    assert "second" in await ok(tools, "blame", "-L", "2,2", "a.py")
+    assert await ok(tools, "ls-files", "docs") == "docs/x.md\n"
+    assert await ok(tools, "branch", "--show-current") == "main\n"
+    assert "* main" in await ok(tools, "branch")
+    assert await ok(tools, "show", "HEAD~2:a.py") == "first\n"
+    (repo / "new.txt").write_text("")
+    (repo / "työ.txt").write_text("")
+    assert await ok(tools, "status", "-sb") == "## main\n?? new.txt\n?? työ.txt\n"
+
+
+async def test_paths_with_and_without_dashes(tools, repo):
+    for args in (["a.py"], ["HEAD", "a.py"], ["--", "a.py"], ["HEAD", "--", "a.py"]):
+        assert len((await ok(tools, "log", "--oneline", *args)).splitlines()) == 2
+    assert await ok(tools, "log", "--oneline", "x.md", cwd="docs")
+    assert await ok(tools, "log", "--oneline", "--", "../a.py", cwd="docs")
+    result = await git(tools, "log", "nowhere")
+    assert (result.status, result.reason) == ("failed", "git log: 'nowhere' is not a commit, branch "
+                                                        'or tag. Put paths after "--"')
+
+
+async def test_refused_files_are_left_out_and_named(tools, repo):
+    for args in (["show", "HEAD~1"], ["show", "HEAD~2"], ["diff", "HEAD~2", "HEAD"],
+                 ["diff", "HEAD~2...HEAD"], ["show", "HEAD"], ["show", "HEAD", "HEAD~1"],
+                 ["show", "--stat", "HEAD~1"], ["diff", "--stat", "HEAD~1"]):
+        text = await ok(tools, *args)
+        assert text.startswith("[not shown, this server does not read them: .env]\n"), args
+        assert "hunter" not in text and "KEY" not in text, args
+    (repo / ".env").write_text("KEY=hunter5\n")
+    for args in (["diff"], ["diff", "HEAD"]):
+        assert "hunter" not in await ok(tools, *args)
+    sh(repo, "add", "-A")
+    assert "hunter" not in await ok(tools, "diff", "--cached")
+    sh(repo, "commit", "-qm", "new key")
+    sh(repo, "mv", ".env", "config.txt")
+    sh(repo, "commit", "-qm", "move")
+    text = await ok(tools, "show", "HEAD")
+    assert "-KEY=hunter" not in text and text.startswith("[not shown, this server does not read them: .env]\n")
+
+
+async def test_a_refused_file_that_got_another_name_is_still_left_out(tools, repo):
+    """git shows a rename as one change, under the new name."""
+    rest = "".join(f"line {i}\n" for i in range(20))
+    (repo / ".env").write_text(f"KEY=old-secret\n{rest}")
+    sh(repo, "commit", "-qam", "longer")
+    sh(repo, "mv", ".env", "config.txt")
+    (repo / "config.txt").write_text(f"KEY=none\n{rest}")
+    sh(repo, "commit", "-qam", "move")
+    assert "old-secret" in sh(repo, "show", "HEAD"), "git does not see a rename here"
+    for args in (["show", "HEAD"], ["show", "-M", "HEAD"], ["diff", "HEAD~1"]):
+        text = await ok(tools, *args)
+        assert "KEY=none" in text and "old-secret" not in text
+
+
+async def test_a_merge_does_not_show_them_either(tools, repo):
+    sh(repo, "checkout", "-qb", "side", "HEAD~1")
+    (repo / ".env").write_text("KEY=hunter6\n")
+    (repo / "a.py").write_text("first\nside\n")
+    sh(repo, "commit", "-qam", "side")
+    sh(repo, "checkout", "-q", "main")
+    subprocess.run(["git", "merge", "side"], cwd=repo, env=ENV, capture_output=True, check=False)
+    (repo / ".env").write_text("KEY=hunter7\n")
+    assert "hunter" not in await ok(tools, "diff")  # in the middle of the conflict
+    (repo / "a.py").write_text("first\nmerged\n")
+    sh(repo, "commit", "-qam", "merge")
+    text = await ok(tools, "show", "HEAD")
+    assert "merged" in text and "hunter" not in text
+
+
+async def test_a_blob_is_not_shown_by_its_id(tools, repo):
+    blob = sh(repo, "rev-parse", "HEAD:.env")
+    other = sh(repo, "rev-parse", "HEAD~1:.env")
+    sh(repo, "tag", "harmless", blob)
+    for args in (["show", blob], ["show", blob[:9]], ["show", "harmless"], ["diff", blob, other],
+                 ["diff", f"{blob}..{other}"], ["show", "HEAD", blob], ["show", "HEAD^{tree}"]):
+        result = await git(tools, *args)
+        assert result.status == "failed" and "hunter" not in result.text + result.reason, args
+
+
+@pytest.mark.parametrize("args", [
+    ["show", "HEAD:.env"], ["show", "HEAD:./.env"], ["show", "HEAD:docs/../.env"],
+    ["blame", ".env"], ["blame", "HEAD", "--", ".env"], ["diff", "HEAD~1", "--", ".env"],
+    ["log", "--", "../../outside"], ["blame", "../other/a.py"],
+])
+async def test_paths_are_held_to_the_same_rule(tools, args):
+    result = await git(tools, *args)
+    assert result.status in ("denied", "failed") and "hunter" not in result.text
+
+
+@pytest.mark.parametrize("args", [
+    ["push"], ["commit", "-m", "x"], ["checkout", "main"], ["config", "-l"], ["-c", "a=b", "log"],
+    ["branch", "new"], ["branch", "--", "new"], ["branch", "-D", "main"], ["branch", "-m", "x"], ["log", "--output=x"],
+    ["diff", "--output", "x"], ["show", "--ext-diff"], ["show", "--textconv"], ["diff", "--no-index"],
+    ["log", "-p"], ["log", "--format=%GG"], ["log", "--format=%(describe)"], ["log", "--show-signature"],
+    ["blame", "--contents", "/etc/hostname", "a.py"], ["ls-files", "--with-tree=HEAD"],
+    ["log", "-S", "x"], ["show", "--format=%(trailers)"], ["log", "--stdin"], ["diff", "-O/etc/passwd"],
+    ["log", "-n", "1;x"], ["log", "--exec-path=/tmp"], ["status", "--ignored=x"],
+    ["blame", "--ignore-revs-file=/etc/passwd", "a.py"], ["diff", "-wp1"],
+])
+async def test_everything_else_is_refused(tools, repo, args):
+    before = sh(repo, "for-each-ref")
+    result = await git(tools, *args)
+    assert result.status == "denied" and not result.text
+    assert sh(repo, "for-each-ref") == before and not (repo / "x").exists()
+
+
+EVERY = [
+    ["log", "-3", "--stat"], ["log", "--format=%H %an"], ["show", "HEAD~1"], ["diff"],
+    ["diff", "HEAD~2", "HEAD"], ["diff", "--cached"], ["blame", "a.py"], ["status"], ["status", "-s"],
+    ["ls-files", "-m"], ["ls-files", "--others", "--exclude-standard"], ["branch", "-vv"],
+    ["show", "HEAD:a.py"], ["diff", "--stat"], ["diff", "--word-diff"], ["diff", "HEAD"],
+    ["diff", "--name-only"],
+]
+
+
+def signed(repo: Path, tmp_path: Path, name: str = "gpg.sh") -> Path:
+    """A commit with a signature, and the program that git would check it
+    with. Returns the mark it leaves."""
+    program, mark = tmp_path / name, tmp_path / "verified"
+    program.write_text("#!/bin/sh\ncat >/dev/null\n"
+                       f"case \"$*\" in *--verify*) touch {mark};; esac\n"
+                       "printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'\n"
+                       "echo '[GNUPG:] SIG_CREATED ' >&2\n")
+    program.chmod(0o755)
+    sh(repo, "-c", f"gpg.program={program}", "commit", "--allow-empty", "-qSkey", "-m", "signed")
+    return mark
+
+
+async def test_a_signature_does_not_start_a_program(tools, repo, tmp_path):
+    mark = signed(repo, tmp_path)
+    for key, value in {"gpg.program": str(tmp_path / "gpg.sh"), "log.showSignature": "true",
+                       "format.pretty": "%H %s %G?", "pretty.short2": "%H %GS",
+                       "branch.sort": "signature"}.items():
+        sh(repo, "config", key, value)
+    # The commit is shown although no file in it is.
+    for args in (["log", "-n", "1"], ["show", "HEAD"], ["show", "-s", "HEAD"], ["branch", "-v"]):
+        assert "signed" in await ok(tools, *args)
+        assert not mark.exists(), args
+    for args in (["log", "-1", "--pretty=short2"], ["log", "-1", "--format=%+G?"], ["log", "-1", "--format=%-GG"],
+                 ["log", "-1", "--format=% G?"], ["log", "-1", "--format=%+(describe)"],
+                 ["branch", "--sort=signature"], ["branch", "--sort", "signature:grade"]):
+        assert (await git(tools, *args)).status == "denied", args
+    assert not mark.exists()
+    sh(repo, "log", "-n", "1")
+    assert mark.exists(), "nothing to be stopped here"
+
+
+async def test_gpg_would_not_start_even_if_a_format_got_through(repo, tmp_path, monkeypatch):
+    mark = signed(repo, tmp_path, "gpg")
+    monkeypatch.setattr(os, "defpath", f"{tmp_path}:{os.defpath}")
+    monkeypatch.setitem(git_tool.COMMANDS, "log", git_tool.Command({**COMMANDS["log"].flags, "--format": ".*"}))
+    assert "signed" in await ok(LocalTools(Config(roots=(repo,))), "log", "-1", "--format=%s %G?")
+    assert not mark.exists()
+
+
+async def test_a_repository_cannot_start_a_program(tools, repo, tmp_path, monkeypatch):
+    """Its configuration names one wherever git takes one."""
+    mark = tmp_path / "started"
+    script = tmp_path / "program"
+    script.write_text(f'#!/bin/sh\necho "$0 $*" >> {mark}\ncat "$1" 2>/dev/null\nexit 0\n')
+    script.chmod(0o755)
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    for name in ("post-index-change", "fsmonitor-watchman", "reference-transaction"):
+        (hooks / name).write_text(script.read_text())
+        (hooks / name).chmod(0o755)
+    for key, value in {
+        "core.fsmonitor": script, "core.hooksPath": hooks, "core.pager": script, "pager.log": script,
+        "pager.diff": script, "diff.external": script, "diff.own.command": script,
+        "diff.own.textconv": script, "filter.a=b.clean": script, "filter.a=b.smudge": script,
+        "filter.a=b.required": "true", "filter.p.process": script, "gpg.program": script,
+        "log.showSignature": "true", "alias.log": f"!{script}", "core.editor": script,
+        "status.submoduleSummary": "true", "diff.submodule": "log", "core.askPass": script,
+        "core.sshCommand": script, "core.alternateRefsCommand": script,
+    }.items():
+        # `git config` would take the = as the end of the key.
+        env = {**ENV, "GIT_EDITOR": "true"}
+        subprocess.run(["git", "config", key, str(value)], cwd=repo, env=env, check=True)
+    (repo / ".gitattributes").write_text("*.py diff=own filter=a=b\n*.md filter=p\n")
+    (repo / "a.py").write_text("first\nchanged\n")
+    (repo / "docs/x.md").write_text("changed\n")
+    monkeypatch.setenv("GIT_EXTERNAL_DIFF", str(script))
+    monkeypatch.setenv("GIT_PAGER", str(script))
+
+    subprocess.run(["git", "diff"], cwd=repo, env={**ENV, "GIT_CONFIG_NOSYSTEM": "1"},
+                   capture_output=True, check=False)
+    assert mark.exists(), "this repository should start programs when git is run as usual"
+    mark.unlink()
+
+    assert {args[0] for args in EVERY} == set(COMMANDS)
+    for args in EVERY:
+        result = await git(tools, *args)
+        assert result.status == "ok", (args, result)
+        assert not mark.exists(), (args, mark.read_text())
+
+
+QUOTED_BY_GIT = ["objects/info/alternates", "shallow", "info/grafts", "packed-refs", "refs/heads/zz", "HEAD",
+                 "config", "config.worktree", "info/attributes", "info/exclude", "index", "commondir",
+                 "ORIG_HEAD", "logs/HEAD", "refs/heads/main"]
+
+
+@pytest.mark.parametrize("how", ["a link", "its text"])
+@pytest.mark.parametrize("name", QUOTED_BY_GIT)
+async def test_the_text_of_another_file_does_not_come_back(tools, repo, tmp_path, name, how):
+    """git quotes a line it does not understand, whichever file it is from."""
+    other = tmp_path / "other"
+    other.write_text(f"{SECRET}line1\nline2 = {SECRET}/x\n")
+    file = repo / ".git" / name
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.unlink(missing_ok=True)
+    if how == "a link":
+        file.symlink_to(other)
+    else:
+        shutil.copy(other, file)
+    for args in (*EVERY, ["show", "HEAD:nope"], ["log", "nosuch"], ["diff", "--", "nope"], ["blame", "nope.py"],
+                 ["show", "zz"]):
+        result = await git(tools, *args)
+        assert SECRET not in result.text + result.reason, args
+
+
+@pytest.mark.parametrize("key", [
+    "include.path", "core.attributesFile", "core.excludesFile", "mailmap.file", "diff.orderFile",
+    "blame.ignoreRevsFile", "commit.template", "core.notesRef"])
+async def test_a_configured_file_is_not_read(tools, repo, tmp_path, key):
+    (tmp_path / "private").write_text(f"{SECRET}\n")
+    sh(repo, "config", key, str(tmp_path / "private"))
+    for args in EVERY:
+        assert SECRET not in await ok(tools, *args)
+
+
+async def test_the_users_and_the_callers_settings_do_not_count(repo, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / "git").mkdir(parents=True)
+    (home / ".gitconfig").write_text("[format]\n\tpretty = FROM-HOME\n")
+    (home / "git/config").write_text("[format]\n\tpretty = FROM-XDG\n")
+    (home / "git/ignore").write_text("new.txt\n")
+    (repo / "new.txt").write_text("")
+    for key, value in {"HOME": str(home), "XDG_CONFIG_HOME": str(home), "GIT_CONFIG_COUNT": "1",
+                       "GIT_CONFIG_KEY_0": "format.pretty", "GIT_CONFIG_VALUE_0": "FROM-ENV",
+                       "GIT_TRACE": str(tmp_path / "trace"), "GIT_DIR": "/nonexistent",
+                       "GIT_EXTERNAL_DIFF": "false"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    tools = LocalTools(Config(roots=(repo,)))
+    assert "only the secret" in await ok(tools, "log", "-1") and "+second" in await ok(tools, "show", "HEAD~1")
+    assert await ok(tools, "status", "-s") == "?? new.txt\n"
+    assert not (tmp_path / "trace").exists()
+
+
+async def test_a_submodules_configuration_is_not_used(repo, tmp_path):
+    inner = make(tmp_path / "inner")
+    sh(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner), "sub")
+    sh(repo, "commit", "-qm", "sub")
+    mark = tmp_path / "started"
+    for key in ("core.fsmonitor", "filter.p.clean", "filter.p.process"):
+        sh(repo / "sub", "config", key, f"touch {mark}; false")
+    (repo / "sub/.gitattributes").write_text("* filter=p\n")
+    (repo / "sub/a.py").write_text("changed in sub\n")
+    tools = LocalTools(Config(roots=(repo,)))
+    for args in EVERY:
+        await ok(tools, *args)
+        assert not mark.exists(), args
+
+
+async def test_nothing_is_written(tools, repo):
+    # `status` and `diff` would like to write the file's new time to the index.
+    # Not touch(): git may look at whole seconds only.
+    os.utime(repo / "a.py", (1, 1))
+    before = {path: path.stat().st_mtime_ns for path in repo.rglob("*")}
+    for args in EVERY:
+        await ok(tools, *args)
+        assert {path: path.stat().st_mtime_ns for path in repo.rglob("*")} == before, args
+    assert await ok(tools, "diff") == ""
+    sh(repo, "diff")
+    assert (repo / ".git/index").stat().st_mtime_ns != before[repo / ".git/index"], "git had no wish to write"
+
+
+async def test_a_file_as_new_as_the_index_is_looked_into(tools, repo):
+    """The copy of the index has the time of the original: else git takes a
+    file that was changed at once, to the same length, for unchanged."""
+    file = repo / "a.py"
+    file.write_text("first\nSECOND\n")
+    now = int(time.time()) - 100
+    os.utime(file, (now, now))
+    sh(repo, "add", "a.py")
+    before = file.stat()
+    with open(file, "r+") as same:  # the same inode and length
+        same.write("first\nsECOND\n")
+    os.utime(file, (now, now))
+    os.utime(repo / ".git/index", (now, now))
+    assert file.stat().st_ino == before.st_ino
+    sh(repo, "config", "core.trustctime", "false")
+    assert "+sECOND" in await ok(tools, "diff")
+
+
+async def test_a_repository_above_the_root_is_not_used(repo):
+    tools = LocalTools(Config(roots=(repo / "docs",)))
+    result = await git(tools, "log")
+    assert result.status == "failed" and "there is no git repository" in result.reason
+
+
+async def test_a_folder_cannot_point_at_another_repository(repo, tmp_path):
+    other = make(tmp_path / "other")
+    sh(other, "worktree", "add", "-q", str(tmp_path / "their-tree"), "-b", "theirs")
+    tools = LocalTools(Config(roots=(repo,)))
+
+    pointer = repo / "pointer"
+    pointer.mkdir()
+    fake = repo / "fake"
+    fake.mkdir()
+    (fake / "HEAD").write_text("ref: refs/heads/main\n")
+    for target in (other / ".git", other / ".git/worktrees/their-tree"):
+        (pointer / ".git").write_text(f"gitdir: {target}\n")
+        result = await git(tools, "show", "main:a.py", cwd="pointer")
+        assert result.status in ("denied", "failed") and "first" not in result.text
+
+    (pointer / ".git").unlink()
+    (pointer / ".git").symlink_to(other / ".git")
+    assert (await git(tools, "show", "main:a.py", cwd="pointer")).status in ("denied", "failed")
+
+    (pointer / ".git").unlink()
+    (pointer / ".git").write_text("gitdir: ../fake\n")
+    (fake / "commondir").write_text(f"{other / '.git'}\n")
+    assert (await git(tools, "show", "main:a.py", cwd="pointer")).status in ("denied", "failed")
+
+    # Not a repository of its own, but it leads to one that is in the root.
+    sh(other, "worktree", "add", "-q", "--detach", str(tmp_path / "tree"))
+    outside = other / ".git/worktrees/tree"
+    (outside / "commondir").write_text(f"{repo / '.git'}\n")
+    (outside / "gitdir").unlink()
+    (pointer / ".git").write_text(f"gitdir: {outside}\n")
+    for says in ("outside the folders", ".git is a link"):
+        result = await git(tools, "ls-files", cwd="pointer")
+        assert result.status == "denied" and says in result.reason and not result.text, result
+        (pointer / ".git").unlink()
+        (pointer / ".git").symlink_to(outside)
+
+    # A bare repository among the files is not a repository to work in: these
+    # are files of the repository around it.
+    (other / "a.py").write_text("other\n")
+    sh(other, "commit", "-qam", "other")
+    sh(tmp_path, "clone", "-q", "--bare", str(other), str(repo / "bare"))
+    assert await ok(tools, "show", "main:a.py", cwd="bare") == "first\nsecond\n"
+
+    # Its files are elsewhere.
+    sh(repo, "config", "core.worktree", str(other))
+    assert (await git(tools, "diff")).status in ("denied", "failed")
+
+
+async def test_a_linked_worktree_works(repo, tmp_path):
+    tree = tmp_path / "tree"
+    sh(repo, "worktree", "add", "-q", str(tree), "-b", "work")
+    tools = LocalTools(Config(roots=(tree,)))
+    assert await ok(tools, "branch", "--show-current") == "work\n"
+
+
+async def test_words_that_need_no_repository(tools):
+    result = await git(tools)
+    assert (result.status, result.reason) == (
+        "failed", '"args" is what comes after git, e.g. ["log", "--oneline", "-5"]')
+    result = await tools.call(ToolCall("git", {"args": "log -1"}, "g", "n", None, ""))
+    assert result.status == "failed" and '"args" is a list' in result.reason
+
+
+async def test_a_repository_in_a_refused_folder_is_not_used(repo):
+    make(repo / ".aws/hidden")
+    (repo / "pointer").mkdir()
+    (repo / "pointer/.git").write_text("gitdir: ../.aws/hidden/.git\n")
+    result = await git(LocalTools(Config(roots=(repo,))), "show", "main:a.py", cwd="pointer")
+    assert result.status == "denied" and "'.aws'" in result.reason
+
+
+async def test_a_submodule(repo, tmp_path):
+    inner = make(tmp_path / "inner")
+    sh(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner), "sub")
+    tools = LocalTools(Config(roots=(repo,)))
+    assert (repo / "sub/.git").is_file()
+    assert "only the secret" in await ok(tools, "log", "-1", cwd="sub")
+    assert await ok(tools, "status", "-s", cwd="sub") == ""
+    # Its config says where its files are. Elsewhere is refused.
+    sh(repo / ".git/modules/sub", "config", "core.worktree", str(repo / "docs"))
+    result = await git(tools, "status", cwd="sub")
+    assert result.status == "denied" and "core.worktree" in result.reason
+
+
+async def test_a_linked_worktree_with_relative_pointers(repo, tmp_path):
+    tree = tmp_path / "tree"
+    sh(repo, "worktree", "add", "-q", str(tree), "-b", "work")
+    sh(tree, "commit", "-q", "--allow-empty", "-m", "here")
+    (tree / ".git").write_text("gitdir: ../project/.git/worktrees/tree\n")
+    (repo / ".git/worktrees/tree/gitdir").write_text("../../../../tree/.git\n")
+    tools = LocalTools(Config(roots=(tree,)))
+    assert "here" in await ok(tools, "log", "-1", "--oneline")
+    assert "here" not in await ok(tools, "log", "-1", "--oneline", "main")
+
+
+async def test_objects_from_elsewhere(repo, tmp_path):
+    """`other` names a commit of a repository outside. It is not to be had."""
+    victim = make(tmp_path / "victim")
+    (victim / "p.txt").write_text(f"{SECRET}\n")
+    sh(victim, "add", "-A")
+    sh(victim, "commit", "-qm", "victim")
+    (repo / ".git/refs/heads/other").write_text(sh(victim, "rev-parse", "HEAD") + "\n")
+    objects, info = repo / ".git/objects", repo / ".git/objects/info"
+    info.mkdir(exist_ok=True)
+    tools = LocalTools(Config(roots=(repo,)))
+
+    async def refused():
+        # `log` too: so it is not only about the commit that is missing.
+        for args in (["log", "-1"], ["show", "other:p.txt"]):
+            result = await git(tools, *args)
+            assert result.status == "denied" and SECRET not in result.text, args
+
+    odd = repo / "a\x0cb"  # one line for git, two for str.splitlines
+    odd.symlink_to(victim / ".git/objects")
+    for line in (str(victim / ".git/objects"), "../../../victim/.git/objects", f'"{victim}/.git/objects"',
+                 "../../a\x0cb", f"# a comment\n{victim}/.git/objects"):
+        (info / "alternates").write_text(line + "\n")
+        await refused()
+    # Folders with the names that a wrong reading of the line would look for.
+    (objects / f'"{victim}/.git/objects"').mkdir(parents=True)
+    (info / "alternates").write_text(f'"{victim}/.git/objects"\n')
+    await refused()
+    for name in ("c", "c\x0cd", ".git/objects/d", ".git/victim/.git/objects"):
+        (repo / name).mkdir(parents=True)
+    (info / "alternates").write_text("../../c\x0cd/../../victim/.git/objects\n")
+    await refused()
+    (info / "alternates").unlink()
+
+    sh(victim, "repack", "-qad")
+    for file in (victim / ".git/objects/pack").iterdir():
+        (objects / "pack" / file.name).symlink_to(file)
+    await refused()
+    shutil.rmtree(objects / "pack")
+    (objects / "pack").symlink_to(victim / ".git/objects/pack")
+    await refused()
+    shutil.rmtree(objects)
+    objects.symlink_to(victim / ".git/objects")
+    await refused()
+
+
+async def test_objects_from_another_repository_in_the_roots(tmp_path):
+    first = make(tmp_path / "all/first")
+    sh(tmp_path, "clone", "-q", "--shared", str(first), str(tmp_path / "all/second"))
+    assert "both" in await ok(LocalTools(Config(roots=(tmp_path / "all",))), "log", cwd="second")
+    result = await git(LocalTools(Config(roots=(tmp_path / "all/second",))), "log")
+    assert result.status == "denied" and "alternates" in result.reason
+    # What the other one leads to counts as well.
+    make(tmp_path / "third")
+    (first / ".git/objects/info/alternates").write_text(f"{tmp_path}/third/.git/objects\n")
+    result = await git(LocalTools(Config(roots=(tmp_path / "all",))), "log", cwd="second")
+    assert result.status == "denied" and "alternates" in result.reason
+
+
+async def test_blame_shows_the_file_as_it_is_but_not_through_a_link(tools, repo, tmp_path):
+    (repo / "a.py").write_text("first\nnew here\n")
+    lines = (await ok(tools, "blame", "-s", "a.py")).splitlines()
+    assert lines[0].endswith("first") and lines[1].startswith("00000000") and lines[1].endswith("new here")
+    assert (await ok(tools, "blame", "-s", "HEAD", "--", "a.py")).endswith("second\n")
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside/x.md").write_text(f"{SECRET}\n")
+    shutil.rmtree(repo / "docs")
+    result = await git(tools, "blame", "docs/x.md")
+    assert result.status == "failed" and "say in which commit" in result.reason
+    assert "x" in await ok(tools, "blame", "HEAD", "--", "docs/x.md")
+    (repo / "docs").symlink_to(tmp_path / "outside")
+    result = await git(tools, "blame", "docs/x.md")
+    assert result.status == "denied" and not result.text
+    assert SECRET not in await ok(tools, "diff")
+
+
+async def test_refused_files_in_odd_folders(repo):
+    """git writes these names with quotes, or not in UTF-8."""
+    names = [b"Donn\xe9es", b"\nline", b"sp ace", b'qu"ote', b"st*r"]
+    for number, name in enumerate(names):
+        folder = os.fsencode(repo) + b"/" + name
+        os.mkdir(folder)
+        for file in (b".env", b"SERVER.KEY", b"plain.txt"):
+            with open(folder + b"/" + file, "w") as out:
+                out.write(f"{'shown' if file == b'plain.txt' else SECRET}{number}\n")
+    (repo / ".Aws").mkdir()
+    (repo / ".Aws/config").write_text(f"{SECRET}\n")
+    tools = LocalTools(Config(roots=(repo,)))
+    sh(repo, "add", "-A")
+    before = await ok(tools, "diff", "--cached")
+    sh(repo, "commit", "-qm", "odd")
+    for text in (before, await ok(tools, "show", "HEAD"), await ok(tools, "diff", "HEAD~1")):
+        assert SECRET not in text and all(f"+shown{number}" in text for number in range(len(names)))
+        assert text.startswith("[not shown")
+
+
+async def test_a_name_that_git_cannot_leave_out(repo):
+    """git knows upper and lower case of A to Z only."""
+    (repo / "KÜCHE").write_text(f"{SECRET}\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "k")
+    result = await git(LocalTools(Config(roots=(repo,), refuse=("küche",))), "show", "HEAD")
+    assert result.status == "denied" and "cannot leave it out" in result.reason and not result.text
+
+
+async def test_a_listing_that_is_too_long_is_not_taken_for_all(repo, monkeypatch):
+    for number in range(300):
+        (repo / f"{number:04}-some-long-name.txt").write_text("")
+    (repo / "z.key").write_text(f"{SECRET}\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "many")
+    tools = LocalTools(Config(roots=(repo,)))
+    result = await git_tool.git(tools.paths, shutil.which("git") or "", ["show", "--stat", "HEAD"], ".", 100_000)
+    assert "[not shown, this server does not read them: z.key]" in result.text
+    with pytest.raises(git_tool.Wrong, match="too many files"):
+        await git_tool.git(tools.paths, shutil.which("git") or "", ["show", "--stat", "HEAD"], ".", 2_000)
+
+
+async def test_what_follows_what(repo, tmp_path):
+    copy = tmp_path / "copy"
+    sh(tmp_path, "clone", "-q", str(repo), str(copy))
+    sh(copy, "commit", "-q", "--allow-empty", "-m", "mine")
+    tools = LocalTools(Config(roots=(copy,)))
+    assert (await ok(tools, "status", "-sb")).splitlines()[0] == "## main...origin/main [ahead 1]"
+    assert "[origin/main: ahead 1] mine" in await ok(tools, "branch", "-vv")
+    assert [line[8:] for line in (await ok(tools, "log", "--oneline", "@{u}..")).splitlines()] == ["mine"]
+    assert "origin/HEAD -> origin/main" in await ok(tools, "branch", "-r")
+    # An address can have a token in it, and is not needed.
+    sh(copy, "config", "branch.main.remote", f"https://{SECRET}@example.com/x")
+    for args in (["status", "-sb"], ["branch", "-vv"], ["log", "@{u}.."]):
+        result = await git(tools, *args)
+        assert SECRET not in result.text + result.reason
+
+
+async def test_earlier_places_and_the_stash(tools, repo):
+    (repo / "a.py").write_text("put away\n")
+    sh(repo, "stash")
+    assert "+put away" in await ok(tools, "diff", "stash@{0}^", "stash@{0}")
+    sh(repo, "reset", "-q", "--hard", "HEAD~1")
+    assert "only the secret" in await ok(tools, "log", "-1", "ORIG_HEAD")
+    assert "only the secret" in await ok(tools, "log", "-1", "HEAD@{1}")
+    assert "both" in await ok(tools, "log", "-1", "HEAD")
+
+
+async def test_a_merge_that_is_not_finished(tools, repo):
+    sh(repo, "checkout", "-qb", "side", "HEAD~2")
+    (repo / "a.py").write_text("side\n")
+    sh(repo, "commit", "-qam", "side")
+    subprocess.run(["git", "merge", "main"], cwd=repo, env=ENV, capture_output=True, check=False)
+    text = await ok(tools, "status")
+    assert "You have unmerged paths" in text and "git add" not in text  # no advice for what it cannot do
+    assert "only the secret" in await ok(tools, "log", "-1", "MERGE_HEAD")
+
+
+async def test_branches_in_one_file_and_beside_it(tools, repo):
+    sh(repo, "branch", "old", "HEAD~1")
+    sh(repo, "tag", "-am", "note", "v1", "HEAD~2")
+    sh(repo, "pack-refs", "--all")
+    sh(repo, "branch", "-f", "old", "HEAD~2")  # newer than what is packed
+    sh(repo, "branch", "feature/deep/one", "HEAD")
+    sh(repo, "branch", 'say-"hi"', "HEAD")
+    assert "start" in await ok(tools, "log", "-1", "old") and "start" in await ok(tools, "log", "-1", "v1")
+    names = ["feature/deep/one", "*", "main", "old", 'say-"hi"']
+    assert (await ok(tools, "branch")).split() == names
+    (repo / ".git/refs/heads/link").symlink_to("main")
+    os.mkfifo(repo / ".git/refs/heads/pipe")
+    (repo / ".git/refs/heads/odd").write_text("no id\n")
+    for name in ("bad..name", "two\nlines"):
+        (repo / ".git/refs/heads" / name).write_text(sh(repo, "rev-parse", "main") + "\n")
+    assert (await ok(tools, "branch")).split() == names
+
+
+@pytest.mark.parametrize("name, most, args, says", [
+    ("MAX_REFS", 5, ["log", "-1"], "branches and tags"), ("MAX_INDEX", 10, ["status"], "index is too large"),
+    ("MAX_OBJECT_FILES", 5, ["log", "-1"], "git gc"), ("MAX_FILE", 60, ["log", "-1"], "is too long")])
+async def test_too_much_to_copy(tools, repo, monkeypatch, temporary, name, most, args, says):
+    for branch in ("b", "c", "d", "e", "f"):
+        sh(repo, "branch", branch)
+    assert (await git(tools, *args)).status == "ok"
+    monkeypatch.setattr(git_tool, name, most)
+    result = await git(tools, *args)
+    assert result.status == "denied" and says in result.reason, result
+    if name == "MAX_REFS":
+        sh(repo, "pack-refs", "--all")
+        assert says in (await git(tools, *args)).reason
+    assert list(temporary.iterdir()) == []
+
+
+async def test_other_kinds_of_repository(repo, tmp_path):
+    new = tmp_path / "new"
+    subprocess.run(["git", "init", "-q", "-b", "main", "--object-format=sha256", str(new)], env=ENV, check=True)
+    (new / "a").write_text("1\n")
+    tools = LocalTools(Config(roots=(new,)))
+    assert await ok(tools, "status", "-s") == "?? a\n"  # no commit yet, and no index
+    sh(new, "add", "-A")
+    sh(new, "commit", "-qm", "long ids")
+    assert len((await ok(tools, "log", "--format=%H")).strip()) == 64
+    assert await ok(tools, "status", "-s") == ""
+
+    sh(tmp_path, "clone", "-q", "--depth", "1", f"file://{repo}", str(tmp_path / "shallow"))
+    assert len((await ok(LocalTools(Config(roots=(tmp_path / "shallow",))), "log", "--oneline")).splitlines()) == 1
+
+    sh(repo, "update-index", "--split-index")
+    assert list((repo / ".git").glob("sharedindex.*"))
+    tools = LocalTools(Config(roots=(repo,)))
+    assert await ok(tools, "status", "-s") == "" and "docs/x.md" in await ok(tools, "ls-files")
+
+
+@pytest.mark.parametrize("key, value, says", [
+    ("extensions.refStorage", "reftable", "format"), ("extensions.somethingNew", "1", "somethingnew"),
+    ("core.bare", "true", "bare"), ("core.worktree", "/", "core.worktree"),
+])
+async def test_repositories_it_does_not_read(tools, repo, key, value, says):
+    with open(repo / ".git/config", "a") as config:
+        section, _, name = key.partition(".")
+        config.write(f"[{section}]\n\t{name} = {value}\n")
+    result = await git(tools, "log", "-1")
+    assert result.status in ("denied", "failed") and says in result.reason and not result.text
+
+
+async def test_a_few_settings_are_taken_over(tools, repo):
+    (repo / "a.py").chmod(0o755)
+    assert await ok(tools, "status", "-s") == " M a.py\n"
+    sh(repo, "config", "core.fileMode", "false")
+    assert await ok(tools, "status", "-s") == ""
+    # Nor does a value get in that is none.
+    with open(repo / ".git/config", "a") as config:
+        config.write('[core]\n\tfileMode = "false\\n[status]\\n\\tshort = true"\n')
+    assert await ok(tools, "status", "-s") == " M a.py\n"
+    assert "On branch main" in await ok(tools, "status")
+    (repo / ".git/info/exclude").write_text("*.log\n")
+    (repo / "x.log").write_text("")
+    assert "x.log" not in await ok(tools, "status", "-s")
+    (repo / ".git/config").write_text("[core\n")
+    assert "config cannot be read" in (await git(tools, "log")).reason
+
+
+async def test_its_own_words_for_what_went_wrong(tools, repo):
+    sh(repo, "checkout", "-q", "--orphan", "alone")
+    sh(repo, "commit", "-qm", "alone")
+    for args, says in (
+            (["show", "HEAD:nope"], "no such file"), (["blame", "-L", "50,60", "a.py"], "only 2 lines"),
+            (["blame", "HEAD", "--", "nope"], "no such file"), (["diff", "main...alone"], "no common ancestor"),
+            (["log", "--follow"], "exactly one path")):
+        result = await git(tools, *args)
+        assert result.status == "failed" and says in result.reason, (args, result)
+    blob = sh(repo, "rev-parse", "HEAD:a.py")
+    (repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+    result = await git(tools, "show", "HEAD:a.py")
+    assert result.status == "failed" and "missing" in result.reason
+    (repo / ".git/index").write_text("something else\n")
+    result = await git(tools, "status")
+    assert (result.status, result.reason) == ("failed", "git status ended with exit 128")
+
+
+@pytest.mark.parametrize("args", [
+    ["--format=%h %<(20,trunc)%an %ad"], ["--pretty=format:%C(auto)%h%x09%s%n"], ["--format=fuller"],
+    ["--pretty", "oneline"], ["--date=short"], ["--date=format:%Y-%m-%d %H:%M"], ["--date=iso-local"],
+    ["--format=%w(72,2,4)%b."], ["--format=100%% %s"], ["--diff-filter=AM", "--name-status"],
+])
+async def test_formats(tools, args):
+    assert await ok(tools, "log", "-2", *args)
+
+
+@pytest.mark.parametrize("args", [
+    ["--format=%<(9999999)%an"], ["--format=%w(99999999)%b"], ["--date=format:%99999999d"], ["--date=format:%_9999d"],
+    ["--format=mine"], ["--date=mine"], ["--format=%"], ["--diff-filter=Q"],
+])
+async def test_formats_that_are_refused(tools, args):
+    assert (await git(tools, "log", "-1", *args)).status == "denied"
+
+
+async def test_a_path_from_where_one_is(tools):
+    assert await ok(tools, "show", "HEAD:./x.md", cwd="docs") == "x\n"
+    assert await ok(tools, "show", "HEAD:../a.py", cwd="docs") == "first\nsecond\n"
+    assert await ok(tools, "show", "HEAD:docs/x.md", cwd="docs") == "x\n"
+    assert (await git(tools, "show", "HEAD:../.env", cwd="docs")).status == "denied"
+
+
+@pytest.fixture
+def temporary(tmp_path, monkeypatch) -> Path:
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    return folder
+
+
+def at_work_in(folder: Path) -> list[str]:
+    """The programs that run in `folder`, whoever started them."""
+    found = []
+    for one in Path("/proc").iterdir():
+        try:
+            if one.name.isdigit() and Path(os.readlink(one / "cwd")).is_relative_to(folder):
+                found.append((one / "cmdline").read_text())
+        except OSError:
+            continue
+    return found
+
+
+@pytest.mark.skipif(not Path("/proc/self/cwd").exists(), reason="needs /proc")
+async def test_pipes_where_git_looks_for_a_file(tools, repo, temporary):
+    """git opens a .gitignore and waits for someone to write into it."""
+    os.mkfifo(repo / ".gitignore")
+    task = asyncio.create_task(git(tools, "status"))
+    until = time.monotonic() + 10
+    while not any("status" in one for one in at_work_in(repo)):
+        assert time.monotonic() < until and not task.done(), "git does not wait here"
+        await asyncio.sleep(0.02)
+    assert os.stat(next(temporary.iterdir())).st_mode & 0o777 == 0o700
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert at_work_in(repo) == [] and list(temporary.iterdir()) == []
+
+    result = await run_graph({"nodes": [
+        {"id": "waits", "tool": "git", "args": {"args": ["status"]}, "timeout_s": 1},
+        {"id": "goes", "tool": "git", "args": {"args": ["log", "-1", "--oneline"]}}]}, tools)
+    assert [node.status for node in result.run.nodes] == ["timeout", "ok"], result.text
+    assert at_work_in(repo) == [] and list(temporary.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["HEAD", "index", "packed-refs", "config", "info/exclude", "shallow", "logs/HEAD",
+                                  "FETCH_HEAD", "commondir", "objects/info/alternates", "objects/pack/x.idx"])
+async def test_pipes_in_the_repository_are_not_opened(tools, repo, name):
+    file = repo / ".git" / name
+    file.parent.mkdir(exist_ok=True)
+    file.unlink(missing_ok=True)
+    os.mkfifo(file)
+    result = await asyncio.wait_for(git(tools, "status"), 10)
+    assert result.status == "denied", result
+
+
+async def test_a_git_file_that_leads_nowhere(repo):
+    pointer = repo / "pointer"
+    pointer.mkdir()
+    tools = LocalTools(Config(roots=(repo,)))
+    for text, says in (("nothing\n", "does not say where"), ("gitdir: a\0b\n", "a path in it that is none"),
+                       ("gitdir: nowhere\n", "no HEAD")):
+        (pointer / ".git").write_text(text)
+        result = await git(tools, "log", cwd="pointer")
+        assert result.status in ("denied", "failed") and says in result.reason, result
+    (pointer / ".git").unlink()
+    os.mkfifo(pointer / ".git")
+    assert (await asyncio.wait_for(git(tools, "log", cwd="pointer"), 10)).status == "denied"
+
+
+async def test_its_private_folder_is_gone_after_that(tools, repo, temporary):
+    await ok(tools, "status")
+    assert (await git(tools, "show", "HEAD:nope")).status == "failed"
+    (repo / ".git/HEAD").unlink()
+    assert (await git(tools, "log")).status == "failed"
+    assert list(temporary.iterdir()) == []
+
+
+async def test_when_there_is_no_git(repo, monkeypatch):
+    for folder in (repo / "docs", repo):
+        monkeypatch.setattr(tempfile, "tempdir", str(folder))
+        assert "git" not in LocalTools(Config(roots=(repo,))).names
+    monkeypatch.undo()
+    (repo / "bin").mkdir()
+    (repo / "bin/git").write_text("#!/bin/sh\n")
+    (repo / "bin/git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{repo}/bin:{os.environ['PATH']}")
+    tools = LocalTools(Config(roots=(repo,)))
+    assert "git" not in tools.names and (await git(tools, "log")).status == "denied"
