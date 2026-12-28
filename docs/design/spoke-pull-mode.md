@@ -38,6 +38,15 @@ listed in §6, which the spoke's own driver does not have.
      serves, and the hub-requested network labels allowed. A refused
      intent is reported `refused` and acknowledged, so it is not offered
      again, and it is never applied.
+   - **What the allowlist no longer lets run can still be ended.** A stop or a
+     delete needs a namespace that is served, and a workload that is the
+     intent's organization's own. If the namespace no longer serves that
+     organization, the cluster decides: the Job or StatefulSet and every pod
+     under the workload's name must carry the organization's label, which the
+     spoke wrote when it made them. Otherwise it is refused, and so it is when
+     nothing is there under that name. (Once the labels have said so, they need
+     not be there again: the objects go one by one. A spoke that restarts after
+     the last one has gone does not know this, and refuses.)
    - **Render it from the spoke's own class template and apply it.** The
      hub sends no pod spec, image, or environment.
    - **Acknowledge** the generation under the lease.
@@ -77,8 +86,14 @@ listed in §6, which the spoke's own driver does not have.
    - A new generation's Job is created at once. Its agent gets its deliveries,
      and it is reported on the first tick after the earlier pod has gone.
    - For `stopped` every pod that has not ended counts, the Job's own
-     included. If the Job was deleted before its pod was seen, the pod may
-     still be made, so the next offer decides.
+     included. If no pod of it was ever seen, one may still be made: from
+     what the cluster knew before the Job was deleted, or for a Job whose
+     creation was not answered. The next offer decides then, also when
+     nothing was there to delete.
+   - The same goes for a generation that takes the place of a Job whose pod
+     was never seen.
+   - A generation that is refused is acknowledged at once. `refused` says
+     nothing about the pods of the earlier ones: they run on.
    - If the pod is still there when the generation is offered again, one
      `apply_failed` report names it (once more after a restart of the spoke).
    - On a lost node the pod stays until the node is back. An ordinary delete
@@ -275,7 +290,8 @@ Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
   A change of class takes effect with the agent's next generation, and then
   whole: nothing of the old pod template stays. `storage_size` and
   `storage_class_name` count only when its volume is first made. An agent
-  whose class, label or template is gone can still be stopped and deleted.
+  whose class, label or template is gone can still be stopped and deleted, and
+  so can one whose organization is (§2).
 - **`namespaces.<name>`**: `classes` and `organizations`.
 - **`network_label_keys`**.
 - **`poll`**: `interval_seconds`, `max_backoff_seconds`, `claim_limit`.

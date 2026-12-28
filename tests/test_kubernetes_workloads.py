@@ -145,7 +145,7 @@ class FakeKubernetes:
         template = owner["spec"]["template"]["metadata"]
         self.objects["pods"][name] = {
             "metadata": {"name": name, "uid": uid,
-                         "labels": {"miragen.io/workload": workload},
+                         "labels": dict(template["labels"]),
                          # As they are now: a later change is for the next pod.
                          "annotations": dict(template["annotations"]),
                          "ownerReferences": [{"kind": owner["kind"], "name": workload,

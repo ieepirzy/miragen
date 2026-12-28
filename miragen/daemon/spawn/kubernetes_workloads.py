@@ -500,28 +500,30 @@ class KubernetesWorkloadDriver:
             )
         self._expect(response, (200, 201), f"writing configmap/{name}")
 
-    def apply(self, workload: Workload) -> None:
+    def apply(self, workload: Workload) -> bool:
         """Make the cluster match this generation. Idempotent: applying the
         generation that is already there changes nothing, so a lease the hub
-        offers again is safe to apply again."""
+        offers again is safe to apply again. True when it took the place of an
+        earlier generation's Job, whose pod may still come."""
         if workload.workload_class == "ephemeral":
-            self._apply_job(workload)
-        else:
-            self._apply_statefulset(workload)
+            return self._apply_job(workload)
+        self._apply_statefulset(workload)
+        return False
 
-    def _apply_job(self, workload: Workload) -> None:
+    def _apply_job(self, workload: Workload) -> bool:
         existing = self._get(workload.namespace, "jobs", workload.name)
         if not workload.running:
             self.delete(workload.namespace, workload.name, "ephemeral")
-            return
+            return False
         if existing is not None:
             annotations = (existing.get("metadata") or {}).get("annotations") or {}
             if annotations.get(GENERATION_ANNOTATION) == str(workload.generation):
-                return
+                return False
             # A Job's pod template is immutable: a new generation replaces it.
             self._delete(workload.namespace, "jobs", workload.name)
         self._put_configmap(workload)
         self._create(workload.namespace, "jobs", self.render_job(workload))
+        return existing is not None
 
     def _apply_statefulset(self, workload: Workload) -> None:
         self._put_configmap(workload)
@@ -598,6 +600,15 @@ class KubernetesWorkloadDriver:
         if pods:
             return uid, _waiting_for(pods)
         return uid, f"waiting for {kind}/{name} to go" if unit is not None else None
+
+    def labels_of(self, namespace: str, name: str, workload_class: str) -> list[dict[str, str]]:
+        """The labels of what the cluster has under a workload's name: its Job
+        or StatefulSet, and every pod. Empty when it has none of them."""
+        kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
+        unit = self._get(namespace, kind, name)
+        found = [] if unit is None else [unit]
+        return [dict(item["metadata"].get("labels") or {})
+                for item in found + self._pods(namespace, name)]
 
     def live_pods(self, namespace: str, name: str) -> tuple[str, ...]:
         """The workload's pods that have not ended, by name, whichever Job

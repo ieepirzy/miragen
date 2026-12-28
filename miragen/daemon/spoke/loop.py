@@ -5,7 +5,8 @@ One tick:
 1. **Intents.** Claim what the hub addresses to this spoke. Check each one
    against the local allowlist (`SpokeConfig.allows`): a refused intent is
    reported `refused` and acknowledged, so it is not offered again, and is
-   never applied. Otherwise render it from the spoke's own template, apply
+   never applied. What the list no longer lets run can still be ended.
+   Otherwise render it from the spoke's own template, apply
    it, then acknowledge the generation, then report what the cluster says
    (the end of a workload is reported first, then acknowledged).
    Applying is idempotent, so a lease offered again is safe. An ephemeral
@@ -90,7 +91,11 @@ from typing import Any, TypeVar
 from uuid import UUID
 
 from miragen.daemon.spawn.base import SpawnOperationFailed
-from miragen.daemon.spawn.kubernetes_workloads import KubernetesWorkloadDriver, Workload
+from miragen.daemon.spawn.kubernetes_workloads import (
+    KubernetesWorkloadDriver,
+    Workload,
+    WorkloadStatus,
+)
 from miragen.daemon.spoke.agents import (
     STOPPED_RUN_STATUSES,
     TURN_KEY_MAX,
@@ -255,6 +260,9 @@ class TrackedWorkload:
     acked: bool = False
     offered_at: float = 0.0
     pod_seen: bool = False
+    # Whether it took the place of a Job whose pod was never seen, until its
+    # next offer.
+    after_unseen: bool = False
 
 
 @dataclass
@@ -322,6 +330,7 @@ class PodWait:
 
     generation: int
     told: bool = False
+    unit_uid: str | None = None  # the Job that a stop last asked to delete
 
 
 @dataclass(frozen=True)
@@ -393,6 +402,9 @@ class Spoke:
     waiting: dict[UUID, ClaimedDelivery] = field(default_factory=dict)
     sent_once: OrderedDict[UUID, tuple[str, str | None]] = field(default_factory=OrderedDict)
     pod_waits: dict[UUID, PodWait] = field(default_factory=dict)
+    # (namespace, organization, intent) of the workloads found to be of an
+    # organization that is no longer served, and let be ended for that.
+    _theirs: set[tuple[str, UUID, UUID]] = field(default_factory=set)
     # Since when every claim of intents was answered, left none behind at the
     # hub, and had each one looked at.
     _offers_known_since: float = 0.0
@@ -800,12 +812,13 @@ class Spoke:
         """The pod's labels, or why not. The hub repeats an intent's network
         labels on every generation, so one that ends a workload may carry a
         label this spoke no longer allows. It is left out, and ends it still."""
-        labels = {
+        own = {
             INTENT_LABEL: intent.intent_id.hex,
             ORGANIZATION_LABEL: intent.organization_id.hex,
         }
         if _LABEL_VALUE.fullmatch(intent.product) and len(intent.product) <= 63:
-            labels[PRODUCT_LABEL] = intent.product
+            own[PRODUCT_LABEL] = intent.product
+        labels = {}
         allowed = self.config.label_keys_for(
             intent.workload_class, intent.organization_id, intent.principal)
         for key, value in intent.network_labels.items():
@@ -816,7 +829,22 @@ class Spoke:
             if not _LABEL_VALUE.fullmatch(value) or len(value) > 63:
                 return f"network label '{key}' has an invalid value"
             labels[key] = value
-        return labels
+        # Last: whose a workload is, the hub's labels never decide (`_is_theirs`).
+        return {**labels, **own}
+
+    def _is_theirs(self, intent: ClaimedIntent) -> bool:
+        """Whether the workload is the intent's organization's: everything the
+        cluster has under its name says so. When nothing is left, what it said
+        before counts: ending a workload takes several looks."""
+        workload = (intent.namespace, intent.organization_id, intent.intent_id)
+        found = self.driver.labels_of(intent.namespace, workload_name(intent.intent_id),
+                                      intent.workload_class)
+        if not found:
+            return workload in self._theirs
+        if any(labels.get(ORGANIZATION_LABEL) != intent.organization_id.hex for labels in found):
+            return False
+        self._theirs.add(workload)
+        return True
 
     def _apply_failed(self, intent: ClaimedIntent, reason: str) -> None:
         """Not acknowledged: the hub offers this generation again when the
@@ -825,7 +853,7 @@ class Spoke:
         self._observe(intent, Observation(intent.generation, intent.attempt, "apply_failed",
                                           reason[:255], k8s_namespace=intent.namespace))
 
-    def _wait(self, intent: ClaimedIntent, reason: str) -> None:
+    def _wait(self, intent: ClaimedIntent, reason: str, unit_uid: str | None = None) -> None:
         """Leave a generation for its next offer, because an earlier one may
         still run. The hub takes a generation that is acknowledged or reported
         as proof that none does, so this one is neither. By the next offer
@@ -833,8 +861,10 @@ class Spoke:
         lost node: the hub is told why nothing happens, once."""
         wait = self.pod_waits.get(intent.intent_id)
         if wait is None or wait.generation != intent.generation:
-            self.pod_waits[intent.intent_id] = PodWait(intent.generation)
-        elif not wait.told:
+            self.pod_waits[intent.intent_id] = PodWait(intent.generation, unit_uid=unit_uid)
+            return
+        wait.unit_uid = unit_uid
+        if not wait.told:
             self._apply_failed(intent, reason)
             wait.told = True
 
@@ -843,6 +873,7 @@ class Spoke:
         if not self._drain_runs(intent.intent_id):
             return  # not acknowledged: the hub offers it again
         try:
+            uid, _ = self.driver.left_of(intent.namespace, name, intent.workload_class)
             self.driver.delete(intent.namespace, name, intent.workload_class)
         except SpawnOperationFailed as exc:
             self._apply_failed(intent, str(exc))
@@ -850,25 +881,43 @@ class Spoke:
         self.workloads.pop(intent.intent_id, None)
         pods = self.driver.live_pods(intent.namespace, name)
         if pods:
-            self._wait(intent, f"waiting for pod {pods[0]} to end")
+            self._wait(intent, f"waiting for pod {pods[0]} to end", uid)
             return
-        if earlier is not None and not earlier.pod_seen:
-            # The cluster may still make its pod, from what it knew before the
-            # Job was deleted. The next offer shows whether it did.
+        looked = self.pod_waits.get(intent.intent_id)
+        if (earlier is None or not earlier.pod_seen) and (
+                looked is None or looked.generation != intent.generation
+                or uid not in (None, looked.unit_uid)):
+            # As in `_left`: the cluster may still make its pod, from what it
+            # knew before the Job was deleted, or even the Job, if the request
+            # for it was not answered. The next offer shows whether it did.
+            self._wait(intent, f"looking once more: job {name} was there again", uid)
             return
+        # If the report is lost, the next offer need not look twice.
+        self.pod_waits[intent.intent_id] = PodWait(intent.generation, unit_uid=uid)
         # Before the ack: if the report is lost, the generation is offered again.
         self._observe(intent, Observation(intent.generation, intent.attempt, "stopped",
                                           k8s_namespace=intent.namespace))
         self._ack(intent)
 
+    @staticmethod
+    def _still_earlier(tracked: TrackedWorkload, status: WorkloadStatus) -> str | None:
+        """What of an earlier generation this one waits for, or None."""
+        if status.earlier_pods:
+            tracked.after_unseen = False  # there it is
+            return f"waiting for pod {status.earlier_pods[0]} of an earlier generation to end"
+        if tracked.after_unseen:
+            # As in `_end`: the cluster may still make it.
+            return "looking once more for the pod of an earlier generation"
+        return None
+
     def _confirm(self, intent: ClaimedIntent, tracked: TrackedWorkload) -> None:
         """Acknowledge and report a running generation that was applied, now
         or when it was offered before."""
         if tracked.workload_class == "ephemeral":
-            pods = self.driver.status(tracked.namespace, tracked.name,
-                                      tracked.workload_class).earlier_pods
-            if pods:
-                self._wait(intent, f"waiting for pod {pods[0]} of an earlier generation to end")
+            reason = self._still_earlier(tracked, self.driver.status(
+                tracked.namespace, tracked.name, tracked.workload_class))
+            if reason is not None:
+                self._wait(intent, reason)
                 return
         if self._ack(intent):
             self._report_status(tracked)
@@ -879,8 +928,9 @@ class Spoke:
             reason = self.config.allows(intent.namespace, intent.workload_class,
                                         intent.organization_id, intent.principal)
         else:
-            reason = self.config.allows_ending(intent.namespace, intent.workload_class,
-                                               intent.organization_id)
+            reason = self.config.allows_ending(
+                intent.namespace, intent.workload_class, intent.organization_id,
+                functools.partial(self._is_theirs, intent))
         if reason is not None:
             self._refuse(intent, reason)
             return
@@ -913,6 +963,7 @@ class Spoke:
             # Offered again, because it was not acknowledged. It is started only
             # once, whatever became of its Job since.
             earlier.attempt, earlier.offered_at = intent.attempt, self.monotonic()
+            earlier.after_unseen = False
             self._confirm(intent, earlier)
             return
 
@@ -953,12 +1004,17 @@ class Spoke:
             },
             deadline_seconds=deadline_seconds if ephemeral else None,
         )
+        replaced, looked = False, self.pod_waits.get(intent.intent_id)
         try:
             if workload is None:  # only to be stopped: `allows` checks the rest
                 self.driver.stop_as_it_is(intent.namespace, name, intent.generation, annotations)
             else:
-                self.driver.apply(workload)
+                replaced = self.driver.apply(workload)
         except SpawnOperationFailed as exc:
+            if earlier is not None:
+                earlier.pod_seen = False  # its Job may have been replaced all the same
+            if ephemeral:
+                self.pod_waits[intent.intent_id] = PodWait(intent.generation)
             self._apply_failed(intent, str(exc))
             return
         tracked = TrackedWorkload(
@@ -970,6 +1026,8 @@ class Spoke:
             generation=intent.generation,
             attempt=intent.attempt,
             offered_at=self.monotonic(),
+            after_unseen=not (earlier is not None and earlier.pod_seen) and (
+                replaced or (looked is not None and looked.generation != intent.generation)),
         )
         # Tracked before the ack: if the ack's answer is lost, the workload is
         # still watched, and the ack is retried.
@@ -1027,7 +1085,7 @@ class Spoke:
         and can go."""
         status = self.driver.status(tracked.namespace, tracked.name, tracked.workload_class)
         tracked.pod_seen = tracked.pod_seen or status.pod_uid is not None
-        if status.earlier_pods:
+        if self._still_earlier(tracked, status) is not None:
             return False  # as in `_confirm`; reported on the tick after they went
         # A generation that may be offered again keeps its Job, and its place
         # here if the Job is gone: without either it would be started again.

@@ -10,6 +10,8 @@ from uuid import UUID
 import httpx
 import pytest
 
+from miragen.daemon.spawn.base import SpawnOperationFailed
+from miragen.daemon.spawn.kubernetes_workloads import WORKLOAD_LABEL
 from miragen.daemon.spoke.agents import AgentClient
 from miragen.daemon.spoke.hub import HubUnavailable
 from miragen.daemon.spoke.loop import Spoke, workload_name
@@ -197,7 +199,164 @@ def test_a_stop_before_the_pod_was_seen_is_confirmed_at_the_next_offer(made):
         world.k8s.objects["jobs"].clear()
     _offer(world, intent, 2, STOPPED, attempt=2)
     assert _acked(world)[1:] == ([] if made else [(2, 2)])
-    assert _reports(world, 2) == ([] if made else [("stopped", None)])
+    assert _reports(world, 2) == [("apply_failed" if made else "stopped", None)]
+
+
+def _unanswered(world: World) -> None:
+    """The cluster makes the next Job, and its answer is lost."""
+    driver, create = world.spoke.driver, world.spoke.driver._create
+
+    def lost(*args):
+        driver._create = create
+        create(*args)
+        raise SpawnOperationFailed("timed out")
+
+    driver._create = lost
+
+
+@pytest.mark.parametrize("made", ["at once", "late", "never"])
+def test_a_stop_after_an_unanswered_start_is_not_confirmed_at_the_first_look(made):
+    """The Job may be there although the spoke was not told, or come later."""
+    world = World()
+    world.k8s.pods_linger = True
+    _unanswered(world)
+    intent = world.offer()
+    world.spoke.tick()
+    assert (_acked(world), _reports(world, 1)) == ([], [("apply_failed", None)])
+    job = dict(world.k8s.objects["jobs"])
+    if made != "at once":
+        world.k8s.objects["jobs"].clear()
+    _offer(world, intent, 2, STOPPED)
+    assert (_acked(world), _reports(world, 2), world.k8s.objects["jobs"]) == ([], [], {})
+    if made == "late":
+        world.k8s.objects["jobs"].update(job)
+        _offer(world, intent, 2, STOPPED, attempt=2)
+        assert (_acked(world), _reports(world, 2)) == ([], [("apply_failed", None)])
+        assert "looking once more" in world.hub.reports[-1][1]["reason"]
+    _offer(world, intent, 2, STOPPED, attempt=3)
+    assert _acked(world) == [(2, 3)] and _reports(world, 2)[-1] == ("stopped", None)
+
+
+def test_the_pod_of_an_unanswered_start_is_waited_for():
+    world = World()
+    world.k8s.pods_linger = True
+    _unanswered(world)
+    intent = world.offer()
+    world.spoke.tick()
+    _offer(world, intent, 2, STOPPED)
+    world.k8s.objects["jobs"][_name(intent)] = {
+        "kind": "Job", "metadata": {"uid": "jobs-uid-1"},
+        "spec": {"template": {"metadata": {"labels": {WORKLOAD_LABEL: _name(intent)},
+                                           "annotations": {}}}}}
+    _new_pod(world, intent)
+    world.k8s.objects["jobs"].clear()
+    _offer(world, intent, 2, STOPPED, attempt=2)
+    assert _acked(world) == [] and _reports(world, 2) == [("apply_failed", None)]
+    _pod_goes(world, intent, "new")
+    _offer(world, intent, 2, STOPPED, attempt=3)
+    assert _acked(world) == [(2, 3)] and _reports(world, 2)[-1] == ("stopped", None)
+
+
+def test_an_unanswered_start_that_is_offered_again_is_confirmed_at_once():
+    world = World()
+    _unanswered(world)
+    intent = world.offer()
+    world.spoke.tick()
+    _offer(world, intent, 1, NEXT, attempt=2)
+    assert _acked(world) == [(1, 2)] and _reports(world, 1)[-1] == ("pending", None)
+    assert _jobs_created(world) == 1
+
+
+def test_a_late_job_that_outlasts_its_deletion_is_looked_for_once_more():
+    world = World()
+    _unanswered(world)
+    intent = world.offer()
+    world.spoke.tick()
+    jobs, late = world.k8s.objects["jobs"], dict(world.k8s.objects["jobs"])
+    jobs.clear()
+    _offer(world, intent, 2, STOPPED)
+    for attempt, acked in ((2, []), (3, [(2, 3)])):
+        jobs.update(late)
+        _offer(world, intent, 2, STOPPED, attempt=attempt)
+        assert _acked(world) == acked
+
+
+def test_the_look_of_an_earlier_stop_does_not_count():
+    world = World()
+    intent = world.offer(**STOPPED)
+    world.spoke.tick()
+    _unanswered(world)
+    _offer(world, intent, 2, NEXT)
+    world.k8s.objects["jobs"].clear()
+    _offer(world, intent, 3, STOPPED)
+    assert (_acked(world), _reports(world, 3)) == ([], [])
+    _offer(world, intent, 3, STOPPED, attempt=2)
+    assert (_acked(world), _reports(world, 3)) == ([(3, 2)], [("stopped", None)])
+
+
+def test_a_pod_seen_before_an_unanswered_start_says_nothing_about_the_new_one():
+    world, intent = _world()
+    _pod_goes(world, intent)
+    _unanswered(world)
+    _offer(world, intent, 2, NEXT)
+    _offer(world, intent, 3, STOPPED)
+    assert (_acked(world), _reports(world, 3)) == ([(1, 1)], [])
+    _offer(world, intent, 3, STOPPED, attempt=2)
+    assert (_acked(world)[-1], _reports(world, 3)) == ((3, 2), [("stopped", None)])
+
+
+@pytest.mark.parametrize("comes", [True, False])
+def test_a_start_that_replaces_a_job_whose_pod_was_never_seen_looks_twice(comes):
+    world = World()
+    world.k8s.pods_linger = True
+    intent = world.offer()
+    world.spoke.tick()
+    first = dict(world.k8s.objects["jobs"])
+    _offer(world, intent, 2, NEXT)
+    world.spoke.tick()
+    assert (_acked(world), _reports(world, 2)) == ([(1, 1)], [])
+    if comes:
+        second = dict(world.k8s.objects["jobs"])
+        world.k8s.objects["jobs"].update(first)
+        world.k8s.add_pod(_name(intent), phase="Running", state=RUNNING)
+        world.k8s.objects["jobs"].update(second)
+        _offer(world, intent, 2, NEXT, attempt=2)
+        assert (_acked(world), _reports(world, 2)) == ([(1, 1)], [("apply_failed", None)])
+        _pod_goes(world, intent)
+        world.spoke.tick()
+        assert _reports(world, 2)[-1] == ("pending", None)
+    _offer(world, intent, 2, NEXT, attempt=3)
+    assert _acked(world)[-1] == (2, 3) and _reports(world, 2)[-1] == ("pending", None)
+    assert _jobs_created(world) == 2
+
+
+@pytest.mark.parametrize("second", ["failed to start", "stopped it"])
+def test_a_start_still_looks_for_the_first_ones_pod_when_the_job_is_gone(second):
+    """The second generation deleted it, and was not confirmed itself."""
+    world = World()
+    intent = world.offer()
+    world.spoke.tick()
+    if second == "failed to start":
+        world.k8s_fail.add("/configmaps")
+    _offer(world, intent, 2, NEXT if second == "failed to start" else STOPPED)
+    world.k8s_fail.clear()
+    assert world.k8s.objects["jobs"] == {} and _acked(world) == [(1, 1)]
+    _offer(world, intent, 3, NEXT)
+    world.spoke.tick()
+    assert (_acked(world), _reports(world, 3)) == ([(1, 1)], [])
+    _offer(world, intent, 3, NEXT, attempt=2)
+    assert (_acked(world)[-1], _reports(world, 3)) == ((3, 2), [("pending", None)])
+
+
+def test_a_persistent_workload_looks_only_once_after_a_start_that_failed():
+    """Its controller keeps two pods from running, and it is offered once."""
+    world, intent = _persistent()
+    world.k8s_fail.add("/configmaps")
+    _offer(world, intent, 2, NEXT)
+    assert _phases(world) == ["apply_failed"]
+    world.k8s_fail.clear()
+    _offer(world, intent, 3, NEXT)
+    assert _acked(world)[-1] == (3, 1) and _reports(world, 3) != []
 
 
 def test_a_stop_that_the_cluster_refuses_says_so():

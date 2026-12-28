@@ -304,16 +304,6 @@ def test_an_agent_taken_out_of_its_class_can_still_be_ended(left, ends):
     assert "refused" not in [body["phase"] for _, body in world.hub.reports]
 
 
-def test_ending_is_still_only_for_the_namespaces_own_tenants():
-    world, intent = _labelled_builder(_with_own())
-    elsewhere = _without_own(namespaces={NS: {"classes": ["persistent"],
-                                              "organizations": [str(OTHER)]}})
-    _next(world, intent, _config(**elsewhere), desired_state="stopped", instance_count=0)
-    assert world.k8s.objects["statefulsets"][workload_name(UUID(intent["intent_id"]))][
-        "spec"]["replicas"] == 1
-    assert world.hub.reports[-1][1]["phase"] == "refused"
-
-
 def test_an_agent_that_changes_class_keeps_nothing_of_the_old_template():
     own = _own(runtime_class_name="gvisor", node_selector={"pool": "own"})
     with_own, without = _config(**_with_own(own)), _config(**_without_own())

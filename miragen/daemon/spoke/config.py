@@ -60,6 +60,7 @@ from __future__ import annotations
 import base64
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -241,16 +242,18 @@ class SpokeConfig:
         own = self.principal_class(workload_class, organization_id, principal)
         return self.network_label_keys | (own.network_label_keys if own else frozenset())
 
-    def allows_ending(self, namespace: str, workload_class: str,
-                      organization_id: UUID) -> str | None:
+    def allows_ending(self, namespace: str, workload_class: str, organization_id: UUID,
+                      is_theirs: Callable[[], bool] = lambda: False) -> str | None:
         """None when a workload may be stopped or deleted. Only whose it is
-        counts: what this file no longer lets run must still be ended."""
+        counts: what this file no longer lets run must still be ended. For an
+        organization that is no longer named here, `is_theirs` says whether
+        the workload in the cluster is its own."""
         policy = self.namespaces.get(namespace)
         if policy is None:
             return "namespace is not served by this spoke"
         if workload_class not in WORKLOAD_CLASSES:
             return f"class '{workload_class}' is not allowed in this namespace"
-        if organization_id not in policy.organizations:
+        if organization_id not in policy.organizations and not is_theirs():
             return "this namespace does not serve the intent's organization"
         return None
 
