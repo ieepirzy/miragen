@@ -23,6 +23,20 @@ from miragen.daemon.spawn.kubernetes_workloads import (
 NS = "agents-sandbox"
 
 
+def _merge(target: dict, patch: dict) -> None:
+    """RFC 7386, as the API server does it: a mapping is merged, so what the
+    patch leaves out stays."""
+    for key, value in patch.items():
+        if value is None:
+            target.pop(key, None)
+        elif isinstance(value, dict):
+            if not isinstance(target.get(key), dict):
+                target[key] = {}
+            _merge(target[key], value)
+        else:
+            target[key] = value
+
+
 class FakeKubernetes:
     """Just enough of the API server: configmaps, jobs, statefulsets, pods,
     persistentvolumeclaims; create, get, put, merge-patch, delete, list by a
@@ -92,10 +106,17 @@ class FakeKubernetes:
                 return httpx.Response(404, json={})
             patch = json.loads(request.content)
             obj = store[name]
-            obj["metadata"].setdefault("annotations", {}).update(
-                patch.get("metadata", {}).get("annotations", {})
-            )
-            obj["spec"].update(patch.get("spec", {}))
+            if request.headers["Content-Type"] == "application/json-patch+json":
+                for op in patch:
+                    assert op["op"] == "add"
+                    *parents, last = op["path"].strip("/").split("/")
+                    target = obj
+                    for part in parents:
+                        target = target[part]
+                    target[last] = op["value"]
+            else:
+                assert request.headers["Content-Type"] == "application/merge-patch+json"
+                _merge(obj, patch)
             if kind == "statefulsets":
                 generation = obj["metadata"].get("generation", 1) + 1
                 obj["metadata"]["generation"] = generation

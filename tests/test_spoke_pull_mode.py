@@ -172,6 +172,218 @@ def test_a_network_label_the_spoke_does_not_allow_is_refused():
     assert world.hub.reports[0][1]["phase"] == "refused"
 
 
+# -- a class of its own for named agents -------------------------------------
+
+OWN_IMAGE = "registry.invalid/builder@sha256:" + "b" * 64
+OWN_LABEL = "access.mirarun.io/forge"
+BUILDER = "agent.profile.builder"
+
+
+def _own(**changes):
+    body = {"base": "persistent",
+            "principals": [{"organization": str(TENANT), "principal": BUILDER}],
+            "network_label_keys": [OWN_LABEL], "image": OWN_IMAGE,
+            "service_account_name": "agent-sandbox", "storage_size": "20Gi",
+            "run_as_user": 10000, "run_as_group": 10000, "fs_group": 10000,
+            "env": {"SETTING": "own"}}
+    body.update(changes)
+    return {k: v for k, v in body.items() if v is not None}
+
+
+def _with_own(own=None, **more):
+    classes = {
+        "ephemeral": {"image": IMAGE, "service_account_name": "agent-sandbox"},
+        "persistent": {"image": IMAGE, "service_account_name": "agent-sandbox",
+                       "storage_size": "10Gi"},
+        "builder": own or _own(), **more}
+    return {"images": [IMAGE, OWN_IMAGE], "classes": classes,
+            "namespaces": {NS: {"classes": ["ephemeral", "persistent"],
+                                "organizations": [str(TENANT), str(OTHER)]}}}
+
+
+def _applied(world, intent):
+    name = workload_name(UUID(intent["intent_id"]))
+    kind = "jobs" if intent["workload_class"] == "ephemeral" else "statefulsets"
+    unit = world.k8s.objects[kind].get(name)
+    return unit and unit["spec"]["template"]
+
+
+def _image(pod):
+    return pod["spec"]["containers"][0]["image"]
+
+
+def test_a_named_agent_gets_its_own_class():
+    world = World(**_with_own())
+    intent = world.offer(workload_class="persistent", principal=BUILDER,
+                         network_labels={OWN_LABEL: "granted", "access.mirarun.io/loimi": "true"})
+    world.spoke.tick()
+    pod = _applied(world, intent)
+    assert _image(pod) == OWN_IMAGE
+    assert pod["spec"]["securityContext"]["runAsUser"] == 10000
+    assert pod["metadata"]["labels"][OWN_LABEL] == "granted"
+    assert {"name": "SETTING", "value": "own"} in pod["spec"]["containers"][0]["env"]
+
+
+@pytest.mark.parametrize("who", [
+    {"principal": "agent.profile.analyst"},
+    {"principal": "agent.profile.builder-2"},
+    {"principal": "agent.profile.builder.x"},
+    {"principal": "agent.lane.builder"},
+    {"principal": BUILDER, "organization_id": str(OTHER)},  # another tenant's namesake
+    {"principal": BUILDER, "workload_class": "ephemeral"},
+])
+def test_no_other_agent_gets_the_image_settings_or_label_of_that_class(who):
+    world = World(**_with_own())
+    intent = world.offer(**{"workload_class": "persistent", **who})
+    world.spoke.tick()
+    pod = _applied(world, intent)
+    assert _image(pod) == IMAGE
+    assert pod["spec"]["securityContext"]["runAsUser"] == 1000
+    assert "SETTING" not in str(pod)
+
+    labelled = world.offer(**{"workload_class": "persistent", **who},
+                           network_labels={OWN_LABEL: "granted"})
+    world.spoke.tick()
+    assert _applied(world, labelled) is None
+    assert world.hub.reports[-1][1]["phase"] == "refused"
+    assert OWN_LABEL in world.hub.reports[-1][1]["reason"]
+
+
+@pytest.mark.parametrize("principal", ["agent.profile.analyst", BUILDER])
+@pytest.mark.parametrize("asked", ["builder", "nonsense"])
+def test_the_hub_cannot_ask_for_a_class_by_its_name(principal, asked):
+    world = World(**_with_own())
+    world.offer(workload_class=asked, principal=principal)
+    world.spoke.tick()
+    assert world.k8s.objects["statefulsets"] == {} and world.k8s.objects["jobs"] == {}
+    assert world.hub.reports[0][1]["phase"] == "refused"
+
+
+def _next(world, intent, config, **changes):
+    """The hub's next generation of the intent, offered to a spoke that
+    started again on another configuration."""
+    world.spoke.config = config
+    intent = dict(intent, generation=intent["generation"] + 1, **changes)
+    world.hub.intents.append(intent)
+    world.spoke.tick()
+    return intent
+
+
+def _labelled_builder(changes):
+    world = World(**changes)
+    intent = world.offer(workload_class="persistent", principal=BUILDER,
+                         network_labels={OWN_LABEL: "granted"})
+    world.spoke.tick()
+    assert _image(_applied(world, intent)) == OWN_IMAGE
+    return world, intent
+
+
+def _without_own(**more):
+    changes = _with_own()
+    del changes["classes"]["builder"]
+    changes.update(more)
+    return changes
+
+
+@pytest.mark.parametrize("left", [
+    _without_own(),
+    _without_own(classes={"ephemeral": _with_own()["classes"]["ephemeral"]}),
+    _without_own(namespaces={NS: {"classes": ["ephemeral"], "organizations": [str(TENANT)]}}),
+], ids=["its class is gone", "no template is left", "the namespace no longer runs any"])
+@pytest.mark.parametrize("ends", ["stopped", "deleted"])
+def test_an_agent_taken_out_of_its_class_can_still_be_ended(left, ends):
+    world, intent = _labelled_builder(_with_own())
+    name = workload_name(UUID(intent["intent_id"]))
+    _next(world, intent, _config(**left), desired_state=ends, instance_count=0)
+    unit = world.k8s.objects["statefulsets"].get(name)
+    if ends == "deleted":
+        assert unit is None
+    else:
+        assert unit["spec"]["replicas"] == 0
+        assert unit["metadata"]["annotations"]["miragen.io/generation"] == "2"
+    assert "refused" not in [body["phase"] for _, body in world.hub.reports]
+
+
+def test_ending_is_still_only_for_the_namespaces_own_tenants():
+    world, intent = _labelled_builder(_with_own())
+    elsewhere = _without_own(namespaces={NS: {"classes": ["persistent"],
+                                              "organizations": [str(OTHER)]}})
+    _next(world, intent, _config(**elsewhere), desired_state="stopped", instance_count=0)
+    assert world.k8s.objects["statefulsets"][workload_name(UUID(intent["intent_id"]))][
+        "spec"]["replicas"] == 1
+    assert world.hub.reports[-1][1]["phase"] == "refused"
+
+
+def test_an_agent_that_changes_class_keeps_nothing_of_the_old_template():
+    own = _own(runtime_class_name="gvisor", node_selector={"pool": "own"})
+    with_own, without = _config(**_with_own(own)), _config(**_without_own())
+    world = World(**_with_own(own))
+    intent = world.offer(workload_class="persistent", principal=BUILDER,
+                         network_labels={OWN_LABEL: "granted"})
+    world.spoke.tick()
+    first = _applied(world, intent)
+    assert first["spec"]["nodeSelector"] == {"pool": "own"}
+
+    intent = _next(world, intent, without, network_labels={})
+    plain = _applied(world, intent)
+    assert _image(plain) == IMAGE
+    assert OWN_LABEL not in plain["metadata"]["labels"]
+    assert "nodeSelector" not in plain["spec"] and "runtimeClassName" not in plain["spec"]
+
+    without.classes["persistent"].node_selector["pool"] = "plain"
+    intent = _next(world, intent, without)
+    assert _applied(world, intent)["spec"]["nodeSelector"] == {"pool": "plain"}
+    intent = _next(world, intent, with_own, network_labels={OWN_LABEL: "granted"})
+    again = _applied(world, intent)
+    assert again["spec"]["nodeSelector"] == {"pool": "own"} and _image(again) == OWN_IMAGE
+    assert again["metadata"]["labels"][OWN_LABEL] == "granted"
+
+
+def test_after_a_restart_an_agents_own_class_says_whether_it_has_a_model_token():
+    changes = _with_own(_own(model_gateway_url="https://gateway.example"))
+    world = World(**changes)
+    own = world.offer(workload_class="persistent", principal=BUILDER)
+    plain = world.offer(workload_class="persistent")
+    world.spoke.tick()
+    world.spoke.workloads.clear()
+    world.spoke.recover()
+    assert world.spoke.workloads[UUID(own["intent_id"])].model_expires_at is not None
+    assert world.spoke.workloads[UUID(plain["intent_id"])].model_expires_at is None
+
+
+@pytest.mark.parametrize("own, more, match", [
+    (_own(base=None), {}, "unknown workload class"),
+    (_own(principals=None), {}, "unknown workload class"),
+    (_own(base="builder"), {}, "base must name"),
+    (_own(principals=[]), {}, "at least one agent"),
+    (_own(principals=[BUILDER]), {}, "each entry"),
+    (_own(principals=[{"organization": str(TENANT), "principal": "agent.profile.*"}]), {},
+     "not a principal"),
+    (_own(principals=[{"organization": "x", "principal": BUILDER}]), {}, "principals"),
+    (_own(principals=[{"organization": str(uuid4()), "principal": BUILDER}]), {}, "no namespace"),
+    (_own(storage_size=None), {}, "builder.storage_size"),
+    (_own(image="registry.invalid/other@sha256:" + "c" * 64), {}, "not in images"),
+    (_own(typo=1), {}, "unknown keys"),
+    (_own(network_label_keys=["access.mirarun.io/loimi"]), {}, "carried by others"),
+    (_own(), {"second": _own(network_label_keys=None)}, "already has a class"),
+    (_own(), {"second": _own(principals=[
+        {"organization": str(TENANT), "principal": "agent.profile.other"}])}, "carried by others"),
+])
+def test_an_unsafe_class_of_its_own_stops_the_spoke(own, more, match):
+    with pytest.raises(SpokeConfigInvalid, match=match):
+        _config(**_with_own(own, **more))
+
+
+def test_a_class_of_its_own_runs_under_its_namespaces_runtime_class():
+    changes = _with_own()
+    changes["namespaces"][NS] |= {"classes": ["persistent"], "runtime_class": "gvisor"}
+    changes["classes"]["persistent"]["runtime_class_name"] = "gvisor"
+    with pytest.raises(SpokeConfigInvalid, match="builder does not run under"):
+        _config(**changes)
+    changes["classes"]["builder"]["runtime_class_name"] = "gvisor"
+    assert _config(**changes).allows(NS, "persistent", TENANT, BUILDER) is None
+
+
 def test_a_reoffered_lease_is_applied_once():
     world = World()
     intent = world.offer()
