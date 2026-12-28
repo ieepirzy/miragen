@@ -940,8 +940,8 @@ Outside the loop. A prompt rule is a request, not a limit.
 - **A refusal is on the record.** A call that a hook denied never reaches the
   gateway, so the core puts it on the run record itself, as `not_run`.
 - **It has no web tools of its own.** An agent reaches the web through a server or a
-  plugin that its profile names. A profile that names `WebSearch` or `WebFetch` does
-  not load.
+  plugin that its profile names. An agent whose profile names `WebSearch` or
+  `WebFetch` does not start.
 - **Commands get a clean environment**: a short allowlist plus the names in
   `env_passthrough`. That field refuses names that look like a secret
   (`…_TOKEN`), and cannot know the others: `DATABASE_URL` passes. This stops
