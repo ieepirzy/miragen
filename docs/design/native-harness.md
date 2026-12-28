@@ -868,7 +868,7 @@ takes the place of this rule.
 
 ## How a turn ends
 
-The run record has a few words that all harnesses share (#306). The session's log
+The run record has a few words that all harnesses share. The session's log
 has the exact one, and the error message on the run record starts with it.
 
 | Reason in the log | When | Run record |
@@ -911,11 +911,9 @@ a 429 or a 5xx twice, within seconds. If the model part then raises
 inside the turn's time. After that the turn ends as `model_error`, and the next
 message continues the conversation.
 
-A stopped turn hands its usage, tool calls and last text back with the error.
-Putting those on the record of a failed run is a change to all harnesses and
-comes separately (#306). **Until it is merged, a run that was stopped for
-`budget` counts as 0 against `tokens_per_day`.** `exit_reason` is
-recorded already.
+A stopped turn hands its usage, tool calls and last text back with the error, and
+they are on the record of the failed run. So a run that was stopped for `budget`
+counts against `tokens_per_day` with what it spent.
 
 Every call that has an `asked` line is on the run record exactly once, wherever the
 turn is cut off: the gateway records the calls it knows the end of, and the core

@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from miragen.harness.base import (
-    HarnessResult, HarnessTurn, InstanceBusyError, TaskStream, TurnStopped, cuttable,
+    EXIT_ERROR, EXIT_TIMEOUT, EXIT_USAGE_LIMIT, HarnessResult, HarnessTurn, InstanceBusyError,
+    TaskStream, TurnStopped, cuttable,
 )
 from miragen.harness.gateway import ToolGateway, TurnLog
 from miragen.harness.native import log as logs
@@ -40,7 +41,8 @@ logger = logging.getLogger("miragen.native")
 CLOSE_TIMEOUT_S = 10.0
 # The run record has a few words that all harnesses share; the session's log and
 # the message say it more exactly.
-EXIT_REASONS = {"budget": "usage_limit", "max_steps": "usage_limit", "turn_timeout": "timeout"}
+EXIT_REASONS = {"budget": EXIT_USAGE_LIMIT, "max_steps": EXIT_USAGE_LIMIT,
+                "turn_timeout": EXIT_TIMEOUT}
 
 
 _CAPS = {"calls": "MIRAGEN_NATIVE_MAX_CALLS_PER_REPLY",
@@ -142,7 +144,7 @@ class NativeHarness:
                 output = await self._on_session(turn, key, folder, served, timer)
         except Stopped as exc:
             raise TurnStopped(exc.reason, str(exc), timings=timer.as_dict(),
-                              exit_reason=EXIT_REASONS.get(exc.reason, "error")) from exc
+                              exit_reason=EXIT_REASONS.get(exc.reason, EXIT_ERROR)) from exc
         except Exception as exc:
             exc.timings = timer.as_dict()  # type: ignore[attr-defined]
             raise
