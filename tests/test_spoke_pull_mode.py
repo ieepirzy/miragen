@@ -864,12 +864,10 @@ def _deleting(workload_class: str = "persistent") -> tuple[World, dict, dict]:
     """A running workload whose deletion was claimed, its intent as offered,
     and its pod: the cluster took the request, the pod is shutting down."""
     world = World()
+    world.k8s.pods_linger = True
     changes = {"deadline_at": None} if workload_class == "persistent" else {}
     intent = world.running(workload_class=workload_class, **changes)
-    kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
-    (unit,) = world.k8s.objects[kind].values()
     (pod,) = world.k8s.objects["pods"].values()
-    pod["metadata"]["ownerReferences"] = [{"uid": unit["metadata"]["uid"], "controller": True}]
     world.spoke.tick()
     intent = dict(intent, generation=2, desired_state="deleted", instance_count=0, attempt=2)
     world.hub.intents.append(intent)
@@ -918,6 +916,23 @@ def test_a_pod_on_a_silent_node_is_deleting_for_as_long_as_it_takes():
     assert world.hub.acks[-1][1]["attempt"] == 32  # under the lease it holds now
 
 
+def test_what_comes_back_after_the_end_is_looked_at_every_tick():
+    world, intent, _ = _deleting()
+    pods = world.k8s.objects["pods"]
+    kept = dict(pods)
+    pods.clear()
+    world.hub.fail["ack"] = 409
+    world.spoke.tick()
+    assert (_said(world), _acked(world)) == (["deleting", "deleted"], [1])
+    pods.update(kept)
+    world.hub.intents.append(dict(intent, attempt=3))
+    world.spoke.tick()
+    assert _said(world) == ["deleting", "deleted", "deleting"]
+    pods.clear()
+    world.spoke.tick()  # without another offer
+    assert (_said(world)[-1], _acked(world)) == ("deleted", [1, 2])
+
+
 @pytest.mark.parametrize("workload_class", ["persistent", "ephemeral"])
 def test_a_workload_made_again_during_its_deletion_counts_and_is_deleted_too(workload_class):
     world, intent, pod = _deleting(workload_class)
@@ -964,7 +979,10 @@ def test_it_looks_twice_even_when_the_first_look_finds_nothing(late_pod):
     world.spoke.tick()
     assert (_said(world), _acked(world)) == (["deleting"], [])
     if late_pod:
-        world.k8s.add_pod(workload_name(UUID(intent["intent_id"])), phase="Pending")
+        name = workload_name(UUID(intent["intent_id"]))
+        world.k8s.objects["pods"]["late"] = {
+            "metadata": {"name": "late", "labels": {"miragen.io/workload": name}},
+            "status": {"phase": "Pending"}}
         world.spoke.tick()
         assert _said(world) == ["deleting"]
         world.k8s.objects["pods"].clear()
@@ -1011,10 +1029,9 @@ def test_a_pod_its_own_controller_made_again_is_still_the_workload():
 
 def test_a_pod_that_an_earlier_generations_job_left_behind_counts():
     world = World()
+    world.k8s.pods_linger = True
     intent = world.running()
-    (pod,) = world.k8s.objects["pods"].values()
     (job,) = world.k8s.objects["jobs"].values()
-    pod["metadata"]["ownerReferences"] = [{"uid": job["metadata"]["uid"], "controller": True}]
     world.hub.intents.append(dict(intent, generation=2, attempt=2))
     world.spoke.tick()
     (second,) = world.k8s.objects["jobs"].values()

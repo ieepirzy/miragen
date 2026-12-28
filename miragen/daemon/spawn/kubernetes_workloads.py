@@ -153,6 +153,9 @@ class WorkloadStatus:
     pod_uid: str | None = None
     pod_ip: str | None = None
     reason: str | None = None
+    # An ephemeral workload's pods that are not its Job's own and have not
+    # ended, by name: deleting a Job does not wait for its pod.
+    earlier_pods: tuple[str, ...] = ()
 
     @property
     def terminal(self) -> bool:
@@ -555,26 +558,36 @@ class KubernetesWorkloadDriver:
         does not answer."""
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
         unit = self._get(namespace, kind, name)
-        pods = sorted(pod["metadata"]["name"] for pod in self._pods(namespace, name))
+        pods = self._pods(namespace, name)
         uid = unit["metadata"]["uid"] if unit is not None else None
         if pods:
-            more = f" and {len(pods) - 1} more" if len(pods) > 1 else ""
-            return uid, f"waiting for pod {pods[0]}{more} to go"
+            return uid, _waiting_for(pods)
         return uid, f"waiting for {kind}/{name} to go" if unit is not None else None
+
+    def live_pods(self, namespace: str, name: str) -> tuple[str, ...]:
+        """The workload's pods that have not ended, by name, whichever Job
+        they belong to. A Job can outlast its deletion too."""
+        return tuple(pod["metadata"]["name"] for pod in self._pods(namespace, name)
+                     if not _ended(pod))
 
     def status(self, namespace: str, name: str, workload_class: str) -> WorkloadStatus:
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
         unit = self._get(namespace, kind, name)
+        pods = self._pods(namespace, name)
+        earlier: tuple[str, ...] = ()
+        if workload_class == "ephemeral":
+            pods, others = _by_job(pods, unit)
+            earlier = tuple(pod["metadata"]["name"] for pod in others if not _ended(pod))
         if unit is None:
-            return WorkloadStatus(phase="absent")
+            return WorkloadStatus(phase="absent", earlier_pods=earlier)
         annotations = (unit.get("metadata") or {}).get("annotations") or {}
         raw_generation = annotations.get(GENERATION_ANNOTATION)
         generation = int(raw_generation) if raw_generation and raw_generation.isdigit() else None
-        pods = self._pods(namespace, name)
         pod = pods[0] if pods else None
         pod_uid = (pod or {}).get("metadata", {}).get("uid")
         pod_ip = (pod or {}).get("status", {}).get("podIP")
         container = _container_state(pod)
+        stopping: str | None = None
         if workload_class == "ephemeral":
             status = unit.get("status") or {}
             if status.get("succeeded"):
@@ -587,7 +600,8 @@ class KubernetesWorkloadDriver:
                 phase = "pending"
         else:
             if (unit.get("spec") or {}).get("replicas", 0) == 0:
-                phase = "stopped"
+                stopping = _stopping(unit, pods)
+                phase = "stopping" if stopping else "stopped"
             elif (unit.get("status") or {}).get("readyReplicas"):
                 phase = "running"
             else:
@@ -595,7 +609,8 @@ class KubernetesWorkloadDriver:
         terminated = container.get("terminated") or {}
         exit_code = terminated.get("exitCode")
         reason = (
-            (terminated.get("reason") or _job_failure_reason(unit)) if phase == "failed" else None
+            (terminated.get("reason") or _job_failure_reason(unit)) if phase == "failed"
+            else stopping
         )
         return WorkloadStatus(
             phase=phase,
@@ -607,10 +622,14 @@ class KubernetesWorkloadDriver:
             pod_uid=pod_uid,
             pod_ip=pod_ip,
             reason=reason,
+            earlier_pods=earlier,
         )
 
     def endpoint(self, namespace: str, name: str) -> str | None:
-        for pod in self._pods(namespace, name):
+        pods = self._pods(namespace, name)
+        if any(_controller(pod).get("kind") != "StatefulSet" for pod in pods):
+            pods, _ = _by_job(pods, self._get(namespace, "jobs", name))
+        for pod in pods:
             ip = (pod.get("status") or {}).get("podIP")
             if ip and (pod.get("status") or {}).get("phase") == "Running":
                 return f"http://{ip}:{AGENT_PORT}"
@@ -645,6 +664,50 @@ class KubernetesWorkloadDriver:
                     )
                 )
         return found
+
+
+def _waiting_for(pods: Sequence[dict]) -> str:
+    names = sorted(pod["metadata"]["name"] for pod in pods)
+    more = f" and {len(names) - 1} more" if len(names) > 1 else ""
+    return f"waiting for pod {names[0]}{more} to go"
+
+
+def _stopping(unit: dict, pods: Sequence[dict]) -> str | None:
+    """Why a StatefulSet without replicas has not stopped yet, None when it
+    has. Scaling down does not wait for the pod, which stays in the list while
+    it shuts down and for as long as its node does not answer. Until the
+    controller has seen the new spec, it may still make one."""
+    if pods:
+        return _waiting_for(pods)
+    seen = (unit.get("status") or {}).get("observedGeneration") or 0
+    if seen < (unit["metadata"].get("generation") or 0):
+        return "waiting for the controller to scale down"
+    return None
+
+
+def _controller(pod: dict) -> dict:
+    """The owner that made the pod and looks after it, {} without one."""
+    for owner in (pod.get("metadata") or {}).get("ownerReferences") or []:
+        if owner.get("controller"):
+            return owner
+    return {}
+
+
+def _by_job(pods: Sequence[dict], job: dict | None) -> tuple[list[dict], list[dict]]:
+    """The Job's own pods, and the others. By the Job's uid: every generation
+    has a Job of the same name, and a pod is marked as going only some time
+    after its Job was deleted."""
+    uid = ((job or {}).get("metadata") or {}).get("uid")
+    own: list[dict] = []
+    others: list[dict] = []
+    for pod in pods:
+        (own if uid and _controller(pod).get("uid") == uid else others).append(pod)
+    return own, others
+
+
+def _ended(pod: dict) -> bool:
+    """All its containers have terminated, and none starts again."""
+    return (pod.get("status") or {}).get("phase") in ("Succeeded", "Failed")
 
 
 def _container_state(pod: dict | None) -> dict:
