@@ -44,8 +44,9 @@ _MIN_VALUE = 12
 _PLAIN = re.compile(r"(?:[A-Z]?[a-z]+|[A-Z]+)(?:[-_. ](?:[A-Z]?[a-z]+|[A-Z]+))*")
 _MAX_FILE = 64 << 10
 
-# Commas, semicolons, line ends, and the space before the next `name=`.
-_BETWEEN = re.compile(r"[,;\r\n]+|(?<!\s)\s+(?=[\w.-]+=[^=\s])")
+# Commas, semicolons, line ends, and the space before the next `name=`, but `Cookie: a=b`
+# is one.
+_BETWEEN = re.compile(r"[,;\r\n]+|(?<![\s:])\s+(?=[\w.-]+=[^=\s])")
 _AROUND = " \t\r\n\"'`{}[]()<>-:"
 # `name: value` or `name=value`, and not the `=` at the end of base64.
 _PAIR = re.compile(r"([\w.-]+)[\"']?\s*[:=]\s*(?![=\s])(.+)", re.DOTALL)
@@ -222,7 +223,6 @@ class SecretParts:
                 # What opens it counts, and a long part of its path may be a key.
                 self._addresses(str(value), _label(name))
                 self._account(str(value), _label(name))
-                self._no_secret |= _runs(str(value))
             else:
                 left.append((_label(name) or above, value))
         self._names(name for name, _ in named)

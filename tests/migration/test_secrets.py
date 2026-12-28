@@ -83,6 +83,7 @@ def test_the_password_in_an_address_counts_whatever_the_name():
     json.dumps({"site": "https://a.example.com", "db": address(KEYS[0], "db"), "mail": "me@x"}),
     str({"site": "https://a.example.com", "db": address(KEYS[0], "db"), "mail": "me@x"}).replace(" ", ""),
     json.dumps([address(KEYS[0], "db")]).replace("/", "\\/"),
+    json.dumps({address(KEYS[0], "db"): "main"}),
     f"https://{KEYS[0].replace('-', '%2D')}@git.example.com/a.git",
     f"https://a.example.com/hook?team=1&token={KEYS[0]}#x",
     f"https://a.example.com/?api_key={KEYS[0].replace('-', '%2D')}",
@@ -134,7 +135,8 @@ def test_a_part_that_is_too_short_makes_the_variable_named_as_well():
                   json.dumps({"a": KEYS[0], "b": 5})):
         found = live_values({"X_TOKENS": value})
         assert list(found.searched) == ["X_TOKENS"] and found.skipped == ("X_TOKENS",)
-    for value in (",".join(KEYS), f"Bearer {KEYS[0]}", f"{KEYS[0]}:", f"[default]\na = {KEYS[0]}", f"{KEYS[0]}==,{KEYS[1]}=", address(KEYS[0], "db.example.com")):
+    for value in (",".join(KEYS), f"Bearer {KEYS[0]}", f"{KEYS[0]}:", f"[default]\na = {KEYS[0]}",
+                  f"[{KEYS[0]}]", f"{KEYS[0]}-,{KEYS[1]}", f"{KEYS[0]}==,{KEYS[1]}=", address(KEYS[0], "db.example.com")):
         assert live_values({"X_TOKENS": value}).skipped == ()
 
 
@@ -172,7 +174,10 @@ def test_a_service_account_is_no_entry_in_the_list_of_what_was_missed():
     (f"csrftoken={KEYS[0]}; sessionid={KEYS[1]}", ""),
     (json.dumps({"ci_token": KEYS[0], "laptop": KEYS[1]}), ""),
     (json.dumps({"access": KEYS[0], "refresh_token": KEYS[1]}), ""),
-    (f"Cookie: consent=1; session={KEYS[0]}\nX-Api-Key: {KEYS[1]}", ": 'consent'"),
+    (json.dumps({"team-4711_token": KEYS[0], "laptop": KEYS[1]}), ""),
+    (json.dumps({"token": KEYS[0], "db_url": address(KEYS[1], "db/app")}).replace("/", "\\/"), ""),
+    (f"Cookie: consent=1; session={KEYS[0]}\nX-Api-Key: {KEYS[1]}", ": 'Cookie'"),
+    (f"consent=1; session={KEYS[0]}; csrftoken={KEYS[1]}", ": 'consent'"),
     (f"Authorization: Bearer {KEYS[0]}\nX-Key: {KEYS[1]}\nContent-Type: application/json", ""),
     (f"password={KEYS[0]} token={KEYS[1]} region=eu-central-1 base_url=https://example.com/v1", ""),
     (json.dumps({"api_key": KEYS[0], "secret": KEYS[1], "pin": 1234, "b": "x"}), ": 'b', 'pin'"),
@@ -189,11 +194,26 @@ def test_what_has_another_name_than_the_secret_counts_too_and_what_is_left_out_i
     "|".join(KEYS), ":".join(KEYS), "&".join(f"{name}={one}" for name, one in zip("abc", KEYS, strict=True)),
     f"call({KEYS[0]})({KEYS[1]})", f"svc/{KEYS[0]}", f"https://example.com/services/T0/{KEYS[0]}",
     f"{KEYS[0]}:{KEYS[1]}", f"{KEYS[0]}\\{KEYS[1]}", json.dumps({"token": LIVE, KEYS[0]: "me"}),
+    json.dumps({"token": LIVE, KEYS[0]: KEYS[1]}),
     json.dumps({"token": LIVE, "hook_url": f"https://example.com/T0/{KEYS[0]}"}),
 ])
 def test_keys_that_are_written_in_a_way_nobody_thought_of_are_at_least_named(value):
     [skipped] = live_values({"SVC_KEYS": value}).skipped
     assert skipped in ("SVC_KEYS", "SVC_KEYS: 'hook_url'")
+
+
+@pytest.mark.parametrize("value", [
+    f"production-laptop={KEYS[0]},staging={KEYS[1]}", f"team-4711_token={KEYS[0]} b={KEYS[1]}",
+    f"private_key={KEYS[0]}\nauth_provider_x509_cert_url=https://example.com/certs",
+    f"Cookie: remember-the-team={KEYS[0]}; team-4711_token={KEYS[1]}",
+])
+def test_a_long_name_in_a_list_is_not_taken_for_a_key(value):
+    assert live_values({"SVC_KEYS": value}).skipped == ()
+
+
+def test_an_address_that_is_the_secret_counts_as_a_whole():
+    hook = "https://example.com/hooks/a4711"
+    assert is_found({"SVC_KEYS": json.dumps({"api_key": KEYS[0], "hook_token": hook})}, hook)
 
 
 def test_a_key_with_a_slash_in_it_may_be_one_or_two():
@@ -208,6 +228,7 @@ def test_a_key_with_a_slash_in_it_may_be_one_or_two():
                                       "headers": {"Authorization": f"Bearer {KEYS[0]}", "X-From": "agent-4711-ab"}}})),
     ("MCP_SERVERS", json.dumps(json.dumps([{"env": {"API_KEY": KEYS[0]}}]))),
     ("REGISTRIES", json.dumps({"auths": {"registry-4711.example.com": {"auth": KEYS[0]}}})),
+    ("LEGACY_DB", f"Server=db1.example.com;Uid=app-4711-reader;Pwd={KEYS[0]};"),
     ("PG_CONNINFO", f"host=db1.example.com user=app-4711-reader password={KEYS[0]} dbname=x"),
 ])
 def test_a_variable_with_an_ordinary_name_whose_value_names_a_secret(name, value):

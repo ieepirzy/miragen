@@ -572,11 +572,17 @@ what the file holds. The rules are in `miragen/migration/secret_parts.py` (#316)
 - **Nobody can accept a hit. The way on is to change that credential**, and the answer
   says which variable it is. The old value is then no longer live. The conversation is
   not changed for it.
-- Some values are not searched for: under 12 characters, plain words, the parts of a
-  value that its own names say are no secret. The answer names every such variable.
-- A secret in a variable with an ordinary name is not found and not named. Neither is
-  one that is encoded or split, and neither are credentials that a turn brought along
-  or the model token, which are gone from the environment by then.
+- Some values are not searched for: under 12 characters, plain words, a list written in
+  a way that the search does not know. The answer names every such variable, with the
+  name inside the value where it has one: `SITE_COOKIE: 'consent'`.
+- Next to a secret with a name of its own, what is known to be harmless is neither
+  searched for nor named: the project, the region, the user, the public addresses in a
+  service account. The list is short and in the code (`_HARMLESS`).
+- In a variable with an ordinary name, only what opens an address and what a name inside
+  the value calls a secret is found (`AccountKey=...`, an `Authorization` header). Any
+  other secret there is not found and not named. Neither is one that is encoded or split,
+  and neither are credentials that a turn brought along or the model token, which are
+  gone from the environment by then.
 
 **What only looks like a credential is listed, and the export goes on.** Private keys,
 the usual provider and GitHub tokens, files with a credential's name: the answer says
