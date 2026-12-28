@@ -13,7 +13,10 @@ import json
 import re
 import sys
 from collections.abc import Callable, Iterator
+from itertools import islice
 from typing import Any
+
+from graph_exec.reading import spend
 
 ID = r"[A-Za-z][A-Za-z0-9_-]{0,31}"
 _PATH = r"(?:\.[A-Za-z0-9_$-]+|\[(?:-?\d{1,6}|\*)\])*"
@@ -40,7 +43,9 @@ class TooLong(RefError):
 
 
 def dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    spend(1, len(text))
+    return text
 
 
 def walk(value: Any, path: str) -> Any:
@@ -55,12 +60,13 @@ def walk(value: Any, path: str) -> Any:
 
 def _walk(value: Any, steps: list[tuple[str | None, str | None]], done: str) -> Any:
     for at, (name, index) in enumerate(steps):
+        spend()
         here = done or "the output"
         if name is not None:
             if not isinstance(value, dict):
                 raise RefError(f"{here} is {_kind(value)}, not an object: no '.{name}'")
             if name not in value:
-                known = ", ".join(list(map(str, value))[:8]) or "nothing"
+                known = ", ".join(str(key)[:80] for key in islice(value, 8)) or "nothing"
                 raise RefError(f"{here} has no '{name}' (it has: {known})")
             value, done = value[name], f"{done}.{name}"
             continue
@@ -68,6 +74,7 @@ def _walk(value: Any, steps: list[tuple[str | None, str | None]], done: str) -> 
             raise RefError(f"{here} is {_kind(value)}, not a list: no '[{index}]'")
         if index == "*":
             rest = steps[at + 1:]
+            spend(len(value) + len(rest))
             found = [_walk(item, rest, f"{done}[{i}]") for i, item in enumerate(value)]
             return [one for part in found for one in part] if (None, "*") in rest else found
         position = int(index or 0)

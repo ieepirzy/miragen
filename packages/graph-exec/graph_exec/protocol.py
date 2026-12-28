@@ -94,5 +94,6 @@ class Dispatcher(Protocol):
 class Spill(Protocol):
     def __call__(self, text: str) -> str | None:
         """Keep `text` and return where the model can read it, or None if it
-        could not be kept. The same text must give the same answer."""
+        could not be kept. The same text must give the same answer. It is
+        called from a thread, not from the event loop's."""
         ...

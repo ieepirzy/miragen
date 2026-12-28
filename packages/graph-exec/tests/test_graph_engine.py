@@ -263,8 +263,8 @@ async def test_nothing_starts_when_there_is_no_time():
 
 
 async def test_the_hosts_time_counts_from_the_start_of_the_check(monkeypatch):
-    async def slow(patterns):
-        await asyncio.sleep(0.3)
+    def slow(patterns):
+        time.sleep(0.3)
         return {}
 
     monkeypatch.setattr(filters, "wrong_patterns", slow)
@@ -348,9 +348,10 @@ async def leftover_tasks():
 @pytest.mark.parametrize("how", ["cancel()", "task.cancel()"])
 async def test_a_cancel_reaches_running_calls_and_keeps_what_there_is(how):
     world = World()
-    ended = []
+    began, ended = [], []
 
     async def slow_to_stop(call):
+        began.append(call.node_id)
         try:
             await asyncio.sleep(30)
         finally:
@@ -362,7 +363,7 @@ async def test_a_cancel_reaches_running_calls_and_keeps_what_there_is(how):
                              node("d", "change")]}, world.traits)
     run = GraphRun(graph, world)
     task = asyncio.create_task(run.run())
-    while len(world.active) < 3 or run.nodes[0].status is None:
+    while len(began) < 3 or run.nodes[0].status is None:
         await asyncio.sleep(0)
     if how == "cancel()":
         run.cancel("the user pressed stop")

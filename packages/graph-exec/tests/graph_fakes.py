@@ -51,8 +51,7 @@ class World:
         self.most_active = max(self.most_active, len(self.active))
         self.log.append(("start", name))
         try:
-            for _ in range(self.random.randrange(6)):
-                await asyncio.sleep(0)
+            await asyncio.sleep(self.random.randrange(4) / 2_000)
             return await self.tools[call.tool](call)
         finally:
             del self.active[name]

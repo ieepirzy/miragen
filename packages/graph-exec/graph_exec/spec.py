@@ -15,6 +15,7 @@ from typing import Any
 from graph_exec import filters, refs, schema
 from graph_exec.limits import DEFAULT, Limits
 from graph_exec.protocol import ToolTraits
+from graph_exec.reading import size
 
 NODE_KEYS = ("id", "tool", "args", "needs", "each", "when", "filter", "show", "timeout_s")
 GRAPH_KEYS = ("nodes",)
@@ -43,12 +44,17 @@ class GraphError(ValueError):
     """The graph cannot be run as written. Nothing has run."""
 
     def __init__(self, problems: list[str]) -> None:
-        self.problems = problems
-        shown = problems[:MAX_PROBLEMS]
+        self.problems = [_shorter(problem) for problem in problems]
+        shown = self.problems[:MAX_PROBLEMS]
         if len(problems) > len(shown):
             shown.append(f"... and {len(problems) - len(shown)} more")
         super().__init__("Nothing was run. Fix the graph and send it again:\n"
                          + "\n".join(f"- {p}" for p in shown))
+
+
+def _shorter(problem: str) -> str:
+    """Long names, as the model wrote them, cut short."""
+    return re.sub(r"(\S{80})\S{20,}", r"\1…", problem[:10_000])[:2_000]
 
 
 @dataclass(frozen=True)
@@ -109,6 +115,8 @@ def parse(spec: Any, traits: Callable[[str], ToolTraits | None],
     looked at from the outside; `run_graph` also has them compiled."""
     if not isinstance(spec, dict) or not isinstance(spec.get("nodes"), list) or not spec["nodes"]:
         raise GraphError(['send {"nodes": [{"id": "a", "tool": "...", "args": {...}}, ...]}'])
+    if size(spec, limits.graph_chars) > limits.graph_chars:
+        raise GraphError([f"it is over {limits.graph_chars} characters: send two graphs, or less text"])
     if refs.too_deep(spec, MAX_NESTED):
         raise GraphError([f"it has lists and objects over {MAX_NESTED} levels deep: make it flatter"])
     raw = spec["nodes"]

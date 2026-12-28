@@ -64,6 +64,14 @@ to write instead.
   It is refused, and the result says what to write. Where JSON is one line among
   others, a path (`files[*]`) or a `json` after the filter reads all of that line,
   whatever a `grep` before it was looking for: put the `grep` after the `json`.
+- **An output cannot hold up the host.** What goes through an output (filters,
+  `each`, references, the result text) does so in a thread, one at a time for each
+  graph, and on a budget that is counted: about 20 seconds of work, far more than
+  sixteen logs of a megabyte need. A node for which nothing is left ends as `failed`
+  with "too much to read", and the calls it made stay successful: `when: failed`
+  does not react to that. One output can have a million characters, and so can its
+  structured content; all of a graph together eight times that. Past it a call keeps
+  the start and the end of its output, and no other node gets it.
 - **Nothing is evaluated.** No expressions, no code. A pattern with special
   characters is compiled and matched in a child process with an empty
   environment, 5 seconds and 256 MB. Where the system cannot limit a process's
@@ -116,7 +124,12 @@ What only the host can get right:
   get shorter while a graph runs, use `GraphRun` and call its `cancel()`: it ends
   the graph and keeps what there is. Cancelling `run_graph` loses it.
 - `Limits(output_chars=...)` above the default needs more memory for patterns
-  too: raise `filters.GREP_MEMORY` with it.
+  too: raise `filters.GREP_MEMORY` with it. One call into C goes over at most one
+  output, so this is also what the event loop can have to wait for: about a tenth of
+  a second for a million characters. Below the default, more outputs are cut. The
+  first lines of a cut one that starts with `[` or `{` (`[INFO] ...` does) can be
+  shown, but not passed on, because it may be the start of a long JSON text.
+- `spill` is called from a thread. With `GraphRun`, end with `await render(run)`.
 - `ToolTraits(structured=True)` for a tool that gives structured content. If it is
   missing once (a hook changed the output), the text is not parsed in its place:
   a node that needs a value from it does not run.

@@ -161,10 +161,10 @@ async def test_the_graph_is_held_against_the_schemas_before_anything_runs(tmp_pa
 
 
 async def test_when_the_turn_ends_every_call_has_ended_before_the_graph_does(tmp_path):
-    running = asyncio.Event()
+    running = asyncio.Semaphore(0)
 
     async def slow(args: dict[str, Any]) -> Result:
-        running.set()
+        running.release()
         await asyncio.sleep(60)
         return Result("ok", "")
 
@@ -172,8 +172,8 @@ async def test_when_the_turn_ends_every_call_has_ended_before_the_graph_does(tmp
     task = asyncio.create_task(go(outer, {"id": "a", "tool": "read", "args": {"q": "1"}},
                                   {"id": "b", "tool": "read", "args": {"q": "2"}},
                                   {"id": "c", "tool": "send", "args": {"q": "3"}}))
-    await running.wait()
-    await asyncio.sleep(0)
+    await running.acquire()
+    await running.acquire()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task

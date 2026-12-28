@@ -11,11 +11,22 @@ class Limits:
     max_each: int = 16  # calls one `each` node may make
     max_calls: int = 128  # calls the whole graph could make
     max_parallel: int = 8
+    graph_chars: int = 200_000  # the graph as the model wrote it
     args_chars: int = 20_000  # one node's arguments as written
     resolved_args_chars: int = 100_000  # the same, references filled in
     # One call's output. What is over it is dropped, and a node that refers to
     # the output fails instead of working on part of it.
     output_chars: int = 1_000_000
+    # How many outputs of that length a graph may keep, text and structured
+    # content together, after their filters. Past that a call keeps the start and
+    # the end of its output, and no node gets it. Which ones depends on the order
+    # they ended in.
+    kept_outputs: int = 8
+    # What a graph may read in its outputs, for filters, `each` and references:
+    # it counts one for every item, line or step of a path, and one for every 32
+    # characters, each time it goes over them. All of it is about 20 s of work.
+    # The result text has the same once more.
+    reading: int = 15_000_000
     # The whole result text: about 2,000 tokens at 4 characters a token. For a
     # model that cannot open the files with the rest, set it higher. At least
     # 2,000 characters, so that every node's status always fits.
