@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import os
 import shutil
@@ -102,6 +101,9 @@ class NativeHarness:
             **settings.caps)
         self._start = logs.next_start(settings.home)
         self._digests: dict[str, str | None] = {}  # of each session's log, after its last turn here
+        # What session_info says of a log: its name and size, and that. In memory only:
+        # a file could be changed by a tool that has a shell.
+        self._known: dict[str, tuple[str, int, dict[str, Any]]] = {}
         self._busy: set[str] = set()
         self._logs: dict[str, Log] = {}  # of the sessions with a turn, once they are open
         self.on_lifecycle: Callable[..., Any] | None = None
@@ -203,7 +205,7 @@ class NativeHarness:
                 digest = log.close()
                 if keep:
                     self._digests[key] = digest
-                    _summarize(log.path, log.size, log)
+                    self._known[key] = (log.path.name, log.size, _says(log))
 
     async def aclose(self) -> None:
         for name, close in self.parts.closers:
@@ -214,7 +216,7 @@ class NativeHarness:
 
     def status(self) -> dict[str, Any]:
         return {"running": sorted(self._busy), "plugins": {
-            found.plugin.name: found.version for found in self.parts.plugins}}
+            found.plugin.name: f"{found.package} {found.version}" for found in self.parts.plugins}}
 
     # ── sessions ─────────────────────────────────────────────────────────
     def _seq(self, instance: str, folder: Path) -> int:
@@ -235,13 +237,31 @@ class NativeHarness:
             return {"seq": self._seq(instance, folder), "turns": 0, "compactions": 0,
                     "context_tokens": 0, "rotation_pending": False, "fresh": True,
                     "maintenance_running": False, "harness": NAME} if switched else None
-        if (log := self._logs.get(instance)) is not None:
-            says = _says(log)
-        else:
-            says = _summary(files[-1], opening=instance in self._busy)
-        return {"seq": self._seq(instance, folder), **says,
+        return {"seq": self._seq(instance, folder), **self._story(instance, files[-1]),
                 "compactions": 0, "rotation_pending": False, "maintenance_running": False,
                 "harness": NAME} | ({"fresh": True} if switched else {})
+
+    async def read_session(self, instance: str) -> None:
+        """Before session_info: read a log that this process does not know yet, or that
+        a turn did not bring to its end, in a thread. It can be long."""
+        files = logs.log_files(self.settings.session(instance))
+        if files and instance not in self._busy and not self._is_known(instance, files[-1]):
+            said = await asyncio.to_thread(_read, files[-1])
+            if instance not in self._busy:
+                self._known[instance] = said
+
+    def _is_known(self, instance: str, path: Path) -> bool:
+        return self._known.get(instance, ())[:2] == (path.name, path.stat().st_size)
+
+    def _story(self, instance: str, path: Path) -> dict[str, Any]:
+        if (log := self._logs.get(instance)) is not None:
+            return _says(log)
+        if instance not in self._busy and not self._is_known(instance, path):
+            self._known[instance] = _read(path)
+        name, _, says = self._known.get(instance, ("", 0, {}))
+        # A turn is just reading it, and then this is as it was before.
+        return says if name == path.name else _says(
+            Story(), error="the session's log is being read")
 
     async def rotate(self, instance: str, reason: str = "requested") -> dict:
         """The next message starts a new conversation, with empty plugin
@@ -264,6 +284,7 @@ class NativeHarness:
         finally:
             self._busy.discard(instance)
         self._digests.pop(instance, None)
+        self._known.pop(instance, None)
         if self.on_lifecycle is not None:
             with contextlib.suppress(Exception):
                 await self.on_lifecycle(instance, "closed", {"reason": reason})
@@ -272,6 +293,7 @@ class NativeHarness:
     async def forget(self, instance: str) -> list[str]:
         self._not_busy(instance)
         self._digests.pop(instance, None)
+        self._known.pop(instance, None)
         if self.served is not None:
             self.served.forget(instance)
         return await asyncio.to_thread(purge_instance, self.settings, instance)
@@ -281,36 +303,18 @@ class NativeHarness:
             raise InstanceBusyError(f"instance '{instance}' has a running turn")
 
 
-def _summary(path: Path, *, opening: bool) -> dict[str, Any]:
-    """What the log says about the session. The app asks for it while it serves
-    others, so the log itself is read only when a turn did not come to its end, and
-    not here when a turn is `opening` it: then this is as it was before."""
+def _read(path: Path) -> tuple[str, int, dict[str, Any]]:
     size = path.stat().st_size
-    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
-        known = json.loads((path.parent / "summary.json").read_text())
-        if (known["format"], known["log"]) == (logs.FORMAT, path.name) and (
-                opening or known["size"] == size):
-            return known["says"]
-    if opening:
-        return _says(Story(), error="the session's log is being read")
     try:
-        return _summarize(path, size, logs.read(path))
+        return path.name, size, _says(logs.read(path))
     except Stopped as exc:
-        return _summarize(path, size, Story(), error=str(exc))
+        return path.name, size, _says(Story(), error=str(exc))
 
 
 def _says(story: Story, **more: Any) -> dict[str, Any]:
     return {"turns": story.turns, "context_tokens": story.context_tokens,
             "fresh": not story.turns, "plugins": {
                 name: value for name, (_, value) in sorted(story.states.items())}, **more}
-
-
-def _summarize(path: Path, size: int, story: Story, **more: Any) -> dict[str, Any]:
-    says = _says(story, **more)
-    with contextlib.suppress(OSError):
-        (path.parent / "summary.json").write_text(
-            json.dumps({"format": logs.FORMAT, "log": path.name, "size": size, "says": says}))
-    return says
 
 
 def purge_instance(settings: NativeSettings, instance: str) -> list[str]:

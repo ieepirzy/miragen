@@ -2671,13 +2671,20 @@ async def list_instances():
     for name in sorted(_busy_instances):
         info(name)
 
-    session_info = getattr(_harness, "session_info", None)
-    if session_info is not None:
+    if hasattr(_harness, "session_info"):
         for entry in infos.values():
-            entry["session"] = session_info(entry["name"])
+            entry["session"] = await _session_of(entry["name"])
 
     instances = sorted(infos.values(), key=lambda entry: entry["name"])
     return {"count": len(instances), "instances": instances}
+
+
+async def _session_of(name: str) -> dict | None:
+    """The harness's state of an instance's session. One may have to read it first."""
+    if (read := getattr(_harness, "read_session", None)) is not None:
+        await read(name)
+    info = getattr(_harness, "session_info", None)
+    return info(name) if info is not None else None
 
 
 @app.get("/instances/{name}/session", dependencies=[_internal_auth])
@@ -2686,8 +2693,7 @@ async def instance_session(name: str):
     sequence, context size, and whether the next turn opens a rotated
     session (`fresh`), so a client can add its own recent transcript."""
     _check_instance_name(name)
-    session_info = getattr(_harness, "session_info", None)
-    info = session_info(name) if session_info is not None else None
+    info = await _session_of(name)
     if info is None:
         raise HTTPException(status_code=404, detail=f"instance '{name}' has no harness session")
     return {"instance": name, **info}

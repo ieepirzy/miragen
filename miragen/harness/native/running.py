@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import inspect
 import threading
+import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -35,8 +36,8 @@ def fault(exc: BaseException) -> str:
 
 
 class Escaped(Exception):
-    """Raised for what a plugin raised, its cause, that would have ended the process
-    or passed for a cancellation nobody asked for."""
+    """Raised for what a plugin raised, its cause, that is no Exception: it would have
+    ended the process or the turn, or passed for a cancellation nobody asked for."""
 
 
 @contextlib.contextmanager
@@ -48,7 +49,9 @@ def contained() -> Iterator[None]:
     before = task.cancelling()
     try:
         yield
-    except (SystemExit, KeyboardInterrupt, asyncio.CancelledError) as exc:
+    except (Exception, GeneratorExit):  # the latter closes a coroutine nobody waits for
+        raise
+    except BaseException as exc:  # sys.exit, say, or a panic in a library that is not Python
         if isinstance(exc, asyncio.CancelledError) and task.cancelling() > before:
             raise
         raise Escaped from exc
@@ -63,7 +66,9 @@ async def call_plugin(fn: Callable[..., Any], *args: Any, timeout_s: float | Non
     runs in a task of its own, a plain one in a thread of its own.
 
     When its time is over, or the caller is cancelled, it is told to stop. It has
-    `stopping_s` to do so, and is then left behind: `left` is called."""
+    `stopping_s` to do so, and is then left behind: `left` is called. An answer
+    that comes too late, because the function blocked everything, is none."""
+    began = time.monotonic()
     with tracked_threads() as threads:  # its own: nobody else waits for them
         task = asyncio.create_task(_called(fn, args))
     try:
@@ -71,11 +76,13 @@ async def call_plugin(fn: Callable[..., Any], *args: Any, timeout_s: float | Non
     except asyncio.CancelledError:
         await _give_up(task, threads, stopping_s, left)
         raise
-    if not task.done():
+    if not task.done() or timeout_s is not None and time.monotonic() - began > timeout_s:
         await _give_up(task, threads, stopping_s, left)
         raise NoAnswer(f"no answer within {timeout_s:g} s")
     if task.cancelled():
         raise Escaped from asyncio.CancelledError()
+    if isinstance(error := task.exception(), GeneratorExit):
+        raise Escaped from error
     return task.result()
 
 

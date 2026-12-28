@@ -371,6 +371,7 @@ async def test_on_close_is_called_once_and_cannot_hold_up_the_others(agent):
     agent.plugin("broken", lambda r: r.on_close(lambda: 1 / 0))
     agent.plugin("store", lambda r: r.on_close(lambda: closed.append("store")))
     await agent.run(reply("ok"))
+    closed.clear()  # those of the check of the profile
     await agent.harness.aclose()
     assert closed == ["store"]
 

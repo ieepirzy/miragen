@@ -6,7 +6,6 @@ session survives a restart and is one folder to move. The folder:
 
     log-0001.jsonl   the log; a rotation starts log-0002 and keeps this one
     lock             locked while something works on the session
-    summary.json     what the API says about it, so that nobody has to read the log
     files/           full texts of results that were cut or changed
     plugins/<name>/  what a plugin keeps in files
     work/            where the agent's commands run
@@ -381,9 +380,9 @@ class Log(Story):
             fields["calls"] = logged = []
             used = set(self.ids)
             for at, c in enumerate(calls):
-                known = {"id": c.id}
-                if c.id in used and "replaces" not in fields:
-                    fresh = f"{c.id}~{self.n + 1}.{at}"
+                known = {"id": c.id.encode(errors="replace").decode()}  # as `append` writes it
+                if known["id"] in used and "replaces" not in fields:
+                    fresh = f"{known['id']}~{self.n + 1}.{at}"
                     while fresh in used:  # a model can write such an id itself
                         fresh += "~"
                     known = {"id": fresh, "given": c.id}

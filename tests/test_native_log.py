@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+import miragen.app as app_module
 from miragen.factory import register_approval_handler
 from miragen.harness.base import InstanceBusyError, TurnStopped
 from miragen.harness.native import harness as harness_module
@@ -552,9 +553,30 @@ async def test_a_long_log_does_not_hold_up_the_others(agent, monkeypatch):
     assert agent.harness.session_info("a")["turns"] == 2
 
 
+async def test_a_log_that_is_not_known_yet_is_read_once_and_in_a_thread(agent, monkeypatch):
+    """After a restart. What a file beside the log says is not believed: a tool can
+    have a shell."""
+    agent.hook("input.received", lambda s, e: Answer(state=50), name="spent", scope="session")
+    await agent.run(reply("one"))
+    agent.restart()
+    monkeypatch.setattr(app_module, "_harness", agent.harness)
+    for path in agent.folder.glob("*.json"):
+        path.unlink()
+    read, real = [], logs.read
+    monkeypatch.setattr(logs, "read", lambda path: read.append(threading.current_thread()) or
+                        real(path))
+    for _ in range(2):
+        info = await app_module._session_of("a")
+        assert (info["turns"], info["plugins"]) == (1, {"spent": 50})
+    assert len(read) == 1 and read[0] is not threading.main_thread()
+    assert sorted(p.name for p in agent.folder.iterdir()) == [
+        "files", "lock", "log-0001.jsonl", "plugins"]
+
+
 async def test_a_session_that_is_being_read_for_the_first_time_says_so(agent, monkeypatch):
     await agent.run(reply("one"))
-    (agent.folder / "summary.json").unlink()
+    agent.restart()
+    agent.harness
     opening = threading.Event()
     slow_to_read(monkeypatch, opening)
     turn = asyncio.create_task(agent.run(reply("two")))
@@ -572,7 +594,6 @@ async def test_the_number_of_a_session_is_not_read_from_its_log(agent, monkeypat
     assert agent.harness.session_seq("a") == 1
     await agent.run(reply("one"))
     await agent.harness.rotate("a")
-    (agent.folder / "summary.json").unlink(missing_ok=True)
     monkeypatch.setattr(logs, "lines", lambda data, name: fail(AssertionError("read")))
     assert agent.harness.session_seq("a") == 2
     agent.harness.served.mark("a", "another", 5)

@@ -429,7 +429,8 @@ async def test_what_a_hook_makes_of_the_arguments_is_read_again(agent):
     assert got == [["/tmp/a"]] and judged[0] == {"paths": ["/tmp/a"]}
     assert guarded == [{"paths": ["/tmp/a"]}]  # never what does not fit
     assert [request.tool_args for request in approver.asked] == [{"paths": ["/tmp/a"]}]
-    assert "as changed by 'change', do not fit: paths: Input should be a valid list" in (
+    assert ("refused by 'change': the arguments as it changed them do not fit: paths: Input "
+            "should be a valid list") in (
         agent.sent()[-1]) and "s3cret" not in agent.sent()[-1]
 
 

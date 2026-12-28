@@ -16,7 +16,7 @@ import logging
 import re
 import time
 from collections import defaultdict
-from collections.abc import Container, Iterable
+from collections.abc import Callable, Container, Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -118,15 +118,25 @@ class Hooks:
         self._states = states
         self.hung: set[str] = set()  # those that did not answer in time
 
-    async def ask(self, event: Event, *, kinds: Container[str] = KINDS,
-                  until: float | None = None, heard: Container[str] = frozenset()) -> Outcome:
-        """Ask all of these `kinds` who mind, but those that have `heard` it. A refusal or a
+    async def ask(self, event: Event, *, until: float | None = None,
+                  heard: Container[str] = frozenset(),
+                  read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> Outcome:
+        """Ask all who mind, but those that have `heard` it. A refusal or a
         failure ends the row, but not when it is about how something ended:
-        everybody hears that. `until`: when (monotonic) all have to be done."""
+        everybody hears that. `until`: when (monotonic) all have to be done.
+        `read`: what the event says of changed arguments, once the tool's way of
+        reading them has been used. The next hook gets that; a ValueError refuses."""
         out = Outcome(event)
         for hook in self._hooks:
-            if hook.kind in kinds and hook.minds(event) and hook.label not in heard:
+            if hook.minds(event) and hook.label not in heard:
+                before = len(out.changed_by)
                 await self._one(hook, out, until)
+                if read is not None and len(out.changed_by) > before:
+                    try:
+                        out.event = replace(out.event, **read(out.event.args))
+                    except ValueError as exc:
+                        out.by = hook.label
+                        out.deny = f"the arguments as it changed them do not fit: {str(exc)[:2000]}"
                 if out.deny is not None or out.stop is not None or (
                         out.failed and event.name not in LAST_WORDS):
                     break

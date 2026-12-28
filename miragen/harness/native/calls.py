@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import copy
 import functools
 import inspect
 import json
@@ -76,7 +77,7 @@ def as_read(gateway: ToolGateway, name: str,
     except ValidationError as exc:  # without the values: a hook may have put in a secret
         raise ValueError("; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors(
             include_url=False, include_context=False, include_input=False))) from None
-    except Exception as exc:
+    except BaseException as exc:  # nothing is awaited here, so it is a validator's: sys.exit, say
         raise ValueError(fault(exc)) from None
     raise ValueError("they do not mean the same when they are read again")
 
@@ -183,9 +184,11 @@ class ServedCall(Call):
         self.tool: PluginTool | None = None  # set while a plugin's tool runs
         self.read(args)
 
-    def read(self, args: dict[str, Any]) -> None:
-        """Take these arguments. Raises ValueError when they do not fit the tool."""
+    def read(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Take these arguments, and return them as an event has them. Raises
+        ValueError when they do not fit the tool."""
         self.args, self.defaults = as_read(self.turn.gateway, self.name, args)
+        return {"args": self.args, "defaults": self.defaults}
 
     @property
     def dir(self) -> Path:  # type: ignore[override]
@@ -218,7 +221,7 @@ def serve(tool: PluginTool) -> Callable[..., Any]:
 
     async def served(**kwargs: Any) -> Any:
         call = _serving.get()
-        call.tool = tool
+        call.tool, call.args = tool, copy.deepcopy(call.args)  # its own, to do with as it likes
         if tool.call_param is not None:
             kwargs[tool.call_param] = call
         try:

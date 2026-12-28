@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import copy
 import contextvars
 import functools
 import inspect
@@ -593,7 +594,8 @@ class ToolGateway:
         try:
             with self._bind(run_id, instance):
                 if kind == "local":
-                    return _text_result(await target.fn_tool.run(arguments))
+                    # A copy: a tool that changes it in place would change the record.
+                    return _text_result(await target.fn_tool.run(copy.deepcopy(arguments)))
                 try:
                     return await call()
                 except Exception:
@@ -611,7 +613,6 @@ class ToolGateway:
         """approval_delivery: async. Queue the call and answer at once; the
         approval (POST /approvals/{id}) runs it later with these arguments,
         frozen now, under the asking turn's run id and instance."""
-        import copy
         import uuid
 
         from miragen.broker import get_broker

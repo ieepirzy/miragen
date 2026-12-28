@@ -14,7 +14,7 @@ import copy
 import json
 import logging
 import time
-from collections.abc import Callable, Collection, Container
+from collections.abc import Callable, Container
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
@@ -30,7 +30,7 @@ from miragen.harness.native.api import (
 from miragen.harness.native.clock import Clock, Limits, not_stopped
 from miragen.harness.native.hooks import Hooks, Notes, Outcome, States, plugin_dir
 from miragen.harness.native.log import TURN, Log, Stopped
-from miragen.harness.native.parts import EVENTS, KINDS, Parts
+from miragen.harness.native.parts import EVENTS, Parts
 from miragen.harness.native.running import NoAnswer, call_plugin, fault
 from miragen.harness.native.usage import usage_of
 from miragen.harness.procs import uncancelled
@@ -267,25 +267,18 @@ class Turn:
         return ok, seen, [*serving.notes, *notes]
 
     async def _refused(self, serving: calls.ServedCall) -> str:
-        """Why the hooks do not let a call run, or "". Changed arguments are read
-        again before anybody decides: they judge what the tool gets."""
-        for kinds in (("change",), ("decide", "observe")):
-            out = await self.ask_hooks(
-                ToolStarting, kinds=kinds, call_id=serving.id, tool=serving.name,
-                args=serving.args, defaults=serving.defaults)
-            if out.failed:
-                return f"hook '{out.by}' failed, and it has to agree"
-            if out.deny is not None:
-                return f"refused by '{out.by}': {out.deny}"
-            if out.changed_by:
-                try:
-                    serving.read(out.event.args)
-                except ValueError as exc:
-                    serving.args = out.event.args
-                    return (f"its arguments, as changed by '{out.changed_by[-1]}', do not fit: "
-                            f"{str(exc)[:2000]}")
-                serving.notes.append((out.changed_by[-1], "The arguments of this call were changed "
-                                      f"to {json.dumps(serving.args, ensure_ascii=False)[:2000]}"))
+        """Why the hooks do not let a call run, or "". Every one of them judges
+        what the tool gets, also after a change."""
+        out = await self.ask_hooks(ToolStarting, read=serving.read, call_id=serving.id,
+                                   tool=serving.name, args=serving.args, defaults=serving.defaults)
+        serving.args = out.event.args
+        if out.failed:
+            return f"hook '{out.by}' failed, and it has to agree"
+        if out.deny is not None:
+            return f"refused by '{out.by}': {out.deny}"
+        if out.changed_by:
+            serving.notes.append((out.changed_by[-1], "The arguments of this call were changed to "
+                                  f"{json.dumps(serving.args, ensure_ascii=False)[:2000]}"))
         return ""
 
     async def _ended(self, call: ToolCall, args: dict[str, Any], outcome: str, text: str,
@@ -397,11 +390,9 @@ class Turn:
         return notes
 
     # ── around it ────────────────────────────────────────────────────────
-    async def ask_hooks(self, kind: type[Event], *, kinds: Collection[str] = KINDS,
-                        until: float | None = None, heard: Container[str] = (),
-                        **fields: Any) -> Outcome:
-        return await self.hooks.ask(self._event(kind, **fields), kinds=kinds, until=until,
-                                    heard=heard)
+    async def ask_hooks(self, kind: type[Event], *, until: float | None = None,
+                        heard: Container[str] = (), read: Any = None, **fields: Any) -> Outcome:
+        return await self.hooks.ask(self._event(kind, **fields), until=until, heard=heard, read=read)
 
     def _event(self, kind: type[Event], **fields: Any) -> Event:
         return kind(**{"instance": self.instance, "run_id": self.served.run_id, "step": self.step,
