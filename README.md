@@ -56,6 +56,8 @@ Each agent is defined by a YAML profile with two layers:
 - **Swarm layer** — miragen-owned fields: name, mode, triggers, tools, approval flow, on-complete behaviour
 - **Spec layer** — PydanticAI-owned fields nested under `spec:`: model, instructions, capabilities, model settings
 
+Claude Code agents have `WebSearch` or `WebFetch` only when `capabilities` names them. This includes agents with `harness.posture: engineer`, which used to have both by default.
+
 ### Agent modes
 
 | Mode | Behaviour |
