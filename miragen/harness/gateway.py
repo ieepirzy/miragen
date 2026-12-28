@@ -104,6 +104,7 @@ class _Upstream:
     # Send X-Harness-Session for the calling instance (miragen's memory
     # bridge binds its memory_*/store_* tools to a session this way).
     bridge_session: bool = False
+    optional: bool = False
     tools: list[types.Tool] = field(default_factory=list)
     fetched_at: float = 0.0
     failed_until: float = 0.0
@@ -268,7 +269,8 @@ class ToolGateway:
                                               allowed=set(allowed) if allowed else None,
                                               auth=auth,
                                               token_env=cfg.get("bearer_token_env"),
-                                              bridge_session=bool(cfg.get("bridge_session")))
+                                              bridge_session=bool(cfg.get("bridge_session")),
+                                              optional=optional)
         for fn in runtime_tools or ():
             self._add_local(fn.__name__, fn, runtime=True)
         for tool_name in profile.tools or ():
@@ -366,6 +368,16 @@ class ToolGateway:
             raise GatewayConfigError(f"duplicate gateway tool '{name}'")
         self._local[name] = _LocalTool(name=name, fn_tool=FnTool.from_function(fn, name=name),
                                        runtime=runtime)
+
+    @property
+    def needs_tools(self) -> bool:
+        """Whether an agent of this profile must get tools from here: it has a
+        local tool or an MCP server that isn't `optional`."""
+        return bool(self._local) or any(not up.optional for up in self._upstreams.values())
+
+    def upstreams_without_tools(self) -> list[str]:
+        """The MCP servers that have not listed any tool so far."""
+        return [up.name for up in self._upstreams.values() if not up.tools]
 
     async def _upstream_tools(self, up: _Upstream) -> list[types.Tool]:
         if up.tools and time.monotonic() - up.fetched_at < _UPSTREAM_TOOLS_TTL_S:
