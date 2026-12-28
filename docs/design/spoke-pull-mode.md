@@ -223,6 +223,28 @@ limits, one that answers slowly holds up every other agent, the hub's
   only one request per tick is relayed all the same.
 - A tick that had no time for everyone says so once in the log.
 
+**An agent's answer concerns that agent alone.** The spoke passes on what
+agents write, and an agent can write anything.
+
+- What JSON cannot carry is replaced before it is sent, and counted in the
+  log: half of a surrogate pair with U+FFFD, a number that is not finite with
+  null.
+- An answer over 16 MiB, or over a million values, is not taken. An event page
+  is then read in smaller parts. One event too large by itself goes up as
+  `event.unread`, without its content, and the run goes on after it.
+- Compressed answers are not taken: their real size is unknown.
+- An item that fails in a way nobody foresaw is logged as an error with its
+  traceback. If the spoke itself tries it again (a run, a result, a settle, a
+  workload, a deletion), it is left alone for 5 seconds first, doubled each
+  time up to 5 minutes, until it goes well. So is a run or a result that the
+  hub refuses or answers with a 5xx, so that the others go first next time. An
+  intent or a delivery is offered again by the hub when its lease ends.
+- Events read but not yet sent are kept for the next tick, up to about 64 MiB
+  of memory for all runs together. Past that a page is dropped and read again
+  in smaller parts.
+- A tick that fails like that as a whole is retried with backoff. Ten in a row
+  end the process, so that its restarts raise an alert.
+
 ## 3. Configuration
 
 Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
@@ -394,6 +416,13 @@ hub.
     over.
   - Spoke class config: `model_gateway_url` (https, or http only to a cluster-local Service such as `*.svc.cluster.local`),
     `model_connection`, and `model_token_dir`.
+  - `env` in a class: plain settings every pod of the class starts with, for
+    example `MIRADESIGN_URL` and `ENGINEER_PLUGIN_ON_FIRST_TURN: "1"` for the
+    engineer image. Credential-looking names are refused, and anything the
+    spoke sets itself wins.
+  - The engineer image runs as uid and gid 10000 and owns its `/run/engineer`,
+    so its class also needs `run_as_user`, `run_as_group` and `fs_group` 10000
+    (the default is 1000).
   - The gateway URL is checked as a whole string, on the spoke and again in
     the pod: lowercase DNS labels, an optional trailing dot, an optional port
     and a plain path. No userinfo, backslash, percent-escapes, whitespace, non-ASCII

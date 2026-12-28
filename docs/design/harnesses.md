@@ -461,6 +461,19 @@ system roots for Python and Go tools. Leave it unset when the broker's CA is
 in the image's trust store. `gh pr …` uses GraphQL, which the broker refuses
 for v1 (ADR-041 §7.3). Pull request operations are the broker's MCP tools.
 
+A turn may bring its own broker credential: `MIRARUN_BROKER_CREDENTIAL` in its
+`secret_env`, which MiraRun mints for a lane engineer's turn on a spoke. It is
+used instead of `credential_file`, for that instance only, from a 0600 file
+beside the MiraDesign run token that is removed when the turn ends. Because gh
+reads its token at process start, a turn with another credential than the
+running process has starts a new process and resumes the conversation.
+
+A pod on a spoke starts with no credential, so the engineer image cannot fetch
+the MiraDesign plugin at start there. With `ENGINEER_PLUGIN_ON_FIRST_TURN=1`
+the harness installs it before its first session, with that turn's MiraDesign
+run token. The token only fetches the bundle and is never stored. If it fails,
+the turn fails and the next one tries again.
+
 *Follow-up:* the credential is per container in v1. ADR-041 binds it to (lane,
 session). To get there, the supervisor mints one per session and the harness
 hands it to that instance's process: a per-instance file, the helper keyed on
@@ -671,8 +684,8 @@ against accidental rewrites: the same uid can `chmod` them back.
 - Keep miragen's container environment free of anything a lane must not see:
   upstream MCP secrets, other lanes' credentials, the MiraDesign token if the
   agent should not hold it.
-- A per-session broker credential (above), so a leaked one is scoped to one
-  session.
+- A per-session broker credential wherever MiraRun does not mint one per turn
+  (above), so a leaked one is scoped to one session.
 
 ### Swapping harnesses
 

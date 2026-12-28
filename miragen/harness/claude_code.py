@@ -62,6 +62,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -163,6 +164,14 @@ TOOL_SERVER_POLL_S = 0.25
 # How long a cancelled turn may take to end by itself before its process goes.
 INTERRUPT_S = 5.0
 RUN_TOKEN_DIR = "run-tokens"
+# The secret_env name an engineer's turn brings its GitHub broker credential
+# under.
+BROKER_CREDENTIAL_VAR = "MIRARUN_BROKER_CREDENTIAL"
+# Set by the engineer image's entrypoint when the MiraDesign plugin waits for
+# the first turn's run token (deploy/engineer/engineer_setup.py): the script.
+PLUGIN_SETUP_ENV = "MIRAGEN_ENGINEER_PLUGIN_SETUP"
+# Longer than the script's own limits together: one download and three commands.
+PLUGIN_SETUP_TIMEOUT_S = 330.0
 # spec.harness.subagent_model: pin → every subagent runs the session's model.
 SUBAGENT_MODEL_ENV = "CLAUDE_CODE_SUBAGENT_MODEL"
 # Without it an Agent call's own `model` still wins over the variable above
@@ -243,6 +252,11 @@ class _Agent:
     # sha256 of the MiraDesign run token the plugin's MCP server last
     # connected with (None: no token), or _MCP_UNKNOWN.
     mcp_run_token: str | None = _MCP_UNKNOWN
+    # sha256 of the turn's broker credential the process was started with
+    # (None: the profile's own file, or no broker).
+    broker_credential: str | None = None
+    # Whether the plugin left for the first turn was there when it started.
+    plugin_ready: bool = False
 
     @property
     def busy(self) -> bool:
@@ -363,6 +377,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         # concurrent turns never overwrite or remove each other's file.
         # [lock, holders + waiters]; dropped when the count reaches 0.
         self._turn_slots: dict[str, list] = {}
+        self._plugin_lock = asyncio.Lock()
+        self._plugin_ready = False  # _plugin_on_first_turn
         self._spawn_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
         self._reaper: asyncio.Task | None = None
@@ -544,6 +560,15 @@ class ClaudeCodeHarness(MiraRunEnv):
         digest = hashlib.sha256(instance.encode()).hexdigest()[:32]
         return self.settings.claude_home / RUN_TOKEN_DIR / f"{digest}.miradesign"
 
+    def _broker_file(self, instance: str) -> Path:
+        """The instance's own broker credential during a turn that brought
+        one: beside the run token, on the same terms."""
+        return self._run_token_file(instance).with_suffix(".broker")
+
+    def _turn_broker_file(self, instance: str) -> Path | None:
+        path = self._broker_file(instance)
+        return path if path.is_file() else None
+
     def _run_token_dir(self) -> Path:
         """The 0700 directory of the run-token files, made if missing. A
         symlink there is refused (here and in the startup sweep): the files
@@ -573,14 +598,18 @@ class ClaudeCodeHarness(MiraRunEnv):
                 del self._turn_slots[instance]
 
     @contextlib.contextmanager
-    def _run_token(self, instance: str, token: str | None):
-        """The turn's run token in its file for exactly the turn, removed at
-        turn end whatever happened. A turn without one removes any file, so
-        a token never outlives its turn for a later process to send. The
-        caller holds the instance's turn slot."""
+    def _run_token(self, instance: str, token: str | None, broker: str | None = None):
+        """The turn's run token and broker credential in their files for
+        exactly the turn, removed at turn end whatever happened. A turn
+        without one removes any file, so a token never outlives its turn for
+        a later process to send. The caller holds the instance's turn slot."""
         try:
             self._put_run_token(instance, token)
+            self._put_turn_file(self._broker_file(instance), broker)
         except OSError as exc:
+            for path in (self._run_token_file(instance), self._broker_file(instance)):
+                with contextlib.suppress(OSError):
+                    self._put_turn_file(path, None)
             # The exception type only, as on removal below.
             raise ClaudeCodeHarnessError(
                 f"could not write the MiraDesign run file of '{instance}': "
@@ -588,24 +617,28 @@ class ClaudeCodeHarness(MiraRunEnv):
         try:
             yield
         finally:
-            try:
-                self._put_run_token(instance, None)
-            except OSError as exc:
-                logger.warning("claude-code harness: could not remove the MiraDesign file of %s: %s",
-                               instance, type(exc).__name__)
+            for path in (self._run_token_file(instance), self._broker_file(instance)):
+                try:
+                    self._put_turn_file(path, None)
+                except OSError as exc:
+                    logger.warning(
+                        "claude-code harness: could not remove the MiraDesign or broker file "
+                        "of %s: %s", instance, type(exc).__name__)
 
     def _put_run_token(self, instance: str, token: str | None) -> None:
-        """Write ``token`` to the instance's file atomically (0600, a fresh
+        self._put_turn_file(self._run_token_file(instance), token)
+
+    def _put_turn_file(self, path: Path, token: str | None) -> None:
+        """Write ``token`` to one of an instance's files atomically (0600, a fresh
         O_EXCL temp name, so no planted name is followed), or remove the file
         when there is none."""
         root = self.settings.claude_home / RUN_TOKEN_DIR
         if not token:
             if root.is_symlink():
                 raise OSError(f"{root} is a symlink")
-            self._run_token_file(instance).unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
             return
         root = self._run_token_dir()
-        path = root / self._run_token_file(instance).name
         fd, tmp = tempfile.mkstemp(dir=root, prefix=".tok-")
         try:
             os.fchmod(fd, 0o600)
@@ -616,6 +649,43 @@ class ClaudeCodeHarness(MiraRunEnv):
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
+
+    async def _plugin_on_first_turn(self, token: str | None) -> None:
+        """Install the MiraDesign plugin with this turn's run token, once per
+        container, before any engineer process that could use it starts. A
+        failure fails the turn (an engineer MiraDesign cannot see must not
+        work) and the next turn tries again. A turn without a run token, a
+        person's plain conversation, goes on without the plugin."""
+        script = os.environ.get(PLUGIN_SETUP_ENV)
+        if not script or token is None or self._plugin_ready:
+            return
+        async with self._plugin_lock:
+            if self._plugin_ready:
+                return
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-I", script, "--miradesign-plugin",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE, start_new_session=True)
+            try:
+                async with asyncio.timeout(PLUGIN_SETUP_TIMEOUT_S):
+                    _, stderr = await process.communicate(token.encode())
+            except BaseException as exc:
+                # With the commands it started, and before anyone tries again.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                await uncancelled(process.wait())
+                if isinstance(exc, TimeoutError):
+                    raise ClaudeCodeHarnessError(
+                        "the MiraDesign plugin setup timed out") from None
+                raise
+            if process.returncode != 0:
+                detail = stderr.decode("utf-8", "replace").replace(token, "<redacted>")
+                raise ClaudeCodeHarnessError(
+                    f"the MiraDesign plugin could not be set up: {detail.strip()[-400:]}")
+            settings_json = self.settings.claude_home / "settings.json"
+            if settings_json.is_file():
+                settings_json.chmod(0o444)  # as prepare() leaves it
+            self._plugin_ready = True
 
     async def _sync_mcp_run_token(self, agent: _Agent, token: str | None) -> None:
         """Make the MiraDesign MCP connection carry this turn's token. A
@@ -731,7 +801,8 @@ class ClaudeCodeHarness(MiraRunEnv):
             # capture this session (MIRAGEN_WORKER would silence them). With
             # one, miragen captures and the plugin stays quiet (no doubles).
             env.pop(WORKER_ENV)
-        env.update(git_env(self.settings.claude_home, self.profile))
+        env.update(git_env(self.settings.claude_home, self.profile,
+                           self._turn_broker_file(instance)))
         if spec.miradesign_agent_per_instance and not ephemeral:
             # The MiraDesign plugin's hooks read this at SessionStart: the
             # session registers as the durable actor
@@ -900,7 +971,7 @@ class ClaudeCodeHarness(MiraRunEnv):
             # Not cut short: git runs in a thread, and would go on there.
             return await uncancelled(provision_workspace(
                 self.settings.claude_home, self.settings.workdirs / instance, self.profile,
-                self._repo_locks))
+                self._repo_locks, self._turn_broker_file(instance)))
         except asyncio.CancelledError:
             if ephemeral:
                 with contextlib.suppress(Exception):
@@ -989,10 +1060,26 @@ class ClaudeCodeHarness(MiraRunEnv):
         return int(prev.get("seq") or 0) + 1 if prev else 1
 
     async def _agent_for(self, instance: str, *, ephemeral: bool,
-                         run_token: str | None = None) -> _Agent:
+                         run_token: str | None = None, broker: str | None = None) -> _Agent:
         if self.engineer and not ephemeral:
             check_miradesign_actor_name(self.profile, instance)
         cwd = None
+        credential = _run_token_digest(broker)
+        if self.engineer:
+            async with self._spawn_lock:
+                agent = self._agents.get(instance)
+                if agent is not None and not agent.busy and (
+                        agent.broker_credential != credential
+                        or agent.plugin_ready != self._plugin_ready):
+                    # gh reads its token from the environment the process was
+                    # started with, and plugins are loaded at start, so another
+                    # credential, or a plugin installed since, needs another
+                    # process. The conversation is resumed, as after an idle
+                    # stop. This turn holds the instance's turn slot. What the
+                    # old process started ends with it: it has the old
+                    # credential.
+                    del self._agents[instance]
+                    await self._end(agent.client, agent.proc, instance, agent.seen)
         if self.engineer and not (instance in self._agents and not self._agents[instance].dead):
             cwd = await self._workspace(instance, ephemeral=ephemeral)
         async with self._spawn_lock:
@@ -1003,10 +1090,13 @@ class ClaudeCodeHarness(MiraRunEnv):
             if agent is not None:
                 await self._drop(instance)
             await self._evict_for_capacity()
+            plugin_ready = self._plugin_ready  # as of before it starts
             agent = await self._spawn(instance, ephemeral=ephemeral, cwd=cwd)
             # engineer: its plugin MCP servers connected with the run file as
             # the turn wrote it (_turn, before this call).
             agent.mcp_run_token = _run_token_digest(run_token)
+            agent.broker_credential = credential
+            agent.plugin_ready = plugin_ready
             agent.reserved += 1
             self._agents[instance] = agent
             self._ensure_reaper()
@@ -1088,13 +1178,21 @@ class ClaudeCodeHarness(MiraRunEnv):
         # spawned and connect its plugin MCP servers (the headersHelper runs
         # then), and stays the turn's own until it ends.
         token = (turn.secret_env or {}).get(MIRADESIGN_RUN_TOKEN_VAR) or None
+        # The broker credential too: git's helper reads its file on each call,
+        # gh from the environment the process starts with. Without a broker in
+        # the profile nothing would read it, and it never touches disk.
+        spec = harness_spec(self.profile)
+        broker = ((turn.secret_env or {}).get(BROKER_CREDENTIAL_VAR) or None
+                  if spec is not None and spec.git_broker is not None else None)
+        await self._plugin_on_first_turn(token)
         async with self._turn_slot(instance):
-            with self._run_token(instance, token):
-                return await self._turn_in(turn, instance, ephemeral, token, on_text)
+            with self._run_token(instance, token, broker):
+                return await self._turn_in(turn, instance, ephemeral, token, on_text, broker)
 
     async def _turn_in(self, turn: HarnessTurn, instance: str, ephemeral: bool,
                        token: str | None,
-                       on_text: Callable[[str], None] | None) -> HarnessResult:
+                       on_text: Callable[[str], None] | None,
+                       broker: str | None = None) -> HarnessResult:
         from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
 
         await self._remember_mirarun(instance, ephemeral, turn.mirarun)
@@ -1102,7 +1200,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         # raised while starting this turn must survive it (next turn: fresh).
         lost_before = bool((self._load_state().get(instance) or {}).get("lost"))
         try:
-            agent = await self._agent_for(instance, ephemeral=ephemeral, run_token=token)
+            agent = await self._agent_for(instance, ephemeral=ephemeral, run_token=token,
+                                          broker=broker)
         finally:
             self._forget_mirarun(instance)
         chunks: list[str] = []
