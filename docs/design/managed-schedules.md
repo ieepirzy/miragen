@@ -105,11 +105,15 @@ same 409 semantics.
   - when the day's budget is spent: after the reset at 00:00 UTC, spread over
     five minutes, and the day after if it is spent again;
   - when a run is in the way (the instance is busy, no free run slot, or the
-    rest of the budget is held for running runs): five minutes later.
+    rest of the budget is held for running runs): about five minutes later,
+    spread so that it can't stay in step with a recurring run.
   - Seven days after the first try it gives up, with an error in the log. The
     binding stays, `enabled: false`. The count starts anew with the container.
   - Only the job moves: `next_fire_at` shows the new time, while the file keeps
     `at`. After a restart the wake-up is therefore tried at once.
+  - A change to the binding while its run is going is lost: the wake-up has
+    fired, and the binding is deleted when the run ends. Only one booked for
+    another time under the same name is a new wake-up, and stays.
   - The run's provenance has `scheduled_for` next to `fired_at`. The prompt
     stays verbatim and does not say that it comes late.
 

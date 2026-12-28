@@ -12,6 +12,7 @@ from functools import partial
 import pytest
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from httpx import ASGITransport, AsyncClient
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
@@ -74,6 +75,14 @@ class World:
     async def book(self, **when) -> None:
         booked = json.loads(await self.wakeup("Check the deploy.", name=NAME, **when))
         assert booked["status"] == "accepted", booked
+
+    async def change(self, **fields) -> None:
+        """Somebody changes the booking through the API."""
+        booked = self.schedules.get(NAME)
+        body = {**booked.model_dump(mode="json"), "expected_version": booked.version, **fields}
+        async with AsyncClient(transport=ASGITransport(app=app_module.app),
+                               base_url="http://test") as c:
+            assert (await c.put(f"/schedules/{NAME}", json=body)).status_code == 200
 
     def spend(self, tokens: int):
         run = self.runs.start(agent_name="a", trigger="http", prompt="earlier")
@@ -199,11 +208,30 @@ async def test_a_wakeup_that_finds_the_agent_busy_comes_soon(world, monkeypatch,
     await world.book(in_minutes=0)
     await world.fired()
     assert world.asked == [] and world.schedules.get(NAME) is not None
-    assert now() < world.next_fire() <= now() + timedelta(minutes=5)
+    assert timedelta(minutes=2) < world.next_fire() - now() < timedelta(minutes=8)
 
     release()
     await world.fired()
     assert world.asked == ["Check the deploy."] and world.schedules.get(NAME) is None
+
+
+async def test_a_wakeup_does_not_stay_in_step_with_a_recurring_run(world):
+    """The instance has a run every five minutes, two minutes long. Tried at
+    fixed distances, the wake-up met the same point of that run every time.
+    The time between two tries is counted here, not waited for."""
+    period, length = timedelta(minutes=5), timedelta(minutes=2)
+    into_the_period = timedelta(minutes=1)
+    await world.book(in_minutes=0)
+    for _ in range(100):
+        if into_the_period >= length:
+            break
+        run_ends = app_module._acquire_run_slot("chat")
+        await world.fired()
+        run_ends()
+        into_the_period = (into_the_period + (world.next_fire() - now())) % period
+    await world.fired()
+    assert into_the_period >= length  # it met a free moment
+    assert world.asked == ["Check the deploy."]
 
 
 async def test_a_budget_only_reserved_by_a_run_under_way_does_not_cost_the_day(world):
@@ -212,7 +240,7 @@ async def test_a_budget_only_reserved_by_a_run_under_way_does_not_cost_the_day(w
     await world.book(in_minutes=0)
     for _ in range(3):
         await world.fired()
-        assert world.next_fire() <= now() + timedelta(minutes=5)
+        assert world.next_fire() < now() + timedelta(minutes=8)
     assert world.asked == [] and len(world.told) == 1  # not one message per try
 
     world.runs.finish(going, status="succeeded",
@@ -256,6 +284,40 @@ async def test_a_wakeup_cancelled_while_its_skip_is_reported_stays_cancelled(wor
     assert world.schedules.get(NAME) is None and world.next_fire() is None
 
 
+async def test_a_wakeup_disabled_while_its_skip_is_reported_is_not_tried_again(world):
+    async def tell(_agent, _message):
+        await world.change(enabled=False)
+
+    world.tell = tell
+    world.spend(200)
+    await world.book(in_minutes=0)
+    await world.fired()
+    assert world.schedules.get(NAME) is not None and world.next_fire() is None
+
+
+@pytest.mark.parametrize("changes", [
+    [{}], [{"enabled": False}], [{"enabled": False}, {"enabled": True}],
+    [{"prompt": "edited", "instance": None}],
+], ids=["same", "off", "off-and-on", "edited"])
+async def test_a_change_during_its_run_does_not_fire_a_wakeup_again(world, monkeypatch, changes):
+    monkeypatch.setattr(app_module._profile.limits, "tokens_per_day", None)  # holds nothing back
+
+    async def change():
+        world.during_run = None
+        for fields in changes:
+            await world.change(**fields)
+        if world.next_fire() is not None:
+            await world.fired()  # the change booked the job anew, and the run still goes
+
+    world.during_run = change
+    await world.book(in_minutes=0)
+    await world.fired()
+    async with asyncio.timeout(10):
+        while world.schedules.get(NAME) is not None:
+            await asyncio.sleep(0.02)
+    assert world.asked == ["Check the deploy."] and world.next_fire() is None
+
+
 async def test_a_wakeup_booked_again_by_its_own_run_is_kept(world):
     """The run books the next one under the same name. It comes due while
     that run is still going, and the end of the run must not delete it."""
@@ -296,6 +358,9 @@ async def test_a_recurring_schedule_is_only_skipped(world):
     spec = ScheduleSpec(cron="0 3 * * *")
     app_module._reconcile_managed_job(world.schedules.upsert(NAME, schedule=spec, prompt="p"))
     regular = world.next_fire()
+    job, plain = world.scheduler.get_job(JOB), world.scheduler.add_job(print, "cron", hour=3)
+    assert (job.misfire_grace_time, job.max_instances) == (
+        plain.misfire_grace_time, plain.max_instances)  # the scheduler's own defaults
     await world.fired()
     assert world.asked == [] and world.next_fire() == regular
     assert world.schedules.get(NAME).enabled

@@ -1029,9 +1029,13 @@ run_agent_cron = run_agent_scheduled
 
 
 # A one-shot whose run is skipped is put off: no later fire makes up for it.
-ONE_SHOT_RETRY = timedelta(minutes=5)  # a run in the way ends by itself
+ONE_SHOT_RETRY = timedelta(minutes=5)  # on average; a run in the way ends by itself
 ONE_SHOT_RESET_SPREAD_S = 300  # so that not every agent starts at 00:00 sharp
 ONE_SHOT_GIVES_UP = timedelta(days=7)  # after the first try
+
+# (name, booked time) of the one-shots being fired. A change through the API
+# books the job anew, but the same wake-up must not start twice.
+_firing: set[tuple[str, datetime]] = set()
 
 
 def _managed_job_id(name: str) -> str:
@@ -1079,20 +1083,32 @@ async def _run_managed_schedule(
     if binding.schedule.one_shot:
         # Next to fired_at, this shows a wake-up that came late.
         prov["scheduled_for"] = _booked_for(binding.schedule).isoformat()
-    skipped = await run_agent_scheduled(
-        binding.prompt,
-        trigger="managed",
-        provenance=RunProvenance.model_validate(prov),
-        stamp=False,  # completed prompt, dispatched verbatim
-        instance=binding.instance,
-        notify_skip=not told,
-    )
-    if not binding.schedule.one_shot or _schedule_store.get(name) != binding:
-        # A one-shot changed or booked again under its name meanwhile is
-        # another wake-up, with a job of its own: not this fire's to touch.
+        wakeup = (name, _booked_for(binding.schedule))
+        if wakeup in _firing:
+            return
+        _firing.add(wakeup)
+    try:
+        skipped = await run_agent_scheduled(
+            binding.prompt,
+            trigger="managed",
+            provenance=RunProvenance.model_validate(prov),
+            stamp=False,  # completed prompt, dispatched verbatim
+            instance=binding.instance,
+            notify_skip=not told,
+        )
+    finally:
+        if binding.schedule.one_shot:
+            _firing.discard(wakeup)
+    if not binding.schedule.one_shot:
+        return
+    current = _schedule_store.get(name)
+    if current is None or current.schedule != binding.schedule:
+        # Cancelled, or booked again under its name for another time: that
+        # is another wake-up, with a job of its own.
         return
     if isinstance(skipped, SkippedRun):
-        _put_off_one_shot(binding, skipped, first_try, told)
+        if current.fires_here:
+            _put_off_one_shot(current, skipped, first_try, told)
     else:
         # Fired once: the binding removes itself, mirroring the tool
         # contract ("fires once, then deletes"). Best-effort — a crash
@@ -1116,7 +1132,8 @@ def _next_try(skipped: SkippedRun, now: datetime) -> datetime:
     ):
         return today + timedelta(days=1, seconds=random.uniform(0, ONE_SHOT_RESET_SPREAD_S))
     # Busy, or a budget that is not spent but reserved for runs still going.
-    return now + ONE_SHOT_RETRY
+    # Spread, or every try could meet the same point of a recurring run.
+    return now + ONE_SHOT_RETRY * random.uniform(0.5, 1.5)
 
 
 def _put_off_one_shot(
