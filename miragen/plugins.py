@@ -80,7 +80,7 @@ _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 
 
 def _ours(module: str) -> bool:
-    return module.partition(".")[0] in ("miragen", "importlib", "asyncio") and (
+    return module.partition(".")[0] in ("miragen", "importlib", "asyncio", "pydantic") and (
         not module.startswith("miragen.harness.native.builtin."))
 
 

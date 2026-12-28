@@ -200,7 +200,7 @@ def test_reading_the_settings_can_neither_tell_them_nor_end_the_process(agent, r
     agent.plugins["keyed"] = {"api_key": "s3cret"}
     with pytest.raises(PluginError) as caught:
         agent.check()
-    assert f"plugin 'keyed': registering it failed: {raises.__name__} at " in str(caught.value)
+    assert f"plugin 'keyed': registering it failed: {raises.__name__} at tests/" in str(caught.value)
     assert "s3cret" not in str(caught.value)
 
 
