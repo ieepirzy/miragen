@@ -20,19 +20,19 @@ from dataclasses import dataclass, field, replace
 from importlib.metadata import version
 from typing import Any
 
-from pydantic_ai import Agent, capture_run_messages
+from pydantic_ai import Agent, UnexpectedModelBehavior, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.usage import RunUsage as PaiUsage
 
-from miragen.approval import awaiting_approval
+from miragen.approval import ApprovalFailed, awaiting_approval
 from miragen.harness.base import (
     EXIT_USAGE_LIMIT, PYDANTIC_AI, HarnessResult, HarnessTurn, LoadHistory, SaveHistory, cuttable,
 )
 from miragen.harness.threads import TOOL_THREADS, tracked_threads
 from miragen.harness.timing import APPROVAL, MODEL, TOOL, TurnTimer, current_timer
-from miragen.runs import extract_partial_details, extract_run_details
+from miragen.runs import approval_failures, extract_partial_details, extract_run_details
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +162,16 @@ def _carry_timings(exc: BaseException, timer: TurnTimer) -> None:
         exc.timings = _timings(timer, None)  # type: ignore[attr-defined]
 
 
+def _name_failed_approval(exc: BaseException) -> None:
+    """A run that used up a tool's retries ends with an error that says only
+    that. If its last try failed for want of an approval, say so as well."""
+    cause: BaseException | None = exc
+    while cause is not None and not isinstance(cause, ApprovalFailed):
+        cause = cause.__cause__
+    if cause is not None and isinstance(exc, UnexpectedModelBehavior):
+        exc.message = f"{exc.message}. {cause}"
+
+
 def _new_timer() -> TurnTimer:
     timer = TurnTimer(PYDANTIC_AI, spans_cap=SPANS_KEPT)
     timer.harness_revision = version("pydantic-ai-slim")
@@ -235,6 +245,7 @@ class PydanticAIHarness:
 
     async def _run(self, turn: HarnessTurn) -> HarnessResult:
         timer = _new_timer()
+        approval_failures.set({})
         token = current_timer.set(timer)
         try:
             agent, limits = self._agent_for(turn)
@@ -246,6 +257,7 @@ class PydanticAIHarness:
             usage, tool_calls = extract_run_details(result)
         except BaseException as exc:
             _carry_timings(exc, timer)
+            _name_failed_approval(exc)
             raise
         finally:
             current_timer.reset(token)
@@ -259,6 +271,7 @@ class PydanticAIHarness:
         # the stream opens. Cleared by setting, not resetting: a generator may
         # be closed from another context, where a reset raises.
         current_timer.set(timer)
+        approval_failures.set({})
         try:
             agent, limits = self._agent_for(turn)
             history = self._history(turn)
@@ -271,6 +284,7 @@ class PydanticAIHarness:
                     yield _PydanticStream(self, turn, stream, timer)
         except BaseException as exc:
             _carry_timings(exc, timer)
+            _name_failed_approval(exc)
             raise
         finally:
             current_timer.set(None)
