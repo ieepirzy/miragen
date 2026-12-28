@@ -161,6 +161,9 @@ _MCP_UNKNOWN = "unknown"
 # (MCP_TIMEOUT, 30 s): a slow tool listing that worked before still does.
 TOOL_SERVER_WAIT_S = 30.0
 TOOL_SERVER_POLL_S = 0.25
+# What the record of a turn's tools holds at most: names, and characters of one.
+TOOLS_LISTED_MAX = 200
+TOOL_NAME_MAX = 80
 # How long a cancelled turn may take to end by itself before its process goes.
 INTERRUPT_S = 5.0
 RUN_TOKEN_DIR = "run-tokens"
@@ -384,6 +387,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         self._reaper: asyncio.Task | None = None
         # Set by the app: session events for the memory plane.
         self.on_lifecycle: Callable[[str, str, dict], Awaitable[None]] | None = None
+        # Set by the app: adds an event to a run's stream (run id, event).
+        self.on_run_event: Callable[[str, dict], None] | None = None
         self.prepare()
 
     # ── home, wrapper, state ─────────────────────────────────────────────
@@ -715,7 +720,22 @@ class ClaudeCodeHarness(MiraRunEnv):
             return
         agent.mcp_run_token = digest
 
-    async def _require_tools(self, agent: _Agent) -> None:
+    def _note_tools(self, run_id: str | None, tools: list[dict] | None) -> None:
+        """Record which tools the turn starts with, in the log and the run's
+        events: their names only. `count` is None when Claude Code did not
+        say (the field is optional)."""
+        names = [str(tool.get("name")) for tool in tools or [] if isinstance(tool, dict)]
+        noted = {
+            "server": GATEWAY_SERVER,
+            "count": None if tools is None else len(names),
+            "tools": [name[:TOOL_NAME_MAX] for name in names[:TOOLS_LISTED_MAX]],
+            "omitted": max(0, len(names) - TOOLS_LISTED_MAX),
+        }
+        logger.info("claude-code harness: tools listed %s", json.dumps({"run_id": run_id, **noted}))
+        if run_id is not None and self.on_run_event is not None:
+            self.on_run_event(run_id, {"type": "tools.listed", **noted})
+
+    async def _require_tools(self, agent: _Agent, run_id: str | None) -> None:
         """Fail the turn, before anything is sent to the model, unless Claude
         Code is connected to the gateway and got tools from it. Without this
         it answers without tools and reports success. A profile with no tools
@@ -741,6 +761,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                     if server.get("status") == "connected":
                         # Only an empty list counts: the field is optional.
                         if server.get("tools") != []:
+                            self._note_tools(run_id, server.get("tools"))
                             return
                         if empty:
                             break
@@ -1246,7 +1267,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                     await self._sync_mcp_run_token(agent, token)
                 with gateway_turn:
                     open_turn()
-                    await self._require_tools(agent)
+                    await self._require_tools(agent, turn.run_id)
                     try:
                         async with asyncio.timeout(self.settings.turn_timeout_s):
                             await agent.client.query(self._compose(turn))

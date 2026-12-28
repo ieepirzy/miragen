@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import socket
 
 import pytest
@@ -130,6 +131,73 @@ async def test_a_stop_during_the_wait(env, statuses, monkeypatch, during):  # no
     async with asyncio.timeout(5):
         assert (await h.run(turn("again", run_id="r2"))).output == "echo: again"
     assert [p for c in FakeClient.instances for p in c.prompts] == ["again"]
+
+
+async def test_the_tools_of_a_turn_are_recorded_by_name_only(env, statuses, caplog):  # noqa: F811
+    """Once per turn, in the log and the run's events, within the limits."""
+    many = [{"name": f"docs_{n}", "description": "SECRET", "annotations": {"title": "SECRET"}}
+            for n in range(claude_code.TOOLS_LISTED_MAX + 3)]
+    many[0]["name"] = "x" * 500
+    statuses(PENDING, {**CONNECTED, "tools": many, "config": {"url": "http://SECRET"}})
+    h, events = env.harness(profile(TOOLS)), []
+    h.on_run_event = lambda run_id, event: events.append((run_id, event))
+    with caplog.at_level("INFO", logger="miragen.harness.claude_code"):
+        await h.run(turn("hi", run_id="r1"))
+        [line] = [r.getMessage() for r in caplog.records if "tools listed" in r.getMessage()]
+        await h.run(turn("again", run_id="r2"))  # the same process, a turn of its own
+    assert [run_id for run_id, _ in events] == ["r1", "r2"]
+    event = events[0][1]
+    assert event == {
+        "type": "tools.listed", "server": "gw", "count": claude_code.TOOLS_LISTED_MAX + 3,
+        "tools": ["x" * claude_code.TOOL_NAME_MAX,
+                  *(f"docs_{n}" for n in range(1, claude_code.TOOLS_LISTED_MAX))],
+        "omitted": 3,
+    }
+    logged = json.loads(line.split("tools listed ", 1)[1])
+    assert logged == {"run_id": "r1", **{k: v for k, v in event.items() if k != "type"}}
+    assert "SECRET" not in caplog.text + repr(events)
+
+
+async def test_an_unknown_tool_list_is_recorded_as_unknown(env, statuses):  # noqa: F811
+    statuses({"name": "gw", "status": "connected"})
+    h, events = env.harness(profile(TOOLS)), []
+    h.on_run_event = lambda run_id, event: events.append(event)
+    await h.run(turn("hi"))
+    assert [(e["count"], e["tools"]) for e in events] == [(None, [])]
+
+
+async def test_a_turn_that_does_not_start_records_no_tools(env, statuses):  # noqa: F811
+    statuses({**CONNECTED, "tools": []})
+    h, events = env.harness(profile(TOOLS)), []
+    h.on_run_event = lambda run_id, event: events.append(event)
+    with pytest.raises(ClaudeCodeHarnessError, match="lists no tools"):
+        await h.run(turn("hi"))
+    assert events == []
+
+
+async def test_the_tools_are_in_the_events_the_api_serves(  # noqa: F811
+        env, statuses, tmp_path, monkeypatch):
+    """The app connects the harness it builds to the run's event stream."""
+    from httpx import ASGITransport, AsyncClient
+
+    import miragen.app as app_module
+    from miragen.runs import RunStore
+
+    statuses(CONNECTED)
+    h = env.harness(profile(TOOLS))
+    monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path / "histories")
+    monkeypatch.setattr(app_module, "_profile", h.profile)
+    monkeypatch.setattr(app_module, "_agent", None)
+    monkeypatch.setattr(app_module, "_harness", h)
+    monkeypatch.setattr(app_module, "_run_store", RunStore(root=tmp_path / "runs"))
+    app_module._connect_run_events(h)
+    async with AsyncClient(transport=ASGITransport(app=app_module.app), base_url="http://t") as c:
+        run_id = (await c.post("/run", json={"prompt": "hi"})).json()["run_id"]
+        page = (await c.get(f"/runs/{run_id}/events", params={"after": 0})).json()
+    first, *rest = page["events"]
+    assert (first["type"], first["seq"], first["count"], first["tools"]) == (
+        "tools.listed", 1, 1, ["docs_search"])
+    assert "tools.listed" not in [e["type"] for e in rest] and rest[-1]["type"] == "turn.completed"
 
 
 async def test_a_connected_server_without_tools_ends_the_run(env, statuses):  # noqa: F811
