@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import time
 
 import pytest
@@ -14,9 +15,24 @@ from miragen.migration.secrets import (
     live_values,
     refuse_live_values,
 )
-from tests.migration.fakes import FAKE_KEY, LIVE, address, key, private_key_start
+from tests.migration.fakes import (
+    FAKE_KEY,
+    LIVE,
+    address,
+    key,
+    private_key,
+    private_key_start,
+    rsa_key,
+    ssh_key,
+)
 
 SCAN = SecretScan(LiveValues({"X_TOKEN": (LIVE,)}))
+KEYS = [f"{name}-9f8e7d6c5b4a" for name in ("alpha", "beta", "gamma")]
+
+
+def is_found(environ: dict[str, str], text: str) -> bool:
+    return any(found.kind == "live_value"
+               for found in SecretScan(live_values(environ)).content("x", text.encode()))
 
 
 # ── Values of the environment ────────────────────────────────────────────────
@@ -25,18 +41,25 @@ SCAN = SecretScan(LiveValues({"X_TOKEN": (LIVE,)}))
 @pytest.mark.parametrize("name", [
     "PROVIDER_API_KEY", "API_KEYS", "OPENAI_API_KEY_2", "PGPASSWORD", "SMTP_PASS", "GH_PAT",
     "GITHUB_TOKEN_RO", "SESSION_SECRET_B64", "SSH_PASSPHRASE", "DB_PWD", "SENTRY_DSN",
-    "MIRAGEN_OTLP_AUTH", "session_cookie",
+    "MIRAGEN_OTLP_AUTH", "session_cookie", "REPUBLIC_API_KEY", "PUBLIC_CLOUD_TOKEN",
+    "OPENAI_API_KEY_PROD", "API_TOKEN_V2", "STRIPE_KEY_LIVE", "HTTP_AUTHORIZATION",
 ])
 def test_a_variable_whose_name_says_secret(name):
     assert live_values({name: f" {LIVE}\n"}).searched == {name: (LIVE,)}
 
 
-@pytest.mark.parametrize("name", [
-    "HOME", "PWD", "OLDPWD", "LIBC_COMPAT", "OAUTH_TOKEN_URL", "LANGFUSE_PUBLIC_KEY",
-    "SSH_AUTH_SOCK", "AWS_ACCESS_KEY_ID", "KEYBOARD",
-])
+@pytest.mark.parametrize("name", ["HOME", "PWD", "OLDPWD", "LIBC_COMPAT", "SSH_AUTH_SOCK"])
 def test_a_variable_that_holds_no_secret(name):
     assert live_values({name: LIVE}) == LiveValues()
+
+
+@pytest.mark.parametrize("name", [
+    "OAUTH_TOKEN_URL", "LANGFUSE_PUBLIC_KEY", "PUBLIC_KEY_FILE", "AWS_ACCESS_KEY_ID", "KEYBOARD",
+    "API_KEY_OF_THE_TEAM", "tokens_by_name", "SECRET_SANTA", "PASSWORD_PLAIN", "CREDENTIALS_NEW",
+])
+def test_a_variable_that_may_hold_one_by_its_name_is_named(name):
+    assert live_values({name: LIVE}) == LiveValues(skipped=(name,))
+    assert live_values({name: ""}) == LiveValues()
 
 
 def test_the_password_in_an_address_counts_whatever_the_name():
@@ -49,13 +72,143 @@ def test_the_password_in_an_address_counts_whatever_the_name():
     assert found.skipped == ()
 
 
-def test_the_values_in_a_list_of_headers_count():
-    login, team_key = "bG9naW4" * 4, "k-" + "0123456789"
-    headers = ",".join(("authorization=Basic%20" + login, "x-team=blue", "x-api-key=" + team_key))
-    found = live_values({"OTEL_EXPORTER_OTLP_HEADERS": headers, "X_AUTH": f"Bearer {LIVE}"})
-    assert set(found.searched["OTEL_EXPORTER_OTLP_HEADERS"]) == {
-        headers, login, team_key}
-    assert set(found.searched["X_AUTH"]) == {f"Bearer {LIVE}", LIVE}
+@pytest.mark.parametrize("url", [
+    f"https://{KEYS[0]}@git.example.com/a.git",
+    f"https://{KEYS[0]}:@git.example.com/a.git",
+    address("x-oauth-basic", "git.example.com/a.git", user=KEYS[0]),
+    "https://a.example.com/s " + address(KEYS[0], "b.example.com/s"),
+    "https://a.example.com/s," + address(KEYS[0], "b.example.com/s"),
+    json.dumps({"site": "https://a.example.com", "db": address(KEYS[0], "db"), "mail": "me@x"}),
+    str({"site": "https://a.example.com", "db": address(KEYS[0], "db"), "mail": "me@x"}).replace(" ", ""),
+    json.dumps([address(KEYS[0], "db")]).replace("/", "\\/"),
+    f"https://{KEYS[0].replace('-', '%2D')}@git.example.com/a.git",
+    f"https://a.example.com/hook?team=1&token={KEYS[0]}#x",
+    f"https://a.example.com/?api_key={KEYS[0].replace('-', '%2D')}",
+])
+def test_every_address_counts_with_whatever_opens_it(url):
+    assert is_found({"UPSTREAM": url}, KEYS[0]) and is_found({"DB_DSN": url}, KEYS[0])
+    assert not is_found({"UPSTREAM": url}, "https://a.example.com/s and git.example.com/a.git")
+
+
+@pytest.mark.parametrize("url", ["ssh://git@example.com/a", "postgres://postgres@db/x",
+                                 "https://user1@example.com", "https://example.com/?page=2"])
+def test_an_ordinary_user_name_is_no_token(url):
+    assert live_values({"UPSTREAM": url}) == LiveValues()
+
+
+def test_an_at_sign_can_be_in_a_password_and_in_a_user_name():
+    assert is_found({"UPSTREAM": address("p@ss-word-4711", "example.com")}, "p@ss-word-4711")
+    environ = {"UPSTREAM": address(KEYS[0], "example.com", user="someone-4711@corp")}
+    assert is_found(environ, KEYS[0]) and not is_found(environ, "someone-4711")
+
+
+@pytest.mark.parametrize("value", [
+    ",".join(KEYS), "; ".join(KEYS), "\n".join(KEYS), "\r\n".join(KEYS), " ".join(KEYS),
+    json.dumps(KEYS), json.dumps({"a": KEYS[0], "b": {"c": KEYS[1:]}}),
+    json.dumps(json.dumps(KEYS)), json.dumps({name: "me" for name in KEYS}),
+    str({"a": KEYS[0], "b": KEYS[1], "c": KEYS[2]}),
+    "\n".join(f"- {one}" for one in KEYS), "\n".join(f"team: '{one}'" for one in KEYS),
+    ",".join(f"team={one}" for one in KEYS), ";".join(f"someone:{one}" for one in KEYS),
+    f"X-A: {KEYS[0]}\nX-B: Bearer {KEYS[1]}\nCookie: session={KEYS[2]}",
+    f"X-Secret: {KEYS[0]}\nX-Auth: someone:{KEYS[1]}\nX-Token: {KEYS[2]}",
+    f"password={KEYS[0]},{KEYS[1]},{KEYS[2]}",
+    f"a={KEYS[0]} b={KEYS[1]} c={KEYS[2]}",
+    f"a=Bearer%20{KEYS[0]},b=ApiKey%20{KEYS[1]},c={KEYS[2]}",
+    ",".join(f"user:{one}@tcp(db:3306)/x" for one in KEYS),
+])
+@pytest.mark.parametrize("in_a_file", [False, True])
+def test_each_secret_of_a_variable_that_has_several_is_found(tmp_path, value, in_a_file):
+    environ = {"SVC_KEYS": value}
+    if in_a_file:
+        (tmp_path / "keys").write_text(value)
+        environ = {"SVC_KEYS_FILE": str(tmp_path / "keys")}
+    for text in (*KEYS, value):
+        assert is_found(environ, f"it is {text}.")
+    assert not is_found(environ, "nothing of it")
+
+
+def test_a_part_that_is_too_short_makes_the_variable_named_as_well():
+    for value in (f"{KEYS[0]},short1", json.dumps([KEYS[0], "password"]), f"a={KEYS[0]},b=1",
+                  json.dumps({"a": KEYS[0], "b": 5}), f"X-Api-Key: {KEYS[0]}\nX-Other: 1"):
+        found = live_values({"X_TOKENS": value})
+        assert list(found.searched) == ["X_TOKENS"] and found.skipped == ("X_TOKENS",)
+    for value in (",".join(KEYS), f"Bearer {KEYS[0]}", f"{KEYS[0]}==,{KEYS[1]}=", address(KEYS[0], "db.example.com")):
+        assert live_values({"X_TOKENS": value}).skipped == ()
+
+
+@pytest.mark.parametrize("write", [
+    json.dumps, str,
+    lambda fields: json.dumps({"installed": fields}),
+    lambda fields: "[default]\n" + "\n".join(f"{name} = {value}" for name, value in fields.items()),
+    lambda fields: ";".join(f"{name}={value}" for name, value in fields.items()),
+    lambda fields: " ".join(f"{name}={value}" for name, value in fields.items()),
+])
+def test_what_stands_next_to_a_secret_is_named_and_no_reason_to_stop(write):
+    environ = {"CLOUD_CREDENTIALS": write({
+        "project_id": "project-4711-x", "client-secret": KEYS[0], "auth_uri": "https://example.com/o/oauth2",
+        "Pwd": KEYS[1]})}
+    assert is_found(environ, KEYS[0]) and is_found(environ, KEYS[1])
+    assert not is_found(environ, "project-4711-x at https://example.com/o/oauth2")
+    assert live_values(environ).skipped == ("CLOUD_CREDENTIALS",)
+
+
+def test_names_with_more_below_them_are_not_searched_for():
+    environ = {"SVC_TOKENS": json.dumps({"gateway-4711-a": {"api_key": KEYS[0]}})}
+    assert is_found(environ, KEYS[0]) and not is_found(environ, "gateway-4711-a")
+    assert live_values(environ).skipped == ("SVC_TOKENS",)
+
+
+@pytest.mark.parametrize("make", [rsa_key, ssh_key])
+@pytest.mark.parametrize("held", [
+    str, lambda pem: pem.replace("\n", "\\n"), lambda pem: pem.replace("\n", " "),
+    lambda pem: json.dumps({"type": "x", "private_key": pem}), lambda pem: f"note\n{pem}",
+    lambda pem: re.sub(r"(?<=[^-])\n(?=[^-])", "", pem),
+])
+def test_a_private_key_is_found_however_its_lines_stand(make, held):
+    pem, public = make()
+    environ = {"DEPLOY_KEY": held(pem)}
+    lines = pem.split("\n")[1:-2]
+    for text in (pem, pem.replace("\n", "\r\n"), pem.replace("\n", "\n    "), pem.replace("\n", " "),
+                 json.dumps(pem), "\n".join(lines), "".join(lines), lines[len(lines) // 2]):
+        assert is_found(environ, text)
+    assert not is_found(environ, public)
+    assert not is_found(environ, make()[0])
+    assert live_values(environ).skipped == (("DEPLOY_KEY",) if "note" in environ["DEPLOY_KEY"]
+                                            or "type" in environ["DEPLOY_KEY"] else ())
+
+
+def test_a_private_key_with_lines_of_another_length_is_found_too():
+    pem = private_key(bytes(range(256)), width=48)
+    lines = pem.split("\n")[1:-2]
+    assert all(is_found({"DEPLOY_KEY": pem}, line) for line in lines[:-1])
+
+
+def test_a_short_private_key_counts_and_a_certificate_does_not():
+    pem = private_key(b"\1\2\3\4" * 12)
+    certificate = private_key(b"\5\6\7\x08" * 200).replace("PRIVATE KEY", "CERTIFICATE")
+    environ = {"TLS_KEY": certificate + pem}
+    assert is_found(environ, pem.split("\n")[1]) and not is_found(environ, certificate)
+    assert live_values(environ).skipped == ("TLS_KEY",)
+    assert live_values({"TLS_KEY": pem}).skipped == ()
+    assert live_values({"TLS_KEY": private_key(b"short")}).skipped == ("TLS_KEY",)
+
+
+def test_a_key_of_ssh_that_is_cut_off_is_judged_too():
+    pem, _ = ssh_key()
+    for size in range(40, 200, 7):
+        live_values({"DEPLOY_KEY": pem[:size]})
+
+
+def test_a_value_that_is_no_text_is_found():
+    value = os.fsdecode(b"\xff-9f8e7d6c5b4a-\xfe")
+    scan = SecretScan(live_values({"X_KEY": value}))
+    assert scan.content("x", b"it is " + os.fsencode(value))
+    assert scan.without_live_values(value) == "<X_KEY>"
+
+
+def test_the_values_are_in_no_log():
+    found = live_values({"X_KEY": LIVE, "Y_KEY": "short"})
+    assert LIVE not in repr(found) and "Y_KEY" in repr(found)
 
 
 def test_what_cannot_be_told_from_ordinary_text_is_named_and_not_searched_for():
@@ -90,8 +243,11 @@ def test_a_key_that_begins_like_a_path_is_still_a_key():
 
 def test_long_values_are_judged_at_once():
     started = time.monotonic()
-    live_values({"X_KEY": "aa-" * 40_000 + "1", "Y_URL": "x://" + "a:" * 40_000})
-    assert time.monotonic() - started < 5
+    for value in ("aa-" * 40_000 + "1", "x://" + "a:" * 40_000, "a: " * 40_000, "?a=b" * 30_000,
+                  "[" * 100_000, "-----BEGIN A-----" * 7_000, "a" * 60_000 + " " * 60_000 + "=",
+                  "a=b " * 30_000, "://@" * 30_000, '"' * 120_000):
+        live_values({"X_KEY": value, "Y_URL": value})
+    assert time.monotonic() - started < 15
 
 
 # ── Content ──────────────────────────────────────────────────────────────────
@@ -116,8 +272,24 @@ def test_only_a_live_value_stops_an_export():
     assert found
     refuse_live_values(found)
     found += SCAN.content("a", LIVE.encode()) + SCAN.content("b", LIVE.encode())
-    with pytest.raises(CannotCarry, match=r"X_TOKEN \(in a\), X_TOKEN \(in b\)$"):
+    with pytest.raises(CannotCarry, match=r"X_TOKEN \(in 'a'\), X_TOKEN \(in 'b'\)$"):
         refuse_live_values(found)
+
+
+def test_the_refusal_has_no_secret_and_no_control_characters_and_an_end():
+    found = [finding for number in range(30)
+             for finding in SCAN.content(f"{number:02}-{LIVE}\x1b[31m.txt", LIVE.encode())]
+    with pytest.raises(CannotCarry) as refused:
+        refuse_live_values(found)
+    message = str(refused.value)
+    assert LIVE not in message and message.isascii() and message.isprintable()
+    assert "X_TOKEN (in '00-<X_TOKEN>\\x1b[31m.txt')" in message
+    assert message.endswith(" and 10 more") and "'20-" not in message
+
+
+def test_of_a_secret_that_is_part_of_another_nothing_is_left():
+    scan = SecretScan(LiveValues({"A_KEY": (LIVE,), "B_KEYS": (LIVE + "," + KEYS[0], KEYS[0])}))
+    assert scan.without_live_values(f"x{LIVE},{KEYS[0]}y{LIVE}") == "x<B_KEYS>y<A_KEY>"
 
 
 @pytest.mark.parametrize("before", [(1 << 20) - 10, (1 << 20) - 1, 1 << 20])
@@ -125,6 +297,13 @@ def test_a_secret_across_a_read_boundary_is_found_once(before):
     found = SCAN.stream("x", io.BytesIO(b" " * before + FAKE_KEY.encode() + b" " + LIVE.encode()
                                         + b" " * (3 << 20)))
     assert sorted(f.kind for f in found) == ["live_value", "looks_like"]
+
+
+@pytest.mark.parametrize("before", [1, 16_385, 20_000, 39_999, 40_001])
+def test_a_value_longer_than_most_is_found_across_a_boundary(before):
+    value = "Z9y8" * 10_000
+    scan = SecretScan(LiveValues({"X_KEY": (value,)}))
+    assert scan.stream("x", io.BytesIO(b" " * ((1 << 20) - before) + value.encode() + b" " * 100))
 
 
 def test_a_private_key_without_an_end_is_found_wherever_it_starts():
