@@ -173,13 +173,19 @@ _HUB_SECONDS = 20.0
 # One event bigger than this is relayed as its envelope only, marked
 # `truncated`: the hub caps an event push at 1 MiB.
 _MAX_EVENT_BYTES = 256 * 1024
+# What the events read and not yet sent may weigh for all runs together
+# (`_weight`), a guess at their memory: the spoke's container has 512 MiB. One
+# event alone always fits, because `_MAX_EVENT_BYTES` applies when it is read.
+_KEPT_PAGES_WEIGHT = 64 * 1024 * 1024
 _ENVELOPE_KEYS = ("seq", "schema", "type", "ts", "target", "run_id")
 # Hub refusals that concern one item (a delivery, a run, an intent), not the
 # spoke as a whole: that item is dropped or skipped, the loop goes on.
 _ITEM_REFUSALS = frozenset({404, 409, 413, 422})
-# An item (a run, a delivery, a workload) that failed in a way nobody
-# foresaw, or that the hub cannot take, is left alone this long, doubled each
-# time, so that the others are served meanwhile.
+# An item the spoke itself tries again (a run, a result, a settle, a workload,
+# a deletion) that failed in a way nobody foresaw, or that the hub does not
+# take, is left alone this long, doubled each time until it goes well, so that
+# the others are served meanwhile. An intent or a delivery needs none of this:
+# the hub offers it again when its lease ends.
 _HOLD_SECONDS = 5.0
 _HOLD_MAX_SECONDS = 300.0
 # A whole tick that fails like that this often in a row ends the process: the
@@ -263,6 +269,7 @@ class TrackedRun:
     # What was read and not used yet, kept for the next tick: a slow agent may
     # answer only one request in its share.
     page: dict[str, Any] | None = None     # events the hub does not have
+    page_weight: int = 0                   # 0: not weighed yet
     caught_up: bool = False                # the last page was empty
     stopped: dict[str, Any] | None = None  # the record, read stopped after that
     asked_at: float = 0.0  # when it last had its turn among its workload's items
@@ -602,6 +609,9 @@ class Spoke:
         self._held = {key: (count, until) for key, (count, until) in self._held.items()
                       if now - until < 2 * _HOLD_MAX_SECONDS}
 
+    def _went_well(self, what: str, item: object) -> None:
+        self._held.pop((what, item), None)
+
     def _unforeseen(self, what: str, item: object) -> None:
         """Called while handling an exception nobody foresaw for this item,
         such as one an agent's answer provoked: said in full, as an error, and
@@ -621,7 +631,8 @@ class Spoke:
         if self.monotonic() >= self._next_resync:
             self.resync_open_runs()
         for deletion in [d for d in self.deletions.values() if not d.ended]:
-            self._contained("deletion", deletion.intent.intent_id, self._carry_on, deletion)
+            if not self._is_held("deletion", deletion.intent.intent_id):
+                self._contained("deletion", deletion.intent.intent_id, self._carry_on, deletion)
         busy = False
         relaying = bool(self.runs or self.pending_settles or self.pending_results
                         or self.pending_acks or self.waiting)
@@ -675,6 +686,7 @@ class Spoke:
         tick and the loop backs off."""
         try:
             handler(value)
+            self._went_well(what, item)
         except HubUnavailable:
             raise
         except HubRefused as exc:
@@ -1050,6 +1062,7 @@ class Spoke:
             except Exception:  # noqa: BLE001 - one item's, whatever it is
                 self._unforeseen("workload", intent_id)
                 continue
+            self._went_well("workload", intent_id)
             if tracked.last_phase == "absent":
                 self.workloads.pop(intent_id, None)
             elif ended and tracked.workload_class == "ephemeral":
@@ -1100,6 +1113,7 @@ class Spoke:
                 continue
             try:
                 self._settle(pending.delivery, pending.status, pending.detail, pending.result)
+                self._went_well("settle", delivery_id)
             except HubUnavailable:
                 # The hub may be down, or fail on this one alone: next time
                 # the others go first.
@@ -1383,12 +1397,29 @@ class Spoke:
                                            tracked.workload_class)
         if endpoint is None or token is None:
             return False
-        for _ in range(_MAX_STEPS_PER_TICK):
-            if not self._relay_step(endpoint, token, key, run):
-                return False
-            if self._turn_over():
-                break
-        return True
+        try:
+            for _ in range(_MAX_STEPS_PER_TICK):
+                if not self._relay_step(endpoint, token, key, run):
+                    return False
+                if self._turn_over():
+                    break
+            return True
+        finally:
+            self._limit_kept_pages(run)
+
+    def _limit_kept_pages(self, run: TrackedRun) -> None:
+        """Drop the page this run keeps for a later tick if all kept pages are
+        then too heavy together. It is read again in a smaller part, so that a
+        slow agent's run still gets on."""
+        if run.page is None:
+            return
+        if not run.page_weight:
+            run.page_weight = _weight(run.page)
+        others = sum(other.page_weight for other in self.runs.values()
+                     if other is not run and other.page is not None)
+        if others + run.page_weight > _KEPT_PAGES_WEIGHT:
+            run.page = None
+            run.page_limit = max(1, run.page_limit // 2)
 
     def _sink(self) -> EventSink:
         if self.events is None:
@@ -1431,7 +1462,7 @@ class Spoke:
                 run.page_limit = max(1, run.page_limit // 2)
                 raise
             if page.get("events"):
-                run.page, run.stopped = page, None
+                run.page, run.page_weight, run.stopped = _capped(page), 0, None
                 return True
             next_after = page.get("next_after")
             if isinstance(next_after, int):
@@ -1455,7 +1486,7 @@ class Spoke:
             raise AgentRejected(404, "the agent has no record of the run")
         page = run.page
         try:
-            run.after = self._push(run, record, _capped(page))
+            run.after = self._push(run, record, page)
         except HubRefused as exc:
             run.page = None  # read again, in case it was the page
             if exc.status_code == 413 and run.page_limit > 1:
@@ -1503,7 +1534,7 @@ class Spoke:
         try:
             with self._item_turn(run):
                 self._pump(key, run)
-            self._held.pop(("run", key), None)
+            self._went_well("run", key)
         except _NoTimeLeft:
             return
         except HubUnavailable:
@@ -1517,6 +1548,8 @@ class Spoke:
                 self.runs.pop(key, None)
             elif exc.status_code not in _ITEM_REFUSALS:
                 raise
+            else:
+                self._hold("run", key)
             logger.warning("relaying events of %s: %s", run.agent_run_id, exc)
         except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
                 SpawnOperationFailed) as exc:
@@ -1611,6 +1644,7 @@ class Spoke:
                 return
             self._by_hub(functools.partial(self.hub.post_turn_result, delivery_id, record))
             self.pending_results.pop(delivery_id, None)
+            self._went_well("result", delivery_id)
         except _NoTimeLeft:
             return
         except HubUnavailable:
@@ -1621,6 +1655,8 @@ class Spoke:
                 self.pending_results.pop(delivery_id, None)
             elif exc.status_code not in _ITEM_REFUSALS:
                 raise
+            else:
+                self._hold("result", delivery_id)
             logger.warning("turn result for %s: %s", delivery_id, exc)
         except (AgentRejected, AgentUnreachable, AgentOutcomeUnknown,
                 SpawnOperationFailed) as exc:
@@ -1716,6 +1752,13 @@ def _unread_event(run: TrackedRun) -> dict[str, Any]:
     return {"run_id": run.agent_run_id, "count": 1, "next_after": seq, "has_more": True,
             "events": [{"seq": seq, "schema": EVENT_SCHEMA, "type": "event.unread",
                         "ts": datetime.now(UTC).isoformat(), "truncated": True}]}
+
+
+def _weight(page: dict[str, Any]) -> int:
+    """About how many bytes a page takes in memory: its text, and 64 for each
+    value, counted by the characters that separate them."""
+    text = json.dumps(page, default=str)
+    return len(text) + 64 * (text.count(",") + text.count("[") + text.count("{"))
 
 
 def _capped(page: dict[str, Any]) -> dict[str, Any]:

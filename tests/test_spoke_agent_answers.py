@@ -13,9 +13,10 @@ import httpx
 import pytest
 
 from miragen.daemon.spoke import agents as agents_module
+from miragen.daemon.spoke import loop as loop_module
 from miragen.daemon.spoke.agents import AgentAnswerTooLarge, AgentClient
 from miragen.daemon.spoke.hub import HubClient, HubRefused, HubUnavailable
-from miragen.daemon.spoke.loop import _UNFORESEEN_TICKS
+from miragen.daemon.spoke.loop import _UNFORESEEN_TICKS, Deletion, PendingTurnResult
 from miragen.daemon.spoke.wire import Unsendable, encode
 from tests.test_spoke_deadline import HEAD, _server
 from tests.test_spoke_pull_mode import World, _fleet
@@ -186,7 +187,145 @@ def test_an_agents_refusal_with_any_text_is_settled():
     assert body["status"] == "rejected" and "no \ufffd" in body["detail"]
 
 
+# -- how often one item is tried --------------------------------------------
+
+def _finished_turn(world: World) -> PendingTurnResult:
+    """A finished turn of the first agent, whose record the hub has not got."""
+    run = next(iter(world.spoke.runs.values()))
+    pending = PendingTurnResult(UUID(int=7), run.intent_id, "i", "t")
+    world.spoke.pending_results = {pending.delivery_id: pending}
+    world.spoke.agents.get_turn = lambda *a, **k: {"status": "succeeded"}
+    return pending
+
+
+@pytest.mark.parametrize("status", [413, 422])
+def test_a_result_the_hub_refuses_is_sent_less_and_less_often(status):
+    world, _, hosts = _fleet(2)
+    agents = Agents(world, hosts, lambda path, text: text)
+    pending = _finished_turn(world)
+    tried: list[float] = []
+
+    def refuse(delivery_id, record):
+        tried.append(agents.now)
+        raise HubRefused(status, "no")
+
+    world.spoke.hub.post_turn_result = refuse
+    _run(world, agents, ticks=20)
+    assert 3 <= len(tried) <= 7
+    assert pending.delivery_id in world.spoke.pending_results
+    assert _relayed(world, agents.good)
+
+
+def test_events_the_hub_refuses_are_sent_less_and_less_often():
+    world, _, hosts = _fleet(2)
+    agents = Agents(world, hosts, lambda path, text: text)
+    push = world.spoke.events.push_events
+    bad = next(iter(world.spoke.runs.values())).run_intent_id
+    tried: list[float] = []
+
+    def refuse(run_intent_id, record, page):
+        if run_intent_id == bad:
+            tried.append(agents.now)
+            raise HubRefused(422, "no")
+        return push(run_intent_id, record, page)
+
+    world.spoke.events = type("Sink", (), {"push_events": staticmethod(refuse)})()
+    _run(world, agents, ticks=20)
+    assert 3 <= len(tried) <= 7
+    assert _relayed(world, agents.good)
+
+
+def _failing_now_and_then(world: World, agents: Agents, name: str, bad, fails: list[bool]):
+    """Make the spoke's method `name` fail for `bad` while `fails` says so;
+    returns when it was called for it."""
+    method, calls = getattr(world.spoke, name), []
+
+    def wrapped(value, *args, **kwargs):
+        if value is bad:
+            calls.append(agents.now)
+            if fails and fails.pop(0):
+                raise ZeroDivisionError
+        return method(value, *args, **kwargs)
+
+    setattr(world.spoke, name, wrapped)
+    return calls
+
+
+def test_a_workload_that_went_well_starts_again_from_the_shortest_wait():
+    world, _, hosts = _fleet(2)
+    agents = Agents(world, hosts, lambda path, text: text)
+    bad = next(iter(world.spoke.workloads.values()))
+    calls = _failing_now_and_then(world, agents, "_report_status", bad,
+                                  [True] * 5 + [False] * 3 + [True, False])
+    _run(world, agents, ticks=60)
+    waits = [later - sooner for sooner, later in zip(calls, calls[1:], strict=False)]
+    assert waits[:5] == [5, 10, 20, 40, 80]
+    assert waits[8] == 5  # after the failure that followed three good ones
+
+
+def test_a_deletion_that_fails_is_tried_less_and_less_often():
+    world, _, hosts = _fleet(2)
+    agents = Agents(world, hosts, lambda path, text: text)
+    deletion = Deletion(intent=type("Intent", (), {"intent_id": UUID(int=9)})())
+    world.spoke.deletions[UUID(int=9)] = deletion
+    calls = _failing_now_and_then(world, agents, "_carry_on", deletion, [True] * 100)
+    _run(world, agents, ticks=20)
+    assert 3 <= len(calls) <= 7
+    assert _relayed(world, agents.good)
+
+
 # -- size -------------------------------------------------------------------
+
+def test_pages_kept_for_a_later_tick_have_a_limit_together(monkeypatch):
+    """Agents too slow to be relayed in one tick leave their page with the
+    spoke. Those pages must not fill its memory, and each run still ends."""
+    monkeypatch.setattr(loop_module, "_KEPT_PAGES_WEIGHT", 40_000)
+    monkeypatch.setattr(loop_module, "_MAX_STEPS_PER_TICK", 1)  # one answer per tick
+    world, _, hosts = _fleet(2)
+    agents = Agents(world, hosts, lambda path, text: text)
+    for host in hosts:
+        agents.events[host] = [{"seq": n, "type": "e", "host": host, "text": "x" * 9_000}
+                               for n in range(1, 9)]
+    kept = []
+    tick = world.spoke.tick
+
+    def watched() -> bool:
+        busy = tick()
+        kept.append(sum(len(json.dumps(run.page)) for run in world.spoke.runs.values()
+                        if run.page is not None))
+        return busy
+
+    world.spoke.tick = watched
+    _run(world, agents, ticks=80)
+    assert 0 < max(kept) <= 40_000
+    for host in hosts:
+        assert [e["seq"] for e in _relayed(world, host)] == list(range(1, 9))
+
+
+def test_the_limit_counts_what_the_other_runs_keep(monkeypatch):
+    monkeypatch.setattr(loop_module, "_KEPT_PAGES_WEIGHT", 10_000)
+    world, _, _ = _fleet(2)
+    first, second = world.spoke.runs.values()
+    first.page, first.page_weight = {"events": []}, 9_000
+    second.page, second.page_weight = {"events": []}, 1_001
+    world.spoke._limit_kept_pages(second)
+    assert second.page is None and second.page_limit == 100
+    second.page, second.page_weight = {"events": []}, 1_000
+    world.spoke._limit_kept_pages(second)
+    assert first.page is not None and second.page is not None
+
+
+def test_an_event_too_large_to_send_is_not_kept_whole():
+    world, _, hosts = _fleet(2)
+    agents = Agents(world, hosts, lambda path, text: text)
+    run = next(iter(world.spoke.runs.values()))
+    agents.events[agents.bad] = [{"seq": 1, "type": "e", "text": "x" * 1_000_000}]
+    tracked = world.spoke.workloads[run.intent_id]
+    token = world.spoke.driver.internal_token(tracked.namespace, tracked.name,
+                                              tracked.workload_class)
+    assert world.spoke._relay_step(f"http://{agents.bad}", token, "k", run)
+    assert run.page["events"] == [{"seq": 1, "type": "e", "truncated": True}]
+
 
 def _endless(conn, stop) -> None:
     conn.recv(65536)

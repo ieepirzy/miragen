@@ -233,10 +233,15 @@ agents write, and an agent can write anything.
   is then read in smaller parts. One event too large by itself goes up as
   `event.unread`, without its content, and the run goes on after it.
 - Compressed answers are not taken: their real size is unknown.
-- A run, delivery or workload that fails in a way nobody foresaw is logged as
-  an error with its traceback and left alone for 5 seconds, doubled each time
-  up to 5 minutes. So is a run whose page the hub answers with a 5xx, so that
-  the others go first next time.
+- An item that fails in a way nobody foresaw is logged as an error with its
+  traceback. If the spoke itself tries it again (a run, a result, a settle, a
+  workload, a deletion), it is left alone for 5 seconds first, doubled each
+  time up to 5 minutes, until it goes well. So is a run or a result that the
+  hub refuses or answers with a 5xx, so that the others go first next time. An
+  intent or a delivery is offered again by the hub when its lease ends.
+- Events read but not yet sent are kept for the next tick, up to about 64 MiB
+  of memory for all runs together. Past that a page is dropped and read again
+  in smaller parts.
 - A tick that fails like that as a whole is retried with backoff. Ten in a row
   end the process, so that its restarts raise an alert.
 

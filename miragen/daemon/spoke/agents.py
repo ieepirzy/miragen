@@ -28,8 +28,6 @@ from miragen.daemon.spoke.redact import scrub
 from miragen.daemon.spoke.wire import Unsendable, encode
 
 TURN_KEY_MAX = 200  # TurnRequest.idempotency_key max_length
-# RunStatus (miragen/models.py) values in which a run is not running: its
-# event stream is complete until something resumes it.
 # The most an agent may answer with. An event page holds up to 200 events and
 # is read again in smaller parts when it is larger than this; a run's record
 # holds 100,000 characters of output and 2,000 per tool call.
@@ -38,6 +36,8 @@ MAX_ANSWER_BYTES = 16 * 1024 * 1024
 # `[],[],` takes over 20 times its size, and the spoke's container has 512 MiB.
 # Commas inside text count too, so a page of tables may be read in parts.
 MAX_ANSWER_VALUES = 1_000_000
+# RunStatus (miragen/models.py) values in which a run is not running: its
+# event stream is complete until something resumes it.
 STOPPED_RUN_STATUSES = frozenset({"succeeded", "failed", "interrupted", "suspended", "abandoned"})
 
 
@@ -70,7 +70,9 @@ class AgentClient:
                  monotonic: Callable[[], float] = time.monotonic):
         """`timeout` limits a whole request, its answer included, and
         MAX_ANSWER_BYTES the answer's size."""
-        self._client = httpx.Client(timeout=timeout, transport=transport or DeadlineTransport(max_bytes=MAX_ANSWER_BYTES))
+        self._client = httpx.Client(
+            timeout=timeout,
+            transport=transport or DeadlineTransport(max_bytes=MAX_ANSWER_BYTES))
         self._timeout = timeout
         self._monotonic = monotonic
         self._until: float | None = None
