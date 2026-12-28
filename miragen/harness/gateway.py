@@ -396,6 +396,25 @@ class ToolGateway:
         up.tools, up.fetched_at = tools, time.monotonic()
         return tools
 
+    def _turn_token(self, up: _Upstream) -> str | None:
+        """The calling turn's own credential for this upstream, if it has one."""
+        instance = _CURRENT.get()[1]
+        active = self._active.get(instance) if instance else None
+        if active is None or not active.secret_env or not up.token_env:
+            return None
+        return active.secret_env.get(up.token_env)
+
+    @contextlib.contextmanager
+    def _listing_for(self, instance: str | None) -> Iterator[None]:
+        """List upstream tools as this instance's turn, so with its
+        credential: an upstream may accept no other."""
+        active = self._active.get(instance) if instance else None
+        token = _CURRENT.set((active.run_id if active else None, instance))
+        try:
+            yield
+        finally:
+            _CURRENT.reset(token)
+
     @contextlib.asynccontextmanager
     async def _session(self, up: _Upstream) -> AsyncIterator[ClientSession]:
         # miragen authenticates to the upstream with its own credential; the
@@ -406,9 +425,7 @@ class ToolGateway:
         run_id, instance = _CURRENT.get()
         # The calling turn's run-scoped credential for this upstream, if it
         # carries one, wins over the deployment-level value.
-        active = self._active.get(instance) if instance else None
-        if active is not None and active.secret_env and up.token_env:
-            token = active.secret_env.get(up.token_env) or token
+        token = self._turn_token(up) or token
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         # Which agent/run/instance is calling, for upstream attribution (a
         # harness session binds its MCP credentials once, so identity can't
@@ -445,7 +462,8 @@ class ToolGateway:
             entry = {"upstream": up.name, "instance": caller, "start": start, "cached": cached,
                      "backing_off": backing_off}
             try:
-                listed.append((up, await self._upstream_tools(up)))
+                with self._listing_for(caller):
+                    listed.append((up, await self._upstream_tools(up)))
                 entry["ok"] = True
             except Exception as exc:  # one dead upstream must not hide the rest
                 entry.update(ok=False, error=type(exc).__name__)

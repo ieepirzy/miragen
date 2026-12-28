@@ -127,3 +127,19 @@ async def test_the_gateway_uses_the_turns_credential_for_that_turn_only():
     with gw.turn("conv_1", "r2"):
         await gw.call_tool("db_lookup", {"key": "k"}, instance="conv_1")
     assert seen[-1][1]["Authorization"] == "Bearer deployment"
+
+
+async def test_the_gateway_lists_tools_with_the_turns_credential(monkeypatch):
+    """An upstream may accept only the run's credential: then a listing
+    without it is refused, and the agent has no tools."""
+    seen = []
+    gw = ToolGateway(_profile(bearer_token_env="DB_TOKEN"), env={},
+                     upstream_client=memory_client_factory(upstream_server(), seen))
+    monkeypatch.setattr(gw, "_caller_instance", lambda: "conv_1")
+    with gw.turn("conv_1", "r1", secret_env={"DB_TOKEN": SECRET}):
+        assert "db_lookup" in {t.name for t in await gw._list_tools()}
+    assert seen[-1][1]["Authorization"] == f"Bearer {SECRET}"
+    # Not after the turn.
+    gw._upstreams["db"].tools = []
+    await gw._list_tools()
+    assert "Authorization" not in seen[-1][1]
