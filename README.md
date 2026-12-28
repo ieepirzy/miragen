@@ -776,7 +776,7 @@ from miragen import register_approval_handler, ApprovalRequest, ApprovalResponse
 
 @register_approval_handler
 async def _(request: ApprovalRequest) -> ApprovalResponse:
-    # request.agent_name, .tool_name, .tool_args, .request_id
+    # request.agent_name, .tool_name, .tool_args, .request_id, .tool_defaults
     msg = f"Approve {request.tool_name}({request.tool_args})?"
     approved = await send_telegram_and_wait(msg)
     return ApprovalResponse(approved=approved)
@@ -805,6 +805,8 @@ approval_webhook: https://my-approval-service.com/review
 { "approved": true }
 { "approved": false, "prompt": "That file is read-only, try another path." }
 ```
+
+On the native harness, a call that leaves out arguments with a default also has `tool_defaults`: what the tool will use for them (`{"recursive": true}`). Show it to whoever approves. In all other cases the field is not there.
 
 If `prompt` is set in the response, it is folded back into the agent's context before execution resumes (approved) or is included in the denial message (denied). A registered handler always takes precedence over `approval_webhook`.
 
