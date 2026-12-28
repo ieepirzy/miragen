@@ -13,20 +13,18 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from copy import copy
 from dataclasses import dataclass, field
 from fnmatch import translate
 from functools import lru_cache
-from pathlib import Path
 from typing import Literal
-from urllib.parse import unquote
 
 from pydantic import BaseModel, ConfigDict
 
-from miragen.migration.errors import CannotCarry
+from miragen.migration.errors import CannotCarry, quoted
+from miragen.migration.secret_parts import SecretParts
 from miragen.migration.streams import CHUNK, Readable
 from miragen.observability import TOKEN_SHAPES
 
@@ -56,20 +54,6 @@ _PATHS = (
 
 _LAST = frozenset(path.rpartition("/")[2] for path in _PATHS)
 
-# Variables whose value is a secret. The short words only as a word of their own:
-# COMPAT is no PAT, and PWD is the working directory.
-_SECRET_NAME = re.compile(
-    r"(?:(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|COOKIE)S?"
-    r"|(?:^|_)(?:PASS|PAT|PW|DSN|AUTH|HEADERS?)|_PWD)"
-    r"(?:_(?:[0-9]+|RO|RW|B64|BASE64))?(?:_FILE)?$")
-_URL_PASSWORD = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/?#@:\s]*:([^/?#\s]+)@")
-_SCHEME = re.compile(r"^(?:Basic|Bearer|Token|ApiKey)\s+(\S.*)$", re.IGNORECASE)
-_MIN_VALUE = 12
-# Words, also several of them: `production`, `local-development`. In capitals and
-# small letters mixed, it may be a key.
-_PLAIN = re.compile(r"(?:[A-Z]?[a-z]+|[A-Z]+)(?:[-_. ](?:[A-Z]?[a-z]+|[A-Z]+))*")
-_MAX_SECRET_FILE = 64 << 10
-
 # The shapes that hardly ever mean anything else. The rest of the list (any bearer
 # header, any URL with a password) fills documentation, and nobody reads a list of
 # fifty of those. With each, in lower case, what every match has in it: most content
@@ -89,6 +73,7 @@ _ADDRESSES = tuple((name, ("://",), shape) for name, shape, _ in TOKEN_SHAPES
 # where the next word starts. (?<!\\): a long run of backslashes is tried once.
 _ESCAPE = re.compile(r"(?<!\\)\\+(?:[nrtbf]|u[0-9a-fA-F]{4})")
 _ASCII = bytes(byte if byte < 0x80 else 0x20 for byte in range(256))
+_SHOWN = 20
 _OVERLAP = 16 << 10  # longer than a key, and than the values an environment holds
 
 
@@ -128,67 +113,29 @@ def refuse_live_values(findings: Iterable[Finding]) -> None:
     the old value, wherever it is, is worth nothing."""
     if live := sorted({(found.name, found.where) for found in findings
                        if found.kind == "live_value"}):
+        shown = [f"{name} (in {quoted([where])})" for name, where in live[:_SHOWN]]
+        more = f" and {len(live) - _SHOWN} more" if len(live) > _SHOWN else ""
         raise CannotCarry("change these credentials first, their values would travel: "
-                          + ", ".join(f"{name} (in {where})" for name, where in live))
+                          + ", ".join(shown) + more)
 
 
 @dataclass(frozen=True)
 class LiveValues:
     """The secrets this process has: what is searched for, by variable, and the
-    variables that hold something which cannot be told from ordinary text."""
+    variables that hold, or by their name may hold, something that is not. One that
+    has several secrets can be in both."""
 
-    searched: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    searched: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
     skipped: tuple[str, ...] = ()
 
 
 def live_values(environ: Mapping[str, str]) -> LiveValues:
-    """What counts as a secret: a value by the name of its variable, what a
-    variable's file holds, and the password in any address."""
-    searched: dict[str, tuple[str, ...]] = {}
-    skipped = []
-    for name, value in sorted(environ.items()):
-        parts = _secret_parts(name, value.strip())
-        if parts is None:
-            continue
-        if fit := tuple(sorted({part for part in parts if _can_be_told(part)})):
-            searched[name] = fit
-        else:
-            skipped.append(name)
-    return LiveValues(searched, tuple(skipped))
-
-
-def _secret_parts(name: str, value: str) -> list[str] | None:
-    """None: this variable holds no secret."""
-    if not value:
-        return None
-    parts = []
-    if password := _URL_PASSWORD.match(value):
-        parts += [password[1], unquote(password[1])]
-    name = name.upper()
-    if _SECRET_NAME.search(name) and "PUBLIC" not in name:
-        if name.endswith("_FILE") or (value.startswith("/") and os.path.isfile(value)):
-            # The path is no secret, and a conversation may well mention it.
-            return [*parts, _file_secret(Path(value))]
-        parts.append(value)
-        for header in value.split(",") if "HEADER" in name else [value]:
-            header = unquote(header.partition("=")[2]).strip() if "HEADER" in name else header
-            scheme = _SCHEME.match(header)
-            parts.append(scheme[1] if scheme else header)
-    return parts or None
-
-
-def _file_secret(path: Path) -> str:
-    """Empty when there is nothing that can be searched for."""
-    try:
-        if not os.path.isfile(path) or path.stat().st_size > _MAX_SECRET_FILE:
-            return ""
-        return path.read_text(encoding="utf-8").strip()
-    except (OSError, ValueError):
-        return ""
-
-
-def _can_be_told(value: str) -> bool:
-    return len(value) >= _MIN_VALUE and not _PLAIN.fullmatch(value)
+    """The name of a variable decides: then its whole value is searched for and each
+    part of it. What opens an address counts whatever the name."""
+    parts = {name: SecretParts(name, value) for name, value in sorted(environ.items())}
+    return LiveValues(
+        {name: tuple(sorted(held.found)) for name, held in parts.items() if held.found},
+        tuple(name for name, held in parts.items() if not held.complete))
 
 
 class SecretScan:
@@ -196,8 +143,10 @@ class SecretScan:
 
     def __init__(self, live: LiveValues | None = None) -> None:
         self._shapes = _SHAPES
-        self._values = [(name, form) for name, values in (live or LiveValues()).searched.items()
-                        for value in values for form in _forms(value)]
+        values = [(name, form) for name, values in (live or LiveValues()).searched.items()
+                  for value in values for form in _forms(value)]
+        # The longest first: of a value that is part of another, nothing is left.
+        self._values = sorted(values, key=lambda value: -len(value[1]))
         self._overlap = max([_OVERLAP, *(len(form) for _, form in self._values)])
 
     def with_addresses(self) -> SecretScan:
@@ -208,6 +157,7 @@ class SecretScan:
 
     def stream(self, where: str, source: Readable) -> list[Finding]:
         """What `source` holds, read to its end."""
+        where = self.without_live_values(where)
         findings: set[Finding] = set()
         window, chunk = b"", source.read(CHUNK)
         while chunk:
@@ -218,6 +168,12 @@ class SecretScan:
 
     def content(self, where: str, data: bytes) -> list[Finding]:
         return self.stream(where, io.BytesIO(data))
+
+    def without_live_values(self, text: str) -> str:
+        """For a message or a list: a file can have a secret as its name."""
+        for name, form in self._values:
+            text = text.replace(form.decode(errors="surrogateescape"), f"<{name}>")
+        return text
 
     def _search(self, data: bytes, *, last: bool) -> Iterator[tuple[str, str]]:
         yield from (("live_value", name) for name, form in self._values if form in data)
@@ -243,4 +199,5 @@ def _forms(value: str) -> set[bytes]:
         return {json.dumps(text, ensure_ascii=escaped)[1:-1] for escaped in (True, False)}
 
     once = written(value)
-    return {form.encode() for form in {value} | once | {f for text in once for f in written(text)}}
+    # Bytes that are no UTF-8 are in the environment as Python writes them.
+    return {form.encode(errors="surrogateescape") for form in {value} | once | {f for text in once for f in written(text)}}

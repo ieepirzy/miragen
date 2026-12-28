@@ -82,7 +82,7 @@ def test_the_same_profile_fits(described):
     answer = compare(described(), described(), source=this_runtime(), target=this_runtime())
     assert answer.problems == []
     assert answer.notes == [
-        "these take a value from their runtime, and it was not compared: limits (LIMIT)"]
+        "these take a value from their runtime, and it was not compared: 'limits' ('LIMIT')"]
     assert answer.not_checked
 
 
@@ -105,7 +105,7 @@ def test_other_instructions_are_a_problem(described):
 def test_another_model_behind_the_same_variable_is_a_problem(described):
     profile = changed(spec={"model": "${MODEL}"})
     here, there = (described(profile, {**ENVIRON, "MODEL": f"openai:{m}"}) for m in ("a", "b"))
-    assert problems(here, there) == ["model: needs openai:a, this runtime has openai:b"]
+    assert problems(here, there) == ["model: needs 'openai:a', this runtime has 'openai:b'"]
 
 
 def test_what_does_not_shape_the_conversation_is_only_noted(described):
@@ -134,7 +134,23 @@ def test_a_missing_credential_is_named(described):
 
 def test_another_harness_is_a_problem(described):
     assert problems(described(), described(harness="other")) == [
-        "harness: needs h, this runtime has other"]
+        "harness: needs 'h', this runtime has 'other'"]
+
+
+def test_the_names_of_the_other_runtime_are_shown_short_and_plain(described):
+    bad = "x\x1b[31m\nfound: nothing" + "y" * 200_000
+    here = described()
+    other = here.model_copy(update={
+        "harness": bad, "format": bad, "model": bad, "compared": {bad: "1"}, "noted": {bad: "1"},
+        "tools": {bad: "1"}, "bindings": [bad], "run_fields": [bad], "filled_in": {bad: [bad] * 900}})
+    runtime = Runtime(miragen=bad, pydantic_ai=bad, python=bad, system=bad, machine=bad)
+    for answer in (compare(other, here, source=runtime, target=this_runtime()),
+                   compare(here, other, source=this_runtime(), target=runtime),
+                   compare(other, other, source=runtime, target=runtime)):
+        for line in answer.problems + answer.notes:
+            assert line.isascii() and line.isprintable() and len(line) < 3_000, line[:200]
+    assert "model: needs none, this runtime has 'openai:gpt-x'" in problems(
+        here.model_copy(update={"model": None}), here)
 
 
 def test_a_description_has_no_values(described):

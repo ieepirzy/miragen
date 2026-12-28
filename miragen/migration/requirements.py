@@ -21,6 +21,7 @@ from typing import Annotated, Any
 from pydantic import BaseModel, ConfigDict, FailFast, Field
 
 from miragen.credentials import env_references, variable_names
+from miragen.migration.errors import quoted
 from miragen.migration.records import unknown_fields
 from miragen.models import AgentProfile
 
@@ -133,32 +134,37 @@ def compare(needs: Requirements, here: Requirements, *, source: Runtime,
     for what in ("harness", "format", "model"):
         want, have = getattr(needs, what), getattr(here, what)
         if want != have:
-            problems.append(f"{what}: needs {want}, this runtime has {have}")
-    problems += [f"profile: '{field}' differs" for field in _different(needs.compared, here.compared)]
+            problems.append(f"{what}: needs {_shown(want)}, this runtime has {_shown(have)}")
+    problems += [f"profile: {_shown(field)} differs" for field in _different(needs.compared, here.compared)]
     if needs.own_triggers or here.own_triggers:
         problems.append("a trigger of the profile names this instance, and triggers do not move")
-    notes += [f"profile: '{field}' differs" for field in _different(needs.noted, here.noted)]
+    notes += [f"profile: {_shown(field)} differs" for field in _different(needs.noted, here.noted)]
     for name, wanted in sorted(needs.tools.items()):
         if name not in here.tools:
-            problems.append(f"tool '{name}' is missing")
+            problems.append(f"tool {_shown(name)} is missing")
         elif wanted is None or here.tools[name] is None:
-            notes.append(f"tool '{name}': there is no source to compare")
+            notes.append(f"tool {_shown(name)}: there is no source to compare")
         elif wanted != here.tools[name]:
-            problems.append(f"tool '{name}' has other source code here")
+            problems.append(f"tool {_shown(name)} has other source code here")
     if needs.approval_handler != here.approval_handler:
         problems.append("another approval handler is registered here, or one where there was none")
     elif needs.approval_handler is None:
         problems.append("the approval handlers cannot be compared: there is no source to read")
-    problems += [f"a run record uses '{name}', which this version would drop"
+    problems += [f"a run record uses {_shown(name)}, which this version would drop"
                  for name in unknown_fields(needs.run_fields, here.run_fields)]
-    problems += [f"variable '{name}' is not set here"
+    problems += [f"variable {_shown(name)} is not set here"
                  for name in needs.bindings if name not in here.bindings]
     if needs.filled_in:
         notes.append("these take a value from their runtime, and it was not compared: " + ", ".join(
-            f"{field} ({', '.join(used)})" for field, used in sorted(needs.filled_in.items())))
-    notes += [f"{field}: {old} there, {new} here" for field, old in source
+            f"{_shown(field)} ({quoted(used, most=20)})" for field, used in sorted(needs.filled_in.items())))
+    notes += [f"{field}: {_shown(old)} there, {_shown(new)} here" for field, old in source
               if (new := getattr(target, field)) != old]
     return Compatibility(problems=problems, notes=notes)
+
+
+def _shown(name: str | None) -> str:
+    """The other runtime chose it."""
+    return "none" if name is None else quoted([name])
 
 
 def _different(needs: Mapping[str, str], here: Mapping[str, str]) -> list[str]:
