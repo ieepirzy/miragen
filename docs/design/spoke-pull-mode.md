@@ -394,6 +394,13 @@ hub.
     over.
   - Spoke class config: `model_gateway_url` (https, or http only to a cluster-local Service such as `*.svc.cluster.local`),
     `model_connection`, and `model_token_dir`.
+  - `env` in a class: plain settings every pod of the class starts with, for
+    example `MIRADESIGN_URL` and `ENGINEER_PLUGIN_ON_FIRST_TURN: "1"` for the
+    engineer image. Credential-looking names are refused, and anything the
+    spoke sets itself wins.
+  - The engineer image runs as uid and gid 10000 and owns its `/run/engineer`,
+    so its class also needs `run_as_user`, `run_as_group` and `fs_group` 10000
+    (the default is 1000).
   - The gateway URL is checked as a whole string, on the spoke and again in
     the pod: lowercase DNS labels, an optional trailing dot, an optional port
     and a plain path. No userinfo, backslash, percent-escapes, whitespace, non-ASCII

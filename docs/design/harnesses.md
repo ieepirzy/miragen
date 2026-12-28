@@ -467,6 +467,12 @@ beside the MiraDesign run token that is removed when the turn ends. Because gh
 reads its token at process start, a turn with another credential than the
 running process has starts a new process and resumes the conversation.
 
+A pod on a spoke starts with no credential, so the engineer image cannot fetch
+the MiraDesign plugin at start there. With `ENGINEER_PLUGIN_ON_FIRST_TURN=1`
+the harness installs it before its first session, with that turn's MiraDesign
+run token. The token only fetches the bundle and is never stored. If it fails,
+the turn fails and the next one tries again.
+
 *Follow-up:* the credential is per container in v1. ADR-041 binds it to (lane,
 session). To get there, the supervisor mints one per session and the harness
 hands it to that instance's process: a per-instance file, the helper keyed on

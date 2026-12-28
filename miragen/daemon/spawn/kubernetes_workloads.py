@@ -104,6 +104,22 @@ class WorkloadTemplate:
     model_gateway_url: str | None = None
     model_connection: str | None = None
     model_token_dir: str = "/run/miragen/model"
+    # Plain settings every pod of this class starts with (e.g. MIRADESIGN_URL
+    # for the engineer image). From the spoke's own configuration, never from
+    # the hub; what the spoke sets itself wins; never a credential.
+    env: Mapping[str, str] = field(default_factory=dict)
+
+
+def env_problem(env: Mapping[str, Any]) -> str | None:
+    """Why this environment may not go into a pod's spec, or None."""
+    for key, value in env.items():
+        if not isinstance(key, str) or not _ENV_NAME.fullmatch(key):
+            return f"'{key}' is not an environment variable name"
+        if _CREDENTIAL_NAME.search(key):
+            return f"'{key}' looks like a credential; credentials never go into a pod spec"
+        if not isinstance(value, str):
+            return f"'{key}' must be a string"
+    return None
 
 
 @dataclass(frozen=True)
@@ -127,13 +143,10 @@ class Workload:
                 raise SpawnOperationFailed(f"{what} '{value}' is not a Kubernetes name")
         if self.workload_class not in WORKLOAD_CLASSES:
             raise SpawnOperationFailed(f"unknown workload class '{self.workload_class}'")
-        for key in self.env:
-            if not _ENV_NAME.fullmatch(key):
-                raise SpawnOperationFailed(f"'{key}' is not an environment variable name")
-            if _CREDENTIAL_NAME.search(key):
-                raise SpawnOperationFailed(
-                    f"'{key}' looks like a credential; credentials never go into a pod spec"
-                )
+        for env in (self.env, self.template.env):
+            problem = env_problem(env)
+            if problem is not None:
+                raise SpawnOperationFailed(problem)
         if self.workload_class == "persistent" and not self.template.storage_size:
             raise SpawnOperationFailed("a persistent workload needs storage_size in its template")
         if self.deadline_seconds is not None and self.deadline_seconds < 1:
@@ -318,6 +331,7 @@ class KubernetesWorkloadDriver:
     def _pod_spec(self, workload: Workload, *, restart_policy: str) -> dict:
         template = workload.template
         env = {
+            **dict(template.env),
             **dict(workload.env),
             "AGENT_PROFILE": f"{PROFILE_DIR}/{PROFILE_KEY}",
             _INTERNAL_TOKEN_ENV: workload.internal_token,

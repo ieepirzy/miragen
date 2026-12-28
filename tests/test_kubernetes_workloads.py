@@ -355,3 +355,36 @@ def test_a_gateway_class_gets_an_in_memory_token_volume_and_no_token():
     assert volume["emptyDir"]["medium"] == "Memory"
     mounts = {m["name"]: m["mountPath"] for m in pod["containers"][0]["volumeMounts"]}
     assert mounts["model-token"] == "/run/miragen/model"
+
+
+def test_a_class_can_set_plain_env_that_never_beats_the_spokes_own():
+    fake = FakeKubernetes()
+    template = WorkloadTemplate(image="i", service_account_name="sa", env={
+        "MIRADESIGN_URL": "https://design.invalid", "AGENT_PROFILE": "/tmp/other",
+        "MIRARUN_INTENT_ID": "forged"})
+    _driver(fake).apply(_workload(template=template, env={"MIRARUN_INTENT_ID": "real"}))
+    pod = fake.objects["jobs"]["mw-" + "1" * 32]["spec"]["template"]["spec"]
+    env = {e["name"]: e["value"] for e in pod["containers"][0]["env"]}
+    assert env["MIRADESIGN_URL"] == "https://design.invalid"
+    assert env["MIRARUN_INTENT_ID"] == "real" and env["AGENT_PROFILE"] != "/tmp/other"
+
+
+def test_a_credential_looking_class_env_is_refused():
+    template = WorkloadTemplate(image="i", service_account_name="sa", env={"GH_TOKEN": "x"})
+    with pytest.raises(SpawnOperationFailed, match="credential"):
+        _workload(template=template)
+
+
+@pytest.mark.parametrize("env", [{"GH_TOKEN": "x"}, {"lower": "x"}, {"PORT": 1}, ["A=b"]])
+def test_the_spoke_refuses_a_bad_class_env_at_start(env):
+    from miragen.daemon.spoke.config import SpokeConfigInvalid
+    from tests.test_spoke_pull_mode import IMAGE, _config
+
+    classes = {"ephemeral": {"image": IMAGE, "service_account_name": "sa", "env": env},
+               "persistent": {"image": IMAGE, "service_account_name": "sa",
+                              "storage_size": "1Gi", "env": {"MIRADESIGN_URL": "https://d.invalid"}}}
+    with pytest.raises(SpokeConfigInvalid, match="classes.ephemeral.env"):
+        _config(classes=classes)
+    classes["ephemeral"].pop("env")
+    assert _config(classes=classes).classes["persistent"].env == {
+        "MIRADESIGN_URL": "https://d.invalid"}
