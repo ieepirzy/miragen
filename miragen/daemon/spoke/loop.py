@@ -420,7 +420,9 @@ class Spoke:
                 except (KeyError, ValueError):
                     logger.warning("skipping %s/%s: not a spoke workload", namespace, item.name)
                     continue
-                template = self.config.classes.get(item.workload_class)
+                template = self.config.template_for(
+                    item.workload_class, organization_id,
+                    item.annotations.get(PRINCIPAL_ANNOTATION))
                 self.workloads[intent_id] = TrackedWorkload(
                     organization_id=organization_id,
                     intent_id=intent_id,
@@ -794,15 +796,22 @@ class Spoke:
                 self.pending_acks.pop(intent.intent_id, None)
                 self._unforeseen("ack", intent.intent_id)
 
-    def _labels(self, intent: ClaimedIntent) -> dict[str, str] | str:
+    def _labels(self, intent: ClaimedIntent, *, running: bool) -> dict[str, str] | str:
+        """The pod's labels, or why not. The hub repeats an intent's network
+        labels on every generation, so one that ends a workload may carry a
+        label this spoke no longer allows. It is left out, and ends it still."""
         labels = {
             INTENT_LABEL: intent.intent_id.hex,
             ORGANIZATION_LABEL: intent.organization_id.hex,
         }
         if _LABEL_VALUE.fullmatch(intent.product) and len(intent.product) <= 63:
             labels[PRODUCT_LABEL] = intent.product
+        allowed = self.config.label_keys_for(
+            intent.workload_class, intent.organization_id, intent.principal)
         for key, value in intent.network_labels.items():
-            if key not in self.config.network_label_keys:
+            if key not in allowed and not running:
+                continue
+            if key not in allowed:
                 return f"network label '{key}' is not allowed by this spoke"
             if not _LABEL_VALUE.fullmatch(value) or len(value) > 63:
                 return f"network label '{key}' has an invalid value"
@@ -865,20 +874,26 @@ class Spoke:
             self._report_status(tracked)
 
     def handle_intent(self, intent: ClaimedIntent) -> None:
-        reason = self.config.allows(intent.namespace, intent.workload_class,
-                                    intent.organization_id)
+        running = intent.desired_state == "running" and intent.instance_count > 0
+        if running:
+            reason = self.config.allows(intent.namespace, intent.workload_class,
+                                        intent.organization_id, intent.principal)
+        else:
+            reason = self.config.allows_ending(intent.namespace, intent.workload_class,
+                                               intent.organization_id)
         if reason is not None:
             self._refuse(intent, reason)
             return
         if intent.workload_class == "persistent" and intent.instance_count > 1:
             self._refuse(intent, "a persistent workload runs at most one instance")
             return
-        labels = self._labels(intent)
+        template = self.config.template_for(
+            intent.workload_class, intent.organization_id, intent.principal)
+        labels = self._labels(intent, running=running)
         if isinstance(labels, str):
             self._refuse(intent, labels)
             return
         name = workload_name(intent.intent_id)
-        running = intent.desired_state == "running" and intent.instance_count > 0
         ephemeral = intent.workload_class == "ephemeral"
         earlier = self.workloads.get(intent.intent_id) if ephemeral else None
 
@@ -909,26 +924,27 @@ class Spoke:
                 return
         if ephemeral and not self._drain_runs(intent.intent_id):
             return  # not acknowledged: the hub offers it again
+        annotations = {
+            INTENT_ANNOTATION: str(intent.intent_id),
+            ORGANIZATION_ANNOTATION: str(intent.organization_id),
+            ATTEMPT_ANNOTATION: str(intent.attempt),
+            PRINCIPAL_ANNOTATION: intent.principal,
+        }
         token = (
             self.driver.internal_token(intent.namespace, name, intent.workload_class)
             or self.new_token()
         )
-        workload = Workload(
+        workload = template and Workload(
             name=name,
             namespace=intent.namespace,
             workload_class=intent.workload_class,
-            template=self.config.classes[intent.workload_class],
+            template=template,
             profile_yaml=intent.profile_yaml,
             generation=intent.generation,
             running=running,
             internal_token=token,
             labels=labels,
-            annotations={
-                INTENT_ANNOTATION: str(intent.intent_id),
-                ORGANIZATION_ANNOTATION: str(intent.organization_id),
-                ATTEMPT_ANNOTATION: str(intent.attempt),
-                PRINCIPAL_ANNOTATION: intent.principal,
-            },
+            annotations=annotations,
             env={
                 **self.credentials.environment(intent),
                 "MIRARUN_INTENT_ID": str(intent.intent_id),
@@ -938,7 +954,10 @@ class Spoke:
             deadline_seconds=deadline_seconds if ephemeral else None,
         )
         try:
-            self.driver.apply(workload)
+            if workload is None:  # only to be stopped: `allows` checks the rest
+                self.driver.stop_as_it_is(intent.namespace, name, intent.generation, annotations)
+            else:
+                self.driver.apply(workload)
         except SpawnOperationFailed as exc:
             self._apply_failed(intent, str(exc))
             return
