@@ -619,7 +619,7 @@ The wire contract is the miragen-owned **[memory backend protocol](docs/memory-b
 
 ## Runtime tool library
 
-Default tools every agent gets across harnesses (`runtime_tools:` block; capability `runtime-tools/v1`). First member: **scheduling** — `schedule_wakeup(prompt, in_minutes|at|cron|every_minutes)` books a future run of the agent itself as a managed schedule binding (one-shots fire once then delete themselves; fires land on the same instance with full provenance/budget/admission), plus `list_schedules` and `cancel_schedule` (an agent can only cancel schedules it created). The agent gets them as tools. Interactive-mode agents never get them — a self-scheduled fire is self-activation.
+Default tools every agent gets across harnesses (`runtime_tools:` block; capability `runtime-tools/v1`). First member: **scheduling** — `schedule_wakeup(prompt, in_minutes|at|cron|every_minutes)` books a future run of the agent itself as a managed schedule binding (one-shots fire once then delete themselves, and one whose run can't start then, because the day's budget is spent or the instance is busy, [is tried again later](docs/design/managed-schedules.md#5-firing-semantics); fires land on the same instance with full provenance/budget/admission), plus `list_schedules` and `cancel_schedule` (an agent can only cancel schedules it created). The agent gets them as tools. Interactive-mode agents never get them — a self-scheduled fire is self-activation.
 
 ---
 
