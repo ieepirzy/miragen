@@ -159,6 +159,12 @@ async def test_the_starts_after_a_reset_are_spread(world):
     assert max(starts) - min(starts) > timedelta(seconds=30)
 
 
+async def test_a_skip_right_before_the_reset_does_not_cost_the_new_day(world):
+    """Nothing is spent on the day that has begun since."""
+    again = app_module._next_try(app_module.SkippedRun.OVER_BUDGET, now())
+    assert again < now() + timedelta(minutes=8)
+
+
 async def test_a_budget_spent_again_waits_another_day(world):
     world.spend(200)
     await world.book(in_minutes=0)
@@ -260,6 +266,50 @@ async def test_a_day_gives_one_report_whatever_else_is_in_the_way(world):
         await world.fired()
         assert len(world.told) == reports
         clear()
+
+
+HELD = ("[a] scheduled run skipped: the daily token budget is held for running runs "
+        "(15 spent and 85 held, of 100); a later try can start once one has ended.")
+SPENT = "[a] scheduled run skipped: daily token budget exceeded (115/100)."
+
+
+async def test_a_skip_says_whether_the_budget_is_spent_or_held(world, caplog):
+    """It said "exceeded" for both."""
+    world.spend(15)
+    running = world.runs.start(agent_name="a", trigger="http", prompt="long")
+    assert await app_module.run_agent_scheduled("tick") is app_module.SkippedRun.BUDGET_HELD
+    assert world.told == [HELD]
+    assert "is held for running runs" in caplog.text and "exceeded" not in caplog.text
+
+    world.runs.finish(running, status="succeeded",
+                      usage=RunUsage(requests=1, input_tokens=100, output_tokens=0))
+    assert await app_module.run_agent_scheduled("tick") is app_module.SkippedRun.OVER_BUDGET
+    assert world.told == [HELD, SPENT]
+    assert "daily token budget exceeded (115/100)" in caplog.text
+
+
+async def test_a_wakeup_that_was_held_still_reports_that_the_budget_is_spent(world):
+    """The hold is reported once; that it now waits for a new day is news."""
+    world.spend(15)
+    running = world.runs.start(agent_name="a", trigger="http", prompt="long")
+    await world.book(in_minutes=0)
+    await world.fired()
+    await world.fired()
+    assert world.told == [HELD]
+    world.runs.finish(running, status="succeeded",
+                      usage=RunUsage(requests=1, input_tokens=100, output_tokens=0))
+    await world.fired()
+    assert world.told == [HELD, SPENT] and world.next_fire() >= next_reset()
+
+
+async def test_a_hold_is_reported_again_on_the_next_day(world, monkeypatch):
+    monkeypatch.setattr(app_module, "_next_try", lambda _skipped, now: now + timedelta(days=1))
+    world.spend(15)
+    world.runs.start(agent_name="a", trigger="http", prompt="long")
+    await world.book(in_minutes=0)
+    await world.fired()
+    await world.fired()
+    assert world.told == [HELD, HELD]
 
 
 async def test_a_run_that_started_and_failed_was_the_fire(world):

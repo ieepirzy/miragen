@@ -996,21 +996,27 @@ def _daily_budget_status() -> tuple[int, int] | None:
     return spent + held, limit
 
 
-async def _notify_budget_exceeded(used: int, limit: int) -> None:
+async def _notify_budget_exceeded(why: str) -> None:
     """Dispatch through on_complete.notify only — this isn't a run output, just a heads-up."""
     if not _profile or not _profile.on_complete or not _profile.on_complete.notify:
         return
     handlers = registered_handlers()
     handler = handlers.get(_profile.on_complete.notify)
     if handler is not None:
-        message = f"[{_profile.name}] scheduled run skipped: daily token budget exceeded ({used}/{limit})."
-        await handler(_profile.name, message)
+        await handler(_profile.name, f"[{_profile.name}] scheduled run skipped: {why}.")
+
+
+def _tokens_spent_on_day_of(moment: datetime) -> int:
+    """What the runs of that UTC day have recorded so far; nothing held for running ones."""
+    midnight = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    return tokens_used_since(_run_store, midnight, budget_model(_profile))
 
 
 class SkippedRun(Enum):
     """Why a scheduled run was not started."""
 
-    OVER_BUDGET = "daily budget"
+    OVER_BUDGET = "daily budget spent"
+    BUDGET_HELD = "daily budget held for running runs"
     BUSY = "instance busy or no free run slot"
 
 
@@ -1021,7 +1027,7 @@ async def run_agent_scheduled(
     provenance: RunProvenance | None = None,
     stamp: bool = True,
     instance: str | None = None,
-    notify_skip: bool = True,
+    notify_held: bool = True,
 ) -> SkippedRun | None:
     """Scheduler-triggered run (cron, interval, startup, or a managed
     binding). Handles on_complete side effects — for managed fires too, by
@@ -1035,20 +1041,29 @@ async def run_agent_scheduled(
     a budget-exceeded skip: the next fire will try again.
 
     Returns why the run was skipped, or None when it was started, however it
-    ended. `notify_skip=False`: the skip was already reported today."""
+    ended. `notify_held=False`: that running runs hold the budget was already
+    reported today."""
     assert _profile is not None
     logger.info(f"[{_profile.name}] scheduled run triggered ({trigger})")
 
     budget = _daily_budget_status()
     if budget is not None and budget[0] >= budget[1]:
         used, limit = budget
-        logger.warning(f"[{_profile.name}] daily token budget exceeded ({used}/{limit}) — skipping scheduled run")
-        if _profile.limits.on_exceeded == "notify" and notify_skip:
+        spent = _tokens_spent_on_day_of(datetime.now(timezone.utc))
+        held = spent < limit
+        why = (
+            f"the daily token budget is held for running runs ({spent} spent and "
+            f"{used - spent} held, of {limit}); a later try can start once one has ended"
+            if held
+            else f"daily token budget exceeded ({used}/{limit})"
+        )
+        logger.warning(f"[{_profile.name}] {why} — skipping scheduled run")
+        if _profile.limits.on_exceeded == "notify" and (notify_held or not held):
             try:
-                await _notify_budget_exceeded(used, limit)
+                await _notify_budget_exceeded(why)
             except Exception as e:
                 logger.error(f"[{_profile.name}] budget-exceeded notify failed: {e}", exc_info=True)
-        return SkippedRun.OVER_BUDGET
+        return SkippedRun.BUDGET_HELD if held else SkippedRun.OVER_BUDGET
 
     try:
         release = _acquire_run_slot(instance)
@@ -1160,7 +1175,7 @@ async def _run_managed_schedule(
     just-disabled or just-deleted binding never fires stale.
 
     For a one-shot that was put off: when it was first tried, and whether
-    its owner was told today that the budget is spent."""
+    its owner was told today that running runs hold the budget."""
     if _schedule_store is None:
         return
     binding = _schedule_store.get(name)
@@ -1188,7 +1203,7 @@ async def _run_managed_schedule(
             provenance=RunProvenance.model_validate(prov),
             stamp=False,  # completed prompt, dispatched verbatim
             instance=binding.instance,
-            notify_skip=not told,
+            notify_held=not told,
         )
     finally:
         if binding.schedule.one_shot:
@@ -1225,12 +1240,12 @@ def _next_try(skipped: SkippedRun, now: datetime) -> datetime:
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     if (
         skipped is SkippedRun.OVER_BUDGET
-        and tokens_used_since(_run_store, today, budget_model(_profile))
-        >= _profile.limits.tokens_per_day
+        # Asked again: a new day may have begun since.
+        and _tokens_spent_on_day_of(now) >= _profile.limits.tokens_per_day
     ):
         return today + timedelta(days=1, seconds=random.uniform(0, ONE_SHOT_RESET_SPREAD_S))
-    # Busy, or a budget that is not spent but reserved for runs still going.
-    # Spread, or every try could meet the same point of a recurring run.
+    # A run is in the way. Spread, or every try could meet the same point of
+    # a recurring run.
     return now + ONE_SHOT_RETRY * random.uniform(0.5, 1.5)
 
 
@@ -1258,7 +1273,7 @@ def _put_off_one_shot(
     logger.warning(
         f"wake-up '{binding.name}' put off to {again.isoformat()} ({skipped.value})"
     )
-    told = (told or skipped is SkippedRun.OVER_BUDGET) and again.date() == now.date()
+    told = (told or skipped is SkippedRun.BUDGET_HELD) and again.date() == now.date()
     _add_managed_job(binding, DateTrigger(run_date=again), first_try=first_try, told=told)
 
 

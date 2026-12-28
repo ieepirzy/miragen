@@ -157,7 +157,9 @@ only when it comes back `true`.
    telling the caller to run the agent in hybrid mode. Managed bindings are
    allowed on autonomous and hybrid agents.
 3. **Daily budget — APPLIES** (folded into §5). The `on_exceeded: notify`
-   path fires as today.
+   path fires as today. Its message, and the log, say whether the budget is
+   spent or only held for running runs. A waiting one-shot reports a hold
+   once a day, not at every try.
 
 ## 7. Failure and restart semantics
 
