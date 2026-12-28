@@ -137,10 +137,14 @@ def write_git_files(claude_home: Path, profile: AgentProfile) -> Path:
     return path
 
 
-def git_env(claude_home: Path, profile: AgentProfile) -> dict[str, str]:
+def git_env(claude_home: Path, profile: AgentProfile,
+            credential_file: Path | None = None) -> dict[str, str]:
     """Environment git and gh need, for the claude child and for miragen's
     own clone/fetch. Values are paths and host names, plus GH_ENTERPRISE_TOKEN
-    (gh reads its token only from the environment or its hosts file)."""
+    (gh reads its token only from the environment or its hosts file).
+
+    ``credential_file``: the turn's own broker credential, instead of the
+    container-wide one the profile names."""
     env = {
         "GIT_CONFIG_GLOBAL": str(claude_home / GITCONFIG_FILE),
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -149,15 +153,16 @@ def git_env(claude_home: Path, profile: AgentProfile) -> dict[str, str]:
     spec = harness_spec(profile)
     broker = spec.git_broker if spec is not None else None
     if broker is not None:
-        env[BROKER_CREDENTIAL_ENV] = broker.credential_file
+        source = str(credential_file or broker.credential_file)
+        env[BROKER_CREDENTIAL_ENV] = source
         env["GH_HOST"] = broker.host
         env["GH_PROMPT_DISABLED"] = "1"
         env["GH_NO_UPDATE_NOTIFIER"] = "1"
         try:
-            env["GH_ENTERPRISE_TOKEN"] = Path(broker.credential_file).read_text().strip()
+            env["GH_ENTERPRISE_TOKEN"] = Path(source).read_text().strip()
         except OSError as exc:
             logger.warning("engineer posture: %s unreadable (%s); gh will be unauthenticated",
-                           broker.credential_file, exc)
+                           source, exc)
         if broker.ca_bundle:
             env["GIT_SSL_CAINFO"] = broker.ca_bundle
             env["SSL_CERT_FILE"] = broker.ca_bundle
@@ -256,7 +261,8 @@ def workspace_cwd(instance_dir: Path, profile: AgentProfile) -> Path:
 
 
 async def provision_workspace(claude_home: Path, instance_dir: Path, profile: AgentProfile,
-                              locks: dict[str, asyncio.Lock]) -> Path:
+                              locks: dict[str, asyncio.Lock],
+                              credential_file: Path | None = None) -> Path:
     """Make sure every lane repository has a worktree for this instance;
     returns the session's working directory (the worktree when the lane has
     one repository, else the instance directory holding one per repo).
@@ -268,7 +274,7 @@ async def provision_workspace(claude_home: Path, instance_dir: Path, profile: Ag
     if not repos:
         instance_dir.mkdir(parents=True, exist_ok=True)
         return instance_dir
-    env = git_env(claude_home, profile)
+    env = git_env(claude_home, profile, credential_file)
     async with contextlib.AsyncExitStack() as stack:
         for repo in sorted(repos, key=lambda r: r.dir_name):  # fixed order: no lock cycles
             key = str(mirror_path(claude_home, repo))

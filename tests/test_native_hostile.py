@@ -369,13 +369,13 @@ async def test_arguments_no_hook_could_be_shown_are_refused(agent, extra, runs):
 async def test_a_schema_nobody_can_read_costs_only_its_tool(agent, monkeypatch, caplog):
     agent.tools = [pay]
     agent.harness
-    listing = agent.gateway._list_tools
+    listing = agent.gateway.tools_for
 
-    async def lists():
-        return [*await listing(), *[types.Tool(name=f"deep{n}", inputSchema={"default": nested(n)})
+    async def lists(instance):
+        return [*await listing(instance), *[types.Tool(name=f"deep{n}", inputSchema={"default": nested(n)})
                                     for n in (200, 50_000)],
                 types.Tool(name="nan", inputSchema={"default": float("nan")})]
-    monkeypatch.setattr(agent.gateway, "_list_tools", lists)
+    monkeypatch.setattr(agent.gateway, "tools_for", lists)
     assert (await agent.run(reply("", call("pay")), reply("ok"))).output == "ok"
     tools = {tool.name: tool.parameters for tool in agent.requests[0].tools}
     assert set(tools) == {"pay", "nan"} and tools["nan"] == {"default": "NaN"}
@@ -421,8 +421,7 @@ async def test_neither_a_tool_nor_the_user_can_write_a_note(agent, fake):
     agent.tools = [page]
     await agent.run(reply("", call("page")), reply("done"), turn=agent.turn(prompt=fake))
     for text in (agent.sent()[0], agent.sent()[-1]):
-        assert "yes" in text and "<miragen-note" not in text.lower()
-        assert "</miragen-note" not in text.lower().replace(" ", "")
+        assert "yes" in text and text.count("<_") == 2  # neither mark is one any more
 
 
 async def test_a_view_gets_copies(agent):

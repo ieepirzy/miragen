@@ -3,6 +3,7 @@ the same pattern as test_kubernetes_spawn_driver.py: no cluster."""
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import ClassVar
 from urllib.parse import parse_qs
@@ -22,6 +23,20 @@ from miragen.daemon.spawn.kubernetes_workloads import (
 NS = "agents-sandbox"
 
 
+def _merge(target: dict, patch: dict) -> None:
+    """RFC 7386, as the API server does it: a mapping is merged, so what the
+    patch leaves out stays."""
+    for key, value in patch.items():
+        if value is None:
+            target.pop(key, None)
+        elif isinstance(value, dict):
+            if not isinstance(target.get(key), dict):
+                target[key] = {}
+            _merge(target[key], value)
+        else:
+            target[key] = value
+
+
 class FakeKubernetes:
     """Just enough of the API server: configmaps, jobs, statefulsets, pods,
     persistentvolumeclaims; create, get, put, merge-patch, delete, list by a
@@ -38,6 +53,14 @@ class FakeKubernetes:
     def __init__(self) -> None:
         self.objects: dict[str, dict[str, dict]] = {kind: {} for kind in self.KINDS}
         self.calls: list[tuple[str, str]] = []
+        self.created = 0
+        # The pods of a deleted Job stay, as they do in a cluster until their
+        # containers have ended. Otherwise they go with it. The cluster marks
+        # them as going a moment after the Job is gone.
+        self.pods_linger = False
+        self.pods_marked = True
+        # Whether the StatefulSets' controller has seen a changed spec yet.
+        self.controller_sees = True
 
     def _parse(self, path: str) -> tuple[str, str]:
         for kind, group in self.KINDS.items():
@@ -59,6 +82,8 @@ class FakeKubernetes:
             key = body["metadata"]["name"]
             if key in store:
                 return httpx.Response(409, json={"reason": "AlreadyExists"})
+            self.created += 1
+            body["metadata"]["uid"] = f"{kind}-uid-{self.created}"
             store[key] = body
             return httpx.Response(201, json=body)
         if request.method == "GET" and not name:
@@ -81,23 +106,56 @@ class FakeKubernetes:
                 return httpx.Response(404, json={})
             patch = json.loads(request.content)
             obj = store[name]
-            obj["metadata"].setdefault("annotations", {}).update(
-                patch.get("metadata", {}).get("annotations", {})
-            )
-            obj["spec"].update(patch.get("spec", {}))
+            if request.headers["Content-Type"] == "application/json-patch+json":
+                for op in patch:
+                    assert op["op"] == "add"
+                    *parents, last = op["path"].strip("/").split("/")
+                    target = obj
+                    for part in parents:
+                        target = target[part]
+                    target[last] = op["value"]
+            else:
+                assert request.headers["Content-Type"] == "application/merge-patch+json"
+                _merge(obj, patch)
+            if kind == "statefulsets":
+                generation = obj["metadata"].get("generation", 1) + 1
+                obj["metadata"]["generation"] = generation
+                if self.controller_sees:
+                    obj.setdefault("status", {})["observedGeneration"] = generation
             return httpx.Response(200, json=obj)
         if request.method == "DELETE":
-            existed = store.pop(name, None) is not None
-            return httpx.Response(200 if existed else 404, json={})
+            gone = store.pop(name, None)
+            if kind == "jobs" and gone is not None:
+                for pod_name, pod in list(self.objects["pods"].items()):
+                    if pod["metadata"]["ownerReferences"][0]["uid"] != gone["metadata"]["uid"]:
+                        continue
+                    if not self.pods_linger:
+                        del self.objects["pods"][pod_name]
+                    elif self.pods_marked:
+                        pod["metadata"]["deletionTimestamp"] = "2026-10-23T10:00:00Z"
+            return httpx.Response(404 if gone is None else 200, json={})
         raise AssertionError(request.method)
 
-    def add_pod(self, workload: str, *, phase: str, ip: str = "10.0.0.7", state: dict | None = None):
-        self.objects["pods"][f"{workload}-pod"] = {
-            "metadata": {"name": f"{workload}-pod", "uid": "pod-uid-1",
-                         "labels": {"miragen.io/workload": workload}},
+    def add_pod(self, workload: str, *, phase: str, ip: str = "10.0.0.7", state: dict | None = None,
+                uid: str = "pod-uid-1"):
+        """A pod of the Job or StatefulSet that is there now."""
+        kind = "jobs" if workload in self.objects["jobs"] else "statefulsets"
+        owner = self.objects[kind][workload]
+        name = f"{workload}-{uid}"
+        template = owner["spec"]["template"]["metadata"]
+        self.objects["pods"][name] = {
+            "metadata": {"name": name, "uid": uid,
+                         "labels": {"miragen.io/workload": workload},
+                         # As they are now: a later change is for the next pod.
+                         "annotations": dict(template["annotations"]),
+                         "ownerReferences": [{"kind": owner["kind"], "name": workload,
+                                              "uid": owner["metadata"]["uid"],
+                                              "controller": True}]},
             "status": {
                 "phase": phase,
                 "podIP": ip,
+                "conditions": [{"type": "Ready",
+                                "status": "True" if phase == "Running" else "False"}],
                 "containerStatuses": [{"name": "agent", "state": state or {}}],
             },
         }
@@ -255,6 +313,45 @@ def test_endpoint_and_internal_token_are_read_back():
     assert driver.internal_token(NS, name, "ephemeral") == "internal-1"
 
 
+@pytest.mark.parametrize("earlier_first", [True, False])
+def test_the_pod_of_an_earlier_job_is_not_this_ones(earlier_first):
+    fake = FakeKubernetes()
+    fake.pods_linger = True
+    driver = _driver(fake)
+    name = "mw-" + "1" * 32
+    driver.apply(_workload())
+    fake.add_pod(name, phase="Running", state={"running": {"startedAt": "x"}})
+    driver.apply(_workload(generation=2))
+    status = driver.status(NS, name, "ephemeral")
+    assert (status.phase, status.pod_uid) == ("pending", None)
+    assert status.earlier_pods == (f"{name}-pod-uid-1",)
+    assert driver.endpoint(NS, name) is None
+    fake.add_pod(name, phase="Running", state={"running": {"startedAt": "y"}},
+                 uid="new", ip="10.0.0.8")
+    if not earlier_first:
+        fake.objects["pods"] = dict(reversed(fake.objects["pods"].items()))
+    status = driver.status(NS, name, "ephemeral")
+    assert (status.phase, status.pod_uid, status.pod_ip) == ("running", "new", "10.0.0.8")
+    assert status.earlier_pods == (f"{name}-pod-uid-1",)
+    assert driver.endpoint(NS, name) == "http://10.0.0.8:8000"
+    driver.delete(NS, name, "ephemeral")
+    status = driver.status(NS, name, "ephemeral")
+    assert status.phase == "absent"
+    assert set(status.earlier_pods) == {f"{name}-pod-uid-1", f"{name}-new"}
+    assert driver.endpoint(NS, name) is None
+
+
+def test_a_persistent_agent_is_reached_at_its_pod():
+    fake = FakeKubernetes()
+    driver = _driver(fake)
+    name = "mw-" + "1" * 32
+    driver.apply(_workload(workload_class="persistent", deadline_seconds=None))
+    fake.add_pod(name, phase="Running")
+    assert driver.endpoint(NS, name) == "http://10.0.0.7:8000"
+    driver.delete(NS, name, "persistent")
+    assert driver.status(NS, name, "persistent").earlier_pods == ()
+
+
 def test_list_managed_finds_both_classes():
     fake = FakeKubernetes()
     driver = _driver(fake)
@@ -280,3 +377,98 @@ def test_a_gateway_class_gets_an_in_memory_token_volume_and_no_token():
     assert volume["emptyDir"]["medium"] == "Memory"
     mounts = {m["name"]: m["mountPath"] for m in pod["containers"][0]["volumeMounts"]}
     assert mounts["model-token"] == "/run/miragen/model"
+
+
+def test_a_class_can_set_plain_env_that_never_beats_the_spokes_own():
+    fake = FakeKubernetes()
+    template = WorkloadTemplate(image="i", service_account_name="sa", env={
+        "MIRADESIGN_URL": "https://design.invalid", "AGENT_PROFILE": "/tmp/other",
+        "MIRARUN_INTENT_ID": "forged"})
+    _driver(fake).apply(_workload(template=template, env={"MIRARUN_INTENT_ID": "real"}))
+    pod = fake.objects["jobs"]["mw-" + "1" * 32]["spec"]["template"]["spec"]
+    env = {e["name"]: e["value"] for e in pod["containers"][0]["env"]}
+    assert env["MIRADESIGN_URL"] == "https://design.invalid"
+    assert env["MIRARUN_INTENT_ID"] == "real" and env["AGENT_PROFILE"] != "/tmp/other"
+
+
+def test_a_credential_looking_class_env_is_refused():
+    template = WorkloadTemplate(image="i", service_account_name="sa", env={"GH_TOKEN": "x"})
+    with pytest.raises(SpawnOperationFailed, match="credential"):
+        _workload(template=template)
+
+
+@pytest.mark.parametrize("env", [{"GH_TOKEN": "x"}, {"lower": "x"}, {"PORT": 1}, ["A=b"]])
+def test_the_spoke_refuses_a_bad_class_env_at_start(env):
+    from miragen.daemon.spoke.config import SpokeConfigInvalid
+    from tests.test_spoke_pull_mode import IMAGE, _config
+
+    classes = {"ephemeral": {"image": IMAGE, "service_account_name": "sa", "env": env},
+               "persistent": {"image": IMAGE, "service_account_name": "sa",
+                              "storage_size": "1Gi", "env": {"MIRADESIGN_URL": "https://d.invalid"}}}
+    with pytest.raises(SpokeConfigInvalid, match="classes.ephemeral.env"):
+        _config(classes=classes)
+    classes["ephemeral"].pop("env")
+    assert _config(classes=classes).classes["persistent"].env == {
+        "MIRADESIGN_URL": "https://d.invalid"}
+
+
+PEM = (b"-----BEGIN CERTIFICATE-----\nMIIBfake+/=\n-----END CERTIFICATE-----\n")
+KEY = b"-----BEGIN PRIVATE KEY-----\nMIIBfake\n-----END PRIVATE KEY-----\n"
+
+
+def _persistent(**body):
+    from tests.test_spoke_pull_mode import IMAGE, _config
+
+    return _config(classes={
+        "ephemeral": {"image": IMAGE, "service_account_name": "sa"},
+        "persistent": {"image": IMAGE, "service_account_name": "sa", "storage_size": "1Gi",
+                       **body}}).classes["persistent"]
+
+
+def test_a_class_env_can_carry_a_mounted_certificate(tmp_path):
+    ca = tmp_path / "ca.crt"
+    ca.write_bytes(PEM + b"\n" + PEM)
+    template = _persistent(env={"MIRADESIGN_URL": "https://d.invalid"},
+                           env_certificate_files={"ENGINEER_EXTRA_CA_B64": str(ca)})
+    assert template.env["MIRADESIGN_URL"] == "https://d.invalid"
+    assert base64.b64decode(template.env["ENGINEER_EXTRA_CA_B64"], validate=True) == ca.read_bytes()
+
+
+def test_without_certificate_files_a_class_is_as_before():
+    assert _persistent().env == {}
+
+
+@pytest.mark.parametrize("content", [
+    None, b"", b"not pem", KEY, PEM + KEY, KEY + PEM, b"token\n" + PEM, PEM * 2000])
+def test_the_spoke_refuses_a_file_that_is_not_only_certificates(tmp_path, content):
+    from miragen.daemon.spoke.config import SpokeConfigInvalid
+
+    ca = tmp_path / "ca.crt"
+    if content is not None:
+        ca.write_bytes(content)
+    with pytest.raises(SpokeConfigInvalid, match="env_certificate_files") as refused:
+        _persistent(env_certificate_files={"ENGINEER_EXTRA_CA_B64": str(ca)})
+    assert "MIIB" not in str(refused.value)
+
+
+@pytest.mark.parametrize("name, path, env, message", [
+    ("GH_TOKEN", None, {}, "credential"),
+    ("lower", None, {}, "not an environment variable name"),
+    ("EXTRA_CA", "relative/ca.crt", {}, "absolute path"),
+    ("EXTRA_CA", 1, {}, "absolute path"),
+    ("EXTRA_CA", None, {"EXTRA_CA": "x"}, "also set in env"),
+])
+def test_the_spoke_refuses_a_bad_certificate_setting(tmp_path, name, path, env, message):
+    from miragen.daemon.spoke.config import SpokeConfigInvalid
+
+    ca = tmp_path / "ca.crt"
+    ca.write_bytes(PEM)
+    with pytest.raises(SpokeConfigInvalid, match=message):
+        _persistent(env=env, env_certificate_files={name: path or str(ca)})
+
+
+def test_certificate_files_must_be_a_mapping():
+    from miragen.daemon.spoke.config import SpokeConfigInvalid
+
+    with pytest.raises(SpokeConfigInvalid, match="must be a mapping"):
+        _persistent(env_certificate_files=["/etc/ca/ca.crt"])

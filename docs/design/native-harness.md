@@ -883,12 +883,20 @@ has the exact one, and the error message on the run record starts with it.
 | `context_full`, `model_error` | the provider did not take the request, or failed | the same |
 | `in_use`, `taken_over`, `closed`, `log_changed` | see [one writer](#one-writer-at-a-time) | the same |
 | `log_format`, `log_unwritable`, `log_full` | another version of MiraGen wrote the log; the disk is full; the log has reached its [limit](#limits) | the same |
+| `no_tools` | the profile has tools, and none of them is there; the model is not asked, and the message is not in the log | the same |
 | `no_usage` | there is a budget, and the model part does not say what it spent | the same |
 | `cancelled` | run-cancel/v1 | `abandoned`, `cancelled` |
 
 A hook that stops a turn gives a word of its own, like `out_of_samples`. The words
 of the harness are reserved: a hook that says `budget` has failed, so nobody
 reading the log takes its decision for the harness's.
+
+**A turn starts only when the agent has its tools.** A model without them answers all
+the same, and that would pass for a success. As under Claude Code, the tools have 30
+seconds to be listed. When there are none, the servers that failed are asked once
+more. When only some are missing, the turn runs, and a server that does not answer now
+keeps the tools it showed before: its calls fail and say why. An `optional` server
+has 5 seconds, and no turn depends on it. Which tools a turn had is in the session's log.
 
 **An answer stays an answer.** Once it is accepted, a cancellation comes too late:
 the turn ends as a success, and the hooks hear so.
@@ -933,6 +941,9 @@ Outside the loop. A prompt rule is a request, not a limit.
   acts while it says "deny" is a hole of its own ([arXiv 2612.22175][guard]).
 - **A refusal is on the record.** A call that a hook denied never reaches the
   gateway, so the core puts it on the run record itself, as `not_run`.
+- **It has no web tools of its own.** An agent reaches the web through a server or a
+  plugin that its profile names. A profile that names `WebSearch` or `WebFetch` does
+  not load.
 - **Commands get a clean environment**: a short allowlist plus the names in
   `env_passthrough`. That field refuses names that look like a secret
   (`…_TOKEN`), and cannot know the others: `DATABASE_URL` passes. This stops

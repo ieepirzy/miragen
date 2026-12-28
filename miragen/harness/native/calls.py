@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("miragen.native")
 
+LISTING_S = 30.0  # for all servers together to say which tools they have
+
 # The call being served, for the gateway's "it starts" and for a plugin's tool:
 # the gateway runs a call in a task of its own, which inherits this.
 _serving: contextvars.ContextVar[ServedCall] = contextvars.ContextVar("miragen_native_call")
@@ -242,11 +244,34 @@ def serve(tool: PluginTool) -> Callable[..., Any]:
     return exposed(tool.fn, tool.name, tool.call_param, served)
 
 
-async def list_tools(gateway: ToolGateway, before: list[dict[str, Any]]) -> list[dict[str, Any]]:
+async def list_tools(gateway: ToolGateway, instance: str,
+                     before: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The tools the model gets, by name, as ToolSpec takes them. Those of a
-    server that does not answer stay as they were `before`."""
+    server that does not answer stay as they were `before`.
+
+    An agent that should have tools and has none now gets no turn: the model
+    would answer without them, and that would pass for a success."""
     asked, tools = time.monotonic(), {}
-    for t in await gateway._list_tools():
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(LISTING_S):
+            tools = await _listed(gateway, instance)
+            if not tools and gateway.needs_tools and await gateway.list_again(instance):
+                tools = await _listed(gateway, instance)
+    if not tools and gateway.needs_tools:
+        silent = ", ".join(gateway.upstreams_without_tools(instance))
+        raise Stopped("no_tools", "the agent has none of its tools, so no turn was started"
+                                  + (f" (none from: {silent})" if silent else ""))
+    silent = {entry["upstream"] for entry in gateway.listings if entry["start"] >= asked
+              and entry["instance"] == instance and not entry["ok"]}
+    for tool in before:
+        if any(tool["name"].startswith(f"{server}_") for server in silent):
+            tools.setdefault(tool["name"], tool)
+    return [tools[name] for name in sorted(tools)]
+
+
+async def _listed(gateway: ToolGateway, instance: str) -> dict[str, dict[str, Any]]:
+    tools = {}
+    for t in await gateway.tools_for(instance):
         try:  # a default can be infinite, which JSON has no number for
             spec = json.loads(json.dumps({"name": t.name, "description": t.description or "",
                                           "parameters": t.inputSchema}), parse_constant=str)
@@ -256,9 +281,4 @@ async def list_tools(gateway: ToolGateway, before: list[dict[str, Any]]) -> list
                            t.name)
         else:
             tools[t.name] = spec
-    silent = {entry["upstream"] for entry in gateway.listings
-              if entry["start"] >= asked and not entry["ok"]}
-    for tool in before:
-        if any(tool["name"].startswith(f"{server}_") for server in silent):
-            tools.setdefault(tool["name"], tool)
-    return [tools[name] for name in sorted(tools)]
+    return tools
