@@ -136,7 +136,9 @@ Idempotent, provenance-carrying launch of one executor run:
   `interrupted`; retrying the key then surfaces that run and its true
   status, and the caller decides (new key to relaunch, or resume if a
   thread exists). Durability without a queue, exactly as the mirarun plan
-  asks.
+  asks. The same goes for a run that is over but whose ending could not be
+  written (a full disk, say): retrying the key writes `interrupted` and
+  answers it, or answers 500 while it still can't be written.
 - **Trust-boundary re-resolution:** when an EDF is supplied, miragen
   resolves it *again* and refuses (409) on `expected_sha256` mismatch.
 - **Topology guard:** Stage 1 keeps the one-agent-per-service deployment, so
@@ -328,8 +330,10 @@ run workspace). An agent without the capability in `/health` answers 400.
   the agent's process dies while stopping, the restart sweep says
   `interrupted`.
 - **What is kept:** `output` (the text so far), `tool_calls` and `usage`. Usage covers the
-  model requests that were answered, so a request cut mid-answer is missing from
-  it, and it can be `null`. `error` is `the run was stopped on request`.
+  model requests that were answered. A request cut mid-answer is missing from
+  it, except on a pydantic-ai run that streams, where it counts as far as the
+  provider had reported it. It can be `null`, and so can the tool-call counts,
+  when the harness does not say. `error` is `the run was stopped on request`.
 - **A tool call in progress is cut, not awaited and not undone.** It is
   recorded with `ok: false`, `outcome: "unknown"`: it may have taken effect.
   A call still waiting for approval has `outcome: "not_run"`, its question
@@ -343,6 +347,10 @@ run workspace). An agent without the capability in `/health` answers 400.
   their own session and start a new process for the next turn.
 - **Callers waiting on the run:** `POST /run` answers `409`; `/run/stream`
   ends with `event: cancelled` and no `[DONE]`; `on_complete` does not fire.
+
+**A failed run is recorded the same way:** `output`, `tool_calls`, `usage` and
+a last event `turn.failed` with `error` and `usage`. Its `exit_reason` is
+`usage_limit`, `timeout`, or `error` for anything else.
 
 **Why `abandoned` and not a new status.** It has always been in the record's
 vocabulary as a final state, so clients from before this capability read it

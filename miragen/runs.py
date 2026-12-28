@@ -503,12 +503,12 @@ def extract_run_details(result: Any) -> tuple[RunUsage, list[ToolCallRecord]]:
 
 
 def extract_partial_details(
-    messages: Sequence[Any], not_run: set[str],
+    messages: Sequence[Any], not_run: set[str], usage: Any = None,
 ) -> tuple[str, RunUsage | None, list[ToolCallRecord]]:
-    """(text, usage, tool calls) of a PydanticAI run that was stopped, from
-    the messages it had exchanged. Usage covers the model requests that were
-    answered: one cut mid-answer reports nothing. `not_run` holds the ids of
-    calls that were still waiting for approval."""
+    """(text, usage, tool calls) of a PydanticAI run that failed or was
+    stopped, from the messages it had exchanged. `usage` is the run's own
+    counter; without it, usage covers the model requests that were answered.
+    `not_run` holds the ids of calls that were still waiting for approval."""
     from pydantic_ai.usage import RunUsage as PaiUsage
 
     total = PaiUsage()
@@ -526,13 +526,14 @@ def extract_partial_details(
                 called.append(part.tool_call_id)
             elif part.part_kind in ("tool-return", "retry-prompt"):
                 returned.add(part.tool_call_id)
-    usage, calls = extract_run_details(SimpleNamespace(
-        usage=total, all_messages=lambda: messages, new_messages=lambda: messages))
+    counted = total if usage is None else usage
+    spent, calls = extract_run_details(SimpleNamespace(
+        usage=counted, all_messages=lambda: messages, new_messages=lambda: messages))
     for call_id, call in zip(called, calls, strict=True):  # both in first-seen order
         if call_id not in returned:
             call.ok = False
             call.outcome = "not_run" if call_id in not_run else "unknown"
-    return "\n\n".join(texts), usage if total.requests else None, calls
+    return "\n\n".join(texts), spent if counted.requests else None, calls
 
 
 def run_retention_from_env() -> int:
