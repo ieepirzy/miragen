@@ -9,8 +9,10 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Callable
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from collections.abc import Callable, Iterator
+from contextlib import (
+    AbstractContextManager, asynccontextmanager, contextmanager, nullcontext, suppress,
+)
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -49,6 +51,7 @@ from miragen.harness import (
     pydantic_ai_model,
 )
 from miragen.harness import procs
+from miragen.harness.base import EXIT_ERROR
 from miragen.harness.threads import TrackedPool
 from miragen.load import load_profile
 from miragen.profile_contract import SUPPORTED_PROFILE_CONTRACTS
@@ -59,6 +62,7 @@ from miragen.models import (
     ApprovalResponse,
     CronTrigger as ProfileCronTrigger,
     IntervalTrigger as ProfileIntervalTrigger,
+    LoadedHistory,
     MiraRunRefs,
     RunProvenance,
     RunRecord,
@@ -76,6 +80,7 @@ from miragen.runs import (
     tokens_used_since,
 )
 from miragen.run_control import (
+    ENDING_UNKNOWN,
     STOP_WAIT_S,
     STOPPED_ERROR,
     STOPPED_EXIT_REASON,
@@ -290,11 +295,30 @@ def _load_history_messages(instance: str) -> list:
         return []
 
 
+def _load_run_history(instance: str, run_id: str | None) -> list:
+    """The history a run continues from, noted on its record: only a run that
+    succeeds saves a history that shows it."""
+    messages = _cap_history(_load_history_messages(instance))
+    try:
+        live = _live_runs.get(run_id) if run_id else None
+        if live is not None and live.record is not None and _run_store is not None:
+            live.record.loaded_history = LoadedHistory(
+                messages_run_id=messages[-1].run_id if messages else None,
+                message_count=len(messages))
+            _run_store.save(live.record)
+    except Exception:
+        # Raised further, it would cost the run its conversation.
+        logger.warning("Failed to note a run's history on its record", exc_info=True)
+    return messages
+
+
 def _save_history_messages(instance: str, messages: list, run_id: str | None) -> None:
     path = _history_file(instance)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # The line first: after a crash in between, a line without messages is
+    # harmless, and messages without a line belong to no known run.
+    _append_history_sidecar(instance, run_id, messages)
     path.write_bytes(ModelMessagesTypeAdapter.dump_json(messages))
-    _append_history_sidecar(instance, run_id, len(messages))
 
 
 def _guidance_kwargs() -> dict:
@@ -340,7 +364,7 @@ def _model_harness() -> Harness:
             extra_instructions=extra_instructions,
             **_guidance_kwargs(),
         ),
-        load_history=lambda instance: _cap_history(_load_history_messages(instance)),
+        load_history=_load_run_history,
         save_history=_save_history_messages,
     )
 
@@ -536,19 +560,27 @@ def _runtime_extra_tools() -> list[Callable] | None:
 
 # ── Agent runner ──────────────────────────────────────────────────────────────────
 
-def _append_history_sidecar(instance: str, run_id: str | None, message_count: int) -> None:
+def _append_history_sidecar(instance: str, run_id: str | None, messages: list) -> None:
     """Correlate a history save with the run that produced it (best effort —
     a failed sidecar write logs a warning, never fails the run)."""
     try:
         line = json.dumps({
             "run_id": run_id,
             "saved_at": datetime.now(timezone.utc).isoformat(),
-            "message_count": message_count,
+            "message_count": len(messages),
+            # The run_id PydanticAI put on this turn's messages; the last one
+            # is always the turn's own. Counts move when old messages are
+            # dropped, this does not.
+            "messages_run_id": messages[-1].run_id if messages else None,
         })
         sidecar = _history_sidecar(instance)
         sidecar.parent.mkdir(parents=True, exist_ok=True)
-        with open(sidecar, "a") as f:
-            f.write(line + "\n")
+        with open(sidecar, "ab+") as f:
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":  # a line that a crash cut short
+                    line = "\n" + line
+            f.write((line + "\n").encode())
     except Exception:
         logger.warning("Failed to append history sidecar entry")
 
@@ -622,6 +654,75 @@ def _cut_run(run_id: str) -> None:
     get_broker().withdraw_run(run_id)
 
 
+@contextmanager
+def _logging_errors(run_id: str | None) -> Iterator[None]:
+    """For a step of ending a failed run: an error in it is logged, and
+    neither stops the other steps nor hides why the run failed."""
+    try:
+        yield
+    except Exception:
+        logger.error("could not write down all of how run %s ended", run_id, exc_info=True)
+
+
+async def _record_unfinished(
+    record: RunRecord, live: LiveRun, *, ending: dict[str, str], outcome: str,
+    output: str | None, step: Callable[[], AbstractContextManager] = nullcontext, **finish: Any,
+) -> str | None:
+    """End a run that has no result, keeping what it had done as far as its
+    harness knows: output, usage and tool calls. What the harness does not say
+    stays unknown (None), never 0. `outcome` is the memory's word for the
+    ending. Each step is done inside `step()`. Returns the output kept."""
+    partial = live.turn.partial.result if live.turn is not None else None
+    calls = partial.tool_calls if partial is not None else []
+    output = output or (partial.output if partial is not None else None) or None
+    usage = partial.usage if partial is not None else None
+    if _run_store is not None:
+        with step():
+            _finish_run(
+                record, **ending, output=output, usage=usage, tool_calls=calls,
+                tool_call_count=len(calls) if partial is not None else None,
+                tool_call_failures=(sum(1 for c in calls if not c.ok)
+                                    if partial is not None else None),
+                **finish,
+            )
+            # The last event says what the record says. A stop asked for too
+            # late to cut the turn has not ended it.
+            _write_model_run_events(record.run_id, tool_calls=calls, usage=usage, output=output,
+                                    error=ending["error"],
+                                    cancelled=ending["status"] == STOPPED_STATUS)
+            _record_audio_artifacts(record.run_id)
+    if _memory is not None:
+        with step():
+            await _memory.finish_turn(
+                instance=record.instance, run_id=record.run_id, trigger=record.trigger,
+                status=outcome, error=ending["error"],
+                # A failure is remembered as its error.
+                summary=output if outcome != "failed" else None,
+            )
+    return output
+
+
+async def _record_failed(
+    record: RunRecord | None, live: LiveRun, exc: Exception, *,
+    instance: str | None, output: str | None = None,
+) -> None:
+    """End a run that ended with an error. Raises none of its own: the caller
+    raises `exc`."""
+    run_id = record.run_id if record is not None else None
+    if record is not None:
+        output = await _record_unfinished(
+            record, live, outcome="failed", output=output,
+            step=lambda: _logging_errors(run_id),
+            ending={"status": "failed", "error": str(exc),
+                    "exit_reason": getattr(exc, "exit_reason", None) or EXIT_ERROR},
+            timings=getattr(exc, "timings", None),
+            session_rotated=getattr(exc, "session_rotated", None))
+    if _bridge_memory is not None:
+        with _logging_errors(run_id):
+            await _bridge_memory.finish(instance=instance, run_id=run_id,
+                                        output=output, status="failed")
+
+
 async def _record_cut(
     record: RunRecord | None, live: LiveRun, *, output: str | None = None,
     timings: dict | None = None,
@@ -637,31 +738,15 @@ async def _record_cut(
     if record.still_alive:
         # Only when shutting down cut the wait short: it has not stopped.
         return
-    partial = live.turn.partial.result if live.turn is not None else None
-    calls = partial.tool_calls if partial is not None else []
-    output = output or (partial.output if partial is not None else None) or None
-    usage = partial.usage if partial is not None else None
     if live.requested:
         ending = {"status": STOPPED_STATUS, "exit_reason": STOPPED_EXIT_REASON,
                   "error": STOPPED_ERROR}
     else:
         ending = {"status": "interrupted", "exit_reason": "client_disconnected",
                   "error": "the client this run was streaming to went away"}
-    if _run_store is not None:
-        _finish_run(
-            record, **ending, output=output, usage=usage, tool_calls=calls,
-            tool_call_count=len(calls), tool_call_failures=sum(1 for c in calls if not c.ok),
-            timings=timings,
-        )
-        _write_model_run_events(record.run_id, tool_calls=calls, usage=usage, output=output,
-                                error=ending["error"], cancelled=live.requested)
-        _record_audio_artifacts(record.run_id)
     status = "cancelled" if live.requested else "interrupted"
-    if _memory is not None:
-        await _memory.finish_turn(
-            instance=record.instance, run_id=record.run_id, trigger=record.trigger,
-            status=status, summary=output, error=ending["error"],
-        )
+    output = await _record_unfinished(record, live, ending=ending, outcome=status,
+                                      output=output, timings=timings)
     if _bridge_memory is not None:
         await _bridge_memory.finish(instance=record.instance, run_id=record.run_id,
                                     output=output, status=status)
@@ -762,6 +847,9 @@ async def _run_live(
     except RunCancelled:
         await _record_cut(record, live)
         raise
+    except Exception as e:
+        await _record_failed(record, live, e, instance=instance)
+        raise
 
     history_instance = instance or DEFAULT_INSTANCE
     turn = HarnessTurn(
@@ -807,21 +895,7 @@ async def _run_live(
         await _record_cut(record, live, timings=e.timings)
         raise
     except Exception as e:
-        if record is not None and _run_store is not None:
-            _finish_run(record, status="failed", error=str(e),
-                        exit_reason=getattr(e, "exit_reason", None),
-                        timings=getattr(e, "timings", None),
-                        session_rotated=getattr(e, "session_rotated", None))
-            _write_model_run_events(record.run_id, error=str(e))
-            _record_audio_artifacts(record.run_id)
-            if _memory is not None:
-                await _memory.finish_turn(
-                    instance=instance, run_id=record.run_id, trigger=record.trigger,
-                    status="failed", error=str(e),
-                )
-        if _bridge_memory is not None:
-            await _bridge_memory.finish(instance=instance, run_id=record.run_id if record else None,
-                                        output=None, status="failed")
+        await _record_failed(record, live, e, instance=instance)
         raise
     finally:
         _current_run_id.reset(run_id_token)
@@ -2065,7 +2139,8 @@ class RunLaunchRequest(BaseModel):
     # Base-tier launches only: the named instance the run converses with,
     # and whether it continues that instance's conversation (instances/v1).
     # A durable, idempotent launch *into a conversation* — what a control
-    # plane driving a persistent agent needs (Mira).
+    # plane driving a persistent agent needs (Mira). With use_history and no
+    # name, that conversation is `default`, as on /run.
     instance: Optional[str] = Field(default=None, pattern=INSTANCE_NAME_PATTERN)
     use_history: bool = False
     edf: Optional[dict] = None
@@ -2082,6 +2157,9 @@ class RunLaunchRequest(BaseModel):
     # This run's reasoning effort (see TurnRequest.effort). Not persisted:
     # it shapes the one dispatch, like the prompt's rendering does.
     effort: Effort | None = None
+
+    def effective_instance(self) -> Optional[str]:
+        return self.instance or (DEFAULT_INSTANCE if self.use_history else None)
 
 
 def _edf_compatibility(resolved: ResolvedEDF) -> dict | None:
@@ -2335,6 +2413,10 @@ async def _launch_run(
 
     existing = _run_store.find_by_idempotency_key(request.idempotency_key)
     if existing is not None:
+        if existing.status == "running" and existing.run_id not in _live_runs:
+            # Nothing of it runs; its ending could not be written. Raises while
+            # it still can't be: the key must not answer `running`.
+            existing = _run_store.finish(existing, status="interrupted", error=ENDING_UNKNOWN)
         response.status_code = 200
         return {
             "run_id": existing.run_id,
@@ -2382,11 +2464,12 @@ async def _launch_run(
         }
     )
 
-    # Launches carry no named instance but still occupy a run slot, claimed
-    # synchronously so an over-capacity launch answers 429 BEFORE the durable
+    # The run slot, and the turn of the conversation this run uses, claimed
+    # synchronously so a launch that cannot run now answers 429 BEFORE the durable
     # acceptance point — a 429 must never leave a record behind. Claimed after
     # validation on purpose: an invalid EDF deserves its 4xx even at capacity.
-    release = _admit_or_429(request.instance)
+    instance = request.effective_instance()
+    release = _admit_or_429(instance)
 
     # Durable acceptance point — no awaits between the idempotency lookup
     # above and this write, so a same-key race cannot slip between them
@@ -2400,16 +2483,20 @@ async def _launch_run(
             snapshot_sha256=resolved.sha256 if resolved is not None else None,
             provenance=provenance,
             use_history=request.use_history,
-            instance=request.instance,
+            instance=instance,
         )
         if resolved is not None:
             _run_store.write_snapshot(
                 record.run_id,
                 build_run_snapshot(resolved, run_id=record.run_id, created_at=record.started_at.isoformat()),
             )
-    except Exception:
+    except Exception as e:
         release()
         if record is not None:
+            # Accepted and never started: it must not read as running.
+            with _logging_errors(record.run_id):
+                _finish_run(record, status="failed", error=str(e), exit_reason=EXIT_ERROR,
+                            tool_call_count=0, tool_call_failures=0)
             _retire_run(record.run_id)
         raise
 
@@ -2437,7 +2524,7 @@ async def _launch_run(
                 record=record,
                 mcp_secret_env=mcp_secret_env or None,
                 use_history=request.use_history,
-                instance=request.instance,
+                instance=instance,
                 effort=request.effort,
             )
         except RunCancelled:
@@ -2886,6 +2973,9 @@ async def run_stream(request: RunRequest):
         except RunCancelled as e:
             await _record_cut(record, live)
             raise _stopped_409(e) from None
+        except Exception as e:
+            await _record_failed(record, live, e, instance=instance)
+            raise
         turn = HarnessTurn(
             prompt=prompt,
             instance=history_instance,
@@ -2934,18 +3024,8 @@ async def run_stream(request: RunRequest):
                     await _record_cut(record, live, output="".join(chunks), timings=e.timings)
                     raise
                 except Exception as e:
-                    if record is not None and _run_store is not None:
-                        _finish_run(record, status="failed", error=str(e),
-                                    output="".join(chunks) or None,
-                                    exit_reason=getattr(e, "exit_reason", None),
-                                    timings=getattr(e, "timings", None),
-                                    session_rotated=getattr(e, "session_rotated", None))
-                        _write_model_run_events(record.run_id, error=str(e))
-                        if _memory is not None:
-                            await _memory.finish_turn(
-                                instance=instance, run_id=record.run_id,
-                                trigger="http", status="failed", error=str(e),
-                            )
+                    await _record_failed(record, live, e, instance=instance,
+                                         output="".join(chunks))
                     raise
                 output = "".join(chunks)
                 if record is not None and _run_store is not None:
@@ -2964,6 +3044,7 @@ async def run_stream(request: RunRequest):
                     _write_model_run_events(
                         record.run_id, tool_calls=tool_calls, usage=usage, output=output
                     )
+                    _record_audio_artifacts(record.run_id)
                     if _memory is not None:
                         await _memory.finish_turn(
                             instance=instance, run_id=record.run_id,

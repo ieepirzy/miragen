@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from miragen.observability import (
     FILTERED,
     init_sentry,
     read_build_revision,
+    redact_text,
     scrub_event,
     sentry_options,
 )
@@ -279,3 +281,10 @@ def test_api_key_query_parameter_is_filtered() -> None:
     assert scrubbed is not None
     assert "plainvalue456" not in json.dumps(scrubbed)
     assert scrubbed["request"]["query_string"] == f"key={FILTERED}&page=1"
+
+
+def test_a_long_line_of_dashes_is_read_once():
+    # Read from every dash, this took minutes.
+    started = time.monotonic()
+    assert redact_text("-" * 50_000) == "-" * 50_000
+    assert time.monotonic() - started < 5

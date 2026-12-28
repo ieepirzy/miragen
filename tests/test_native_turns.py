@@ -805,6 +805,47 @@ async def test_in_the_app_a_stopped_run_says_why(tmp_path, monkeypatch):
     assert not agent.folder.exists()
 
 
+@pytest.mark.parametrize("how, said, reason, outcomes, tokens", [
+    ("budget", "two", "usage_limit", [None, None], 210),
+    ("refused", "two", "error", [None, None], 315),
+    ("timeout", "two", "timeout", [None, "unknown"], 210),
+    ("abandon", "two", "cancelled", [None, "unknown"], 210)])
+async def test_what_a_run_did_before_it_was_stopped_is_on_its_record(
+        tmp_path, monkeypatch, how, said, reason, outcomes, tokens):
+    agent, started = Agent(tmp_path, monkeypatch), asyncio.Event()
+
+    async def measure(sample: str) -> str:
+        """Measure."""
+        if sample == "slow":
+            started.set()
+            await asyncio.sleep(30)
+        return sample
+    agent.tools = [measure]
+    agent.over = {"inject_timestamp": False}
+    if how == "budget":
+        agent.over["limits"] = {"tokens_per_run": 150}
+    if how == "timeout":
+        agent.harness._limits = loop.Limits(turn_s=0.5)
+    monkeypatch.setattr(app_module, "_profile", agent.profile)
+    monkeypatch.setattr(app_module, "_harness", agent.harness)
+    monkeypatch.setattr(app_module, "_run_store", RunStore(tmp_path / "records"))
+    second = "b" if how in ("budget", "refused") else "slow"
+    agent.script = [reply("one", call("measure", sample="a")),
+                    reply("two", call("measure", "c2", sample=second)), reply("", finish="refused")]
+    async with AsyncClient(transport=ASGITransport(app=app_module.app), base_url="http://t") as client:
+        run = (await client.post("/instances/a/turns", json={
+            "prompt": "go", "idempotency_key": "k"})).json()["turn_id"]
+        async with asyncio.timeout(10):
+            if how == "abandon":
+                await started.wait()
+                await client.post(f"/runs/{run}/abandon")
+            while (record := (await client.get(f"/runs/{run}")).json())["status"] == "running":
+                await asyncio.sleep(0.01)
+    assert (record["exit_reason"], record["output"]) == (reason, said)
+    assert [c["outcome"] for c in record["tool_calls"]] == outcomes
+    assert record["usage"]["input_tokens"] + record["usage"]["output_tokens"] == tokens
+
+
 @pytest.mark.parametrize("reason, recorded", [
     ("budget", "usage_limit"), ("max_steps", "usage_limit"), ("turn_timeout", "timeout"),
     ("refused", "error"), ("out_of_samples", "error")])
