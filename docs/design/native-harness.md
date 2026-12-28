@@ -262,15 +262,33 @@ secret, and quote it. Three kinds are for saying something, and their text stays
 tool raises, which is the call's result and goes through the hooks like any
 other.
 
-**`SystemExit` and a cancellation nobody asked for are failures like any other.** A
-tool that wraps a command-line parser calls `sys.exit()` when the model gives it a
-wrong argument, and that must not end the process with every other instance in it.
+**`SystemExit`, a panic in a compiled library and a cancellation nobody asked for are
+failures like any other.** A tool that wraps a command-line parser calls `sys.exit()`
+when the model gives it a wrong argument, and that must not end the process with
+every other instance in it.
 
-A plugin that blocks a thread for ever keeps that thread: containment in one
-process ends there. Running plugins in their own process is the answer to that,
-and it is left to #250. **A tool written as a plain function runs in a thread, and
-neither the turn's time limit nor a cancellation can end it**: the turn waits
-until it returns. A tool that can hang should be an async function.
+**Nothing a plugin provides holds a turn against its time limit or a person who stops
+it.** Each of its functions runs apart from the turn: an async one in a task of its
+own, a plain one in a thread of its own, which is none of a pool that others need.
+When its time is over it is told to stop. A plain function cannot be told, and an
+async one can catch the cancellation and go on. So:
+
+- a tool has 5 seconds to end. Then it is **left behind**: the turn goes on to its own
+  end, the call's outcome is `unknown`, and the log says that it may still be running.
+  These seconds are not cut short by a second stop, because in them the tool can
+  still say how it ended. The model and the hooks read the same when it did not;
+- a hook, a view and the model part are left at once: nothing they could still say is
+  used;
+- an answer that comes after the time is up counts as none.
+
+What was left behind has no way back into the session: the turn it belonged to is
+over, so it cannot change a state or call a tool. But it is still there, and may do
+what it does outside. That is what containment in one process can give. Running
+plugins in their own process is the answer to the rest, and it is left to #250.
+
+**One thing no limit can stop is an async function that blocks**, with `time.sleep` or a
+long calculation. It holds up every other instance in the process, and also whoever
+wants to stop it. Such work belongs in a plain function, or in `asyncio.to_thread`.
 
 ### Limits
 
@@ -281,7 +299,8 @@ until it returns. A tool that can hang should be an async function.
 | a view | 5 s | 5 s |
 | importing and registering a plugin | 10 s each | |
 | a command | 120 s | the `timeout_max_s` of `shell` (3,600 s), and what is left of the turn |
-| any other tool, if it is async | what is left of the turn | |
+| any other tool | what is left of the turn | |
+| ending, for a tool that is told to stop | 5 s, then it is [left behind](#when-a-plugin-fails) | |
 | all hooks after a turn has ended | 15 s together | |
 | a result, for the model | 8,000 or 40,000 characters (`output-cap`) | 100,000 |
 | a result, for the tool that dispatched it | | 1,000,000 characters |
@@ -740,6 +759,7 @@ needs to hear how it ended. So the log has a line at each stage of a call:
 |---|---|
 | `asked` | before any hook sees it; with the arguments as the tool will read them |
 | `started` | after the gate said yes, right before it runs; with the arguments as they are then. Synced to disk |
+| `left` | when it did not end after it was told to; the turn goes on without it |
 | `ended` | with its outcome, before the `tool.finished` hooks |
 | a hook's answer, or its failure | after each hook that said something |
 | the result | after them |
@@ -790,7 +810,9 @@ after a move (#177).
 and the session refuses turns from then on, also after a restart: a file
 `changed` in the directory says so. A rotation is the way out; it keeps the old
 log for a look. The harness compares the file's size and place at each line and
-its hash between turns, as long as it runs. That finds accidents. **It does not
+its hash between turns, as long as it runs. That finds accidents. (A log that is
+gone altogether is no change: another process has deleted the session, and the next
+message starts a new one.) **It does not
 protect against a hostile command**: that runs as the same user, and could
 rewrite the log, hook state included, and make the process restart. The answer
 to that is a second user in the container. For this version, finding accidents is
