@@ -489,9 +489,10 @@ class GraphRun:
             if call.misfit or call.status != "ok" and source.node.filters:
                 raise refs.RefError(f"the output of {which} is not what its filter was to leave: "
                                     + ("the filter did not fit" if call.misfit else "the call failed"))
-            if call.counted == "json":
+            if call.counted in ("list", "object"):
+                first = '{"json":"[*]"}, or ' if call.counted == "list" else ""
                 raise refs.RefError(f"the output of {which} is JSON, and its filter counts lines, not "
-                                    'items: put {"json":"[*]"}, or the path of what you need, first')
+                                    f"items: put {first}the path of what you need, first")
         return source
 
     def _lookup(self, name: str, path: str) -> Any:
@@ -601,9 +602,13 @@ def _items_of(source: NodeRun) -> list[Any]:
         items = filters.lines_of(call.text) if call.missing else filters.items(call.text, call.data)
         if call.counted == "lines" and call.text.lstrip()[:1] == "[" \
                 and items != filters.lines_of(call.text):
-            raise refs.RefError(f"the filter of {source.node.id} counts lines, and what it left of "
-                                f"{call_name(source, call)} is a JSON list: to go over its items, add "
-                                '{"json":"[*]"} at the end of the filter')
+            # Not only `json`: whoever wrote the grep would get what it was to drop.
+            again = [one for one in source.node.filters if "grep" in one]
+            more = ",".join(map(refs.dumps, [{"json": "[*]"}, *again]))
+            raise refs.RefError(f"the filter of {source.node.id} counts lines, and it left all of a JSON "
+                                f"list of {len(items)} in {call_name(source, call)}, as one line: to pick from "
+                                f"its items, add {more} at the end of the filter"
+                                + ("" if again else ", and what picks from them after it"))
         found += items
     return found
 

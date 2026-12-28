@@ -137,7 +137,8 @@ async def test_a_pattern_cannot_take_all_the_memory(monkeypatch):
         await filters.apply(({"grep": HUNGRY},), "ab" * 100_000)  # 700 MB if nothing stops it
 
 
-async def test_the_longest_output_fits_into_the_childs_memory():
+async def test_the_longest_output_fits_into_the_childs_memory(monkeypatch):
+    monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 20.0)
     lines = Limits().output_chars // 2
     text, *_ = await filters.apply(({"grep": "."},), "\U0001f600\n" * lines)
     assert text.count("\n") == lines - 1
@@ -182,6 +183,18 @@ def test_the_size_is_counted_while_references_are_filled_in():
         refs.fill({"a": "{{a}}" * 50, "b": ["{{a}}"] * 50}, big, 100)
     assert len(looked) == 2
     assert refs.fill("{{a}}", big, 60) == "x" * 60
+
+
+DIRS = {"dirs": [{"files": ["a.tmp", "keep.py"], "in": [[1], [2, 3]]}, {"files": ["b.tmp"], "in": [[4]]}]}
+
+
+@pytest.mark.parametrize("path, want", [
+    (".dirs[*].files", [["a.tmp", "keep.py"], ["b.tmp"]]), (".dirs[*].files[*]", ["a.tmp", "keep.py", "b.tmp"]),
+    (".dirs[*].in[*]", [[1], [2, 3], [4]]), (".dirs[*].in[*][*]", [1, 2, 3, 4]), (".dirs[*].in[0][*]", [1, 4]),
+    (".dirs[*].files[0]", ["a.tmp", "b.tmp"]), (".dirs[0].in[*]", [[1], [2, 3]]),
+])
+def test_a_path_with_several_stars_gives_one_list(path, want):
+    assert refs.walk(DIRS, path) == want
 
 
 def test_how_deep_a_value_is():

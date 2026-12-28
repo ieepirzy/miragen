@@ -115,13 +115,16 @@ def _dotted(path: str) -> str:
     return path if path.startswith(("[", ".")) else f".{path}"
 
 
+# What the last filter counted: "lines", or the lines of a JSON "list" or
+# "object" (they are not its items), or "" for anything else.
+Counted = Literal["", "lines", "list", "object"]
+
+
 class Output(NamedTuple):
     text: str
     data: Any = None  # the value, if there is one
     cut: Cut = ""
-    # What the last filter counted: "lines", "json" for the lines of a JSON
-    # text (they are not its items), or "" for anything else.
-    counted: Literal["", "lines", "json"] = ""
+    counted: Counted = ""
 
 
 async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None, *,
@@ -129,7 +132,7 @@ async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None
     """What is left after every filter. `missing`: there should be a value and
     there is none, so the text must not pass for it."""
     picked = False  # `data` is what a json filter gave
-    counted: Literal["", "lines", "json"] = ""
+    counted: Counted = ""
     for spec in filters:
         (name, value), = spec.items()
         if name == "json":
@@ -138,9 +141,10 @@ async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None
             if data is None and cut:
                 raise FilterError("the output was too long and part of it is missing, so it "
                                   "cannot be read as JSON")
-            if counted == "json":
+            if counted in ("list", "object"):
+                first = "the path of what you need" if counted == "object" and value[0] == "[" else refs.dumps(spec)
                 raise FilterError("the output is JSON, and the filters before this one counted its "
-                                  f"lines, not its items: put {refs.dumps(spec)} first")
+                                  f"lines, not its items: put {first} first")
             data, picked = refs.walk(parsed(text, data), _dotted(value)), True
             text, counted = _written(data), ""
             cut = "" if cut == "end" else cut  # the value was whole beside the cut text
@@ -153,7 +157,7 @@ async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None
                 data = data[:value] if name == "head" else data[-value:]
             text = _written(data)
             continue
-        counted = counted or ("json" if _is_json(text) else "lines")
+        counted = counted or _kind(text, cut) or "lines"
         kept = lines(text)
         if name == "head":
             if cut == "end" and text.count("\n") >= value:
@@ -170,15 +174,17 @@ async def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None
     return Output(text, data, cut, counted)
 
 
-def _is_json(text: str) -> bool:
-    """Whether the whole text is a JSON list or object."""
-    if text.lstrip()[:1] not in ("[", "{"):
-        return False
-    try:
-        json.loads(text)
-    except (ValueError, RecursionError):
-        return False
-    return True
+def _kind(text: str, cut: Cut) -> Counted:
+    """Whether the whole text is a JSON list or object. If a part of it is
+    missing, how it starts has to do."""
+    kinds: dict[str, Counted] = {"[": "list", "{": "object"}
+    kind = kinds.get(text.lstrip()[:1], "")
+    if kind and not cut:
+        try:
+            json.loads(text)
+        except (ValueError, RecursionError):
+            return ""
+    return kind
 
 
 def _written(value: Any) -> str:
@@ -211,12 +217,15 @@ def parsed(text: str, data: Any = None) -> Any:
         raise FilterError(f"the output is not JSON (it starts: {text[:40]!r})") from None
 
 
-# A whole output that says there is nothing. It must not be used as a name.
-_NOTHING = re.compile(r"\s*(?:null|\[\s*\]|\{\s*\})?\s*")
+_NOTHING = re.compile(r"(?:null|\[\s*\]|\{\s*\})?")
 
 
 def nothing(text: str) -> bool:
-    return _NOTHING.fullmatch(text) is not None
+    """Whether a whole output says that there is nothing. It must not be used
+    as a name."""
+    # Not `\s*` at both ends of the pattern: a million blank lines would hold
+    # up the whole process for an hour.
+    return _NOTHING.fullmatch(text.strip()) is not None
 
 
 def items(text: str, data: Any = None) -> list[Any]:

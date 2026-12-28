@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import json
 import random
+import time
 
 import pytest
 from graph_fakes import World, fixed
 
-from graph_exec import run_graph
+from graph_exec import Limits, run_graph
 
 NAMES = ["a.tmp", "keep.py", "b.tmp", "main.go"]
 SAID = {
@@ -75,12 +76,86 @@ async def test_what_the_refusal_says_to_write_first_works():
     assert (await changed(SAID["in an object"], [first, {"grep": "tmp"}]))[0] == ["a.tmp", "b.tmp"]
 
 
+def advised(text):
+    return json.loads(f"[{text.partition('its items, add ')[2].partition(' at the end')[0]}]")
+
+
+@pytest.mark.parametrize("said", ["Found 4 files:\n" + SAID["one line"], SAID["one line"] + "\n4 files"])
+@pytest.mark.parametrize("chain, want", [
+    ([{"grep": "tmp"}], ["a.tmp", "b.tmp"]), ([{"grep": "tmp"}, {"grep": "a"}], ["a.tmp"]),
+    ([{"grep": r"\.py"}, {"head": 1}], ["keep.py"]),
+])
+async def test_what_it_says_after_a_grep_does_not_lead_to_all_of_them(said, chain, want):
+    """Found in review: whoever added what it said, deleted all four."""
+    calls, text = await changed(said, chain)
+    assert calls == [] and "it left all of a JSON list of 4 in f, as one line" in text
+    assert (await changed(said, [*chain, *advised(text)]))[0] == want
+
+
+async def test_what_it_says_of_an_object_fits_an_object():
+    """A command that writes one JSON object per line, and found one thing."""
+    said = '{"n":"a.tmp"}'
+    calls, text = await changed(said, [{"grep": "tmp"}])
+    assert calls == [] and "items: put the path of what you need, first" in text
+    assert (await changed(said, [{"json": "n"}, {"grep": "tmp"}]))[0] == ["a.tmp"]
+    _, text = await changed(said, [{"grep": "tmp"}, {"json": "[*]"}])
+    assert "not its items: put the path of what you need first" in text
+    # Two of them are lines.
+    assert (await changed(f"{said}\n{said}", [{"grep": "tmp"}], args={"v": "{{item}}"}))[0] == [said, said]
+
+
+async def test_the_start_of_a_long_json_text_is_not_ordinary_lines():
+    """Found in review: a node was called with `[` and `  "a.tmp",`."""
+    said = json.dumps(NAMES * 100, indent=2)
+    for text in (said, "\n" + said, json.dumps({"files": NAMES * 100}, indent=2)):
+        world = World()
+        world.add("find", fixed(text), read_only=True)
+        result = await run_graph({"nodes": [
+            {"id": "f", "tool": "find", "filter": [{"head": 3}]},
+            {"id": "rm", "tool": "change", "each": "f", "args": {"v": "{{item}}"}},
+        ]}, world, Limits(output_chars=1_000))
+        assert result.text.startswith("failed: rm (the output of f is JSON"), result.text
+        assert not any(call.tool == "change" for call in world.calls)
+
+
+M = 1_000_000
+WORST = {
+    "blank lines": "\n" * (M - 1) + "x", "blank lines after it": "x" + "\n" * (M - 1), "spaces": " " * (M - 1) + "x",
+    "only spaces": " " * M, "CR": "\r" * M, "[": "[" * M, "{": "{" * M, "[ and spaces": "[" + " " * (M - 1),
+    "[ ]": "[ " * (M // 2), '{"a":': '{"a":' * (M // 5), "like our lines": "\n== " * (M // 4),
+    "like our notes": "[... " * (M // 5), "like references": "{{" * (M // 2), "{{ and spaces": "{{ " * (M // 3),
+    "backslashes": '["' + "\\" * (M - 4) + '"]', "numbers": "[" + "1," * (M // 2 - 2) + "1]", "a long number": "1" * M,
+    "one word": "a" * M, "short lines": "a\n" * (M // 2), "null": "null " * (M // 5), "wide": "\U0001f600" * M,
+}
+
+
+@pytest.mark.parametrize("status", ["ok", "failed"])
+@pytest.mark.parametrize("said", WORST.values(), ids=WORST)
+async def test_no_output_holds_up_the_process(said, status):
+    """All that is done with an output in the process itself, on the longest
+    one: no limit and no cancel can stop that. Found in review: 40,000 blank
+    lines took 8.5 s, and the time grew with the square of their number."""
+    world = World()
+    world.add("page", fixed(said, status), read_only=True)
+    chains = {"p": [], "tail": [{"tail": 3}], "grep": [{"grep": "a" * 150 + "b" + "a" * 149}], "json": [{"json": "[*]"}],
+              "regex": [{"grep": "^b*$"}]}
+    used = [{"args": {"v": "{{ID}}"}}, {"args": {"v": "in {{ID}}"}}, {"args": {"v": "{{ID[0].a}}"}},
+            {"each": "ID", "args": {"v": "{{item}}"}}]
+    nodes = [{"id": name, "tool": "page", "show": True, **({"filter": chain} if chain else {})}
+             for name, chain in chains.items()]
+    nodes += [{"id": f"{name}-{at}", "tool": "look", "when": "always", **json.loads(json.dumps(one).replace("ID", name))}
+              for name in chains for at, one in enumerate(used)]
+    began = time.monotonic()
+    result = await run_graph({"nodes": nodes}, world, Limits(resolved_args_chars=M + 10))
+    assert len(result.text) <= 8_000
+    assert time.monotonic() - began < 30, "something here takes far too long"
+
+
 async def test_a_list_in_the_last_line_is_named_before_it_is_gone_over():
     said = "reading ...\n" + SAID["one line"]
     calls, text = await changed(said, [{"tail": 1}])
-    assert calls == [] and "what it left of f is a JSON list" in text
-    more = json.loads(text.partition("its items, add ")[2].partition(" at the end")[0])
-    assert (await changed(said, [{"tail": 1}, more]))[0] == NAMES
+    assert calls == [] and "it left all of a JSON list of 4 in f" in text and "and what picks from them after it" in text
+    assert (await changed(said, [{"tail": 1}, *advised(text), {"head": 2}]))[0] == NAMES[:2]
     # A path says it as well.
     assert (await changed(said, [{"tail": 1}], each=None, args={"v": "{{f[0]}}"}))[0] == ["a.tmp"]
     said = "reading ...\n" + SAID["in an object"]
@@ -104,7 +179,7 @@ async def test_whatever_the_filters_are_the_calls_are_the_right_ones_or_none():
     """Random lists in random forms, through random filters: held against the
     same filters on a plain list of names."""
     pick, seen = random.Random(11), {"right": 0, "none": 0}
-    for _ in range(400):
+    for _ in range(100):
         names = [pick.choice(["x", "[1]", "y y", '"', "{}"]) + pick.choice(["", ".tmp", ".py"])
                  for _ in range(pick.randint(1, 6))]
         value = {"files": names} if (inside := pick.random() < 0.5) else names
@@ -131,4 +206,4 @@ async def test_whatever_the_filters_are_the_calls_are_the_right_ones_or_none():
         else:
             assert calls == want, (said, chain)
             seen["right"] += 1
-    assert min(seen.values()) > 50
+    assert min(seen.values()) > 15

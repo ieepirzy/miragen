@@ -29,7 +29,7 @@ a `Dispatcher` that runs one call. Why it is built this way:
 | `needs` | nodes that must be over first. Nodes referred to are needed anyway |
 | `each` | a list, or a node id (`files`, `files.items`): one call for each item or line, with `{{item}}` in `args`. At most 16: a longer list is refused, and nothing of it is run |
 | `when` | `ok` (default): every needed node succeeded. `failed`: one of them failed, timed out or was cut off; a denial is none of these. `always` |
-| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`. The first three take lines, or after `json` the items of its list. The lines of a JSON output can be looked at, but are not passed on: put `json` first |
+| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`. The first three take lines, or after `json` the items of its list. The lines of a JSON output can be looked at, but are not passed on: put `json` first. A path with several `[*]` gives one list |
 | `show` | whether the output is in the result. Default: yes, unless another node uses it. What a call that went wrong said is always shown |
 | `timeout_s` | for the whole node, from its first call, up to the host's limit |
 
@@ -61,7 +61,9 @@ to write instead.
   holds nothing (empty, `null`, `[]`, `{}`) is not put into an argument.
 - **An output is read as lines or as a list, not first one and then the other.** A
   list on one line passes a line filter whole, so `each` would go over all of it.
-  It is refused, and the result says what to write.
+  It is refused, and the result says what to write. Where JSON is one line among
+  others, a path (`files[*]`) or a `json` after the filter reads all of that line,
+  whatever a `grep` before it was looking for: put the `grep` after the `json`.
 - **Nothing is evaluated.** No expressions, no code. A pattern with special
   characters is compiled and matched in a child process with an empty
   environment, 5 seconds and 256 MB. Where the system cannot limit a process's
