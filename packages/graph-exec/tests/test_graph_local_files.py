@@ -286,6 +286,17 @@ async def test_ripgreps_own_configuration_is_not_read(world, tmp_path, monkeypat
     assert result.text == "src/api.py:3:three" and not (tmp_path / "ran").exists()
 
 
+async def test_a_ripgrep_from_the_project_is_not_run(world, tmp_path, monkeypatch):
+    (world / "bin").mkdir()
+    (world / "bin/rg").write_text(f"#!/bin/sh\ntouch {tmp_path}/ran\n")
+    (world / "bin/rg").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{world}/bin:{os.environ['PATH']}")
+    tools = LocalTools(Config(roots=(world,)))
+    assert "search" not in tools.names
+    assert (await call(tools, "search", pattern="x")).status == "denied" and not (tmp_path / "ran").exists()
+    assert "search" in LocalTools(Config(roots=(world / "src",))).names  # not its folder
+
+
 async def test_all_graphs_together_run_only_so_many_programs(world, monkeypatch):
     running, most = 0, 0
 

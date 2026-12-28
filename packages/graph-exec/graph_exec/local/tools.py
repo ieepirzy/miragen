@@ -45,6 +45,8 @@ class LocalTools:
                 raise ConfigError(f"{file} is in a folder the agent works in, or leads through one, "
                                   "so the agent could change it: move it out of there")
         self._rg = shutil.which("rg")
+        if self._rg and self.paths.holds(Path(self._rg)):
+            self._rg = None  # a project's own .venv/bin can be on the PATH
         self._log = config.log
         # For all graphs together; each one has a limit of its own, too.
         self._programs = asyncio.Semaphore(limits.max_parallel)

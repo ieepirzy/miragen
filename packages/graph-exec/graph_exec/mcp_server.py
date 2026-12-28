@@ -227,7 +227,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             config = Config(**{**vars(config), "roots": tuple(asked.root)})
         service = build(config)
         if "search" not in service.tools.names:
-            print("graph-exec-mcp: without search: rg (ripgrep) is not installed", file=sys.stderr)
+            print("graph-exec-mcp: without search: rg (ripgrep) is not installed, or the one found "
+                  "first is in a folder the agent works in", file=sys.stderr)
         if asked.http:
             serve_http(service, asked.http)
         else:

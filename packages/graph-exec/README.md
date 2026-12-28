@@ -142,6 +142,9 @@ pip install "graph-exec[mcp] @ git+https://github.com/ieepirzy/miragen#subdirect
 {"mcpServers": {"graph-exec": {"command": "graph-exec-mcp", "args": ["--root", "/path/to/project"]}}}
 ```
 
+Install it outside the folders it reads. An agent that can change the server's own
+files, or its Python, decides what the next start does.
+
 **The harness sees one call.** Its permission rules, its hooks and its log see
 `run_graph` and the graph as text, never the calls inside. A rule like "do not
 read `secrets/`" does not reach them. What is allowed is decided here:
