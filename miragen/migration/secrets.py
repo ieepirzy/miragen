@@ -70,8 +70,9 @@ def refuse_live_values(findings: Iterable[Finding]) -> None:
 @dataclass(frozen=True)
 class LiveValues:
     """The secrets this process has: what is searched for, by variable, and the
-    variables that hold, or by their name may hold, something that is not. One that
-    has several secrets can be in both."""
+    variables that hold, or by their name may hold, something that is not, with its
+    name inside the value (`SITE_COOKIE: 'consent'`). One that has several secrets can
+    be in both."""
 
     searched: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
     skipped: tuple[str, ...] = ()
@@ -79,11 +80,13 @@ class LiveValues:
 
 def live_values(environ: Mapping[str, str]) -> LiveValues:
     """The name of a variable decides: then its whole value is searched for and each
-    part of it. What opens an address counts whatever the name."""
+    part of it. What opens an address counts whatever the name, and so does what a
+    name inside the value calls a secret."""
     parts = {name: SecretParts(name, value) for name, value in sorted(environ.items())}
     return LiveValues(
         {name: tuple(sorted(held.found)) for name, held in parts.items() if held.found},
-        tuple(name for name, held in parts.items() if not held.complete))
+        tuple(name + (f": {quoted(inner)}" if (inner := sorted(held.missed - {""})) else "")
+              for name, held in parts.items() if held.missed))
 
 
 class SecretScan:

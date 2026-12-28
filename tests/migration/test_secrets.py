@@ -48,7 +48,8 @@ def test_a_variable_whose_name_says_secret(name):
     assert live_values({name: f" {LIVE}\n"}).searched == {name: (LIVE,)}
 
 
-@pytest.mark.parametrize("name", ["HOME", "PWD", "OLDPWD", "LIBC_COMPAT", "SSH_AUTH_SOCK"])
+@pytest.mark.parametrize("name", ["HOME", "PWD", "OLDPWD", "LIBC_COMPAT", "SSH_AUTH_SOCK", "PATH",
+                                  "GIT_AUTHOR_NAME", "PASSENGERS"])
 def test_a_variable_that_holds_no_secret(name):
     assert live_values({name: LIVE}) == LiveValues()
 
@@ -56,6 +57,7 @@ def test_a_variable_that_holds_no_secret(name):
 @pytest.mark.parametrize("name", [
     "OAUTH_TOKEN_URL", "LANGFUSE_PUBLIC_KEY", "PUBLIC_KEY_FILE", "AWS_ACCESS_KEY_ID", "KEYBOARD",
     "API_KEY_OF_THE_TEAM", "tokens_by_name", "SECRET_SANTA", "PASSWORD_PLAIN", "CREDENTIALS_NEW",
+    "GCP_CREDS", "DBPASS", "GH_PAT_CI", "BASIC_AUTH_VALUE",
 ])
 def test_a_variable_that_may_hold_one_by_its_name_is_named(name):
     assert live_values({name: LIVE}) == LiveValues(skipped=(name,))
@@ -129,10 +131,10 @@ def test_each_secret_of_a_variable_that_has_several_is_found(tmp_path, value, in
 
 def test_a_part_that_is_too_short_makes_the_variable_named_as_well():
     for value in (f"{KEYS[0]},short1", json.dumps([KEYS[0], "password"]), f"a={KEYS[0]},b=1",
-                  json.dumps({"a": KEYS[0], "b": 5}), f"X-Api-Key: {KEYS[0]}\nX-Other: 1"):
+                  json.dumps({"a": KEYS[0], "b": 5})):
         found = live_values({"X_TOKENS": value})
         assert list(found.searched) == ["X_TOKENS"] and found.skipped == ("X_TOKENS",)
-    for value in (",".join(KEYS), f"Bearer {KEYS[0]}", f"{KEYS[0]}==,{KEYS[1]}=", address(KEYS[0], "db.example.com")):
+    for value in (",".join(KEYS), f"Bearer {KEYS[0]}", f"{KEYS[0]}:", f"[default]\na = {KEYS[0]}", f"{KEYS[0]}==,{KEYS[1]}=", address(KEYS[0], "db.example.com")):
         assert live_values({"X_TOKENS": value}).skipped == ()
 
 
@@ -143,13 +145,82 @@ def test_a_part_that_is_too_short_makes_the_variable_named_as_well():
     lambda fields: ";".join(f"{name}={value}" for name, value in fields.items()),
     lambda fields: " ".join(f"{name}={value}" for name, value in fields.items()),
 ])
-def test_what_stands_next_to_a_secret_is_named_and_no_reason_to_stop(write):
+def test_what_is_harmless_next_to_a_secret_is_no_reason_to_stop(write):
     environ = {"CLOUD_CREDENTIALS": write({
         "project_id": "project-4711-x", "client-secret": KEYS[0], "auth_uri": "https://example.com/o/oauth2",
         "Pwd": KEYS[1]})}
     assert is_found(environ, KEYS[0]) and is_found(environ, KEYS[1])
     assert not is_found(environ, "project-4711-x at https://example.com/o/oauth2")
-    assert live_values(environ).skipped == ("CLOUD_CREDENTIALS",)
+    assert live_values(environ).skipped == ()
+
+
+def test_a_service_account_is_no_entry_in_the_list_of_what_was_missed():
+    account = {
+        "type": "service_account", "project_id": "project-4711-x", "private_key_id": "0f1e2d3c4b5a69788796",
+        "private_key": private_key(bytes(range(256)) * 4), "client_email": "x@p4711.iam.example.com",
+        "client_id": "123456789012345678901", "auth_uri": "https://example.com/o/oauth2/auth",
+        "token_uri": "https://example.com/token", "universe_domain": "example.com",
+        "auth_provider_x509_cert_url": "https://example.com/oauth2/v1/certs",
+        "client_x509_cert_url": "https://example.com/robot/v1/metadata/x509/x%40p4711.iam.example.com"}
+    environ = {"CLOUD_CREDENTIALS": json.dumps(account)}
+    assert live_values(environ).skipped == ()
+    for name, value in account.items():
+        assert is_found(environ, value) == (name in ("private_key", "private_key_id"))
+
+
+@pytest.mark.parametrize(("value", "left_out"), [
+    (f"csrftoken={KEYS[0]}; sessionid={KEYS[1]}", ""),
+    (json.dumps({"ci_token": KEYS[0], "laptop": KEYS[1]}), ""),
+    (json.dumps({"access": KEYS[0], "refresh_token": KEYS[1]}), ""),
+    (f"Cookie: consent=1; session={KEYS[0]}\nX-Api-Key: {KEYS[1]}", ": 'consent'"),
+    (f"Authorization: Bearer {KEYS[0]}\nX-Key: {KEYS[1]}\nContent-Type: application/json", ""),
+    (f"password={KEYS[0]} token={KEYS[1]} region=eu-central-1 base_url=https://example.com/v1", ""),
+    (json.dumps({"api_key": KEYS[0], "secret": KEYS[1], "pin": 1234, "b": "x"}), ": 'b', 'pin'"),
+    (json.dumps({"api_key": KEYS[0], "name": json.dumps({"password": KEYS[1]}), "type": address(LIVE, "x")}), ""),
+])
+def test_what_has_another_name_than_the_secret_counts_too_and_what_is_left_out_is_named(value, left_out):
+    environ = {"SVC_KEYS": value}
+    assert is_found(environ, KEYS[0]) and is_found(environ, KEYS[1])
+    assert not is_found(environ, "application/json in eu-central-1 at https://example.com/v1")
+    assert live_values(environ).skipped == ((f"SVC_KEYS{left_out}",) if left_out else ())
+
+
+@pytest.mark.parametrize("value", [
+    "|".join(KEYS), ":".join(KEYS), "&".join(f"{name}={one}" for name, one in zip("abc", KEYS, strict=True)),
+    f"call({KEYS[0]})({KEYS[1]})", f"svc/{KEYS[0]}", f"https://example.com/services/T0/{KEYS[0]}",
+    f"{KEYS[0]}:{KEYS[1]}", f"{KEYS[0]}\\{KEYS[1]}", json.dumps({"token": LIVE, KEYS[0]: "me"}),
+    json.dumps({"token": LIVE, "hook_url": f"https://example.com/T0/{KEYS[0]}"}),
+])
+def test_keys_that_are_written_in_a_way_nobody_thought_of_are_at_least_named(value):
+    [skipped] = live_values({"SVC_KEYS": value}).skipped
+    assert skipped in ("SVC_KEYS", "SVC_KEYS: 'hook_url'")
+
+
+def test_a_key_with_a_slash_in_it_may_be_one_or_two():
+    one = "wJalrXUtnFE4/K7MDENG4/bPxRfiCY4KLMNOPQRS"
+    assert live_values({"X_KEY": one}) == LiveValues({"X_KEY": ("bPxRfiCY4KLMNOPQRS", "wJalrXUtnFE4", one)})
+    assert live_values({"X_KEY": "projects/team-4711-abc/x"}).skipped == ("X_KEY",)
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("STORAGE_CONNECTION", f"Protocol=https;AccountName=one4711;AccountKey={KEYS[0]};Suffix=example.com"),
+    ("MCP_SERVERS", json.dumps({"a": {"url": "https://example.com/mcp-4711-ab",
+                                      "headers": {"Authorization": f"Bearer {KEYS[0]}", "X-From": "agent-4711-ab"}}})),
+    ("MCP_SERVERS", json.dumps(json.dumps([{"env": {"API_KEY": KEYS[0]}}]))),
+    ("REGISTRIES", json.dumps({"auths": {"registry-4711.example.com": {"auth": KEYS[0]}}})),
+    ("PG_CONNINFO", f"host=db1.example.com user=app-4711-reader password={KEYS[0]} dbname=x"),
+])
+def test_a_variable_with_an_ordinary_name_whose_value_names_a_secret(name, value):
+    environ = {name: value}
+    assert is_found(environ, KEYS[0]) and live_values(environ).skipped == ()
+    assert not is_found(environ, "agent-4711-ab, app-4711-reader and registry-4711.example.com")
+    assert live_values({name: value.replace(KEYS[0], "changeme")}).skipped
+
+
+def test_no_name_in_the_answer_could_be_a_key():
+    for value in ({KEYS[0]: "me"}, {"token": LIVE, KEYS[0]: "x"}, {"token": LIVE, "a": {KEYS[0]: "x"}}):
+        for environ in ({"SVC_KEYS": json.dumps(value)}, {"SVC": json.dumps({"tokens": value})}):
+            assert KEYS[0] not in repr(live_values(environ).skipped)
 
 
 def test_names_with_more_below_them_are_not_searched_for():
@@ -173,8 +244,7 @@ def test_a_private_key_is_found_however_its_lines_stand(make, held):
         assert is_found(environ, text)
     assert not is_found(environ, public)
     assert not is_found(environ, make()[0])
-    assert live_values(environ).skipped == (("DEPLOY_KEY",) if "note" in environ["DEPLOY_KEY"]
-                                            or "type" in environ["DEPLOY_KEY"] else ())
+    assert live_values(environ).skipped == (("DEPLOY_KEY",) if "note" in environ["DEPLOY_KEY"] else ())
 
 
 def test_a_private_key_with_lines_of_another_length_is_found_too():
