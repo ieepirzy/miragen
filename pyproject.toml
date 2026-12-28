@@ -167,12 +167,12 @@ packages = ["miragen", "miragen_hook"]
 # gets measured in *this* repository is declared here, versioned and
 # reviewable.
 [tool.mira_vitals]
-# Both maintained packages: `miragen` and the `grok_build_client` distributed
-# from `packages/`. Excluding the latter would leave a quarter of the code
-# this repository maintains outside every series; including its `tests/` would
-# mix test complexity into a maintainability figure, which is why the path
-# names the package directory rather than the project directory.
-paths = ["miragen", "miragen_hook", "packages/grok-build-client/grok_build_client"]
+# All maintained packages: `miragen`, and `grok_build_client` and `graph_exec`
+# from `packages/`. Excluding those would leave a quarter of the code this
+# repository maintains outside every series; including their `tests/` would
+# mix test complexity into a maintainability figure, which is why the paths
+# name the package directories rather than the project directories.
+paths = ["miragen", "miragen_hook", "packages/grok-build-client/grok_build_client", "packages/graph-exec/graph_exec"]
 
 # Lint is measured wider, because an unused import in a test is still a real
 # finding worth trending.
@@ -194,7 +194,7 @@ lint_blocking = false
 # the number with a signal about line width rather than code health.
 lint_select = ["E4", "E7", "E9", "F", "W"]
 
-typecheck_paths = ["miragen", "miragen_hook", "packages/grok-build-client/grok_build_client"]
+typecheck_paths = ["miragen", "miragen_hook", "packages/grok-build-client/grok_build_client", "packages/graph-exec/graph_exec"]
 type_checker = "pyright"
 # Measured from the first run, gated only once the baseline reaches zero.
 typecheck_blocking = false
