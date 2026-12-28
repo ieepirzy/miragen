@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -42,7 +42,8 @@ from miragen.plugins import API, Plugin, PluginError
 
 __all__ = [
     "API", "Answer", "BaseModel", "Call", "CallUsage", "ContextFull", "Entry", "Event",
-    "Facts", "InputReceived", "Kind", "Message", "ModelError", "ModelReply", "ModelRequest",
+    "Facts", "InputReceived", "Kind", "MADE_ANEW", "Message", "ModelError", "ModelReply",
+    "ModelRequest",
     "Outcome",
     "Plugin", "PluginError", "Registrar", "RequestRejected", "Scope",
     "StepCall", "StepFinished", "ToolCall", "ToolFinished", "ToolSpec", "ToolStarting",
@@ -111,11 +112,17 @@ class ToolStarting(Event):
     refusal ends the row, so not every hook sees every call.
 
     `args` is what the tool gets, not the text the model wrote: a list that came
-    as a string is a list here, and an argument the tool does not have is gone. One
-    that is not in it was left out, and the tool uses its default. A call whose
-    arguments do not fit never comes this far. **For a tool of an MCP server only
-    the server knows how it reads its arguments**: `args` is then what is sent to
-    it. Refuse there what you do not recognise.
+    as a string is a list here, and an argument the tool does not have is gone. A
+    call whose arguments do not fit never comes this far.
+
+    **Look at `defaults` too.** For `delete(path, recursive=True)` a model can write
+    `{"path": "x"}`: then `recursive` is not in `args`, and is in `defaults`. They
+    have the shape of `args`, with only what was left out: `{"job": {"force": true}}`
+    for a field of a nested model.
+
+    **For a tool of an MCP server only the server knows how it reads its
+    arguments**: `args` is then what is sent to it, and `defaults` is empty. Refuse
+    there what you do not recognise.
 
     The place to reserve something limited, in a "session" state. Keep the ids of
     the calls, not a number: see ToolFinished."""
@@ -127,8 +134,13 @@ class ToolStarting(Event):
     call_id: str
     tool: str
     args: dict[str, Any]
+    # What was left out and what the tool will take for it: MADE_ANEW for what is
+    # another value each time, such as an id or the time.
+    defaults: dict[str, Any] = field(default_factory=dict)
     parent_id: str | None = None  # the call that made this one. Reserved: always None now
 
+
+MADE_ANEW = "(made anew for each call)"
 
 Outcome = Literal["ok", "failed", "denied", "cancelled", "unknown"]
 
@@ -141,7 +153,8 @@ class ToolFinished(Event):
     a crash, or to a hook that failed to answer, it comes again when the next turn
     begins, with `run_id` the run of the call. It also reaches hooks that never
     saw this call start, because another one refused it first. So count by
-    `call_id`; a plain +1 and -1 goes wrong.
+    `call_id`; a plain +1 and -1 goes wrong. A rotation of the session tells what is
+    still to be told first, in at most 15 s, because the new log knows nothing of it.
 
     A "change" hook may alter the `text`, ask to `keep` the text it was given in
     `file`, or, when it removes something that must not be stored, to `discard`
@@ -214,7 +227,8 @@ class TurnFinishing(Event):
 class TurnFinished(Event):
     """The turn has ended: "answer", or the reason it was stopped for. Sent at
     least once for every turn, like ToolFinished. For one that died, the next
-    turn sends it with the reason "interrupted"."""
+    turn sends it with the reason "interrupted", also when all that was missing was
+    the last line of the log, and hooks have heard "answer" already."""
 
     name: ClassVar[str] = "turn.finished"
 
@@ -384,9 +398,15 @@ class Registrar(ABC):
         """Give the model a tool. Its name, docstring and parameters are what the
         model sees. It returns text, or a dict, which the model gets as JSON.
 
-        Make it an async function if it can hang. A plain one runs in a thread, and
-        a thread cannot be ended: neither the time limit of the turn nor a
-        cancellation gets through before it returns."""
+        **When the turn is stopped**, or its time is over, an async function is
+        cancelled and has 5 s to clean up. A plain one runs in a thread, which cannot
+        be cancelled: it has 5 s to finish. After that the turn ends without it, its
+        outcome is "unknown", and what it still does is seen by nobody.
+
+        Its arguments are read, written as JSON for hooks and people to judge, and
+        read again. A call for which the two do not mean the same is refused, so some
+        types never work: `SecretStr`, which hides its value, or a validator that
+        cannot read what it made (`"a,b"` into a list)."""
 
     @abstractmethod
     def prompt(self, text: str, *, order: int = 0) -> None:
