@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import uuid
@@ -14,6 +15,7 @@ from contextlib import (
     AbstractContextManager, asynccontextmanager, contextmanager, nullcontext, suppress,
 )
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
@@ -94,6 +96,7 @@ from miragen.schedules import (
     ScheduleSpec,
     ScheduleStore,
 )
+from miragen.snapshot import HistoryUnreadable, has_start, read_history, read_saves
 from miragen.telemetry import MiragenTelemetry, telemetry_from_env
 from miragen.memory import MemoryClient, MemoryLifecycle
 from miragen.runtime_tools.scheduling import (
@@ -369,17 +372,17 @@ def _model_harness() -> Harness:
     )
 
 
-def _sidecar_message_count(instance: str, run_id: str) -> int | None:
+def _sidecar_entry(instance: str, run_id: str) -> dict | None:
     """
-    message_count recorded in the instance's sidecar the last time `run_id`
-    saved history, or None if that run never appears there. History only ever
-    grows by appending, so that count is also the prefix length of the current
+    The line the instance's sidecar got the last time `run_id` saved history,
+    or None if that run never appears there. History only ever grows by
+    appending, so its message_count is also the prefix length of the current
     history at save time.
     """
     sidecar = _history_sidecar(instance)
     if not sidecar.exists():
         return None
-    count = None
+    found = None
     for line in sidecar.read_text().splitlines():
         line = line.strip()
         if not line:
@@ -389,8 +392,8 @@ def _sidecar_message_count(instance: str, run_id: str) -> int | None:
         except ValueError:
             continue
         if entry.get("run_id") == run_id:
-            count = entry.get("message_count")
-    return count
+            found = entry
+    return found
 
 
 def _migrate_legacy_history() -> None:
@@ -601,8 +604,11 @@ _live_runs: dict[str, LiveRun] = {}
 
 
 def _start_run(**fields) -> RunRecord:
-    """Persist a new run and make it stoppable from that moment on."""
-    record = _run_store.start(**fields)
+    """Persist a new run, with the profile it starts with, and make it
+    stoppable from that moment on."""
+    record = _run_store.start(
+        model=budget_model(_profile),
+        profile_canonical_sha256=_profile.canonical_sha256, **fields)
     _live_runs[record.run_id] = LiveRun(record, _run_store.save)
     return record
 
@@ -961,10 +967,10 @@ def _connect_run_events(harness: Any) -> None:
         harness.on_run_event = _append_run_event
 
 
-def _daily_budget_status() -> tuple[int, int] | None:
-    """(used, limit) today (UTC) if profile.limits.tokens_per_day is configured, else None.
+def _daily_budget() -> tuple[int, int, int] | None:
+    """(spent, held, limit) today (UTC) if profile.limits.tokens_per_day is configured, else None.
 
-    `used` folds in a reservation for runs still `running`, not just usage
+    `held` is a reservation for runs still `running`, on top of the usage
     already recorded by `finish()` — otherwise concurrent run requests issued
     before any of them complete each see the same total and all pass. See
     reserved_tokens_in_flight and miragen#58."""
@@ -975,22 +981,43 @@ def _daily_budget_status() -> tuple[int, int] | None:
     midnight_utc = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     limit = _profile.limits.tokens_per_day
     model = budget_model(_profile)
-    used = tokens_used_since(_run_store, midnight_utc, model)
-    still_remaining = limit - used
-    used += reserved_tokens_in_flight(
-        _run_store, midnight_utc, _profile.limits.tokens_per_run, still_remaining, model)
-    return used, limit
+    spent = tokens_used_since(_run_store, midnight_utc, model)
+    held = reserved_tokens_in_flight(
+        _run_store, midnight_utc, _profile.limits.tokens_per_run, limit - spent, model)
+    return spent, held, limit
 
 
-async def _notify_budget_exceeded(used: int, limit: int) -> None:
+def _daily_budget_status() -> tuple[int, int] | None:
+    """(used, limit) today: what is held for running runs counts as used."""
+    budget = _daily_budget()
+    if budget is None:
+        return None
+    spent, held, limit = budget
+    return spent + held, limit
+
+
+async def _notify_budget_exceeded(why: str) -> None:
     """Dispatch through on_complete.notify only — this isn't a run output, just a heads-up."""
     if not _profile or not _profile.on_complete or not _profile.on_complete.notify:
         return
     handlers = registered_handlers()
     handler = handlers.get(_profile.on_complete.notify)
     if handler is not None:
-        message = f"[{_profile.name}] scheduled run skipped: daily token budget exceeded ({used}/{limit})."
-        await handler(_profile.name, message)
+        await handler(_profile.name, f"[{_profile.name}] scheduled run skipped: {why}.")
+
+
+def _tokens_spent_on_day_of(moment: datetime) -> int:
+    """What the runs of that UTC day have recorded so far; nothing held for running ones."""
+    midnight = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    return tokens_used_since(_run_store, midnight, budget_model(_profile))
+
+
+class SkippedRun(Enum):
+    """Why a scheduled run was not started."""
+
+    OVER_BUDGET = "daily budget spent"
+    BUDGET_HELD = "daily budget held for running runs"
+    BUSY = "instance busy or no free run slot"
 
 
 async def run_agent_scheduled(
@@ -1000,7 +1027,8 @@ async def run_agent_scheduled(
     provenance: RunProvenance | None = None,
     stamp: bool = True,
     instance: str | None = None,
-) -> None:
+    notify_held: bool = True,
+) -> SkippedRun | None:
     """Scheduler-triggered run (cron, interval, startup, or a managed
     binding). Handles on_complete side effects — for managed fires too, by
     decision: uniform with profile fires. The daily budget applies to every
@@ -1010,26 +1038,38 @@ async def run_agent_scheduled(
     `instance` (a trigger's / binding's opt-in) makes the fire a turn of that
     named instance — serialized on it, and conversing with its history on the
     model tier. Admission overflow skips the fire with a warning, exactly like
-    a budget-exceeded skip: the next fire will try again."""
+    a budget-exceeded skip: the next fire will try again.
+
+    Returns why the run was skipped, or None when it was started, however it
+    ended. `notify_held=False`: that running runs hold the budget was already
+    reported today."""
     assert _profile is not None
     logger.info(f"[{_profile.name}] scheduled run triggered ({trigger})")
 
     budget = _daily_budget_status()
     if budget is not None and budget[0] >= budget[1]:
         used, limit = budget
-        logger.warning(f"[{_profile.name}] daily token budget exceeded ({used}/{limit}) — skipping scheduled run")
-        if _profile.limits.on_exceeded == "notify":
+        spent = _tokens_spent_on_day_of(datetime.now(timezone.utc))
+        held = spent < limit
+        why = (
+            f"the daily token budget is held for running runs ({spent} spent and "
+            f"{used - spent} held, of {limit}); a later try can start once one has ended"
+            if held
+            else f"daily token budget exceeded ({used}/{limit})"
+        )
+        logger.warning(f"[{_profile.name}] {why} — skipping scheduled run")
+        if _profile.limits.on_exceeded == "notify" and (notify_held or not held):
             try:
-                await _notify_budget_exceeded(used, limit)
+                await _notify_budget_exceeded(why)
             except Exception as e:
                 logger.error(f"[{_profile.name}] budget-exceeded notify failed: {e}", exc_info=True)
-        return
+        return SkippedRun.BUDGET_HELD if held else SkippedRun.OVER_BUDGET
 
     try:
         release = _acquire_run_slot(instance)
     except RunBusy as e:
         logger.warning(f"[{_profile.name}] scheduled run skipped: {e}")
-        return
+        return SkippedRun.BUSY
 
     if stamp and _profile.inject_timestamp:
         prompt = _stamp_prompt(prompt)
@@ -1057,10 +1097,10 @@ async def run_agent_scheduled(
         logger.info(f"[{_profile.name}] scheduled run complete")
     except RunCancelled:
         logger.info(f"[{_profile.name}] scheduled run stopped on request")
-        return
+        return None
     except Exception as e:
         logger.error(f"[{_profile.name}] scheduled run failed: {e}", exc_info=True)
-        return
+        return None
     finally:
         release()
 
@@ -1076,12 +1116,13 @@ async def run_agent_scheduled(
                 f"[{_profile.name}] scheduled run ended in status '{final.status}', "
                 "not 'succeeded' — skipping on_complete"
             )
-            return
+            return None
 
     try:
         await _handle_on_complete(output, run_id=record.run_id if record else None)
     except Exception as e:
         logger.error(f"[{_profile.name}] on_complete failed: {e}", exc_info=True)
+    return None
 
 
 # Alias — kept so existing imports of `run_agent_cron` (e.g. in tests) don't break.
@@ -1095,8 +1136,23 @@ run_agent_cron = run_agent_scheduled
 # never collide. Design record: docs/design/managed-schedules.md.
 
 
+# A one-shot whose run is skipped is put off: no later fire makes up for it.
+ONE_SHOT_RETRY = timedelta(minutes=5)  # on average; a run in the way ends by itself
+ONE_SHOT_RESET_SPREAD_S = 300  # so that not every agent starts at 00:00 sharp
+ONE_SHOT_GIVES_UP = timedelta(days=7)  # after the first try
+
+# (name, booked time) of the one-shots being fired. A change through the API
+# books the job anew, but the same wake-up must not start twice.
+_firing: set[tuple[str, datetime]] = set()
+
+
 def _managed_job_id(name: str) -> str:
     return f"managed:{name}"
+
+
+def _booked_for(spec: ScheduleSpec) -> datetime:
+    """A one-shot's own time; one without a zone is UTC."""
+    return spec.at if spec.at.tzinfo else spec.at.replace(tzinfo=timezone.utc)
 
 
 def _apscheduler_trigger(spec: ScheduleSpec):
@@ -1107,15 +1163,19 @@ def _apscheduler_trigger(spec: ScheduleSpec):
     if spec.at is not None:
         # One-shot: a past `at` fires promptly rather than being silently
         # dropped by a misfire window.
-        run_date = spec.at if spec.at.tzinfo else spec.at.replace(tzinfo=timezone.utc)
         floor = datetime.now(timezone.utc) + timedelta(seconds=2)
-        return DateTrigger(run_date=max(run_date, floor))
+        return DateTrigger(run_date=max(_booked_for(spec), floor))
     return APIntervalTrigger(seconds=spec.every_s)
 
 
-async def _run_managed_schedule(name: str) -> None:
+async def _run_managed_schedule(
+    name: str, first_try: datetime | None = None, told: bool = False,
+) -> None:
     """One fire of a managed binding. Reads the binding fresh so a
-    just-disabled or just-deleted binding never fires stale."""
+    just-disabled or just-deleted binding never fires stale.
+
+    For a one-shot that was put off: when it was first tried, and whether
+    its owner was told today that running runs hold the budget."""
     if _schedule_store is None:
         return
     binding = _schedule_store.get(name)
@@ -1128,14 +1188,41 @@ async def _run_managed_schedule(name: str) -> None:
     prov["fired_at"] = datetime.now(timezone.utc).isoformat()
     if binding.metadata:
         prov["schedule_metadata"] = dict(binding.metadata)
-    await run_agent_scheduled(
-        binding.prompt,
-        trigger="managed",
-        provenance=RunProvenance.model_validate(prov),
-        stamp=False,  # completed prompt, dispatched verbatim
-        instance=binding.instance,
-    )
     if binding.schedule.one_shot:
+        # Next to fired_at, this shows a wake-up that came late.
+        booked_for = _booked_for(binding.schedule)
+        prov["scheduled_for"] = booked_for.isoformat()
+        wakeup = (name, booked_for)
+        if wakeup in _firing:
+            return
+        _firing.add(wakeup)
+    try:
+        skipped = await run_agent_scheduled(
+            binding.prompt,
+            trigger="managed",
+            provenance=RunProvenance.model_validate(prov),
+            stamp=False,  # completed prompt, dispatched verbatim
+            instance=binding.instance,
+            notify_held=not told,
+        )
+    finally:
+        if binding.schedule.one_shot:
+            _firing.discard(wakeup)
+    if not binding.schedule.one_shot:
+        return
+    current = _schedule_store.get(name)
+    if (
+        current is None
+        or not current.schedule.one_shot
+        or _booked_for(current.schedule) != booked_for
+    ):
+        # Cancelled, or booked again under its name for another time: that
+        # is another wake-up, with a job of its own.
+        return
+    if isinstance(skipped, SkippedRun):
+        if current.fires_here:
+            _put_off_one_shot(current, skipped, first_try, told)
+    else:
         # Fired once: the binding removes itself, mirroring the tool
         # contract ("fires once, then deletes"). Best-effort — a crash
         # between fire and delete re-fires promptly on restart, which the
@@ -1148,18 +1235,71 @@ async def _run_managed_schedule(name: str) -> None:
         _drop_managed_job(name)
 
 
+def _next_try(skipped: SkippedRun, now: datetime) -> datetime:
+    """When a skipped one-shot is worth trying again."""
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if (
+        skipped is SkippedRun.OVER_BUDGET
+        # Asked again: a new day may have begun since.
+        and _tokens_spent_on_day_of(now) >= _profile.limits.tokens_per_day
+    ):
+        return today + timedelta(days=1, seconds=random.uniform(0, ONE_SHOT_RESET_SPREAD_S))
+    # A run is in the way. Spread, or every try could meet the same point of
+    # a recurring run.
+    return now + ONE_SHOT_RETRY * random.uniform(0.5, 1.5)
+
+
+def _put_off_one_shot(
+    binding: ScheduleBinding, skipped: SkippedRun, first_try: datetime | None, told: bool,
+) -> None:
+    """Try a skipped one-shot again later. Only its job moves: the file keeps
+    the time it was booked for, so after a restart it is tried at once."""
+    now = datetime.now(timezone.utc)
+    again = _next_try(skipped, now)
+    # Not counted from the booked time: after a long stop every wake-up is
+    # overdue, and all but the first may find the agent busy.
+    first_try = first_try or now
+    if again > first_try + ONE_SHOT_GIVES_UP:
+        logger.error(
+            f"wake-up '{binding.name}' was due {_booked_for(binding.schedule).isoformat()} and "
+            f"its run could still not start ({skipped.value}) — giving up; the binding is "
+            "kept, disabled"
+        )
+        _schedule_store.save(
+            binding.model_copy(update={"enabled": False, "version": binding.version + 1})
+        )
+        _drop_managed_job(binding.name)
+        return
+    logger.warning(
+        f"wake-up '{binding.name}' put off to {again.isoformat()} ({skipped.value})"
+    )
+    told = (told or skipped is SkippedRun.BUDGET_HELD) and again.date() == now.date()
+    _add_managed_job(binding, DateTrigger(run_date=again), first_try=first_try, told=told)
+
+
+def _add_managed_job(binding: ScheduleBinding, trigger, **put_off) -> None:
+    options = {}
+    if binding.schedule.one_shot:
+        # By default the scheduler drops a fire that is a second late, or that
+        # comes while an earlier run under the same name is still going.
+        options = {"misfire_grace_time": None, "max_instances": 100}
+    _scheduler.add_job(
+        _run_managed_schedule,
+        trigger,
+        args=[binding.name],
+        kwargs=put_off,
+        id=_managed_job_id(binding.name),
+        replace_existing=True,
+        **options,
+    )
+
+
 def _reconcile_managed_job(binding: ScheduleBinding) -> None:
     """Make the scheduler match one binding: enabled → (re)registered job,
     disabled or externally fired → no job. Raises on scheduler failure
     (callers roll back)."""
     if binding.fires_here:
-        _scheduler.add_job(
-            _run_managed_schedule,
-            _apscheduler_trigger(binding.schedule),
-            args=[binding.name],
-            id=_managed_job_id(binding.name),
-            replace_existing=True,
-        )
+        _add_managed_job(binding, _apscheduler_trigger(binding.schedule))
     else:
         _drop_managed_job(binding.name)
 
@@ -1665,6 +1805,9 @@ class HistoryResponse(BaseModel):
     message_count: int
     messages: list[dict]
     run_id: Optional[str] = None
+    # With run_id: whether the messages go back to the start of the
+    # conversation. None: it cannot be told.
+    from_start: Optional[bool] = None
 
 
 def _apply_trigger_prompt(prompt: str) -> str:
@@ -1803,13 +1946,21 @@ async def health():
 
 
 def _raise_if_daily_budget_exceeded() -> None:
-    budget = _daily_budget_status()
-    if budget is not None and budget[0] >= budget[1]:
-        used, limit = budget
-        raise HTTPException(
-            status_code=429,
-            detail=f"daily token budget exceeded ({used}/{limit} tokens), resets at 00:00 UTC",
-        )
+    budget = _daily_budget()
+    if budget is None:
+        return
+    spent, held, limit = budget
+    if spent + held < limit:
+        return
+    in_the_way = ""
+    if spent < limit:
+        in_the_way = (f", {held} of them held for running runs: "
+                      "a retry can work once one has ended")
+    raise HTTPException(
+        status_code=429,
+        detail=f"daily token budget exceeded ({spent + held}/{limit} tokens{in_the_way}), "
+        "resets at 00:00 UTC",
+    )
 
 
 @app.post("/run", response_model=RunResponse, dependencies=[_internal_auth])
@@ -2679,6 +2830,16 @@ async def delete_schedule(name: str, expected_version: Optional[int] = None):
     return {"deleted": removed.model_dump(mode="json")}
 
 
+def _history_has_start(instance: str) -> bool | None:
+    try:
+        return has_start(
+            read_history(_history_file(instance)),
+            _run_store.of_instance(instance) if _run_store is not None else [],
+            read_saves(_history_sidecar(instance)))
+    except HistoryUnreadable:
+        return None
+
+
 @app.get("/history", response_model=HistoryResponse, dependencies=[_internal_auth])
 async def get_history(
     limit: int = 20, run_id: Optional[str] = None, instance: str = DEFAULT_INSTANCE
@@ -2688,22 +2849,31 @@ async def get_history(
     (default: the `default` instance — the pre-instance contract).
 
     Without run_id: newest `limit` messages (default 20, max 200).
-    With run_id: the message slice the history held right after that run saved
-    it, recovered via the instance's sidecar. 404 if that run never saved
-    history there.
+    With run_id: the history up to that run's last message, recovered via the
+    instance's sidecar, and whether its start is still there. 404 if that run
+    never saved history there, or its messages are not in it.
     """
     _check_instance_name(instance)
     messages = _load_history_messages(instance)
 
     if run_id is not None:
-        message_count = _sidecar_message_count(instance, run_id)
-        if message_count is None:
+        entry = _sidecar_entry(instance, run_id)
+        if entry is None or entry.get("message_count") is None:
             raise HTTPException(status_code=404, detail={"error": f"no history entry for run_id '{run_id}'"})
-        sliced = messages[:message_count]
+        # The count is only for a line that names no messages: it moves when
+        # older ones are dropped or two requests are joined.
+        mark = entry.get("messages_run_id")
+        ends = [i for i, message in enumerate(messages, 1) if message.run_id == mark] \
+            if mark else [entry["message_count"]]
+        if not ends:  # dropped or overwritten since, or never written after their line
+            raise HTTPException(status_code=404, detail={
+                "error": f"the messages of run_id '{run_id}' are not in the history"})
+        sliced = messages[:ends[-1]]
         return HistoryResponse(
             message_count=len(sliced),
             messages=simplify_history_messages(sliced),
             run_id=run_id,
+            from_start=_history_has_start(instance) if mark else None,
         )
 
     capped = max(0, min(limit, 200))
@@ -2929,6 +3099,7 @@ async def run_stream(request: RunRequest):
     """
     if not _model_ready():
         raise HTTPException(status_code=503, detail="Agent not ready")
+    _raise_if_daily_budget_exceeded()
 
     instance = request.effective_instance()
     # Held for the life of the stream: the generator below releases it, and
