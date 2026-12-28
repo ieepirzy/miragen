@@ -943,6 +943,11 @@ class ClaudeCodeHarness(MiraRunEnv):
             self.skills, self.settings.claude_home / "skill-plugins")
         return [{"type": "local", "path": str(self.skill_plugin)}]
 
+    def _web_tool_rules(self) -> dict[str, Any]:
+        """Flag settings that remove the web tools the profile does not name."""
+        denied = sorted(set(NATIVE_CAPABILITIES.values()) - self.builtins)
+        return {"permissions": {"deny": denied}} if denied else {}
+
     def _engineer_options(self, instance: str, workdir: Path, *, resume: str | None,
                           new_id: str | None, stderr: deque, pre_compact,
                           ephemeral: bool = False):
@@ -974,7 +979,11 @@ class ClaudeCodeHarness(MiraRunEnv):
             setting_sources=["user"],
             # Flag settings outrank user settings: the depth hooks stay on even
             # if a session rewrites settings.json.
-            settings=self._gateway_settings({"disableAllHooks": False}),
+            # The web tools follow the profile's capabilities, as in the locked
+            # posture. A deny rule removes the tool from the session, under
+            # bypassPermissions too.
+            settings=self._gateway_settings({
+                "disableAllHooks": False, **self._web_tool_rules()}),
             skills="all",
             plugins=[{"type": "local", "path": p} for p in spec.plugin_dirs]
             + self._skill_plugins(),

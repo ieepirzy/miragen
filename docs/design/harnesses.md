@@ -365,10 +365,10 @@ byte-for-byte by `tests/fixtures/claude_code_locked_options.json`):
 
 | | locked | engineer |
 |---|---|---|
-| Built-in tools | none (`--tools ""`, plus enabled web tools) | Claude Code's default set (`--tools default`): Bash, Read, Edit, Write, Glob, Grep, Agent, TodoWrite, WebFetch, WebSearch… |
+| Built-in tools | none (`--tools ""`, plus enabled web tools) | Claude Code's default set (`--tools default`): Bash, Read, Edit, Write, Glob, Grep, Agent, TodoWrite… WebFetch and WebSearch only when the profile's `capabilities` name them; otherwise a deny rule in the flag settings removes them. This is no network boundary: Bash can still reach whatever the container can |
 | Permissions | `default` + `can_use_tool` (gateway tools only) | `bypassPermissions`, no `can_use_tool` (it is never consulted under bypass); enforcement is hooks |
 | System prompt | `spec.instructions` only | Claude Code's preset + `spec.instructions` appended |
-| Settings | none (`--setting-sources=`) | `user` only: `<CLAUDE_CONFIG_DIR>/settings.json`, plus flag settings `{"disableAllHooks": false}`; never the repository's `.claude/settings.json` |
+| Settings | none (`--setting-sources=`) | `user` only: `<CLAUDE_CONFIG_DIR>/settings.json`, plus flag settings (`disableAllHooks: false`, and the deny rule above); never the repository's `.claude/settings.json` |
 | Skills / plugins | none | `skills="all"`; `plugin_dirs` as SDK local plugins, plus plugins enabled in the user settings |
 | MCP | the gateway only (`--strict-mcp-config`) | the gateway (`gw`) plus plugin/settings MCP servers |
 | Working directory | `<workdirs>/<instance>` | the instance's worktree (one repo) or `<workdirs>/<instance>` holding one worktree per repo |

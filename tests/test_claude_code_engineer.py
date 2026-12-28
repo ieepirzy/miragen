@@ -260,7 +260,8 @@ async def test_engineer_options_open_the_tool_set_and_load_settings(env, monkeyp
     assert argv[argv.index("--tools") + 1] == "default"
     # User settings only: a worktree's .claude/settings.json is never loaded.
     assert "--setting-sources=user" in argv
-    assert json.loads(argv[argv.index("--settings") + 1]) == {"disableAllHooks": False}
+    assert json.loads(argv[argv.index("--settings") + 1]) == {
+        "disableAllHooks": False, "permissions": {"deny": ["WebFetch", "WebSearch"]}}
     assert "--strict-mcp-config" not in argv
     assert "--append-system-prompt" in argv and "You are Mira." in argv
     assert json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["gw"]["headers"] == {
@@ -294,6 +295,21 @@ async def test_engineer_options_open_the_tool_set_and_load_settings(env, monkeyp
     for name, mode in (("miragen-claude", 0o500), (GITCONFIG_FILE, 0o400),
                        ("miragen-git-credential", 0o500)):
         assert (env.home / name).stat().st_mode & 0o777 == mode, name
+
+
+@pytest.mark.parametrize("capabilities, denied", [
+    (None, ["WebFetch", "WebSearch"]),
+    (["WebFetch"], ["WebSearch"]),
+    (["WebSearch"], ["WebFetch"]),
+    (["WebSearch", "WebFetch"], None),
+])
+async def test_web_tools_are_denied_unless_the_profile_names_them(env, capabilities, denied):
+    extra = {"capabilities": capabilities} if capabilities else {}
+    prof = snap.profile(extra, harness={"posture": "engineer"})
+    await env.harness(prof).run(turn("hi"))
+    settings = json.loads(FakeClient.instances[0].options.settings)
+    assert settings["disableAllHooks"] is False
+    assert settings.get("permissions") == ({"deny": denied} if denied else None)
 
 
 async def test_each_instance_registers_as_its_own_miradesign_actor(env):
