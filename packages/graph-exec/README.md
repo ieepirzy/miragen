@@ -1,0 +1,140 @@
+# graph-exec
+
+Run a graph of tool calls in one model turn and return one short result.
+
+An agent usually spends a whole model request on each tool call. When the next
+calls are already known (search, then read what was found, then look at the
+log), the model can send them together: `graph-exec` checks the graph, runs what
+can run side by side, waits where something depends on something else, and
+returns one filtered text.
+
+The package has no dependencies and knows no particular agent. The host gives it
+a `Dispatcher` that runs one call. Why it is built this way:
+[docs/design/graph-exec.md](https://github.com/ieepirzy/miragen/blob/main/docs/design/graph-exec.md).
+
+## A graph
+
+```json
+{"nodes": [
+  {"id": "files", "tool": "search", "args": {"pattern": "def main", "files": true}},
+  {"id": "read", "tool": "read", "each": "files", "args": {"path": "{{item}}"},
+   "filter": [{"head": 40}]},
+  {"id": "log", "tool": "git", "args": {"args": ["log", "--oneline", "-10"]}}
+]}
+```
+
+| Field | |
+|---|---|
+| `id`, `tool`, `args` | the call. `{{id}}` in an argument is all of that node's output, `{{id.a[0].b}}` a value in its JSON output. A string that is only a reference keeps the value's type. `\{{` is a literal `{{` |
+| `needs` | nodes that must be over first. Nodes referred to are needed anyway |
+| `each` | a list, or a node id (`files`, `files.items`): one call for each item or line, with `{{item}}` in `args`. At most 16: a longer list is refused, and nothing of it is run |
+| `when` | `ok` (default): every needed node succeeded. `failed`: one of them failed, timed out or was cut off; a denial is none of these. `always` |
+| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`. The first three take lines, or after `json` the items of its list. The lines of a JSON output can be looked at, but are not passed on: put `json` first. A path with several `[*]` gives one list |
+| `show` | whether the output is in the result. Default: yes, unless another node uses it. What a call that went wrong said is always shown |
+| `timeout_s` | for the whole node, from its first call, up to the host's limit |
+
+A graph is held against the tools' own JSON schemas (names, simple types and
+choices) before anything runs. The problems come back together, each with what
+to write instead.
+
+## What it promises
+
+- **Same outcome as one call at a time.** A node that may change something runs
+  alone, in the order written. Read-only nodes run side by side, but never
+  across such a node. The host's tool registry says which tools are read-only;
+  a tool it says nothing about counts as changing.
+- **Every call is the host's.** The dispatcher gets each call with its final
+  arguments, when it is about to run. That is the place for hooks, permission
+  rules and the audit. The engine retries nothing and runs nothing ahead.
+- **Only a clear success counts as one.** After a failure, a denial or a timeout, the
+  nodes that need the call are skipped, with the reason. The others go on. What
+  there is, is always returned, also when the host's time runs out: the graph
+  stops shortly before that.
+- **A node's status is what its call said.** A filter that does not fit leaves a
+  successful call successful, so `when: failed` never repeats a change that was
+  made. The result then shows the output as it was, and why the filter did not
+  fit. What a failed call said is not filtered.
+- **A reference gives all of an output or nothing.** If a part is missing (it was
+  too long, an item failed or was not run, a call was cut off, a filter did not
+  fit), the node that refers to it does not run, and the result says why. The
+  output of a single call that failed can be used, with `when`. An output that
+  holds nothing (empty, `null`, `[]`, `{}`) is not put into an argument.
+- **An output is read as lines or as a list, not first one and then the other.** A
+  list on one line passes a line filter whole, so `each` would go over all of it.
+  It is refused, and the result says what to write. Where JSON is one line among
+  others, a path (`files[*]`) or a `json` after the filter reads all of that line,
+  whatever a `grep` before it was looking for: put the `grep` after the `json`.
+- **Nothing is evaluated.** No expressions, no code. A pattern with special
+  characters is compiled and matched in a child process with an empty
+  environment, 5 seconds and 256 MB. Where the system cannot limit a process's
+  memory (macOS), only the time counts.
+- **Nothing is left out in silence.** The text has 8,000 characters for all
+  outputs, about 2,000 tokens. What does not fit is kept in a file, and the text
+  says where, and whether the file has all of it. If the model cannot open files,
+  give it more: `Limits(result_chars=40_000)`.
+- **An output cannot pass for another one.** The statuses come first, and every
+  output stands under a line `== id`. A line of an output that starts with `== ` or
+  `[... ` gets a space in front. A file with one output has it unchanged; a file
+  with several has the same lines and the same spaces.
+- **Same results, same bytes.** The text holds no times or run ids, so it does
+  not disturb a prompt cache. `to_dict()` has the times, the digest of each call's
+  arguments and what became of it: `ok`, `failed`, `denied`, `cancelled` (it never
+  ran) or `unknown` (cut off while it ran). Nothing in it comes from an output.
+
+## Use
+
+```python
+from graph_exec import DirSpill, GraphError, ToolCall, ToolResult, ToolTraits, run_graph
+
+
+class MyTools:
+    def traits(self, tool: str) -> ToolTraits | None:
+        return {"read": ToolTraits(read_only=True, parameters=READ_SCHEMA),
+                "write": ToolTraits(parameters=WRITE_SCHEMA)}.get(tool)
+
+    async def call(self, call: ToolCall) -> ToolResult:
+        if not await my_gate(call.tool, call.args, parent=call.graph_id):
+            return ToolResult("denied", reason="not allowed by the profile")
+        return ToolResult("ok", await my_tools[call.tool](**call.args))
+
+
+try:
+    result = await run_graph(what_the_model_sent, MyTools(), spill=DirSpill("/var/lib/agent/spill"))
+    print(result.text)
+except GraphError as error:
+    print(error)  # nothing has run; every problem, and what to write instead
+```
+
+What only the host can get right:
+
+- An exception from the gate itself must become `denied` or raise. Never `ok`.
+- A call that a person has to approve becomes `denied`, with a reason such as
+  "needs approval, call it directly". The result names it with its final
+  arguments, so the model can make that call by itself.
+- If the turn has limits of its own, pass what is left of them when the graph
+  starts: `left=Left(seconds=..., calls=...)`. That is read once. If your turn can
+  get shorter while a graph runs, use `GraphRun` and call its `cancel()`: it ends
+  the graph and keeps what there is. Cancelling `run_graph` loses it.
+- `Limits(output_chars=...)` above the default needs more memory for patterns
+  too: raise `filters.GREP_MEMORY` with it.
+- `ToolTraits(structured=True)` for a tool that gives structured content. If it is
+  missing once (a hook changed the output), the text is not parsed in its place:
+  a node that needs a value from it does not run.
+- When `call()` is cancelled, end what it started before returning. A call that
+  goes on is given up after five seconds or so: the result says so, and the logger
+  `graph_exec` names it.
+
+`help_text(limits)` and `input_schema(tools)` give the description and the JSON
+schema for the tool the model sees. `GraphRun` has `cancel()`, for a host that
+wants to stop a graph and keep what there is.
+
+## Tests
+
+```bash
+pip install -e ./packages/graph-exec pytest pytest-asyncio
+pytest packages/graph-exec/tests
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE).
