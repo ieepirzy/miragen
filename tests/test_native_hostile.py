@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import time
 from dataclasses import replace
@@ -92,11 +93,13 @@ async def test_nothing_that_comes_after_a_call_can_say_that_it_did_not_run(agent
 async def test_a_gate_that_crashes_leaves_the_call_on_the_record(agent):
     agent.tools = [lambda: None]
     agent.tools[0].__name__ = "pay"
-    agent.over = {"approval_required": ["pay"], "approval_mode": "strict"}
+    agent.over = {"approval_required": ["pay"], "approval_mode": "strict", "timezone": "Asia/Tokyo"}
     Approver(lambda request: 1 / 0)
     result = await agent.run(reply("", call("pay")), reply("done"))
-    assert "not run: " in agent.sent()[-1].lower()
-    assert [(c.tool_name, c.outcome) for c in result.tool_calls] == [("pay", "not_run")]
+    told = agent.sent()[-1]  # the time once: this harness adds it, so the gateway does not
+    assert re.match(r"\[[^]]+ JST\]\nTool call 'pay' was not run: no approval was received", told)
+    assert [(c.tool_name, c.outcome, c.reason) for c in result.tool_calls] == [
+        ("pay", "not_run", "the approval handler failed (ZeroDivisionError)")]
 
 
 # ── a plugin cannot end the process, nor pass for a cancellation ─────────────
