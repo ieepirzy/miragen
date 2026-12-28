@@ -38,6 +38,7 @@ class FakeKubernetes:
     def __init__(self) -> None:
         self.objects: dict[str, dict[str, dict]] = {kind: {} for kind in self.KINDS}
         self.calls: list[tuple[str, str]] = []
+        self.created = 0
 
     def _parse(self, path: str) -> tuple[str, str]:
         for kind, group in self.KINDS.items():
@@ -59,6 +60,8 @@ class FakeKubernetes:
             key = body["metadata"]["name"]
             if key in store:
                 return httpx.Response(409, json={"reason": "AlreadyExists"})
+            self.created += 1
+            body["metadata"]["uid"] = f"{kind}-uid-{self.created}"
             store[key] = body
             return httpx.Response(201, json=body)
         if request.method == "GET" and not name:

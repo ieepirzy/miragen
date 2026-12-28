@@ -543,6 +543,25 @@ class KubernetesWorkloadDriver:
     def _pods(self, namespace: str, name: str) -> list[dict]:
         return self._list(namespace, "pods", f"{WORKLOAD_LABEL}={name}")
 
+    def left_of(self, namespace: str, name: str,
+                workload_class: str) -> tuple[str | None, str | None]:
+        """What a workload that was deleted still has in the cluster: its Job's
+        or StatefulSet's uid, and what to wait for, in words. (None, None) when
+        nothing is left.
+
+        Everything with the workload's name or label counts, whoever owns it: a
+        name that was deleted never comes back, so whatever has it is to go. A
+        pod stays in the list while it shuts down, and for as long as its node
+        does not answer."""
+        kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
+        unit = self._get(namespace, kind, name)
+        pods = sorted(pod["metadata"]["name"] for pod in self._pods(namespace, name))
+        uid = unit["metadata"]["uid"] if unit is not None else None
+        if pods:
+            more = f" and {len(pods) - 1} more" if len(pods) > 1 else ""
+            return uid, f"waiting for pod {pods[0]}{more} to go"
+        return uid, f"waiting for {kind}/{name} to go" if unit is not None else None
+
     def status(self, namespace: str, name: str, workload_class: str) -> WorkloadStatus:
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
         unit = self._get(namespace, kind, name)

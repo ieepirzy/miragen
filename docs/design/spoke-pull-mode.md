@@ -35,6 +35,26 @@ listed in §6, which the spoke's own driver does not have.
 
    Applying the same generation twice changes nothing, so a lease offered
    again is safe.
+
+   **`deleted` means that nothing is left in the API.** Kubernetes answers a
+   delete before the pods have ended. The spoke reports `deleting`, looks again
+   on every tick, and reports `deleted` when the Job or StatefulSet and every
+   pod of the workload are gone. It always looks again after it asked, even if
+   there was nothing to delete.
+   - Everything with the workload's name or label counts, whoever owns it. A
+     deleted name never comes back, so a Job or StatefulSet that someone makes
+     again under it is deleted too.
+   - There is no time limit. A pod on a node that does not answer stays in the
+     API, and an API error says nothing about the pod: both stay `deleting`.
+     If it is still there when the hub offers the generation again, `deleting`
+     is reported with a reason: which pod, or what the API answered. A delete
+     that the API refuses has its reason at once.
+   - **Limit:** the spoke knows only what the API lists. A pod that was deleted
+     by force, or removed because its Node object was, counts as gone, although
+     the machine may still run it. Do either only once the machine is known to
+     be off.
+   - The generation is acknowledged after `deleted`. Until then the hub offers
+     it again when the lease runs out, so a restart of the spoke loses nothing.
 2. **Watch.** The spoke reports a tracked workload's phase when it changes.
    - An ephemeral Job that has ended is deleted only after the hub took its
      final report, with a 204 answer. Its runs' events are relayed before
