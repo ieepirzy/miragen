@@ -1393,6 +1393,8 @@ class NativeSpec(_ProfileModel):
         default=None, description="Reasoning effort, unless the run asks for another.")
     # `plugins` before ${VAR} was filled in, from load_profile: what may be logged.
     _written: Optional[dict[str, Any]] = PrivateAttr(default=None)
+    # ... and which of its settings take something from the environment, by plugin.
+    _from_env: dict[str, list[str]] = PrivateAttr(default_factory=dict)
 
     @field_validator("plugins", mode="before")
     @classmethod
