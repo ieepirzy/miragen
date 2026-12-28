@@ -2658,7 +2658,7 @@ async def get_history(
             message_count=len(sliced),
             messages=simplify_history_messages(sliced),
             run_id=run_id,
-            from_start=_history_has_start(instance),
+            from_start=_history_has_start(instance) if mark else None,
         )
 
     capped = max(0, min(limit, 200))

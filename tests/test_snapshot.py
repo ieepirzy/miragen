@@ -1168,13 +1168,32 @@ class TestTheHistoryOfARun:
         record.unlink()
         assert await self._asked(talk, second) == (["first", "second"], None)
 
-    async def test_nor_can_it_in_a_history_that_cannot_be_read(self, talk):
-        """A line from before the link is answered by its count."""
+    async def test_nor_can_it_when_the_file_cannot_be_read_again(self, talk, monkeypatch):
+        """The route has read the messages by then, and still gives them."""
+        def fails(path):
+            raise HistoryUnreadable("no")
+
         run = await talk.turn("first")
-        talk.path.with_name("default.runs.jsonl").write_text(
-            json.dumps({"run_id": run.run_id, "message_count": 6}))
-        talk.path.write_text("[{broken")
-        assert await self._asked(talk, run) == ([], None)
+        monkeypatch.setattr(app_module, "read_history", fails)
+        assert await self._asked(talk, run) == (["first"], None)
+
+    @pytest.mark.parametrize("deleted,start_is_here", [(True, True), (False, False)])
+    async def test_nor_is_it_said_for_a_line_from_before_the_link(
+            self, talk, deleted, start_is_here):
+        """Cut by its count, the answer can hold nothing but another turn."""
+        talk.cap(6)
+        first = await talk.turn("first")
+        lines = talk.path.with_name("default.runs.jsonl")
+        old = json.loads(lines.read_text())
+        del old["messages_run_id"]
+        lines.write_text(json.dumps(old) + "\n")
+        if deleted:
+            talk.path.unlink()
+        else:
+            await talk.turn("second")
+        third = await talk.turn("third")
+        assert (await self._asked(talk, third))[1] is start_is_here
+        assert await self._asked(talk, first) == (["third" if deleted else "second"], None)
 
     async def test_without_a_run_id_it_is_not_said(self, talk):
         await talk.turn("first")
