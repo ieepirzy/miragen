@@ -977,6 +977,70 @@ async def test_each_instance_and_one_off_run_has_its_own_token_file(env):
     assert not any(Path(p).exists() for p in paths)
 
 
+def _broker_env(client) -> tuple[str, str]:
+    """What git's helper and gh would use: (the helper's file, gh's token)."""
+    env = client.options.env
+    path = Path(env["MIRAGEN_BROKER_CREDENTIAL_FILE"])
+    return (path.read_text() if path.exists() else ""), env.get("GH_ENTERPRISE_TOKEN", "")
+
+
+async def test_a_turn_brings_its_own_broker_credential(env, tmp_path):
+    """MiraRun mints a lane engineer's broker credential per turn. git reads
+    it from a file and gh from the environment its process started with, so
+    both must be this turn's, and nothing of it outlives the turn on disk."""
+    seen: list[tuple[str, str]] = []
+
+    def script(client, prompt):
+        seen.append(_broker_env(client))
+        yield from _echo(client, prompt)
+
+    env.script = script
+    prof = engineer_profile(git_broker={"host": "b", "credential_file": str(tmp_path / "none")})
+    h = env.harness(prof)
+    for n, value in enumerate(["mrbk_1", "mrbk_2", "mrbk_2"]):
+        await h.run(turn(f"p{n}", instance="lane-a-engineer-1", run_id=f"r{n}",
+                         secret_env={"MIRARUN_BROKER_CREDENTIAL": value}))
+    assert seen == [("mrbk_1", "mrbk_1"), ("mrbk_2", "mrbk_2"), ("mrbk_2", "mrbk_2")]
+    # A new credential is a new process, resuming the same conversation; the
+    # same credential reuses the process.
+    first, second = FakeClient.instances
+    assert first.disconnected and second.options.resume == first.session_id
+    path = Path(second.options.env["MIRAGEN_BROKER_CREDENTIAL_FILE"])
+    assert not path.exists() and list(path.parent.iterdir()) == []
+
+
+async def test_the_workspace_is_cloned_with_the_turns_broker_credential(env, monkeypatch, tmp_path):
+    used: list[str | None] = []
+
+    async def provision(home, instance_dir, profile, locks, credential_file=None):
+        used.append(credential_file.read_text() if credential_file else None)
+        instance_dir.mkdir(parents=True, exist_ok=True)
+        return instance_dir
+
+    monkeypatch.setattr("miragen.harness.claude_code.provision_workspace", provision)
+    h = env.harness(engineer_profile(
+        git_broker={"host": "b", "credential_file": str(tmp_path / "none")}))
+    await h.run(turn("one", instance="lane-a-engineer-1",
+                     secret_env={"MIRARUN_BROKER_CREDENTIAL": "mrbk_1"}))
+    await h.run(turn("two", instance="lane-b-engineer-1", run_id="r2"))
+    assert used == ["mrbk_1", None]
+
+
+async def test_a_broker_credential_without_a_broker_never_touches_disk(env):
+    seen: list[list[str]] = []
+
+    def script(client, prompt):
+        root = env.home / "run-tokens"
+        seen.append([p.name for p in root.iterdir()] if root.exists() else [])
+        yield from _echo(client, prompt)
+
+    env.script = script
+    h = env.harness(engineer_profile())
+    await h.run(turn("one", secret_env={"MIRARUN_BROKER_CREDENTIAL": "mrbk_1"}))
+    assert seen == [[]]
+    assert "mrbk_1" not in repr(FakeClient.instances[0].options)
+
+
 async def test_a_failed_turn_still_removes_the_run_token(env):
     def script(client, prompt):
         raise RuntimeError("the CLI died")
