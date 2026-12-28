@@ -51,7 +51,9 @@ not by container count.
 
 5. **Concurrency & admission.**
    - Per-instance mutex: at most one running turn per instance. This is
-     what makes per-instance history writes safe by construction.
+     what makes per-instance history writes safe by construction. Every route
+     that starts a turn takes the mutex of the conversation the turn uses,
+     which is `default` when it asks for history and names no instance.
    - Per-container semaphore: `limits.max_concurrent_runs` (profile field,
      env override `MIRAGEN_MAX_CONCURRENT`, default 4). Overflow → HTTP 429
      with `Retry-After`; queueing is deliberately out of scope for v1.

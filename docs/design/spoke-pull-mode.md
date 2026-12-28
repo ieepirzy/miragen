@@ -21,6 +21,16 @@ listed in §6, which the spoke's own driver does not have.
 
 ## 2. One tick
 
+0. **Heartbeat.** At start and then every `heartbeat.interval_seconds`
+   (default 30), `POST /api/spoke/v1/heartbeat` says what this spoke is:
+   its version and build commit, the address it reports (configured, or
+   its host name), the namespaces it serves with their classes, the
+   capabilities it has beyond the base contract, and when it started. The
+   hub shows the address and never connects to it. A hub without the route
+   answers 404 and is asked again every five minutes, so one upgraded later
+   learns the capabilities without a spoke restart; any other failure is
+   retried at the next interval. Neither stops the tick, and a heartbeat
+   waits at most ten seconds.
 1. **Intents.** `POST /api/spoke/v1/intents/claim` returns intents under a
    lease. For each one:
    - **Check it against the local allowlist.** That covers the namespace
@@ -35,11 +45,86 @@ listed in §6, which the spoke's own driver does not have.
 
    Applying the same generation twice changes nothing, so a lease offered
    again is safe.
+
+   **`deleted` means that nothing is left in the API.** Kubernetes answers a
+   delete before the pods have ended. The spoke reports `deleting`, looks again
+   on every tick, and reports `deleted` when the Job or StatefulSet and every
+   pod of the workload are gone. It always looks again after it asked, even if
+   there was nothing to delete.
+   - Everything with the workload's name or label counts, whoever owns it. A
+     deleted name never comes back, so a Job or StatefulSet that someone makes
+     again under it is deleted too.
+   - There is no time limit. A pod on a node that does not answer stays in the
+     API, and an API error says nothing about the pod: both stay `deleting`.
+     If it is still there when the hub offers the generation again, `deleting`
+     is reported with a reason: which pod, or what the API answered. A delete
+     that the API refuses has its reason at once.
+   - **Limit:** the spoke knows only what the API lists. A pod that was deleted
+     by force, or removed because its Node object was, counts as gone, although
+     the machine may still run it. Do either only once the machine is known to
+     be off.
+   - The generation is acknowledged after `deleted`. Until then the hub offers
+     it again when the lease runs out, so a restart of the spoke loses nothing.
+
+   **An ephemeral generation waits for the pods of the earlier ones.** The hub
+   takes `stopped` and a later generation's reports as proof that
+   nothing of an earlier one runs, and deleting a Job does not wait for its
+   pod. While such a pod is left, the generation is neither acknowledged nor
+   reported, and the hub offers it again when the lease runs out.
+   - A pod is the Job's own when the Job's uid is its controller's. Status,
+     `pod_uid` and the agent's address come from that pod only. A pod in phase
+     `Succeeded` or `Failed` has ended and is not waited for.
+   - A new generation's Job is created at once. Its agent gets its deliveries,
+     and it is reported on the first tick after the earlier pod has gone.
+   - For `stopped` every pod that has not ended counts, the Job's own
+     included. If the Job was deleted before its pod was seen, the pod may
+     still be made, so the next offer decides.
+   - If the pod is still there when the generation is offered again, one
+     `apply_failed` report names it (once more after a restart of the spoke).
+   - On a lost node the pod stays until the node is back. An ordinary delete
+     does nothing, because the pod is already being deleted. It takes a forced
+     one (`kubectl delete pod --grace-period=0 --force`), and only once the node
+     is known to be off: the spoke then reports that nothing runs.
+   - A generation is started once, however often it is offered. If it ended
+     during the wait, or its Job is gone, it is not started again. (A spoke that
+     restarts after the Job has gone cannot know this. It starts the generation
+     again, unless its deadline has passed.) A deadline that passes meanwhile
+     does not end the wait, and a stop is never refused for its deadline.
+   - No other workload waits for the pod.
+
+   **Before an ephemeral workload is stopped or replaced**, its runs' last
+   events are relayed, like those of a Job that has ended (see below). Agents
+   that hang use up the time for this in a tick, so the claimed intents of slow
+   agents are handled last. Another workload may then wait for one more offer.
+
+   **A persistent workload that is stopped** is scaled to zero, which does not
+   wait for its pod either. The spoke reports `stopping` with the pod as the
+   reason, and `stopped` once the StatefulSet's controller has seen the change
+   and no pod is left. There is no time limit, and an API error leaves it at
+   `stopping`. The generation is acknowledged at once: the StatefulSet stays,
+   so a spoke that restarts finds it and goes on.
+
+   **The end is reported before it is acknowledged:** `stopped` of an ephemeral
+   workload, and any `deleted`. If the report is lost, the generation stays
+   unacknowledged and is offered again.
 2. **Watch.** The spoke reports a tracked workload's phase when it changes.
+   - A persistent workload is `running` once a pod of its own generation is
+     ready. Until then it is `pending`, with the old pod as the reason while
+     that one is still there.
    - An ephemeral Job that has ended is deleted only after the hub took its
-     final report, with a 204 answer. Its runs' events are relayed first.
+     final report, with a 204 answer. Its runs' events are relayed before
+     that report, because on it the hub ends every run still open there as
+     `interrupted`. The relay goes on until nothing is left, for at most 30
+     seconds per run. With many workloads or runs ending at once, some wait for
+     a later tick, and the workload is reported ended then. If the pod is already gone, what it had not relayed is
+     lost, and a run that had finished stays `interrupted` too.
      The Job's `ttlSecondsAfterFinished` is a backstop of days, for a spoke
      that dies in between.
+   - It is deleted only if its generation was acknowledged. After a restart
+     the spoke does not know that, so it waits for two leases (120 seconds)
+     without an offer. They start again after a claim that failed, was cut
+     short or was full, because an offer may have been missed. The TTL alone
+     would leave the profile's ConfigMap.
    - An agent is a server, so its Job does not end on its own. It ends
      when the hub sets the intent to `stopped` or `deleted`, or at its
      deadline (`activeDeadlineSeconds`).
@@ -53,6 +138,21 @@ listed in §6, which the spoke's own driver does not have.
    | `discard` | `DELETE /instances/{instance}` (idempotent) | left unsettled |
    | `resume` | `POST /runs/{run_id}/resume` (no key) | settled `uncertain`, never sent again |
    | `abandon` | `POST /runs/{run_id}/abandon` (no key) | settled `uncertain`, never sent again |
+
+   **Work goes only to a pod of the generation it is meant for.** The hub names
+   the workload's current generation in each delivery. A `launch`, `turn`,
+   `answer` or `resume` is forwarded only if the pod was started for that
+   generation, is not being deleted, and the profile's ConfigMap is of the same
+   generation. A StatefulSet's old pod runs on after a change until it has shut
+   down, and a claim that waits can return work for a generation that the spoke
+   has not been given yet.
+
+   - Otherwise nothing is sent. The delivery is left for its next offer, and an
+     at-most-once one is settled `rejected`.
+   - If the hub names no generation, the Job's or StatefulSet's own counts. That
+     does not cover a change the spoke has not been given yet.
+   - `discard` and `abandon`, and reading events and results, still reach the
+     old pod: they end or read what runs there.
 
    If the connection never opened, nothing was delivered. An at-most-once
    delivery is then settled `rejected`. An agent's 4xx is settled
@@ -84,6 +184,67 @@ A hub that is unreachable means exponential backoff with jitter, capped at
   itself at `poll.interval_seconds`;
 - a claim that returns work means the spoke polls again at once.
 
+**Agents' time in a tick is limited**, because one tick handles its workloads
+one after another, and an agent runs code the spoke does not trust. Without
+limits, one that answers slowly holds up every other agent, the hub's
+60-second leases and the model tokens.
+
+| Limit | Seconds |
+|---|---|
+| One request, answer included (`agent_timeout_seconds`, 10 at most) | 10, and never more than what is left below |
+| One workload in one tick | 10 |
+| All workloads in one tick | 20 |
+| Together for workloads that answered promptly last time, once those 20 are spent | 10, at most 1 each |
+| Last events of one workload that is about to go | 10 in a tick; 30 in all for each run |
+| The same, for all such workloads in one tick | 20 |
+| One delivery that may be sent only once | 7 |
+| All such deliveries in one tick | 14 |
+| The hub, while events and results are relayed | 20 |
+
+- The heartbeat and resolving an EDF count against none of these limits. The
+  heartbeat goes first in a tick and waits at most 10 seconds for an answer.
+  `resolve` deliveries go after the agents' deliveries; what one may cost is
+  bounded by the size and shape an EDF may have.
+- A workload that took over half a second goes last in the next tick, the one
+  that has waited longest first. The hub's time does not count.
+- Events and turn results are relayed in one pass over the workloads. Within a
+  workload, the run or result that has waited longest goes first, so none waits
+  for good behind another.
+- The hub's 20 seconds are checked after every request, inside a run too. One
+  request to the hub that has already started is finished. The last events of
+  a workload that is about to go use the same 20 seconds.
+- What finds no time is left for a later tick: a relay, a result and a token
+  are kept, and a delivery is offered again by the hub. A delivery that may be
+  sent only once waits in the spoke; if its lease ends first, it is settled
+  `rejected`, because it was never sent.
+- The last events of a workload are read only with a whole share. With less,
+  the workload waits, so that a healthy run is never cut off.
+- What was read from an agent is kept until it is used. An agent that answers
+  only one request per tick is relayed all the same.
+- A tick that had no time for everyone says so once in the log.
+
+**An agent's answer concerns that agent alone.** The spoke passes on what
+agents write, and an agent can write anything.
+
+- What JSON cannot carry is replaced before it is sent, and counted in the
+  log: half of a surrogate pair with U+FFFD, a number that is not finite with
+  null.
+- An answer over 16 MiB, or over a million values, is not taken. An event page
+  is then read in smaller parts. One event too large by itself goes up as
+  `event.unread`, without its content, and the run goes on after it.
+- Compressed answers are not taken: their real size is unknown.
+- An item that fails in a way nobody foresaw is logged as an error with its
+  traceback. If the spoke itself tries it again (a run, a result, a settle, a
+  workload, a deletion), it is left alone for 5 seconds first, doubled each
+  time up to 5 minutes, until it goes well. So is a run or a result that the
+  hub refuses or answers with a 5xx, so that the others go first next time. An
+  intent or a delivery is offered again by the hub when its lease ends.
+- Events read but not yet sent are kept for the next tick, up to about 64 MiB
+  of memory for all runs together. Past that a page is dropped and read again
+  in smaller parts.
+- A tick that fails like that as a whole is retried with backoff. Ten in a row
+  end the process, so that its restarts raise an alert.
+
 ## 3. Configuration
 
 Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
@@ -98,9 +259,90 @@ Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
   - `run_as_user`/`run_as_group`/`fs_group`;
   - `backstop_ttl_seconds`;
   - for persistent only, `storage_size` and `storage_class_name`.
+- **`classes.<any other name>`** (optional): a template for the agents it names
+  and nobody else. It has the keys above, inherits nothing, and adds:
+  - `base`: `persistent` or `ephemeral`, what the hub asks for;
+  - `principals`: the agents, each `{organization, principal}` in full, as the
+    hub writes them on an intent. A principal is unique only within its tenant;
+  - `network_label_keys` (optional): labels only these agents may carry.
+
+  The spoke picks it by who the intent is for. The hub cannot ask for it by
+  name, and an intent of any other agent that carries one of its labels is
+  refused. Every other agent keeps its base class's template. A class that
+  names no agent, an agent with two such classes, or a label that others may
+  carry too stops the spoke at start.
+
+  A change of class takes effect with the agent's next generation, and then
+  whole: nothing of the old pod template stays. `storage_size` and
+  `storage_class_name` count only when its volume is first made. An agent
+  whose class, label or template is gone can still be stopped and deleted.
 - **`namespaces.<name>`**: `classes` and `organizations`.
 - **`network_label_keys`**.
 - **`poll`**: `interval_seconds`, `max_backoff_seconds`, `claim_limit`.
+- **`heartbeat`** (optional): `interval_seconds` (5 to 300, default 30) and
+  `address` (default: the host name).
+- **`namespaces.<name>.edf`** (optional): what an EDF resolved for that
+  namespace may name: `presets`, `tool_servers` (an MCP server URL, exact,
+  or a prefix when the entry ends with `/`) and `targets`. A namespace
+  without it resolves no EDF. A tool flag (`git`, `shell`, `webSearch`...) is
+  allowed when an allowed preset turns it on, whether or not the EDF names
+  the preset. An EDF names no image; the class template's
+  image is what runs. What follows a prefix must be plain path segments: no
+  `..`, escape or query.
+- **`namespaces.<name>.runtime_class`** (optional): the RuntimeClass every
+  pod there must run under. A config whose class template names another (or
+  none) stops the spoke at start, an intent is refused, and an agent started
+  before the pin gets no launch, turn, answer or resume until it is applied
+  again. There is no fallback to the default runtime.
+
+An unknown key in a namespace or its `edf` stops the spoke at start: a
+misspelt pin must not read as none. Ship the image that knows a key before
+the config that uses it. An unknown key at the top of the file is only logged
+as a warning.
+
+Agents already running outside a namespace's `runtime_class` are listed in a
+warning when the spoke starts.
+
+### EDF resolution in the cluster
+
+A `resolve` delivery carries a source EDF and the hub's hash of it. The
+spoke checks the hash, validates the EDF, checks it against the namespace's
+`edf` allowlist, and only then resolves it with miragen's own resolver, so
+the canonical document and its SHA-256 are the same as anywhere else. No
+agent needs to run. It settles the delivery:
+
+- `accepted` with `{resolution: resolved, resolved: <the resolver's
+  output, with source_sha256>}`;
+- `accepted` with `{resolution: invalid, errors: [...]}`. An error from the
+  allowlist has the code `spoke_refused`, under which the hub resolves the
+  same document again on request, once the allowlist is wider. The
+  resolver's own verdict has no code and is final;
+- `rejected` when the delivery itself is unusable: a namespace the spoke
+  does not serve for that tenant, or an EDF that is not the one hashed.
+
+Resolving is a pure function of the document. Nothing it names is run,
+fetched or read, and it needs no credential. An EDF, and its resolved form,
+may be at most 256 KiB, the hub's own limit. An EDF may be nested at most 64
+levels deep and have at most 20,000 elements, checked before anything
+validates it; the hub refuses the same when an environment is created. Whatever else goes wrong with
+one is an `invalid`, never an exception in the loop. Errors are cut to 50 of
+300 characters and scrubbed of what looks like a credential. Resolves are
+handled after the other deliveries of a claim.
+
+A `launch` whose payload carries `environment: {edf, resolved_sha256}` is
+re-resolved under the allowlist as it is now, and refused if the EDF is no
+longer allowed, the hash differs, or the agent's own profile names another
+model. The resolved hash goes back as the launch's `snapshot_sha256`.
+
+**What the hash does not say.** The pod runs the profile pinned on the
+workload intent, not the profile the EDF resolves to. The spoke compares the
+two on the model only, as run-launch does; the profile's tools are bounded by
+the pod's network policy and by what the hub checks before it mints a
+credential, not by the `edf` allowlist. A launch without `environment` (an
+older hub), and a `turn`, are not checked against an EDF at all.
+
+The heartbeat advertises the `resolve` capability, and the hub offers
+`resolve` only to a spoke that does.
 
 The file is mounted by the cluster's GitOps. Nothing in it comes from the
 hub.
@@ -191,6 +433,19 @@ hub.
     over.
   - Spoke class config: `model_gateway_url` (https, or http only to a cluster-local Service such as `*.svc.cluster.local`),
     `model_connection`, and `model_token_dir`.
+  - `env` in a class: plain settings every pod of the class starts with, for
+    example `MIRADESIGN_URL` and `ENGINEER_PLUGIN_ON_FIRST_TURN: "1"` for the
+    engineer image. Credential-looking names are refused, and anything the
+    spoke sets itself wins.
+  - `env_certificate_files` in a class: the same, with the value read from a
+    file mounted into the spoke and passed on as base64, for a CA made in the
+    cluster (`ENGINEER_EXTRA_CA_B64: /etc/ca/ca.crt`). The file may hold PEM
+    certificates only. It is read once, when the spoke starts; a file that is
+    missing or holds anything else stops the spoke.
+  - The engineer image is for a class of its own (§ configuration), so no other
+    agent starts from it. It runs as uid and gid 10000 and owns its `/run/engineer`,
+    so its class also needs `run_as_user`, `run_as_group` and `fs_group` 10000
+    (the default is 1000).
   - The gateway URL is checked as a whole string, on the spoke and again in
     the pod: lowercase DNS labels, an optional trailing dot, an optional port
     and a plain path. No userinfo, backslash, percent-escapes, whitespace, non-ASCII
