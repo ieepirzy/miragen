@@ -40,8 +40,10 @@ class FakeKubernetes:
         self.calls: list[tuple[str, str]] = []
         self.created = 0
         # The pods of a deleted Job stay, as they do in a cluster until their
-        # containers have ended. Otherwise they go with it.
+        # containers have ended. Otherwise they go with it. The cluster marks
+        # them as going a moment after the Job is gone.
         self.pods_linger = False
+        self.pods_marked = True
 
     def _parse(self, path: str) -> tuple[str, str]:
         for kind, group in self.KINDS.items():
@@ -94,10 +96,14 @@ class FakeKubernetes:
             return httpx.Response(200, json=obj)
         if request.method == "DELETE":
             gone = store.pop(name, None)
-            if kind == "jobs" and gone is not None and not self.pods_linger:
+            if kind == "jobs" and gone is not None:
                 for pod_name, pod in list(self.objects["pods"].items()):
-                    if pod["metadata"]["ownerReferences"][0]["uid"] == gone["metadata"]["uid"]:
+                    if pod["metadata"]["ownerReferences"][0]["uid"] != gone["metadata"]["uid"]:
+                        continue
+                    if not self.pods_linger:
                         del self.objects["pods"][pod_name]
+                    elif self.pods_marked:
+                        pod["metadata"]["deletionTimestamp"] = "2026-10-23T10:00:00Z"
             return httpx.Response(404 if gone is None else 200, json={})
         raise AssertionError(request.method)
 

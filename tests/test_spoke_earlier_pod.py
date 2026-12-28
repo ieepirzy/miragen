@@ -10,8 +10,8 @@ from uuid import UUID
 import httpx
 import pytest
 
-from miragen.daemon.spawn.base import SpawnOperationFailed
 from miragen.daemon.spoke.agents import AgentClient
+from miragen.daemon.spoke.hub import HubUnavailable
 from miragen.daemon.spoke.loop import Spoke, workload_name
 from tests.test_spoke_pull_mode import World
 
@@ -24,6 +24,7 @@ DELETED = {"desired_state": "deleted", "instance_count": 0}
 def _world() -> tuple[World, dict]:
     """An agent reported `running`, whose pod outlives its Job."""
     world = World()
+    world.spoke.monotonic = lambda: 1000.0
     world.k8s.pods_linger = True
     intent = world.running()
     world.spoke.tick()
@@ -66,6 +67,11 @@ def _new_pod(world: World, intent: dict, **changes) -> None:
                                         "ip": "10.0.0.8", **changes})
 
 
+def _new_pod_ended(world: World, intent: dict) -> None:
+    _new_pod(world, intent, phase="Failed", state={"terminated": {"exitCode": 1}})
+    world.k8s.objects["jobs"][_name(intent)]["status"] = {"failed": 1}
+
+
 def _hosts(world: World) -> list[str]:
     """The pod addresses the spoke's agent calls go to, as they are made."""
     hosts: list[str] = []
@@ -86,9 +92,11 @@ def _restart(world: World) -> None:
     world.spoke._next_resync = float("inf")
 
 
+@pytest.mark.parametrize("marked", [True, False])
 @pytest.mark.parametrize("desired,phase", [(STOPPED, "stopped"), (DELETED, "deleted")])
-def test_the_end_is_confirmed_only_when_the_pod_is_gone(desired, phase):
+def test_the_end_is_confirmed_only_when_the_pod_is_gone(desired, phase, marked):
     world, intent = _world()
+    world.k8s.pods_marked = marked
     _offer(world, intent, 2, desired)
     world.spoke.tick()
     assert world.k8s.objects["jobs"] == {}
@@ -100,19 +108,93 @@ def test_the_end_is_confirmed_only_when_the_pod_is_gone(desired, phase):
     assert (_acked(world), _reports(world, 2)) == ([(1, 1), (2, 2)], [(phase, None)])
 
 
+def _tick(world: World) -> None:
+    """As `run_forever` does it: a hub that is away ends the tick, no more."""
+    try:
+        world.spoke.tick()
+    except HubUnavailable:
+        pass
+
+
+@pytest.mark.parametrize("workload_class,desired,phase", [
+    ("ephemeral", STOPPED, "stopped"), ("ephemeral", DELETED, "deleted"),
+    ("persistent", DELETED, "deleted")])
+@pytest.mark.parametrize("lost", ["observations", "ack"])
+def test_an_end_reaches_a_hub_that_was_away(workload_class, desired, phase, lost):
+    world = World()
+    intent = world.running(workload_class=workload_class)
+    world.spoke.tick()
+    world.hub.fail[lost] = 503
+    world.hub.intents.append({**intent, "generation": 2, **desired})
+    for _ in range(3):
+        _tick(world)
+    if lost == "observations":
+        assert (_acked(world), _reports(world, 2)) == ([(1, 1)], [])
+        _offer(world, intent, 2, desired, attempt=2)
+    assert _reports(world, 2) == [(phase, None)]
+    assert _acked(world)[1:] == [(2, 2 if lost == "observations" else 1)]
+
+
+@pytest.mark.parametrize("desired", [STOPPED, DELETED])
+def test_the_pod_of_a_job_that_outlasts_its_deletion_is_waited_for(desired):
+    """As when a finalizer keeps the Job: its pod is still the Job's own."""
+    world, intent = _world()
+    jobs, delete = world.k8s.objects["jobs"], world.spoke.driver.delete
+    kept = dict(jobs)
+
+    def outlasts(*args, **kwargs):
+        delete(*args, **kwargs)
+        jobs.update(kept)
+
+    world.spoke.driver.delete = outlasts
+    _offer(world, intent, 2, desired)
+    assert (_acked(world), _reports(world, 2)) == ([(1, 1)], [])
+    _pod_goes(world, intent)
+    _offer(world, intent, 2, desired, attempt=2)
+    assert _acked(world)[-1] == (2, 2)
+
+
+@pytest.mark.parametrize("made", [False, True])
+def test_a_stop_before_the_pod_was_seen_is_confirmed_at_the_next_offer(made):
+    """The cluster may make the pod just after its Job was deleted."""
+    world = World()
+    world.k8s.pods_linger = True
+    intent = world.offer()
+    world.spoke.tick()
+    jobs = dict(world.k8s.objects["jobs"])
+    _offer(world, intent, 2, STOPPED)
+    assert (_acked(world), _reports(world, 2)) == ([(1, 1)], [])
+    if made:
+        world.k8s.objects["jobs"].update(jobs)
+        _new_pod(world, intent)
+        world.k8s.objects["jobs"].clear()
+    _offer(world, intent, 2, STOPPED, attempt=2)
+    assert _acked(world)[1:] == ([] if made else [(2, 2)])
+    assert _reports(world, 2) == ([] if made else [("stopped", None)])
+
+
+def test_a_stop_that_the_cluster_refuses_says_so():
+    world, intent = _world()
+    world.k8s_fail.add("/jobs")
+    _offer(world, intent, 2, STOPPED)
+    assert (_acked(world), _reports(world, 2)) == ([(1, 1)], [("apply_failed", None)])
+
+
+@pytest.mark.parametrize("desired,phase", [(NEXT, "pending"), (STOPPED, "stopped")])
 @pytest.mark.parametrize("ended", ["Succeeded", "Failed"])
-def test_a_pod_that_has_ended_is_not_waited_for(ended):
+def test_a_pod_that_has_ended_is_not_waited_for(ended, desired, phase):
     world, intent = _world()
     world.k8s.objects["pods"][f"{_name(intent)}-pod-uid-1"]["status"]["phase"] = ended
-    _offer(world, intent, 2, STOPPED)
-    assert (_acked(world), _reports(world, 2)) == ([(1, 1), (2, 1)], [("stopped", None)])
+    _offer(world, intent, 2, desired)
+    assert (_acked(world), _reports(world, 2)) == ([(1, 1), (2, 1)], [(phase, None)])
 
 
+@pytest.mark.parametrize("desired", [NEXT, STOPPED])
 @pytest.mark.parametrize("phase", ["Pending", "Unknown"])
-def test_a_pod_that_may_run_or_start_is_waited_for(phase):
+def test_a_pod_that_may_run_or_start_is_waited_for(phase, desired):
     world, intent = _world()
     world.k8s.objects["pods"][f"{_name(intent)}-pod-uid-1"]["status"]["phase"] = phase
-    _offer(world, intent, 2, STOPPED)
+    _offer(world, intent, 2, desired)
     assert (_acked(world), _reports(world, 2)) == ([(1, 1)], [])
 
 
@@ -208,6 +290,43 @@ def test_a_delivery_goes_to_the_new_pod_only():
     assert world.hub.settles[-1][1]["status"] == "accepted"
 
 
+def _launched(world: World, intent: dict) -> None:
+    """A run whose first event the hub has, and which has finished since."""
+    world.deliver(intent, kind="launch")
+    world.agent.events = [{"seq": 1, "type": "turn.started"}]
+    world.spoke.tick()
+    world.agent.events.append({"seq": 2, "type": "turn.completed"})
+    world.agent.status = "succeeded"
+
+
+@pytest.mark.parametrize("desired", [NEXT, STOPPED, DELETED])
+def test_a_job_goes_only_after_its_runs_last_events_were_relayed(desired):
+    world, intent = _world()
+    _launched(world, intent)
+    job = world.k8s.objects["jobs"][_name(intent)]
+    world.agent.raise_on = {"/events": httpx.ReadTimeout}
+    _offer(world, intent, 2, desired)
+    assert world.k8s.objects["jobs"].get(_name(intent)) is job  # its agent may answer yet
+    world.agent.raise_on = {}
+    _offer(world, intent, 2, desired, attempt=2)
+    assert world.k8s.objects["jobs"].get(_name(intent)) is not job
+    assert [e["seq"] for _, page in world.hub.pages for e in page["events"]["events"]] == [1, 2]
+    assert world.hub.pages[-1][1]["run"]["status"] == "succeeded"
+    assert world.spoke.runs == {}
+
+
+def test_a_generation_that_waits_keeps_its_own_runs():
+    """They belong to its own pod, and it goes on."""
+    world, intent = _world()
+    _offer(world, intent, 2, NEXT)
+    _new_pod(world, intent)
+    world.deliver(intent, kind="launch")
+    world.agent.events = [{"seq": 1, "type": "turn.started"}]
+    world.spoke.tick()
+    _offer(world, intent, 2, NEXT, attempt=2)
+    assert len(world.spoke.runs) == 1
+
+
 def test_nothing_else_waits_for_the_pod():
     world, intent = _world()
     other = world.offer()
@@ -243,8 +362,7 @@ def test_a_restarted_spoke_waits_too(desired):
 def test_a_generation_that_ended_while_it_waited_is_not_started_again():
     world, intent = _world()
     _offer(world, intent, 2, NEXT)
-    _new_pod(world, intent, phase="Failed", state={"terminated": {"exitCode": 1}})
-    world.k8s.objects["jobs"][_name(intent)]["status"] = {"failed": 1}
+    _new_pod_ended(world, intent)
     world.spoke.tick()
     assert _reports(world, 2) == []  # `failed` would say that nothing runs
     _pod_goes(world, intent)
@@ -254,7 +372,79 @@ def test_a_generation_that_ended_while_it_waited_is_not_started_again():
     _offer(world, intent, 2, NEXT, attempt=2)
     assert (_acked(world)[-1], _jobs_created(world)) == ((2, 2), 2)
     assert _reports(world, 2) == [("failed", "new")]
+    assert (world.k8s.objects["jobs"], world.spoke.pod_waits) == ({}, {})
+
+
+@pytest.mark.parametrize("cause", ["restart", "failed read"])
+def test_it_is_not_started_again_either_when_the_spoke_forgot_or_missed_the_wait(cause):
+    world, intent = _world()
+    if cause == "failed read":
+        world.k8s_fail.add("/pods")
+    _offer(world, intent, 2, NEXT)
+    world.k8s_fail.clear()
+    _new_pod_ended(world, intent)
+    _pod_goes(world, intent)
+    if cause == "restart":
+        _restart(world)
+    world.spoke.tick()
+    world.spoke.tick()
+    _offer(world, intent, 2, NEXT, attempt=2)
+    assert _reports(world, 2) == [("failed", "new")]
+    assert (_acked(world)[-1], _jobs_created(world)) == ((2, 2), 2)
     assert world.k8s.objects["jobs"] == {}
+
+
+def test_a_late_acknowledgement_of_the_earlier_generation_is_not_its_own():
+    world = World()
+    world.k8s.pods_linger = True
+    world.hub.fail["ack"] = [503, 503]
+    intent = world.offer()
+    _tick(world)
+    world.k8s.add_pod(_name(intent), phase="Running", state=RUNNING)
+    world.hub.intents.append({**intent, "generation": 2, **NEXT})
+    _tick(world)
+    _tick(world)
+    assert _acked(world) == [(1, 1)]
+    _new_pod_ended(world, intent)
+    _pod_goes(world, intent)
+    world.spoke.tick()
+    world.spoke.tick()
+    assert _reports(world, 2) == [("failed", "new")]
+    assert len(world.k8s.objects["jobs"]) == 1
+
+
+def test_after_a_restart_an_ended_job_goes_once_the_hub_would_have_offered_it():
+    """Its ConfigMap does not go with the Job, so its TTL is not enough."""
+    world, _ = _world()
+    now = [1000.0]
+    world.spoke.monotonic = lambda: now[0]
+    _restart(world)
+    (job,) = world.k8s.objects["jobs"].values()
+    job["status"] = {"failed": 1}
+    now[0] += 119
+    world.spoke.tick()
+    assert _reports(world, 1)[-1] == ("failed", "pod-uid-1")
+    assert len(world.k8s.objects["jobs"]) == 1
+    now[0] += 1
+    world.spoke.tick()
+    assert (world.k8s.objects["jobs"], world.k8s.objects["configmaps"]) == ({}, {})
+
+
+def test_every_offer_starts_that_time_anew():
+    world, intent = _world()
+    now = [1000.0]
+    world.spoke.monotonic = lambda: now[0]
+    _restart(world)
+    _offer(world, intent, 2, NEXT)
+    for attempt in (2, 3):
+        now[0] += 100
+        _offer(world, intent, 2, NEXT, attempt=attempt)
+    _new_pod_ended(world, intent)
+    _pod_goes(world, intent)
+    now[0] += 100
+    world.spoke.tick()
+    assert _reports(world, 2)[-1] == ("failed", "new")
+    assert len(world.k8s.objects["jobs"]) == 1
 
 
 @pytest.mark.parametrize("desired,phase", [(NEXT, "pending"), (STOPPED, "stopped")])
@@ -277,23 +467,21 @@ def test_a_new_generation_past_its_deadline_is_still_refused():
     assert (_acked(world)[-1], _reports(world, 2)) == ((2, 1), [("refused", None)])
 
 
-def test_a_second_offer_that_fails_does_not_hide_the_phase_for_good():
+def test_a_job_is_never_made_again_for_an_offer_after_its_deadline():
+    """On a lost node for days: its Job ended, and the TTL removed it."""
     world, intent = _world()
     _offer(world, intent, 2, NEXT)
-    _new_pod(world, intent)
+    for attempt in range(2, 5):
+        world.k8s.objects["jobs"].clear()
+        world.hub.now += timedelta(days=3)
+        _offer(world, intent, 2, NEXT, attempt=attempt)
+    assert _jobs_created(world) == 2
     _pod_goes(world, intent)
     world.spoke.tick()
-    assert _reports(world, 2) == [("running", "new")]
-    apply = world.spoke.driver.apply
-
-    def fails(workload):
-        raise SpawnOperationFailed("injected")
-
-    world.spoke.driver.apply = fails
-    _offer(world, intent, 2, NEXT, attempt=2)
-    world.spoke.driver.apply = apply
-    _offer(world, intent, 2, NEXT, attempt=3)
-    assert _reports(world, 2)[1:] == [("apply_failed", None), ("running", "new")]
+    _offer(world, intent, 2, NEXT, attempt=5)
+    assert (_acked(world)[-1], _jobs_created(world)) == ((2, 5), 2)
+    assert _reports(world, 2) == [("apply_failed", None), ("absent", None)]
+    assert world.spoke.workloads == {}
 
 
 def test_the_model_token_is_still_refreshed_after_a_second_offer():
@@ -337,3 +525,20 @@ def test_a_persistent_workload_is_confirmed_without_a_look_at_its_pods(desired):
     world.k8s_fail.add("/pods")
     _offer(world, intent, 2, desired)
     assert _acked(world)[-1] == (2, 1)
+
+
+def test_a_persistent_workload_is_still_applied_at_every_offer():
+    world = World()
+    intent = world.running(workload_class="persistent", deadline_at=None)
+    world.k8s.objects["statefulsets"].clear()
+    _offer(world, intent, 1, NEXT, attempt=2)
+    assert list(world.k8s.objects["statefulsets"]) == [_name(intent)]
+
+
+def test_a_persistent_workload_that_is_gone_is_absent_at_once():
+    world = World()
+    world.running(workload_class="persistent", deadline_at=None)
+    _restart(world)
+    world.k8s.objects["statefulsets"].clear()
+    world.spoke.tick()
+    assert _reports(world, 1)[-1] == ("absent", None)

@@ -546,6 +546,12 @@ class KubernetesWorkloadDriver:
     def _pods(self, namespace: str, name: str) -> list[dict]:
         return self._list(namespace, "pods", f"{WORKLOAD_LABEL}={name}")
 
+    def live_pods(self, namespace: str, name: str) -> tuple[str, ...]:
+        """The workload's pods that have not ended, by name, whichever Job
+        they belong to. A Job can outlast its deletion too."""
+        return tuple(pod["metadata"]["name"] for pod in self._pods(namespace, name)
+                     if not _ended(pod))
+
     def status(self, namespace: str, name: str, workload_class: str) -> WorkloadStatus:
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
         unit = self._get(namespace, kind, name)
