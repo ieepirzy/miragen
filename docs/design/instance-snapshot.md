@@ -222,3 +222,23 @@ memory packet the run was given**. Whoever redacts a snapshot must treat
 - Another harness's own session files.
 - Any claim to be the only live copy. Whoever resumes one elsewhere must stop the
   original first (#177).
+
+## Side question, fork, rotation, move
+
+| | Side question (#267) | Fork (#267) | Rotation (#272) | Move (#177) |
+|---|---|---|---|---|
+| What it is | ask about a copy | a second conversation | the same instance, new context | the same instance, another runtime |
+| Original goes on | yes | yes | no, its context is closed | no |
+| Identity | none, thrown away | new uid, epoch 1, "forked from" | the same | the same, next epoch |
+| Gets | the snapshot | the snapshot, and files if wanted | a bounded handoff, **not** the messages | the stored files as they are, and everything else here |
+| Tools | none | as the profile says | as before | as before |
+| Budget and records | charged to the instance | starts its own; the original's are not copied | go on; a rotation resets nothing | go with it |
+| Needs the original to stop | no | no | yes, between turns | yes, for good |
+| Needs a grant | no | no | no | yes |
+
+All four read the same stored conversation. The first two through the shared
+snapshot, so that they agree on where a conversation can be cut. A move cuts
+nothing.
+
+If two copies of a conversation go on, one of them is a fork. A bundle says
+`move`, and nothing but its grant can start it.

@@ -269,7 +269,7 @@ async def test_a_day_gives_one_report_whatever_else_is_in_the_way(world):
 
 
 HELD = ("[a] scheduled run skipped: the daily token budget is held for running runs "
-        "(15 spent and 85 held, of 100); a later try can start once one has ended.")
+        "(15 spent and 85 held, of 100); a later try can start once they have ended.")
 SPENT = "[a] scheduled run skipped: daily token budget exceeded (115/100)."
 
 
@@ -286,6 +286,22 @@ async def test_a_skip_says_whether_the_budget_is_spent_or_held(world, caplog):
     assert await app_module.run_agent_scheduled("tick") is app_module.SkippedRun.OVER_BUDGET
     assert world.told == [HELD, SPENT]
     assert "daily token budget exceeded (115/100)" in caplog.text
+
+
+async def test_a_budget_spent_to_the_last_token_is_spent(world):
+    world.spend(100)
+    await world.book(in_minutes=0)
+    await world.fired()
+    assert world.told == ["[a] scheduled run skipped: daily token budget exceeded (100/100)."]
+    assert world.next_fire() >= next_reset()
+
+
+async def test_midnight_cannot_fall_between_the_two_numbers(world, monkeypatch):
+    """Summed twice, a spent budget became "0 spent and 120 held"."""
+    sums = iter([120, 0])
+    monkeypatch.setattr(app_module, "tokens_used_since", lambda *_args: next(sums))
+    await app_module.run_agent_scheduled("tick")
+    assert world.told == ["[a] scheduled run skipped: daily token budget exceeded (120/100)."]
 
 
 async def test_a_wakeup_that_was_held_still_reports_that_the_budget_is_spent(world):

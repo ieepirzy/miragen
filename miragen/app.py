@@ -987,15 +987,6 @@ def _daily_budget() -> tuple[int, int, int] | None:
     return spent, held, limit
 
 
-def _daily_budget_status() -> tuple[int, int] | None:
-    """(used, limit) today: what is held for running runs counts as used."""
-    budget = _daily_budget()
-    if budget is None:
-        return None
-    spent, held, limit = budget
-    return spent + held, limit
-
-
 async def _notify_budget_exceeded(why: str) -> None:
     """Dispatch through on_complete.notify only — this isn't a run output, just a heads-up."""
     if not _profile or not _profile.on_complete or not _profile.on_complete.notify:
@@ -1004,12 +995,6 @@ async def _notify_budget_exceeded(why: str) -> None:
     handler = handlers.get(_profile.on_complete.notify)
     if handler is not None:
         await handler(_profile.name, f"[{_profile.name}] scheduled run skipped: {why}.")
-
-
-def _tokens_spent_on_day_of(moment: datetime) -> int:
-    """What the runs of that UTC day have recorded so far; nothing held for running ones."""
-    midnight = moment.replace(hour=0, minute=0, second=0, microsecond=0)
-    return tokens_used_since(_run_store, midnight, budget_model(_profile))
 
 
 class SkippedRun(Enum):
@@ -1046,24 +1031,23 @@ async def run_agent_scheduled(
     assert _profile is not None
     logger.info(f"[{_profile.name}] scheduled run triggered ({trigger})")
 
-    budget = _daily_budget_status()
-    if budget is not None and budget[0] >= budget[1]:
-        used, limit = budget
-        spent = _tokens_spent_on_day_of(datetime.now(timezone.utc))
-        held = spent < limit
+    budget = _daily_budget()
+    if budget is not None and budget[0] + budget[1] >= budget[2]:
+        spent, held, limit = budget
+        only_held = spent < limit
         why = (
             f"the daily token budget is held for running runs ({spent} spent and "
-            f"{used - spent} held, of {limit}); a later try can start once one has ended"
-            if held
-            else f"daily token budget exceeded ({used}/{limit})"
+            f"{held} held, of {limit}); a later try can start once they have ended"
+            if only_held
+            else f"daily token budget exceeded ({spent + held}/{limit})"
         )
         logger.warning(f"[{_profile.name}] {why} — skipping scheduled run")
-        if _profile.limits.on_exceeded == "notify" and (notify_held or not held):
+        if _profile.limits.on_exceeded == "notify" and (notify_held or not only_held):
             try:
                 await _notify_budget_exceeded(why)
             except Exception as e:
                 logger.error(f"[{_profile.name}] budget-exceeded notify failed: {e}", exc_info=True)
-        return SkippedRun.BUDGET_HELD if held else SkippedRun.OVER_BUDGET
+        return SkippedRun.BUDGET_HELD if only_held else SkippedRun.OVER_BUDGET
 
     try:
         release = _acquire_run_slot(instance)
@@ -1237,13 +1221,11 @@ async def _run_managed_schedule(
 
 def _next_try(skipped: SkippedRun, now: datetime) -> datetime:
     """When a skipped one-shot is worth trying again."""
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    if (
-        skipped is SkippedRun.OVER_BUDGET
-        # Asked again: a new day may have begun since.
-        and _tokens_spent_on_day_of(now) >= _profile.limits.tokens_per_day
-    ):
-        return today + timedelta(days=1, seconds=random.uniform(0, ONE_SHOT_RESET_SPREAD_S))
+    if skipped is SkippedRun.OVER_BUDGET:
+        spent, _held, limit = _daily_budget()  # asked again: a new day may have begun since
+        if spent >= limit:
+            today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            return today + timedelta(days=1, seconds=random.uniform(0, ONE_SHOT_RESET_SPREAD_S))
     # A run is in the way. Spread, or every try could meet the same point of
     # a recurring run.
     return now + ONE_SHOT_RETRY * random.uniform(0.5, 1.5)
@@ -1955,7 +1937,7 @@ def _raise_if_daily_budget_exceeded() -> None:
     in_the_way = ""
     if spent < limit:
         in_the_way = (f", {held} of them held for running runs: "
-                      "a retry can work once one has ended")
+                      "a retry can work once they have ended")
     raise HTTPException(
         status_code=429,
         detail=f"daily token budget exceeded ({spent + held}/{limit} tokens{in_the_way}), "

@@ -477,9 +477,9 @@ At least one of `tokens_per_run` / `tokens_per_day` must be set — an empty `li
 
 - **`tokens_per_run`** caps a run's [budget tokens](#what-a-budget-token-is), checked by the in-flight reserve; the model tier also wires it into PydanticAI's `UsageLimits(total_tokens_limit=...)`, whose total counts cache reads in full. Exceeding it ends the run with PydanticAI's own usage-limit error; the [run record](#run-records) is written with `status: failed`, `exit_reason: usage_limit` and that error as `error`.
 - **`tokens_per_day`** is a rolling UTC-day sum of budget tokens across this agent's run records, failed and stopped runs included (a run with no recorded usage — e.g. one that failed before the model responded — counts as 0, not unbounded). Checked before every run starts:
-  - A cron/interval/startup run over budget is **skipped**, with a log line. If `on_exceeded: notify`, the `on_complete.notify` handler fires with a budget-exceeded message (not `log_to` or `post_to` — there's no run output to log).
+  - A cron/interval/startup run over budget is **skipped**, with a log line. If `on_exceeded: notify`, the `on_complete.notify` handler fires with a message that says whether the budget is spent or only held for running runs (not `log_to` or `post_to` — there's no run output to log).
   - `POST /run`, `/run/async`, `/run/stream`, `/runs` and `/instances/{name}/turns` return `429` with the used/limit counts and the UTC reset time in the message.
-  - A running run holds `tokens_per_run` of the day's budget until it ends, and without `tokens_per_run` all that is left. So what is left of the day divided by `tokens_per_run`, rounded up, is how many runs can go at once. A `429` for that reason says how many tokens are held: a retry can work once a run has ended.
+  - A running run holds `tokens_per_run` of the day's budget until it ends, and without `tokens_per_run` all that is left. So what is left of the day divided by `tokens_per_run`, rounded up, is how many runs can go at once. A `429` for that reason says how many tokens are held: a retry can work once those runs have ended.
   - The budget resets at UTC midnight — yesterday's records never count against today.
 
 #### What a budget token is
