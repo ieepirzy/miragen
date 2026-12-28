@@ -28,6 +28,9 @@ class ApprovalRequest(BaseModel):
     tool_name: str
     tool_args: dict
     request_id: str  # uuid4
+    # What the call leaves out, with the values the tool will take for it. Only when
+    # there is any and the harness knows it.
+    tool_defaults: dict | None = Field(default=None, exclude_if=lambda v: not v)
 
 
 class ApprovalResponse(BaseModel):
@@ -1390,6 +1393,8 @@ class NativeSpec(_ProfileModel):
         default=None, description="Reasoning effort, unless the run asks for another.")
     # `plugins` before ${VAR} was filled in, from load_profile: what may be logged.
     _written: Optional[dict[str, Any]] = PrivateAttr(default=None)
+    # ... and which of its settings take something from the environment, by plugin.
+    _from_env: dict[str, list[str]] = PrivateAttr(default_factory=dict)
 
     @field_validator("plugins", mode="before")
     @classmethod

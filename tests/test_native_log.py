@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import resource
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,8 +18,10 @@ from pathlib import Path
 
 import pytest
 
+import miragen.app as app_module
 from miragen.factory import register_approval_handler
 from miragen.harness.base import InstanceBusyError, TurnStopped
+from miragen.harness.native import harness as harness_module
 from miragen.harness.native import log as logs
 from miragen.harness.native import loop
 from miragen.harness.native.api import Answer, Call
@@ -511,6 +514,124 @@ async def test_what_is_known_of_a_session_is_not_read_again(agent, monkeypatch):
     await agent.run(reply("one"))
     monkeypatch.setattr(logs, "read", lambda path: fail(AssertionError("read again")))
     assert agent.harness.session_info("a")["turns"] == 1
+
+
+def slow_to_read(monkeypatch, opening: threading.Event, seconds: float = 0.4) -> None:
+    real = logs.lines
+
+    def slowly(data, name):
+        opening.set()
+        time.sleep(seconds)
+        return real(data, name)
+    monkeypatch.setattr(logs, "lines", slowly)
+
+
+async def test_a_long_log_does_not_hold_up_the_others(agent, monkeypatch):
+    """The event loop serves them all, and they ask about this session meanwhile."""
+    agent.hook("input.received", lambda s, e: Answer(state=(s or 0) + 1), name="count",
+               scope="session")
+    await agent.run(reply("one"))
+    before, opening, standstill = agent.harness.session_info("a"), threading.Event(), 0.0
+    agent.harness.served.mark("a", "native", 1)
+    slow_to_read(monkeypatch, opening)
+    during = []
+
+    async def think(request):
+        during.append(agent.harness.session_info("a"))
+        return reply("two")
+    turn, asked = asyncio.create_task(agent.run(think)), []
+    while not turn.done():
+        began = time.monotonic()
+        if opening.is_set():
+            asked.append((agent.harness.session_info("a"), agent.harness.session_seq("a")))
+        await asyncio.sleep(0.005)
+        standstill = max(standstill, time.monotonic() - began)
+    assert standstill < 0.2 and len(asked) > 20
+    assert asked[0] == (before, 1) and before["turns"] == 1
+    [now] = during  # from the log that is open, not from a file that is as it was before
+    assert (now["turns"], now["plugins"]["count"]) == (2, 2)
+    assert agent.harness.session_info("a")["turns"] == 2
+
+
+async def test_a_log_that_is_not_known_yet_is_read_once_and_in_a_thread(agent, monkeypatch):
+    """After a restart. What a file beside the log says is not believed: a tool can
+    have a shell."""
+    agent.hook("input.received", lambda s, e: Answer(state=50), name="spent", scope="session")
+    await agent.run(reply("one"))
+    agent.restart()
+    monkeypatch.setattr(app_module, "_harness", agent.harness)
+    for path in agent.folder.glob("*.json"):
+        path.unlink()
+    read, real = [], logs.read
+    monkeypatch.setattr(logs, "read", lambda path: read.append(threading.current_thread()) or
+                        real(path))
+    for _ in range(2):
+        info = await app_module._session_of("a")
+        assert (info["turns"], info["plugins"]) == (1, {"spent": 50})
+    assert len(read) == 1 and read[0] is not threading.main_thread()
+    assert sorted(p.name for p in agent.folder.iterdir()) == [
+        "files", "lock", "log-0001.jsonl", "plugins"]
+
+
+async def test_a_session_that_is_being_read_for_the_first_time_says_so(agent, monkeypatch):
+    await agent.run(reply("one"))
+    agent.restart()
+    agent.harness
+    opening = threading.Event()
+    slow_to_read(monkeypatch, opening)
+    turn = asyncio.create_task(agent.run(reply("two")))
+    while not opening.is_set():
+        await asyncio.sleep(0.005)
+    began = time.monotonic()
+    assert agent.harness.session_info("a")["error"] == "the session's log is being read"
+    assert time.monotonic() - began < 0.2
+    await turn
+    assert "error" not in agent.harness.session_info("a")
+
+
+async def test_the_number_of_a_session_is_not_read_from_its_log(agent, monkeypatch):
+    """An upstream with `bridge_session` asks for it at each call."""
+    assert agent.harness.session_seq("a") == 1
+    await agent.run(reply("one"))
+    await agent.harness.rotate("a")
+    monkeypatch.setattr(logs, "lines", lambda data, name: fail(AssertionError("read")))
+    assert agent.harness.session_seq("a") == 2
+    agent.harness.served.mark("a", "another", 5)
+    assert agent.harness.session_seq("a") == 6
+
+
+async def test_a_rotation_first_ends_what_a_crash_left_open(agent):
+    """The new log knows nothing of a reservation the old one still holds."""
+    ends = []
+    agent.hook("turn.finished", lambda s, e: ends.append((e.run_id, e.reason)), name="end")
+    await agent.run(reply("", call("pay", amount=5)), reply("ok"))
+    old = cut_after(agent, lambda r: r["k"] == "started")
+    agent.restart()
+    agent.ended.clear(), ends.clear()
+    assert (await agent.harness.rotate("a"))["seq"] == 2
+    assert agent.ended == [("c1", "unknown")] and ends == [("r1", "interrupted")]
+    assert "end" in old.read_text().splitlines()[-1] and agent.ran == [5]
+    await agent.run(reply("new"))
+    assert agent.sent() == ["go"] and agent.ended == [("c1", "unknown")]
+
+
+async def test_a_rotation_waits_only_so_long_for_the_hooks(agent, monkeypatch):
+    monkeypatch.setattr(harness_module, "ENDING_S", 0.2)
+    await agent.run(reply("", call("pay", amount=5)), reply("ok"))
+    cut_after(agent, lambda r: r["k"] == "started")
+    agent.hook("tool.finished", lambda s, e: time.sleep(3), timeout_s=5)
+    agent.restart()
+    agent.harness
+    async with asyncio.timeout(1.5):
+        assert (await agent.harness.rotate("a"))["seq"] == 2
+
+
+async def test_a_session_another_process_deleted_starts_again(agent):
+    """What this one knew of its log was about another log."""
+    await agent.run(reply("one"))
+    shutil.rmtree(agent.folder)
+    assert (await agent.run(reply("two"))).output == "two"
+    assert agent.sent() == ["go"]
 
 
 def fail(error):

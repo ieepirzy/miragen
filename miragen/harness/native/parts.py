@@ -6,8 +6,10 @@ profile: see miragen/plugins.py for the rules every level shares.
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import inspect
+import logging
 import re
 import typing
 from collections.abc import Callable, Mapping
@@ -26,6 +28,8 @@ from miragen.harness.native.api import (
 )
 from miragen.models import AgentProfile, NativeSpec
 from miragen.plugins import Found, Plugin, PluginError, bounded, find, settings_of
+
+logger = logging.getLogger("miragen.native")
 
 NAME = "native"
 GROUP = "miragen.native"
@@ -83,6 +87,7 @@ class Parts:
     effort: str | None = None  # the profile's
     plugins: list[Found] = field(default_factory=list)
     settings: dict[str, Any] = field(default_factory=dict)  # name -> as the profile's file has them
+    from_env: dict[str, list[str]] = field(default_factory=dict)  # name -> which of them hold a ${...}
     model: Callable[..., Any] | None = None
     tools: dict[str, PluginTool] = field(default_factory=dict)
     prompts: list[tuple[int, str, str]] = field(default_factory=list)  # order, plugin, text
@@ -92,9 +97,21 @@ class Parts:
 
     def described(self) -> dict[str, Any]:
         """The enabled plugins, for the log. A setting is shown as it is written in
-        the profile: a `${KEY}` in it stays a name."""
-        return {p.plugin.name: {"version": p.version, "settings": self.settings[p.plugin.name]}
+        the profile: a `${KEY}` in it stays a name. What it stood for is recorded
+        nowhere, so the settings it was in are named."""
+        return {p.plugin.name: {"package": p.package, "version": p.version,
+                                "settings": self.settings[p.plugin.name],
+                                "from_env": self.from_env[p.plugin.name]}
                 for p in self.plugins}
+
+    def close(self) -> None:
+        """For parts that no agent will use: what the plugins registered with
+        `on_close` runs here, each for at most as long as loading may take."""
+        for name, fn in self.closers:
+            try:
+                bounded(lambda: _finished(fn), f"plugin '{name}': closing it")
+            except PluginError as exc:
+                logger.warning("%s", exc)
 
     def system(self, instructions: str) -> str:
         """The system text: prompts of a negative order, the profile's
@@ -141,21 +158,41 @@ def load(profile: AgentProfile, home: Path, *, builtins_only: bool = False) -> P
     assert profile.spec is not None
     native = native_spec(profile)
     parts = Parts(facts_of(profile, home), native.effort)
+    try:
+        _fill(parts, profile, native, builtins_only)
+    except BaseException:
+        parts.close()
+        raise
+    parts.views.sort(key=lambda v: v[:2])
+    return parts
+
+
+def _fill(parts: Parts, profile: AgentProfile, native: NativeSpec, builtins_only: bool) -> None:
     left_out = False
     for name, given in enabled(profile).items():
         if builtins_only and name not in BUILTINS:
             left_out = True
             continue
         found = find(GROUP, name, BUILTINS)
-        registrar = _Registrar(parts, found.plugin, given)
-        bounded(lambda: found.plugin.register(registrar), f"plugin '{name}': registering it")
-        registrar.closed = True
+
+        def register() -> _Registrar:
+            registrar = _Registrar(parts, found.plugin, given)  # reads the settings
+            found.plugin.register(registrar)
+            return registrar
+        bounded(register, f"plugin '{name}': registering it").closed = True
         parts.plugins.append(found)
         parts.settings[name] = _as_written(native, name, given)
+        parts.from_env[name] = native._from_env.get(name, [])
     if not left_out:
         _check_complete(parts)
-    parts.views.sort(key=lambda v: v[:2])
-    return parts
+
+
+def _finished(fn: Callable[[], Any]) -> None:
+    """`fn`, plain or async, to its end, in a thread without an event loop."""
+    async def wait(value: Any) -> None:
+        await value
+    if inspect.isawaitable(value := fn()):
+        asyncio.run(wait(value))
 
 
 def _as_written(native: NativeSpec, name: str, given: Mapping[str, Any]) -> dict[str, Any]:

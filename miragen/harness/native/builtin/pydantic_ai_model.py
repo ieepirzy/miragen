@@ -10,8 +10,10 @@ harness then undoes the edit (`RequestRejected`).
 from __future__ import annotations
 
 import json
+import os
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -23,6 +25,7 @@ from pydantic_ai.exceptions import ContentFilterError, ModelAPIError, ModelHTTPE
 from pydantic_ai.models import Model, ModelRequestParameters, infer_model
 from pydantic_ai.tools import ToolDefinition
 
+from miragen.credentials import PROVIDER_CREDENTIAL_ENV
 from miragen.harness.native.api import (
     API, BaseModel, CallUsage, ContextFull, Facts, Message, ModelError, ModelReply, ModelRequest,
     Plugin, PluginError, Registrar, RequestRejected, ToolCall, Unavailable, api_key,
@@ -64,45 +67,65 @@ def _register(r: Registrar) -> None:
 
 
 def _asking(settings: Settings, facts: Facts) -> Callable[[ModelRequest], Awaitable[ModelReply]]:
-    made: list[Model] = []  # with the first request: checking a profile needs no key
+    made: list[tuple[Model, list[str]]] = []  # with the first request: a check needs no key
     options = _options(facts)
 
     async def ask(request: ModelRequest) -> ModelReply:
         if not made:
-            made.append(_model(settings, request.model))
+            keys = _keys(settings, request.model)
+            made.append((_model(settings, request.model, keys), keys))
+        model, keys = made[0]
         try:
             response = await model_request(
-                made[0], _messages(request),
+                model, _messages(request),
                 model_settings=options | ({"thinking": request.effort} if request.effort else {}),
                 model_request_parameters=ModelRequestParameters(function_tools=[
                     ToolDefinition(name=t.name, description=t.description or None,
                                    parameters_json_schema=t.parameters) for t in request.tools]))
+        # Some servers repeat the key they were given. `from None`: a cause would be
+        # printed with its text.
         except ContentFilterError as exc:
-            return ModelReply(text=str(exc), finish="refused")
+            return ModelReply(text=_without(keys, exc), finish="refused")
         except ModelHTTPError as exc:
+            says = _without(keys, exc)
             if exc.status_code in (408, 409, 429) or exc.status_code >= 500:
-                raise Unavailable(str(exc)) from exc
-            if exc.status_code == 413 or (exc.status_code == 400 and _TOO_LONG.search(str(exc))):
-                raise ContextFull(str(exc)) from exc
+                raise Unavailable(says) from None
+            if exc.status_code == 413 or (exc.status_code == 400 and _TOO_LONG.search(says)):
+                raise ContextFull(says) from None
             if exc.status_code in (400, 422):
-                raise RequestRejected(str(exc)) from exc
-            if exc.status_code in (401, 403):  # some servers repeat the key they were given
+                raise RequestRejected(says) from None
+            if exc.status_code in (401, 403):  # or repeat a part of it
                 raise ModelError(f"the provider refused the key (HTTP {exc.status_code})") from None
-            raise ModelError(str(exc)) from exc
+            raise ModelError(says) from None
         except ModelAPIError as exc:
-            raise Unavailable(str(exc)) from exc
+            raise Unavailable(_without(keys, exc)) from None
         return _reply(response)
 
     return ask
 
 
-def _model(settings: Settings, name: str) -> Model:
+def _keys(settings: Settings, name: str) -> list[str]:
+    """What the provider may be given as a key."""
     if settings.base_url is not None:
-        return endpoint_model(name, settings.base_url, api_key(settings.api_key_env))
+        return [api_key(settings.api_key_env)]
+    known = PROVIDER_CREDENTIAL_ENV.get(name.partition(":")[0], ())
+    return [os.environ[variable] for variable in known if os.environ.get(variable)]
+
+
+def _without(keys: Iterable[str], exc: Exception) -> str:
+    says = str(exc)
+    for key in keys:
+        says = says.replace(key, "[the key]")
+    return says
+
+
+def _model(settings: Settings, name: str, keys: list[str]) -> Model:
+    if settings.base_url is not None:
+        return endpoint_model(name, settings.base_url, keys[0])
     try:
         return infer_model(name)
     except Exception as exc:  # no key, or no such provider: each client has its own error
-        raise ModelError(str(exc)) from None
+        raise ModelError(_without(keys, exc)) from None
 
 
 def _options(facts: Facts) -> dict[str, Any]:
@@ -144,11 +167,21 @@ def _response(m: Message) -> pai.ModelResponse:
     if m.raw_kind != RAW_KIND:
         text: list[pai.ModelResponsePart] = [pai.TextPart(m.text)] if m.text else []
         return pai.ModelResponse(timestamp=_NO_TIME, parts=[*text, *(
-            pai.ToolCallPart(tool_name=c.name, args=c.written if c.args is None else c.args,
-                             tool_call_id=c.id) for c in m.calls)])
+            pai.ToolCallPart(tool_name=c.name, args=_as_object(c), tool_call_id=c.id)
+            for c in m.calls)])
     response = pai.ModelMessagesTypeAdapter.validate_python([m.raw])[0]
     assert isinstance(response, pai.ModelResponse)
-    return response
+    calls = iter(m.calls)  # made of these parts, in this order
+    return replace(response, parts=[
+        replace(part, args=_as_object(c))
+        if isinstance(part, pai.ToolCallPart) and (c := next(calls)).args is None else part
+        for part in response.parts])
+
+
+def _as_object(call: ToolCall) -> dict[str, Any]:
+    """The arguments of a call that was cut off, say, are no JSON object. A server that
+    reads the history would refuse it with every request from then on."""
+    return {pai.INVALID_JSON_KEY: call.written} if call.args is None else call.args
 
 
 def _reply(response: pai.ModelResponse) -> ModelReply:

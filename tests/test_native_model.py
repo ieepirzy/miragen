@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -50,7 +51,7 @@ def server(monkeypatch):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["content-length"])).decode()
             httpd.seen.append((self.headers, body))
-            status, answer = httpd.script.pop(0)
+            status, answer = httpd.reads(json.loads(body)) or httpd.script.pop(0)
             data = json.dumps(answer).encode()
             self.send_response(status)
             self.send_header("content-type", "application/json")
@@ -62,7 +63,7 @@ def server(monkeypatch):
         def log_message(self, *args):
             pass
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    httpd.seen, httpd.script = [], []
+    httpd.seen, httpd.script, httpd.reads = [], [], lambda body: None
     httpd.url = f"http://127.0.0.1:{httpd.server_port}"
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
@@ -179,13 +180,25 @@ async def test_a_provider_that_comes_back_is_no_failure(agent, server):
     assert (await run(agent, server, problem(503, "overloaded"), openai("hi"))).output == "hi"
 
 
-async def test_a_server_that_repeats_the_key_does_not_get_it_into_the_log(agent, server, monkeypatch):
-    monkeypatch.setenv("EXAMPLE_API_KEY", OWN_KEY)
-    use(agent, server, OPENAI, api_key_env="EXAMPLE_API_KEY")
-    with pytest.raises(TurnStopped, match="refused the key .HTTP 401.") as stopped:
-        await run(agent, server, problem(401, f"no such key: {OWN_KEY}"))
+@pytest.mark.parametrize("named", [True, False])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 408, 413, 422, 429, 500, 503])
+async def test_a_server_that_repeats_the_key_gets_it_nowhere(agent, server, monkeypatch, status,
+                                                              named):
+    key = OWN_KEY if named else DEFAULT_KEY
+    if named:
+        monkeypatch.setenv("EXAMPLE_API_KEY", OWN_KEY)
+        use(agent, server, OPENAI, api_key_env="EXAMPLE_API_KEY")
+    else:  # the provider's own address and key
+        monkeypatch.setenv("OPENAI_BASE_URL", f"{server.url}/v1")
+        use(agent, server, OPENAI, base_url=None)
+    with pytest.raises(TurnStopped) as stopped:
+        await run(agent, server, *[problem(status, f"no such key: {key}, sorry")] * 2)
+    if status not in (401, 403):
+        assert "no such key: [the key], sorry" in str(stopped.value)
     everything = "".join(p.read_text() for p in agent.folder.rglob("*") if p.is_file())
-    assert OWN_KEY not in everything + str(stopped.value)
+    printed = "".join(traceback.format_exception(stopped.value))
+    assert server.seen[0][0]["authorization"] == f"Bearer {key}"
+    assert key not in everything + printed
 
 
 @pytest.mark.parametrize("settings, says", [
@@ -203,6 +216,40 @@ async def test_arguments_that_are_not_json_come_back_to_the_model(agent, server,
     await run(agent, server, openai(None, ("c1", "shout", written)), openai("sorry"))
     last = json.loads(server.seen[-1][1])["messages"][-1]
     assert last["role"] == "tool" and "not a JSON object" in last["content"]
+
+
+def strict(body):
+    """A server that reads the calls of the conversation, as some do."""
+    for message in body["messages"]:
+        for made in message.get("tool_calls") or []:
+            read = json.loads(made["function"]["arguments"], parse_constant=lambda name: None)
+            if not isinstance(read, dict) or None in read.values():
+                return problem(400, "a call's arguments are not a JSON object")
+
+
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize("written, finish", [
+    ('{"text": "a long fi', "length"), ("[1, 2]", None), ('{"text": NaN}', None), ("", None)])
+async def test_a_call_that_was_written_by_half_does_not_end_the_session(agent, server, written,
+                                                                       finish, edited):
+    if edited:  # sent as text and calls, not in the provider's own form
+        agent.plugin("shorten", lambda r: r.view(shorten_first))
+        agent.restart()
+    good = ("c1", "shout", '{"text": "a"}')
+    server.reads = strict
+    first = openai("Long story.", good, ("c1", "shout", written), finish=finish)
+    for answers in ([first, openai("done")], [openai("two")], [openai("three")]):
+        assert (await run(agent, server, *answers)).output == answers[-1][1][
+            "choices"][0]["message"]["content"]
+    [calls] = [m["tool_calls"] for m in json.loads(server.seen[-1][1])["messages"]
+               if m.get("tool_calls")]
+    assert [json.loads(c["function"]["arguments"]) for c in calls] == [
+        {"text": "a"}, {"INVALID_JSON": written} if written else {}]
+
+
+def shorten_first(view):
+    return [{"id": e.id} | ({"text": "(short)"} if e.text == "Long story." else {})
+            for e in view.entries]
 
 
 # ── replies it did not get itself, or that were edited ───────────────────────
@@ -258,9 +305,7 @@ async def test_a_provider_that_wants_the_signature_back_gets_the_old_reply(agent
     """An edit of the very last reply can cost the signed reasoning that a provider
     wants to see again while a call is open. It refuses, and the edit is undone."""
     use(agent, server, ANTHROPIC)
-    agent.plugin("shorten", lambda r: r.view(lambda view: [
-        {"id": e.id} | ({"text": "(short)"} if e.text == "Long story." else {})
-        for e in view.entries]))
+    agent.plugin("shorten", lambda r: r.view(shorten_first))
     agent.restart()
     result = await run(
         agent, server, thinks("Long story.", "c1", "Zmlyc3Q="),

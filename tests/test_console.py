@@ -114,7 +114,8 @@ async def test_an_older_miragend_means_asking_local_agents_directly():
         if request.url.host == "triage" and path == "/approvals":
             assert request.headers["x-miragen-token"] == "a-tok"
             return httpx.Response(200, json={"approvals": [{"request": {
-                "request_id": "r1", "tool_name": "merge", "tool_args": {}, "agent_name": "triage"},
+                "request_id": "r1", "tool_name": "merge", "tool_args": {}, "agent_name": "triage",
+                "tool_defaults": {"squash": True}},
                 "created_at": "t", "expires_at": "t"}]})
         return httpx.Response(404)
 
@@ -124,6 +125,7 @@ async def test_an_older_miragend_means_asking_local_agents_directly():
     assert [a["id"] for a in data["agents"]] == ["local:triage", "remote:desk"]
     assert [a["can_act"] for a in data["agents"]] == [True, False]
     assert data["approvals"][0]["request_id"] == "r1"
+    assert data["approvals"][0]["tool_defaults"] == {"squash": True}
     assert "prompts" not in data["sessions"][0]
     assert {s["id"]: s["status"] for s in data["sources"]} == {"miragend": "ok", "remote": "ok", "sessions": "ok"}
 

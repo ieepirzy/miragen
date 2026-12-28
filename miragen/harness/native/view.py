@@ -24,8 +24,14 @@ class BadEdit(ValueError):
 _MARK = "miragen-note"
 
 
+# A model reads what only looks like the mark as one too: with a dash of another
+# kind, say, or something invisible in it.
+_LOOKS_LIKE_IT = re.compile(
+    r"[<＜](?=[\W_]{0,9}" + r"[\W_]{0,3}".join("miragennote") + ")", re.IGNORECASE)
+
+
 def _defused(text: str) -> str:
-    return re.sub(rf"<(?=\s*/?\s*{_MARK})", "<_", text, flags=re.IGNORECASE)
+    return _LOOKS_LIKE_IT.sub("<_", text)
 
 
 def _as_note(entry: Entry) -> str:

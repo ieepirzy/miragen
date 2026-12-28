@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import copy
 import contextvars
 import functools
 import inspect
@@ -123,6 +124,7 @@ class _InFlight:
     log: "TurnLog"
     name: str
     arguments: dict
+    defaults: dict | None = None  # what they leave out, for the person who approves
     running: bool = False
     task: "asyncio.Task | None" = None
 
@@ -499,7 +501,8 @@ class ToolGateway:
         token = header[7:] if header.lower().startswith("bearer ") else None
         return await self.call_tool(name, arguments, instance=self.instance_for(token))
 
-    async def call_tool(self, name: str, arguments: dict, *, instance: str | None) -> types.CallToolResult:
+    async def call_tool(self, name: str, arguments: dict, *, instance: str | None,
+                        defaults: dict | None = None) -> types.CallToolResult:
         if instance is None:
             return _error("unknown gateway credential")
         log = self._active.get(instance)
@@ -510,7 +513,7 @@ class ToolGateway:
             return _error(f"this run was stopped; '{name}' was not run")
         # Its own task, so that stopping the run can end the call without
         # touching the MCP request (or codex reader) that carries it.
-        call = _InFlight(log, name, arguments)
+        call = _InFlight(log, name, arguments, defaults)
         call.task = asyncio.create_task(self._serve_call(log, call, instance))
         self._in_flight.add(call)
         try:
@@ -537,7 +540,7 @@ class ToolGateway:
             wait: dict = {"tool": name, "start": time.monotonic()}
             log.approval_waits.append(wait)
             try:
-                response = await decide_approval(self.profile, name, arguments)
+                response = await decide_approval(self.profile, name, arguments, call.defaults)
             except ApprovalDenied as exc:
                 return self._record(log, name, arguments, ok=False, result=_error(str(exc)))
             finally:
@@ -591,7 +594,8 @@ class ToolGateway:
         try:
             with self._bind(run_id, instance):
                 if kind == "local":
-                    return _text_result(await target.fn_tool.run(arguments))
+                    # A copy: a tool that changes it in place would change the record.
+                    return _text_result(await target.fn_tool.run(copy.deepcopy(arguments)))
                 try:
                     return await call()
                 except Exception:
@@ -609,7 +613,6 @@ class ToolGateway:
         """approval_delivery: async. Queue the call and answer at once; the
         approval (POST /approvals/{id}) runs it later with these arguments,
         frozen now, under the asking turn's run id and instance."""
-        import copy
         import uuid
 
         from miragen.broker import get_broker

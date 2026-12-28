@@ -14,8 +14,8 @@ import copy
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable, Container
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Container
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -27,11 +27,11 @@ from miragen.harness.native.api import (
     StepFinished, ToolCall, ToolFinished, ToolSpec, ToolStarting, TurnFinished, TurnFinishing,
     Unavailable, View, cut_middle,
 )
-from miragen.harness.native.hooks import (
-    Hooks, NoAnswer, Notes, Outcome, States, call_plugin, fault, plugin_dir,
-)
+from miragen.harness.native.clock import Clock, Limits, not_stopped
+from miragen.harness.native.hooks import Hooks, Notes, Outcome, States, plugin_dir
 from miragen.harness.native.log import TURN, Log, Stopped
 from miragen.harness.native.parts import EVENTS, Parts
+from miragen.harness.native.running import NoAnswer, call_plugin, fault
 from miragen.harness.native.usage import usage_of
 from miragen.harness.procs import uncancelled
 from miragen.harness.timing import TurnTimer
@@ -51,17 +51,6 @@ ENDING_S = 15.0  # for all hooks after the turn has ended
 Done = tuple[bool, str, Notes]  # a call: whether it went well, what the model reads, notes
 
 
-@dataclass(frozen=True)
-class Limits:
-    turn_s: float
-    steps: int | None = None
-    tokens: int | None = None
-    metered: bool = False  # there is a budget, for the run or for the day
-    calls: int = 64  # run in one reply
-    approval_s: float = 3600  # of waiting for people in a turn that its clock leaves out
-    log_bytes: int = 64_000_000  # of the session's log
-
-
 class Turn:
     """One message, worked on until it is answered or stopped."""
 
@@ -75,7 +64,7 @@ class Turn:
         self.effort, self.on_answer = effort or parts.effort, on_answer
         self.states = States(log, (served.secret_env or {}).values())
         self.hooks = Hooks(parts.hooks, self.states)
-        self.started = time.monotonic()
+        self.clock = Clock(limits, served.approval_waits, profile.approval_timeout_s)
         self.step = 0
         self.usage: list[CallUsage] = []
         self.tools: tuple[ToolSpec, ...] = ()
@@ -91,7 +80,7 @@ class Turn:
         is an answer now, and only the ending is left."""
         reason = "error"
         try:
-            text = await self._in_time(self._work(prompt, context, mirarun))
+            text = await self.clock.in_time(self._work(prompt, context, mirarun))
             reason = "answer"
             self.on_answer()
             return text
@@ -134,6 +123,7 @@ class Turn:
                 return reply.text
 
     def _check_limits(self) -> None:
+        not_stopped()
         if self.limits.steps is not None and self.step >= self.limits.steps:
             raise Stopped("max_steps", f"reached spec.max_steps ({self.limits.steps})")
         if self.limits.tokens is not None and self.spent() >= self.limits.tokens:
@@ -146,11 +136,7 @@ class Turn:
     async def _open(self, prompt: str, context: str | None,
                     mirarun: dict[str, str] | None) -> None:
         self._check_limits()
-        busy = {h.plugin.name for h in self.parts.hooks if h.kind != "observe"} | {
-            t.plugin.name for t in self.parts.tools.values()}
-        for found in self.parts.plugins:
-            self.states.prepare(found.plugin, observes=found.plugin.name not in busy)
-        await self._catch_up()
+        await self.catch_up()
         before = self.log.setup or {}
         setup = {"system": self.system, "plugins": self.parts.described(),
                  "tools": await calls.list_tools(self.gateway, before.get("tools", []))}
@@ -231,6 +217,7 @@ class Turn:
                 ok, text, notes = await self.perform(call)
             self._notes(notes)
             done.append(StepCall(id=call.id, tool=call.name, args=call.args or {}, ok=ok, text=text))
+            not_stopped()
         out = await self.ask_hooks(StepFinished, calls=tuple(done), **self._meter())
         self._notes(out.notes)
         if out.failed:
@@ -255,33 +242,20 @@ class Turn:
         if call.name not in {t.name for t in self.tools}:
             return self._not_asked(call, "there is no such tool")
         try:
-            args = calls.as_read(self.gateway, call.name, call.args)
+            serving = calls.ServedCall(self, call.id, call.name, call.args)
         except ValueError as exc:
             return self._not_asked(call, f"its arguments do not fit: {str(exc)[:2000]}")
-        self.log.append("asked", id=call.id, tool=call.name, args=args)
+        self.log.append("asked", id=call.id, tool=call.name, args=serving.args,
+                        defaults=serving.defaults or None)
         try:
-            before = await self.ask_hooks(ToolStarting, call_id=call.id, tool=call.name, args=args)
+            why = await self._refused(serving)
         except BaseException:  # cancelled, or the log cannot be written
-            self.record(call.name, args, "not_run")
+            self.record(call.name, serving.args, "not_run")
             raise
-        why, args = "", before.event.args
-        if before.failed:
-            why = f"hook '{before.by}' failed, and it has to agree"
-        elif before.deny is not None:
-            why = f"refused by '{before.by}': {before.deny}"
-        elif before.changed_by:
-            try:
-                args = calls.as_read(self.gateway, call.name, args)
-            except ValueError as exc:
-                why = (f"its arguments, as changed by '{before.changed_by[-1]}', do not fit: "
-                       f"{str(exc)[:2000]}")
+        args = serving.args
         if why:
             self.record(call.name, args, "not_run")
             return await self._ended(call, args, "denied", f"Not run: {why}.")
-        serving = calls.ServedCall(self, call.id, call.name, args)
-        if before.changed_by:
-            serving.notes.append((before.changed_by[-1], "The arguments of this call were changed "
-                                  f"to {json.dumps(args, ensure_ascii=False)[:2000]}"))
         recorded = len(self.served.calls)
         try:
             outcome, text = await calls.through_gateway(serving)
@@ -291,6 +265,21 @@ class Turn:
                 self.record(call.name, args, "unknown" if serving.started else "not_run")
         ok, seen, notes = await self._ended(call, args, outcome, text, self.served.calls[-1])
         return ok, seen, [*serving.notes, *notes]
+
+    async def _refused(self, serving: calls.ServedCall) -> str:
+        """Why the hooks do not let a call run, or "". Every one of them judges
+        what the tool gets, also after a change."""
+        out = await self.ask_hooks(ToolStarting, read=serving.read, call_id=serving.id,
+                                   tool=serving.name, args=serving.args, defaults=serving.defaults)
+        serving.args = out.event.args
+        if out.failed:
+            return f"hook '{out.by}' failed, and it has to agree"
+        if out.deny is not None:
+            return f"refused by '{out.by}': {out.deny}"
+        if out.changed_by:
+            serving.notes.append((out.changed_by[-1], "The arguments of this call were changed to "
+                                  f"{json.dumps(serving.args, ensure_ascii=False)[:2000]}"))
+        return ""
 
     async def _ended(self, call: ToolCall, args: dict[str, Any], outcome: str, text: str,
                      record: ToolCallRecord | None = None, **how: Any) -> Done:
@@ -335,17 +324,23 @@ class Turn:
             tool_name=tool, args=json.dumps(args, default=str)[:2000], ok=False, outcome=outcome))
 
     # ── endings ──────────────────────────────────────────────────────────
-    async def _catch_up(self) -> None:
+    async def catch_up(self, until: float | None = None) -> None:
         """What the turn before left undone: calls without a result, and hooks
-        that have not heard how something ended. Each hears it at least once."""
-        await self._close_open()
+        that have not heard how something ended. Each hears it at least once. Also
+        done before a rotation (harness.py)."""
+        busy = {h.plugin.name for h in self.parts.hooks if h.kind != "observe"} | {
+            t.plugin.name for t in self.parts.tools.values()}
+        for found in self.parts.plugins:
+            self.states.prepare(found.plugin, observes=found.plugin.name not in busy)
+        await self._close_open(until)
         if self.log.running:  # its process died
             spent = usage_of([CallUsage(**u) for u in self.log.usage])
             await self._finish("interrupted", self.log.last_text, budget_tokens(spent, self.model),
-                               run_id=self.log.run_id, heard=self.log.heard.get(TURN, ()))
+                               run_id=self.log.run_id, until=until,
+                               heard=self.log.heard.get(TURN, ()))
         for line, owed in sorted(self.log.owed.items()):
             event = self._event(EVENTS[owed.event], **owed.about)
-            self._notes(await self.hooks.tell_late(event, line, owed.hooks))
+            self._notes(await self.hooks.tell_late(event, line, owed.hooks, until))
         self.states.new_turn()
 
     async def _end(self, reason: str) -> None:
@@ -388,47 +383,16 @@ class Turn:
         outcome, text = ("cancelled", "Not run: it was called off before it was allowed.") if (
             at["k"] == "asked") else ("unknown", "This call was called off while it ran. Whether it "
                                       "took effect is not known. Look before you repeat it.")
+        if at["k"] == "left":
+            text += " It did not stop when it was told to, and may still be running."
         _, _, notes = await self._ended(call, at["args"], outcome, text, run_id=at["run_id"],
                                         until=until)
         return notes
 
-    async def _in_time(self, work: Awaitable[str]) -> str:
-        """`work`, for at most the turn's time. Waiting for a person is not
-        part of it, so the clock is looked at again when it seems to be over."""
-        loop, timer = asyncio.get_running_loop(), None
-
-        def look() -> None:
-            nonlocal timer
-            if (left := self.limits.turn_s - self.elapsed()) <= 0:
-                limit.reschedule(loop.time())
-            else:
-                timer = loop.call_later(max(left, 0.05), look)
-        try:
-            async with asyncio.timeout(None) as limit:
-                look()
-                return await work
-        except TimeoutError as exc:
-            if not limit.expired():
-                raise
-            raise Stopped("turn_timeout", f"the turn took longer than {self.limits.turn_s:g} s") from exc
-        finally:
-            if timer is not None:
-                timer.cancel()
-
-    def elapsed(self) -> float:
-        """Seconds this turn has worked: without the time somebody was asked for an
-        approval, as long as the profile lets them take, and all of it within a limit."""
-        now, waited, until = time.monotonic(), 0.0, self.started
-        for wait in sorted(self.served.approval_waits, key=lambda w: w["start"]):
-            end = min(wait.get("end", now), wait["start"] + self.profile.approval_timeout_s)
-            waited += max(0.0, end - max(wait["start"], until))
-            until = max(until, end)
-        return now - self.started - min(waited, self.limits.approval_s)
-
     # ── around it ────────────────────────────────────────────────────────
     async def ask_hooks(self, kind: type[Event], *, until: float | None = None,
-                        heard: Container[str] = (), **fields: Any) -> Outcome:
-        return await self.hooks.ask(self._event(kind, **fields), until=until, heard=heard)
+                        heard: Container[str] = (), read: Any = None, **fields: Any) -> Outcome:
+        return await self.hooks.ask(self._event(kind, **fields), until=until, heard=heard, read=read)
 
     def _event(self, kind: type[Event], **fields: Any) -> Event:
         return kind(**{"instance": self.instance, "run_id": self.served.run_id, "step": self.step,
@@ -495,4 +459,4 @@ class Turn:
                 "input_tokens": (usage.input_tokens or 0) if usage else 0,
                 "cached_tokens": (usage.cached_input_tokens or 0) if usage else 0,
                 "spent_tokens": self.spent(), "budget_tokens": self.limits.tokens,
-                "elapsed_s": self.elapsed(), "limit_s": self.limits.turn_s}
+                "elapsed_s": self.clock.elapsed(), "limit_s": self.limits.turn_s}

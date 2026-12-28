@@ -49,7 +49,7 @@ def check_profile(profile: AgentProfile, home: Path, *, builtin_plugins_only: bo
     """What the profile's harness wants to check when it is loaded. `home`:
     the profile's folder. Raises ValueError."""
     if profile_harness(profile) == parts.NAME:
-        parts.load(profile, home, builtins_only=builtin_plugins_only)
+        parts.load(profile, home, builtins_only=builtin_plugins_only).close()
 
 
 def build_model_harness(

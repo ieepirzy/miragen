@@ -225,6 +225,15 @@ def resolve_capabilities(
 _ENV_RE = re.compile(r"\$\$\{|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
+def holds_reference(value: Any) -> bool:
+    """Does it, or anything in it, take a value from the environment?"""
+    if isinstance(value, dict):
+        return any(map(holds_reference, value.values()))
+    if isinstance(value, list):
+        return any(map(holds_reference, value))
+    return isinstance(value, str) and any(m.group(1) for m in _ENV_RE.finditer(value))
+
+
 def interpolate_env(
     value: Any, path: str = "", *, environ: Mapping[str, str] | None = None
 ) -> Any:
@@ -336,7 +345,11 @@ def load_profile(
     # Validate + coerce via Pydantic
     profile = AgentProfile.model_validate(raw)
     if profile.spec is not None and profile.spec.native is not None:
-        profile.spec.native._written = uninterpolated["spec"]["native"].get("plugins") or {}
+        native = profile.spec.native
+        native._written = uninterpolated["spec"]["native"].get("plugins") or {}
+        native._from_env = {
+            name: sorted(key for key, value in given.items() if holds_reference(value))
+            for name, given in native._written.items() if isinstance(given, dict)}
 
     # Eagerly resolve capabilities so we catch unknown names at load time
     # rather than at agent construction time (model tier only — executor
