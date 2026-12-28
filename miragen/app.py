@@ -601,8 +601,11 @@ _live_runs: dict[str, LiveRun] = {}
 
 
 def _start_run(**fields) -> RunRecord:
-    """Persist a new run and make it stoppable from that moment on."""
-    record = _run_store.start(**fields)
+    """Persist a new run, with the profile it starts with, and make it
+    stoppable from that moment on."""
+    record = _run_store.start(
+        model=budget_model(_profile),
+        profile_canonical_sha256=_profile.canonical_sha256, **fields)
     _live_runs[record.run_id] = LiveRun(record, _run_store.save)
     return record
 
