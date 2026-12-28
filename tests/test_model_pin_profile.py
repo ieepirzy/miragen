@@ -132,9 +132,21 @@ def _doc(golden: dict, harness: dict) -> dict:
 def _without_retired_executor_key(dump: dict) -> dict:
     """The golden predates the executor tier's retirement, when model_dump
     also emitted the unused tier's key as `executor: null`. A dump without
-    it is still accepted by a v4 image (the field defaulted to None there)."""
+    it is still accepted by a v4 image (the field defaulted to None there).
+    The same goes for `approval_mode`, which a dump leaves out while there are
+    no approval rules (a v4 image defaults it, and refuses `strict` there)."""
     assert dump["executor"] is None
-    return {key: value for key, value in dump.items() if key != "executor"}
+    assert dump["approval_required"] is None and dump["approval_mode"] == "open"
+    return {key: value for key, value in dump.items() if key not in ("executor", "approval_mode")}
+
+
+@pytest.mark.parametrize("name", ["locked_block", "engineer_minimal", "engineer_full"])
+def test_a_dump_from_before_the_strict_default_still_loads(name):
+    from miragen.models import AgentProfile
+
+    dump = _golden()["dumps"][name]["json"]
+    assert dump["approval_mode"] == "open"
+    assert AgentProfile.model_validate(dump).approval_required is None
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["unset", "explicit-inherit"])

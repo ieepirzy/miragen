@@ -9,6 +9,8 @@ import click
 import uvicorn
 from pydantic import ValidationError
 
+from miragen.approval import approval_warnings
+from miragen.factory import get_approval_handler
 from miragen.load import load_profile
 
 logger = logging.getLogger(__name__)
@@ -266,6 +268,9 @@ def validate(profiles: tuple[str, ...], tools: str, allowed_providers: str | Non
         click.echo(f"  capabilities: {_capability_labels(p.spec.capabilities)}")
         click.echo(f"  triggers:     {[t.type for t in p.triggers]}")
         click.echo(f"  tools:        {p.tools or []}")
+        # No handler seen is not proof of none: tools.py may not be here.
+        for warning in approval_warnings(p, handler_registered=get_approval_handler() is not None or None):
+            click.echo(click.style(f"  ⚠ WARNING: {warning}", fg="red"))
     if len(paths) > 1:
         click.echo(f"\n{len(paths) - failed}/{len(paths)} profile(s) valid")
     if failed:

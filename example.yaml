@@ -43,6 +43,8 @@ approval_required:                      # glob patterns — matching tool calls 
   - "execute_*"
   - "fs_write"
   - "register_*"                        # recommended for agents capable of code-execution.
+approval_mode: strict                   # with no handler or webhook: strict (default) refuses the call,
+                                        # queue waits for POST /approvals, open runs it unapproved
 
 #optional
 tools:                                  # whitelisted tool names from your @mcp_tool registry

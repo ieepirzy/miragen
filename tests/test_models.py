@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from pydantic import ValidationError
 
@@ -346,8 +348,12 @@ class TestStrictSchema:
 class TestApprovalMode:
     def test_defaults(self):
         p = AgentProfile.model_validate(_profile())
-        assert p.approval_mode == "open"
+        assert p.approval_mode == "strict"
         assert p.approval_timeout_s == 300
+
+    def test_rules_without_a_mode_are_strict(self):
+        p = AgentProfile.model_validate(_profile(approval_required=["delete_*"]))
+        assert p.approval_mode == "strict"
 
     def test_strict_with_approval_required_ok(self):
         p = AgentProfile.model_validate(_profile(
@@ -362,9 +368,29 @@ class TestApprovalMode:
         assert p.approval_mode == "queue"
         assert p.approval_timeout_s == 60
 
-    def test_strict_without_approval_required_raises(self):
-        with pytest.raises(ValidationError, match="approval_required"):
-            AgentProfile.model_validate(_profile(approval_mode="strict"))
+    @pytest.mark.parametrize("mode", ["open", "strict"])
+    @pytest.mark.parametrize("rules", [None, []])
+    def test_a_spelled_out_default_without_rules_loads(self, mode, rules):
+        # Dumps from before and after the default changed carry one of these.
+        p = AgentProfile.model_validate(_profile(approval_mode=mode, approval_required=rules))
+        assert not p.approval_required
+
+    def test_a_dump_without_rules_leaves_the_mode_out(self):
+        # A runtime from before the change refuses `strict` without rules.
+        p = AgentProfile.model_validate(_profile())
+        assert "approval_mode" not in p.model_dump()
+        assert "approval_mode" not in json.loads(p.model_dump_json())
+        assert AgentProfile.model_validate(p.model_dump(mode="json")).approval_mode == "strict"
+
+    @pytest.mark.parametrize("written, dumped", [
+        ({}, "strict"), ({"approval_mode": "strict"}, "strict"),
+        ({"approval_mode": "open"}, "open"), ({"approval_mode": "queue"}, "queue"),
+    ])
+    def test_a_dump_with_rules_always_says_the_mode(self, written, dumped):
+        # An older runtime would otherwise apply its own default, `open`.
+        p = AgentProfile.model_validate(_profile(approval_required=["delete_*"], **written))
+        assert p.model_dump(mode="json")["approval_mode"] == dumped
+        assert AgentProfile.model_validate(p.model_dump(mode="json")).approval_mode == dumped
 
     def test_queue_without_approval_required_raises(self):
         with pytest.raises(ValidationError, match="approval_required"):

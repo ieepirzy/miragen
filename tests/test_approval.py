@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from pydantic_ai.exceptions import ModelRetry
 
 import miragen.factory as factory_module
-from miragen.approval import _run_approval_gate, build_approval_hooks
+from miragen.approval import _run_approval_gate, approval_warnings, build_approval_hooks
 from miragen.factory import register_approval_handler, get_approval_handler
 from miragen.models import AgentProfile, ApprovalRequest, ApprovalResponse
 
@@ -128,12 +128,28 @@ class TestApprovalGatePassThrough:
         assert result == "ok"
 
 
-# ── _run_approval_gate — auto-approve (fail open) ─────────────────────────────
+# ── _run_approval_gate — nobody to ask: refused, unless the profile says open ──
 
-class TestApprovalGateFailOpen:
-    async def test_no_handler_no_webhook_auto_approves(self, caplog):
+class TestApprovalGateUnconfigured:
+    async def test_no_mode_refuses_and_says_what_to_do(self, caplog):
         import logging
         profile = _profile(approval_required=["delete_*"])
+        handler = AsyncMock(return_value="deleted")
+        factory_module._approval_handler = None
+
+        with caplog.at_level(logging.WARNING, logger="miragen.approval"):
+            with pytest.raises(ModelRetry) as denied:
+                await _run_approval_gate(profile, _mock_call("delete_file"), {}, handler)
+
+        handler.assert_not_awaited()
+        assert "was not run" in str(denied.value)
+        assert "Calling it again will not help" in str(denied.value)
+        assert "approval_webhook" in str(denied.value)
+        assert "refused" in caplog.text and "delete_file" in caplog.text
+
+    async def test_explicit_open_auto_approves_with_a_warning(self, caplog):
+        import logging
+        profile = _profile(approval_required=["delete_*"], approval_mode="open")
         call = _mock_call("delete_file")
         handler = AsyncMock(return_value="deleted")
         factory_module._approval_handler = None
@@ -144,6 +160,40 @@ class TestApprovalGateFailOpen:
         assert result == "deleted"
         assert "auto-approving" in caplog.text
         assert "fail open" in caplog.text
+
+
+class TestApprovalWarnings:
+    def _warn(self, handler_registered=None, **kw):
+        return approval_warnings(_profile(**kw), handler_registered=handler_registered)
+
+    def test_nothing_gated_nothing_to_say(self):
+        assert self._warn() == [] and self._warn(approval_mode="open") == []
+
+    @pytest.mark.parametrize("handler_registered", [None, False])
+    def test_open_says_the_calls_run_unapproved(self, handler_registered):
+        [warning] = self._warn(handler_registered, approval_required=["delete_*"],
+                               approval_mode="open")
+        assert "RUN WITHOUT ANYONE'S APPROVAL" in warning and "delete_*" in warning
+        # Only a caller that loaded the agent's code may rule a handler out.
+        assert ("unless the agent's own code" in warning) is (handler_registered is None)
+
+    def test_strict_says_the_calls_are_refused(self):
+        [warning] = self._warn(False, approval_required=["delete_*"], approval_mode="strict")
+        assert "is refused" in warning and "older" not in warning
+        assert "not written" not in warning
+
+    def test_an_unwritten_mode_warns_about_older_runtimes(self):
+        [warning] = self._warn(False, approval_required=["delete_*"])
+        assert "is refused" in warning and "not written in this profile" in warning
+
+    @pytest.mark.parametrize("mode", ["open", "strict"])
+    def test_a_channel_silences_them(self, mode):
+        rules = {"approval_required": ["delete_*"], "approval_mode": mode}
+        assert self._warn(True, **rules) == []
+        assert self._warn(None, approval_webhook="https://approve.example.com/x", **rules) == []
+
+    def test_queue_has_a_channel(self):
+        assert self._warn(False, approval_required=["delete_*"], approval_mode="queue") == []
 
 
 # ── _run_approval_gate — approval_mode: strict / queue ────────────────────────
