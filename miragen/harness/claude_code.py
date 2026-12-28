@@ -62,6 +62,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -155,9 +156,25 @@ MCP_RECONNECT_TIMEOUT_S = 30.0
 # _Agent.mcp_run_token when what the MCP connection carries is not known
 # (never matches a digest, so the next turn reconnects).
 _MCP_UNKNOWN = "unknown"
+# How long a turn waits for the gateway to be connected before it fails, and how
+# often it asks. As long as Claude Code's own limit for one connection
+# (MCP_TIMEOUT, 30 s): a slow tool listing that worked before still does.
+TOOL_SERVER_WAIT_S = 30.0
+TOOL_SERVER_POLL_S = 0.25
+# What the record of a turn's tools holds at most: names, and characters of one.
+TOOLS_LISTED_MAX = 200
+TOOL_NAME_MAX = 80
 # How long a cancelled turn may take to end by itself before its process goes.
 INTERRUPT_S = 5.0
 RUN_TOKEN_DIR = "run-tokens"
+# The secret_env name an engineer's turn brings its GitHub broker credential
+# under.
+BROKER_CREDENTIAL_VAR = "MIRARUN_BROKER_CREDENTIAL"
+# Set by the engineer image's entrypoint when the MiraDesign plugin waits for
+# the first turn's run token (deploy/engineer/engineer_setup.py): the script.
+PLUGIN_SETUP_ENV = "MIRAGEN_ENGINEER_PLUGIN_SETUP"
+# Longer than the script's own limits together: one download and three commands.
+PLUGIN_SETUP_TIMEOUT_S = 330.0
 # spec.harness.subagent_model: pin → every subagent runs the session's model.
 SUBAGENT_MODEL_ENV = "CLAUDE_CODE_SUBAGENT_MODEL"
 # Without it an Agent call's own `model` still wins over the variable above
@@ -238,6 +255,11 @@ class _Agent:
     # sha256 of the MiraDesign run token the plugin's MCP server last
     # connected with (None: no token), or _MCP_UNKNOWN.
     mcp_run_token: str | None = _MCP_UNKNOWN
+    # sha256 of the turn's broker credential the process was started with
+    # (None: the profile's own file, or no broker).
+    broker_credential: str | None = None
+    # Whether the plugin left for the first turn was there when it started.
+    plugin_ready: bool = False
 
     @property
     def busy(self) -> bool:
@@ -358,11 +380,15 @@ class ClaudeCodeHarness(MiraRunEnv):
         # concurrent turns never overwrite or remove each other's file.
         # [lock, holders + waiters]; dropped when the count reaches 0.
         self._turn_slots: dict[str, list] = {}
+        self._plugin_lock = asyncio.Lock()
+        self._plugin_ready = False  # _plugin_on_first_turn
         self._spawn_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
         self._reaper: asyncio.Task | None = None
         # Set by the app: session events for the memory plane.
         self.on_lifecycle: Callable[[str, str, dict], Awaitable[None]] | None = None
+        # Set by the app: adds an event to a run's stream (run id, event).
+        self.on_run_event: Callable[[str, dict], None] | None = None
         self.prepare()
 
     # ── home, wrapper, state ─────────────────────────────────────────────
@@ -504,6 +530,14 @@ class ClaudeCodeHarness(MiraRunEnv):
             "ENABLE_TOOL_SEARCH": "false",
             "DISABLE_AUTOUPDATER": "1",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            # No generated session title: a request to a Haiku model of its
+            # own, for a name nothing here reads. A model gateway that serves
+            # only the profile's model refuses it.
+            "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",
+            # Always ask the gateway for its tools. With a list cached by an
+            # earlier process, Claude Code doesn't connect until the first
+            # call and reports "pending" meanwhile (_require_tools).
+            "MCP_DISCOVERY_CACHE": "0",
         }
         if self.tool_timeout_s:
             env["MCP_TOOL_TIMEOUT"] = str(self.tool_timeout_s * 1000)
@@ -530,6 +564,15 @@ class ClaudeCodeHarness(MiraRunEnv):
         instance name ever becomes a path."""
         digest = hashlib.sha256(instance.encode()).hexdigest()[:32]
         return self.settings.claude_home / RUN_TOKEN_DIR / f"{digest}.miradesign"
+
+    def _broker_file(self, instance: str) -> Path:
+        """The instance's own broker credential during a turn that brought
+        one: beside the run token, on the same terms."""
+        return self._run_token_file(instance).with_suffix(".broker")
+
+    def _turn_broker_file(self, instance: str) -> Path | None:
+        path = self._broker_file(instance)
+        return path if path.is_file() else None
 
     def _run_token_dir(self) -> Path:
         """The 0700 directory of the run-token files, made if missing. A
@@ -560,14 +603,18 @@ class ClaudeCodeHarness(MiraRunEnv):
                 del self._turn_slots[instance]
 
     @contextlib.contextmanager
-    def _run_token(self, instance: str, token: str | None):
-        """The turn's run token in its file for exactly the turn, removed at
-        turn end whatever happened. A turn without one removes any file, so
-        a token never outlives its turn for a later process to send. The
-        caller holds the instance's turn slot."""
+    def _run_token(self, instance: str, token: str | None, broker: str | None = None):
+        """The turn's run token and broker credential in their files for
+        exactly the turn, removed at turn end whatever happened. A turn
+        without one removes any file, so a token never outlives its turn for
+        a later process to send. The caller holds the instance's turn slot."""
         try:
             self._put_run_token(instance, token)
+            self._put_turn_file(self._broker_file(instance), broker)
         except OSError as exc:
+            for path in (self._run_token_file(instance), self._broker_file(instance)):
+                with contextlib.suppress(OSError):
+                    self._put_turn_file(path, None)
             # The exception type only, as on removal below.
             raise ClaudeCodeHarnessError(
                 f"could not write the MiraDesign run file of '{instance}': "
@@ -575,24 +622,28 @@ class ClaudeCodeHarness(MiraRunEnv):
         try:
             yield
         finally:
-            try:
-                self._put_run_token(instance, None)
-            except OSError as exc:
-                logger.warning("claude-code harness: could not remove the MiraDesign file of %s: %s",
-                               instance, type(exc).__name__)
+            for path in (self._run_token_file(instance), self._broker_file(instance)):
+                try:
+                    self._put_turn_file(path, None)
+                except OSError as exc:
+                    logger.warning(
+                        "claude-code harness: could not remove the MiraDesign or broker file "
+                        "of %s: %s", instance, type(exc).__name__)
 
     def _put_run_token(self, instance: str, token: str | None) -> None:
-        """Write ``token`` to the instance's file atomically (0600, a fresh
+        self._put_turn_file(self._run_token_file(instance), token)
+
+    def _put_turn_file(self, path: Path, token: str | None) -> None:
+        """Write ``token`` to one of an instance's files atomically (0600, a fresh
         O_EXCL temp name, so no planted name is followed), or remove the file
         when there is none."""
         root = self.settings.claude_home / RUN_TOKEN_DIR
         if not token:
             if root.is_symlink():
                 raise OSError(f"{root} is a symlink")
-            self._run_token_file(instance).unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
             return
         root = self._run_token_dir()
-        path = root / self._run_token_file(instance).name
         fd, tmp = tempfile.mkstemp(dir=root, prefix=".tok-")
         try:
             os.fchmod(fd, 0o600)
@@ -603,6 +654,43 @@ class ClaudeCodeHarness(MiraRunEnv):
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
+
+    async def _plugin_on_first_turn(self, token: str | None) -> None:
+        """Install the MiraDesign plugin with this turn's run token, once per
+        container, before any engineer process that could use it starts. A
+        failure fails the turn (an engineer MiraDesign cannot see must not
+        work) and the next turn tries again. A turn without a run token, a
+        person's plain conversation, goes on without the plugin."""
+        script = os.environ.get(PLUGIN_SETUP_ENV)
+        if not script or token is None or self._plugin_ready:
+            return
+        async with self._plugin_lock:
+            if self._plugin_ready:
+                return
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-I", script, "--miradesign-plugin",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE, start_new_session=True)
+            try:
+                async with asyncio.timeout(PLUGIN_SETUP_TIMEOUT_S):
+                    _, stderr = await process.communicate(token.encode())
+            except BaseException as exc:
+                # With the commands it started, and before anyone tries again.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                await uncancelled(process.wait())
+                if isinstance(exc, TimeoutError):
+                    raise ClaudeCodeHarnessError(
+                        "the MiraDesign plugin setup timed out") from None
+                raise
+            if process.returncode != 0:
+                detail = stderr.decode("utf-8", "replace").replace(token, "<redacted>")
+                raise ClaudeCodeHarnessError(
+                    f"the MiraDesign plugin could not be set up: {detail.strip()[-400:]}")
+            settings_json = self.settings.claude_home / "settings.json"
+            if settings_json.is_file():
+                settings_json.chmod(0o444)  # as prepare() leaves it
+            self._plugin_ready = True
 
     async def _sync_mcp_run_token(self, agent: _Agent, token: str | None) -> None:
         """Make the MiraDesign MCP connection carry this turn's token. A
@@ -631,6 +719,78 @@ class ClaudeCodeHarness(MiraRunEnv):
                            type(exc).__name__)
             return
         agent.mcp_run_token = digest
+
+    def _note_tools(self, run_id: str | None, tools: list[dict] | None) -> None:
+        """Record which tools the turn starts with, in the log and the run's
+        events: their names only. `count` is None when Claude Code did not
+        say (the field is optional)."""
+        names = [str(tool.get("name")) for tool in tools or [] if isinstance(tool, dict)]
+        noted = {
+            "server": GATEWAY_SERVER,
+            "count": None if tools is None else len(names),
+            "tools": [name[:TOOL_NAME_MAX] for name in names[:TOOLS_LISTED_MAX]],
+            "omitted": max(0, len(names) - TOOLS_LISTED_MAX),
+        }
+        logger.info("claude-code harness: tools listed %s", json.dumps({"run_id": run_id, **noted}))
+        if run_id is not None and self.on_run_event is not None:
+            self.on_run_event(run_id, {"type": "tools.listed", **noted})
+
+    async def _require_tools(self, agent: _Agent, run_id: str | None) -> None:
+        """Fail the turn, before anything is sent to the model, unless Claude
+        Code is connected to the gateway and got tools from it. Without this
+        it answers without tools and reports success. A profile with no tools
+        is not checked.
+
+        The caller has opened the gateway turn (before the process started, if
+        it is new): the gateway lists an upstream with the turn's own
+        credential. If the list is empty, the gateway asks the upstreams that
+        failed once more, and Claude Code fetches the list again.
+
+        "failed" is waited on like "pending": Claude Code retries a refused
+        connection or a 5xx for about 6 s and can still connect (seen on CLI
+        2.1.316)."""
+        if not self.gateway.needs_tools:
+            return
+        seen, empty = "no status", False
+        try:
+            async with asyncio.timeout(TOOL_SERVER_WAIT_S):
+                while True:
+                    status = await agent.client.get_mcp_status()
+                    server = next((s for s in (status or {}).get("mcpServers") or []
+                                   if s.get("name") == GATEWAY_SERVER), {})
+                    if server.get("status") == "connected":
+                        # Only an empty list counts: the field is optional.
+                        if server.get("tools") != []:
+                            self._note_tools(run_id, server.get("tools"))
+                            return
+                        if empty:
+                            break
+                        empty = True
+                        if not await self.gateway.list_again(agent.instance):
+                            break
+                        await agent.client.reconnect_mcp_server(GATEWAY_SERVER)
+                        continue
+                    seen = str(server.get("status") or "not configured")
+                    if server.get("error"):
+                        seen += f": {str(server['error'])[:300]}"
+                    await asyncio.sleep(TOOL_SERVER_POLL_S)
+        except TimeoutError:
+            agent.dead = True  # the next turn starts, and connects, a new process
+            if not empty:
+                raise ClaudeCodeHarnessError(
+                    f"the tool server '{GATEWAY_SERVER}' was not connected after "
+                    f"{TOOL_SERVER_WAIT_S:.0f}s ({seen}); no turn was started") from None
+        except Exception as exc:
+            agent.dead = True
+            raise ClaudeCodeHarnessError(
+                f"could not read the tool server's status: {exc}; stderr: "
+                f"{' | '.join(list(agent.stderr)[-5:])}; no turn was started") from exc
+        agent.dead = True
+        silent = self.gateway.upstreams_without_tools(agent.instance)
+        raise ClaudeCodeHarnessError(
+            f"the tool server '{GATEWAY_SERVER}' is connected but lists no tools"
+            + (f" (none from: {', '.join(silent)})" if silent else "")
+            + "; no turn was started")
 
     def _clear_run_tokens(self) -> None:
         """Remove run tokens a killed process left mid-turn. The harness is
@@ -672,7 +832,8 @@ class ClaudeCodeHarness(MiraRunEnv):
             # capture this session (MIRAGEN_WORKER would silence them). With
             # one, miragen captures and the plugin stays quiet (no doubles).
             env.pop(WORKER_ENV)
-        env.update(git_env(self.settings.claude_home, self.profile))
+        env.update(git_env(self.settings.claude_home, self.profile,
+                           self._turn_broker_file(instance)))
         if spec.miradesign_agent_per_instance and not ephemeral:
             # The MiraDesign plugin's hooks read this at SessionStart: the
             # session registers as the durable actor
@@ -782,6 +943,11 @@ class ClaudeCodeHarness(MiraRunEnv):
             self.skills, self.settings.claude_home / "skill-plugins")
         return [{"type": "local", "path": str(self.skill_plugin)}]
 
+    def _web_tool_rules(self) -> dict[str, Any]:
+        """Flag settings that remove the web tools the profile does not name."""
+        denied = sorted(set(NATIVE_CAPABILITIES.values()) - self.builtins)
+        return {"permissions": {"deny": denied}} if denied else {}
+
     def _engineer_options(self, instance: str, workdir: Path, *, resume: str | None,
                           new_id: str | None, stderr: deque, pre_compact,
                           ephemeral: bool = False):
@@ -813,7 +979,11 @@ class ClaudeCodeHarness(MiraRunEnv):
             setting_sources=["user"],
             # Flag settings outrank user settings: the depth hooks stay on even
             # if a session rewrites settings.json.
-            settings=self._gateway_settings({"disableAllHooks": False}),
+            # The web tools follow the profile's capabilities, as in the locked
+            # posture. A deny rule removes the tool from the session, under
+            # bypassPermissions too.
+            settings=self._gateway_settings({
+                "disableAllHooks": False, **self._web_tool_rules()}),
             skills="all",
             plugins=[{"type": "local", "path": p} for p in spec.plugin_dirs]
             + self._skill_plugins(),
@@ -841,7 +1011,7 @@ class ClaudeCodeHarness(MiraRunEnv):
             # Not cut short: git runs in a thread, and would go on there.
             return await uncancelled(provision_workspace(
                 self.settings.claude_home, self.settings.workdirs / instance, self.profile,
-                self._repo_locks))
+                self._repo_locks, self._turn_broker_file(instance)))
         except asyncio.CancelledError:
             if ephemeral:
                 with contextlib.suppress(Exception):
@@ -930,10 +1100,27 @@ class ClaudeCodeHarness(MiraRunEnv):
         return int(prev.get("seq") or 0) + 1 if prev else 1
 
     async def _agent_for(self, instance: str, *, ephemeral: bool,
-                         run_token: str | None = None) -> _Agent:
+                         run_token: str | None = None, broker: str | None = None,
+                         before_start: Callable[[], None] = lambda: None) -> _Agent:
         if self.engineer and not ephemeral:
             check_miradesign_actor_name(self.profile, instance)
         cwd = None
+        credential = _run_token_digest(broker)
+        if self.engineer:
+            async with self._spawn_lock:
+                agent = self._agents.get(instance)
+                if agent is not None and not agent.busy and (
+                        agent.broker_credential != credential
+                        or agent.plugin_ready != self._plugin_ready):
+                    # gh reads its token from the environment the process was
+                    # started with, and plugins are loaded at start, so another
+                    # credential, or a plugin installed since, needs another
+                    # process. The conversation is resumed, as after an idle
+                    # stop. This turn holds the instance's turn slot. What the
+                    # old process started ends with it: it has the old
+                    # credential.
+                    del self._agents[instance]
+                    await self._end(agent.client, agent.proc, instance, agent.seen)
         if self.engineer and not (instance in self._agents and not self._agents[instance].dead):
             cwd = await self._workspace(instance, ephemeral=ephemeral)
         async with self._spawn_lock:
@@ -944,10 +1131,14 @@ class ClaudeCodeHarness(MiraRunEnv):
             if agent is not None:
                 await self._drop(instance)
             await self._evict_for_capacity()
+            plugin_ready = self._plugin_ready  # as of before it starts
+            before_start()
             agent = await self._spawn(instance, ephemeral=ephemeral, cwd=cwd)
             # engineer: its plugin MCP servers connected with the run file as
             # the turn wrote it (_turn, before this call).
             agent.mcp_run_token = _run_token_digest(run_token)
+            agent.broker_credential = credential
+            agent.plugin_ready = plugin_ready
             agent.reserved += 1
             self._agents[instance] = agent
             self._ensure_reaper()
@@ -1029,21 +1220,46 @@ class ClaudeCodeHarness(MiraRunEnv):
         # spawned and connect its plugin MCP servers (the headersHelper runs
         # then), and stays the turn's own until it ends.
         token = (turn.secret_env or {}).get(MIRADESIGN_RUN_TOKEN_VAR) or None
+        # The broker credential too: git's helper reads its file on each call,
+        # gh from the environment the process starts with. Without a broker in
+        # the profile nothing would read it, and it never touches disk.
+        spec = harness_spec(self.profile)
+        broker = ((turn.secret_env or {}).get(BROKER_CREDENTIAL_VAR) or None
+                  if spec is not None and spec.git_broker is not None else None)
+        await self._plugin_on_first_turn(token)
         async with self._turn_slot(instance):
-            with self._run_token(instance, token):
-                return await self._turn_in(turn, instance, ephemeral, token, on_text)
+            with self._run_token(instance, token, broker):
+                return await self._turn_in(turn, instance, ephemeral, token, on_text, broker)
 
     async def _turn_in(self, turn: HarnessTurn, instance: str, ephemeral: bool,
                        token: str | None,
-                       on_text: Callable[[str], None] | None) -> HarnessResult:
+                       on_text: Callable[[str], None] | None,
+                       broker: str | None = None) -> HarnessResult:
         from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
 
         await self._remember_mirarun(instance, ephemeral, turn.mirarun)
         # A `lost` the client could see before this turn is now consumed; one
         # raised while starting this turn must survive it (next turn: fresh).
         lost_before = bool((self._load_state().get(instance) or {}).get("lost"))
+        # The gateway turn: open before a new process starts, because it asks
+        # for its tools at once and the gateway lists them with the turn's
+        # credential. For a process that is there already, only when it is
+        # this turn's go.
+        gateway_turn = contextlib.ExitStack()
+        log: Any = None
+
+        def open_turn() -> None:
+            nonlocal log
+            if log is None:
+                log = gateway_turn.enter_context(self.gateway.turn(
+                    instance, turn.run_id, secret_env=turn.secret_env))
+
         try:
-            agent = await self._agent_for(instance, ephemeral=ephemeral, run_token=token)
+            agent = await self._agent_for(instance, ephemeral=ephemeral, run_token=token,
+                                          broker=broker, before_start=open_turn)
+        except BaseException:
+            gateway_turn.close()
+            raise
         finally:
             self._forget_mirarun(instance)
         chunks: list[str] = []
@@ -1058,8 +1274,9 @@ class ClaudeCodeHarness(MiraRunEnv):
                 agent.last_used = time.monotonic()
                 if self.engineer:
                     await self._sync_mcp_run_token(agent, token)
-                with self.gateway.turn(instance, turn.run_id,
-                                       secret_env=turn.secret_env) as log:
+                with gateway_turn:
+                    open_turn()
+                    await self._require_tools(agent, turn.run_id)
                     try:
                         async with asyncio.timeout(self.settings.turn_timeout_s):
                             await agent.client.query(self._compose(turn))
@@ -1131,6 +1348,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
+            gateway_turn.close()  # if it was stopped before its go
             await uncancelled(self._finish(agent, ephemeral=ephemeral))
         if result is None:
             raise ClaudeCodeHarnessError("claude ended the turn without a result")
