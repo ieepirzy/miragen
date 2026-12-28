@@ -57,7 +57,13 @@ from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
-from miragen.approval import ApprovalDenied, approval_gated, decide_approval, with_approver_note
+from miragen.approval import (
+    ApprovalDenied,
+    ApprovalFailed,
+    approval_gated,
+    decide_approval,
+    with_approver_note,
+)
 from miragen.harness.threads import tracked_threads
 from miragen.models import AgentProfile, ToolCallRecord
 
@@ -372,7 +378,8 @@ class ToolGateway:
         running took effect, and undoes nothing."""
         calls = [call for call in self._in_flight if call.log.run_id == run_id]
         for call in calls:
-            if call.log.stopped or call.task is None:
+            if call.log.stopped or call.task is None or (
+                    call.task.done() and not call.task.cancelled()):  # recorded already
                 continue
             call.log.calls.append(_unfinished(call))
             call.task.cancel()
@@ -669,6 +676,9 @@ class ToolGateway:
             log.approval_waits.append(wait)
             try:
                 response = await decide_approval(self.profile, name, arguments)
+            except ApprovalFailed as exc:
+                return self._record(log, name, arguments, ok=False, result=_error(str(exc)),
+                                    gate_failure=exc.reason)
             except ApprovalDenied as exc:
                 return self._record(log, name, arguments, ok=False, result=_error(str(exc)))
             finally:
@@ -730,6 +740,12 @@ class ToolGateway:
                     target.auth.invalidate()
                     timing["reauthorized"] = True
                     return await call()
+        except asyncio.CancelledError as exc:
+            if asyncio.current_task().cancelling():
+                raise  # the run was stopped, or whoever wants the result is gone
+            # Only what the tool waited for was cancelled. Passed on as it is,
+            # the call would never be answered.
+            raise RuntimeError("something the tool was waiting for was cancelled") from exc
         finally:
             _CURRENT.reset(token)
 
@@ -809,11 +825,13 @@ class ToolGateway:
             _CURRENT.reset(token)
 
     def _record(self, log: TurnLog, name: str, arguments: dict, *, ok: bool,
-                result: types.CallToolResult) -> types.CallToolResult:
+                result: types.CallToolResult,
+                gate_failure: str | None = None) -> types.CallToolResult:
         if not log.stopped:  # else cut_run has recorded it
             log.calls.append(ToolCallRecord(
                 tool_name=name, args=_args_json(arguments), ok=ok,
-                result_status=_result_status(result)))
+                result_status=_result_status(result),
+                outcome="not_run" if gate_failure else None, reason=gate_failure))
         if self._tz is not None:
             result = with_local_time(result, datetime.now(self._tz))
         return result
@@ -853,7 +871,10 @@ def _remember(entries: dict, key: str, value: Any) -> Any:
 
 
 def _args_json(arguments: dict) -> str:
-    return json.dumps(arguments, default=str)[:_ARGS_MAX]
+    try:
+        return json.dumps(arguments, default=str)[:_ARGS_MAX]
+    except Exception as exc:  # the call belongs on the record all the same
+        return json.dumps(f"could not be written down ({type(exc).__name__})")
 
 
 def approval_code(request_id: str) -> str:
@@ -896,7 +917,7 @@ def _result_status(result: types.CallToolResult) -> str | None:
     text = "".join(c.text for c in result.content if isinstance(c, types.TextContent))
     try:
         value = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested too deep to read
         return None
     status = value.get("status") if isinstance(value, dict) else None
     return status[:40] if isinstance(status, str) else None

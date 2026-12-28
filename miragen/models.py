@@ -15,7 +15,9 @@ from miragen.profile_contract import format_api_version, parse_api_version
 # only the *_API_KEY family miragend forwards, never an arbitrary daemon
 # variable such as MIRAGEN_INTERNAL_TOKEN or CLAUDE_CODE_OAUTH_TOKEN.
 GRANTABLE_CREDENTIAL_PATTERN = r"^[A-Z][A-Z0-9_]*_API_KEY$"
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, HttpUrl, PrivateAttr, field_validator, model_validator,
+)
 
 
 # ── Approval flow ────────────────────────────────────────────────────────────
@@ -53,7 +55,12 @@ class ToolCallRecord(BaseModel):
     # (run-cancel/v1) or failed. `unknown`: it was running, so it may or may
     # not have taken effect; nothing was undone. `not_run`: it was still
     # waiting for approval and never ran.
+    # `not_run` with a `reason`, on any run: asking for the call's approval
+    # failed, so it was refused without anybody's decision.
     outcome: Literal["unknown", "not_run"] | None = None
+    # What kind of failure stopped the call, in miragen's own words: never the
+    # failure's own text, which can hold a secret.
+    reason: str | None = None
 
 
 # Instance names share the agent-name grammar: they key filesystem paths
@@ -659,7 +666,11 @@ class RunRecord(BaseModel):
     # outside POST /runs. snapshot_sha256 is the canonical EDF hash;
     # the full snapshot document lives beside the record (RunStore snapshots).
     executor: Optional[str] = None
+    # The profile's model when the run started (budget_model), and which profile
+    # that was (AgentProfile.canonical_sha256). None: from before they were
+    # recorded for every run.
     model: Optional[str] = None
+    profile_canonical_sha256: Optional[str] = None
     snapshot_sha256: Optional[str] = None
     provenance: Optional[RunProvenance] = None
     repositories: Optional[list[RepositoryRevision]] = None
@@ -1543,6 +1554,8 @@ class WatchSource(BaseModel):
 class AgentProfile(_ProfileModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
+    _canonical_sha256: Optional[str] = PrivateAttr(default=None)
+
     api_version: Optional[str] = Field(
         default=None,
         alias="apiVersion",
@@ -1759,6 +1772,11 @@ class AgentProfile(_ProfileModel):
         if "agent_type" in self.model_fields_set:
             return 3
         return 1
+
+    @property
+    def canonical_sha256(self) -> Optional[str]:
+        """Which profile this is (load_profile). None: not loaded from a document."""
+        return self._canonical_sha256
 
     def required_contract(self) -> int:
         """The effective requirement miragend checks the runtime against:
