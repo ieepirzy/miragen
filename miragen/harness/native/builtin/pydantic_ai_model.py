@@ -30,10 +30,14 @@ from miragen.harness.native.api import (
     API, BaseModel, CallUsage, ContextFull, Facts, Message, ModelError, ModelReply, ModelRequest,
     Plugin, PluginError, Registrar, RequestRejected, ToolCall, Unavailable, api_key,
 )
-from miragen.memory.selection import endpoint_model, validate_selector_config
+from miragen.memory.selection import (
+    KEYLESS_PLACEHOLDER, endpoint_model, validate_selector_config,
+)
 from miragen.runs import _pai_token_fields
 
 RAW_KIND = "pydantic-ai/1"
+# Keys that no profile can be granted under these names, so credentials.py leaves them out.
+_OTHER_KEYS = {"huggingface": ("HF_TOKEN",), "heroku": ("HEROKU_INFERENCE_KEY",)}
 # Parts carry a time that no provider is sent. A fixed one, so that the same
 # conversation is the same request.
 _NO_TIME = datetime(1970, 1, 1, tzinfo=UTC)
@@ -108,14 +112,16 @@ def _keys(settings: Settings, name: str) -> list[str]:
     """What the provider may be given as a key."""
     if settings.base_url is not None:
         return [api_key(settings.api_key_env)]
-    known = PROVIDER_CREDENTIAL_ENV.get(name.partition(":")[0], ())
+    provider = name.partition(":")[0]
+    known = PROVIDER_CREDENTIAL_ENV.get(provider) or _OTHER_KEYS.get(provider, ())
     return [os.environ[variable] for variable in known if os.environ.get(variable)]
 
 
 def _without(keys: Iterable[str], exc: Exception) -> str:
     says = str(exc)
-    for key in keys:
-        says = says.replace(key, "[the key]")
+    for key in sorted(keys, key=len, reverse=True):  # one can be the start of another
+        if key != KEYLESS_PLACEHOLDER:
+            says = says.replace(key, "[the key]")
     return says
 
 

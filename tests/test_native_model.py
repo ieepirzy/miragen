@@ -10,6 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from pydantic_ai.exceptions import ContentFilterError, ModelAPIError, UnexpectedModelBehavior
+
 from miragen.harness.base import TurnStopped
 from miragen.harness.native import loop
 from miragen.harness.native.api import Message, ModelRequest, ToolCall
@@ -216,6 +218,41 @@ async def test_arguments_that_are_not_json_come_back_to_the_model(agent, server,
     await run(agent, server, openai(None, ("c1", "shout", written)), openai("sorry"))
     last = json.loads(server.seen[-1][1])["messages"][-1]
     assert last["role"] == "tool" and "not a JSON object" in last["content"]
+
+
+@pytest.mark.parametrize("where, error", [
+    ("model_request", ContentFilterError(f"filtered: {DEFAULT_KEY}")),
+    ("model_request", ModelAPIError("m", f"no connection with {DEFAULT_KEY}")),
+    ("model_request", UnexpectedModelBehavior("cannot be read", DEFAULT_KEY)),
+    ("infer_model", ValueError(f"no provider takes {DEFAULT_KEY}"))])
+async def test_no_other_error_of_a_provider_has_the_key_in_it(agent, server, monkeypatch, where,
+                                                              error):
+    def fail(*args, **kwargs):
+        raise error
+    use(agent, server, OPENAI, base_url=None)
+    monkeypatch.setattr(pydantic_ai_model, where, fail)
+    with pytest.raises(TurnStopped) as stopped:
+        await run(agent, server)
+    everything = "".join(p.read_text() for p in agent.folder.rglob("*") if p.is_file())
+    assert DEFAULT_KEY not in everything + "".join(traceback.format_exception(stopped.value))
+
+
+@pytest.mark.parametrize("model, variables", [
+    ("google:m", ("GOOGLE_API_KEY", "GEMINI_API_KEY")), ("huggingface:m", ("HF_TOKEN",)),
+    ("heroku:m", ("HEROKU_INFERENCE_KEY",))])
+def test_every_key_a_provider_may_be_given_is_taken_out(monkeypatch, model, variables):
+    for at, variable in enumerate(variables):
+        monkeypatch.setenv(variable, OWN_KEY + "-more" * at)
+    keys = pydantic_ai_model._keys(pydantic_ai_model.Settings(), model)
+    assert len(keys) == len(variables)
+    says = pydantic_ai_model._without(keys, ValueError(f"bad: {', '.join(keys)}."))
+    assert says == f"bad: {', '.join(['[the key]'] * len(keys))}."
+
+
+async def test_a_server_without_a_key_is_quoted_as_it_is(agent, server):
+    use(agent, server, OPENAI)
+    with pytest.raises(TurnStopped, match="the unused field"):
+        await run(agent, server, problem(422, "the unused field"))
 
 
 def strict(body):
