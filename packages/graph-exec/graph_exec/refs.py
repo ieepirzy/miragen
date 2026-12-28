@@ -44,7 +44,8 @@ def dumps(value: Any) -> str:
 
 
 def walk(value: Any, path: str) -> Any:
-    """The value at `path`. `[*]` maps the rest of the path over a list."""
+    """The value at `path`. `[*]` maps the rest of the path over a list, and
+    a path with several of them gives one list, not lists in a list."""
     steps = [(m.group(1), m.group(2)) for m in _STEP.finditer(path)]
     try:
         return _walk(value, steps, "")
@@ -66,7 +67,9 @@ def _walk(value: Any, steps: list[tuple[str | None, str | None]], done: str) -> 
         if not isinstance(value, list):
             raise RefError(f"{here} is {_kind(value)}, not a list: no '[{index}]'")
         if index == "*":
-            return [_walk(item, steps[at + 1:], f"{done}[{i}]") for i, item in enumerate(value)]
+            rest = steps[at + 1:]
+            found = [_walk(item, rest, f"{done}[{i}]") for i, item in enumerate(value)]
+            return [one for part in found for one in part] if (None, "*") in rest else found
         position = int(index or 0)
         if not -len(value) <= position < len(value):
             raise RefError(f"{here} has {len(value)} items: no '[{index}]'")
