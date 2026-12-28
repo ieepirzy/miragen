@@ -484,7 +484,9 @@ class _BridgeMcpGuard:
     They change nothing above: the daemon bearer is still refused on /mcp once
     OAuth is configured, and a run token never opens the session API. The
     verified caller is put on the request scope (`state["bridge_caller"]`)
-    for bridge_status and audit."""
+    for bridge_status and audit; a signed-in person's groups, as the verified
+    token states them, are there too (`state["bridge_groups"]`) for the
+    store_* tools' group check (MCP_STORE_GROUPS)."""
 
     def __init__(self, token: str) -> None:
         self.token = token
@@ -504,18 +506,20 @@ class _BridgeMcpGuard:
 
         return await anyio.to_thread.run_sync(self.run_tokens.caller, token)
 
-    def _authorized(self, auth_header: bytes) -> bool:
+    def _authorized(self, auth_header: bytes) -> dict | None:
+        """What the credential proves (an OAuth token's verified claims, or
+        nothing more for the daemon bearer), or None when it is refused."""
         if self.provider is not None:
             value = auth_header.decode("latin-1", "replace")
             scheme, _, token = value.partition(" ")
-            return bool(
-                scheme.lower() == "bearer" and token and self.provider.verify_token(
-                    token, resource=self.provider.resource_identifier
-                ) is not None
-            )
+            if scheme.lower() != "bearer" or not token:
+                return None
+            return self.provider.verify_token(token, resource=self.provider.resource_identifier)
         if not self.token:
-            return True  # unguarded daemon, no OAuth: network isolation
-        return hmac.compare_digest(auth_header, f"Bearer {self.token}".encode())
+            return {}  # unguarded daemon, no OAuth: network isolation
+        if hmac.compare_digest(auth_header, f"Bearer {self.token}".encode()):
+            return {}
+        return None
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
@@ -524,13 +528,13 @@ class _BridgeMcpGuard:
                 if raw_name == b"authorization":
                     supplied = raw_value
                     break
-            authorized = self._authorized(supplied)
-            if not authorized:
-                caller = await self._run_caller(supplied)
-                if caller is not None:
-                    authorized = True
-                    scope.setdefault("state", {})["bridge_caller"] = caller.describe()
-            if not authorized:
+            verified = self._authorized(supplied)
+            caller = await self._run_caller(supplied) if verified is None else None
+            # Both are written on every request, so neither can be left over.
+            state = scope.setdefault("state", {})
+            state["bridge_caller"] = caller.describe() if caller is not None else None
+            state["bridge_groups"] = list((verified or {}).get("groups") or [])
+            if verified is None and caller is None:
                 headers = [(b"content-type", b"application/json")]
                 if self.provider is not None:
                     # RFC 9728 challenge: an OAuth-capable client discovers
@@ -563,7 +567,8 @@ def mount_bridge_mcp(
     from miragen.daemon.sessions.bridge_mcp import build_bridge_mcp
 
     guard = _BridgeMcpGuard(token)
-    mcp = build_bridge_mcp(lambda: sessions)
+    store_groups = list((oauth or {}).get("store_groups") or ())
+    mcp = build_bridge_mcp(lambda: sessions, store_groups=store_groups)
     app.state.bridge_mcp = mcp
 
     if run_tokens is not None:
@@ -594,11 +599,12 @@ def mount_bridge_mcp(
             setattr(app.state, key, value)
         logger.info(
             "bridge MCP: origo OAuth enabled (static client %r, upstream sign-in %s, "
-            "CIMD clients %d, managed sign-in %s)",
+            "CIMD clients %d, managed sign-in %s, groups for store_* tools %s)",
             oauth.get("client_id"),
             "on" if oauth.get("idp") else "off",
             len(oauth.get("cimd_allowed_clients") or ()),
             "on" if oauth.get("managed_sign_in") else "off",
+            ",".join(store_groups) or "none",
         )
 
     @app.middleware("http")
@@ -753,10 +759,13 @@ def bridge_managed_sign_in_from_env(env: Mapping[str, str]) -> dict | None:
     issuer = _env_str(env, "MCP_MANAGED_SIGNIN_ISSUER")
     tenant = _env_str(env, "MCP_MANAGED_SIGNIN_TENANT")
     directory_url = _env_str(env, "MCP_MANAGED_SIGNIN_DIRECTORY_URL")
+    # True when the provider's sign-in emits groups as full paths ("/a/b"):
+    # the lookup must then give the same form.
+    group_paths = _env_flag(env, "MCP_MANAGED_SIGNIN_GROUP_PATHS")
     if not issuer:
-        if tenant or directory_url:
+        if tenant or directory_url or group_paths:
             raise BridgeOAuthConfigError(
-                "MCP_MANAGED_SIGNIN_TENANT/_DIRECTORY_URL are set without "
+                "MCP_MANAGED_SIGNIN_TENANT/_DIRECTORY_URL/_GROUP_PATHS are set without "
                 "MCP_MANAGED_SIGNIN_ISSUER")
         return None
     if not _https_url(issuer):
@@ -764,7 +773,32 @@ def bridge_managed_sign_in_from_env(env: Mapping[str, str]) -> dict | None:
     # The directory URL's own rules (https, or http to an in-cluster service
     # name; scheme, host and port only) are origo's, enforced when the
     # provider is built at startup.
-    return {"issuer": issuer, "tenant": tenant or None, "directory_url": directory_url or None}
+    return {"issuer": issuer, "tenant": tenant or None, "directory_url": directory_url or None,
+            "group_paths": group_paths}
+
+
+def bridge_store_groups_from_env(
+    env: Mapping[str, str], *, idp: dict | None, managed: dict | None,
+) -> list[str]:
+    """MCP_STORE_GROUPS: the groups that open the store_* tools to a
+    signed-in person, besides the sign-in's own gate. Full paths only
+    ("/staff/store"): a bare name would also match a group of that name
+    elsewhere in the provider's tree. Empty when unset."""
+    groups = _env_csv(env, "MCP_STORE_GROUPS")
+    if not groups:
+        return []
+    for group in groups:
+        if not group.startswith("/") or not group.strip("/"):
+            raise BridgeOAuthConfigError(
+                f"MCP_STORE_GROUPS: {group!r} is not a full group path (it starts with '/')")
+    if idp is None:
+        raise BridgeOAuthConfigError(
+            "MCP_STORE_GROUPS needs MCP_IDP_*: groups come from the person's sign-in")
+    if managed is not None and not managed["group_paths"]:
+        raise BridgeOAuthConfigError(
+            "MCP_STORE_GROUPS with managed sign-in needs MCP_MANAGED_SIGNIN_GROUP_PATHS=true: "
+            "without it those sign-ins carry group names, never paths")
+    return groups
 
 
 BRIDGE_RUN_TOKEN_ENV = (
@@ -859,6 +893,7 @@ def bridge_oauth_from_env(state_dir: Path, env: Mapping[str, str] | None = None)
         raise BridgeOAuthConfigError(
             "MCP_MANAGED_SIGNIN_ISSUER needs MCP_IDP_* (the person is looked up there) and "
             "MCP_CIMD_ALLOWED_CLIENTS (only those clients may present an assertion)")
+    store_groups = bridge_store_groups_from_env(env, idp=idp, managed=managed)
     static = bool(client_id and client_secret)
     if idp is None:
         if not (base_url and static):
@@ -891,6 +926,7 @@ def bridge_oauth_from_env(state_dir: Path, env: Mapping[str, str] | None = None)
         "idp": idp,
         "cimd_allowed_clients": cimd,
         "managed_sign_in": managed,
+        "store_groups": store_groups,
     }
 
 
@@ -961,12 +997,14 @@ def bridge_oauth_provider_kwargs(oauth: dict) -> dict:
         kwargs["cimd_allowed_clients"] = cimd
     managed = oauth.get("managed_sign_in")
     if managed:
-        # group_paths stays False (short names), so MCP_IDP_ALLOWED_GROUPS
-        # means the same on both sign-in paths. directory_url None lets
+        # group_paths follows the provider's own group form, so
+        # MCP_IDP_ALLOWED_GROUPS and MCP_STORE_GROUPS mean the same on both
+        # sign-in paths. directory_url None lets
         # origo fall back to its own env var, else the issuer's host.
         kwargs["managed_sign_in"] = ManagedSignIn(
             issuer=managed["issuer"], tenant=managed.get("tenant"),
-            directory_url=managed.get("directory_url"))
+            directory_url=managed.get("directory_url"),
+            group_paths=bool(managed.get("group_paths")))
     return kwargs
 
 

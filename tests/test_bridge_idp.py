@@ -287,12 +287,13 @@ def test_managed_env_parsed(idp_env):
     from miragen.daemon.api import bridge_managed_sign_in_from_env
 
     assert bridge_managed_sign_in_from_env({"MCP_MANAGED_SIGNIN_ISSUER": ASSERTION_ISSUER}) == {
-        "issuer": ASSERTION_ISSUER, "tenant": None, "directory_url": None}
+        "issuer": ASSERTION_ISSUER, "tenant": None, "directory_url": None,
+        "group_paths": False}
     assert bridge_managed_sign_in_from_env({
         "MCP_MANAGED_SIGNIN_ISSUER": ASSERTION_ISSUER, "MCP_MANAGED_SIGNIN_TENANT": " t-1 ",
         "MCP_MANAGED_SIGNIN_DIRECTORY_URL": "http://idp.idp.svc.cluster.local:8080",
     }) == {"issuer": ASSERTION_ISSUER, "tenant": "t-1",
-           "directory_url": "http://idp.idp.svc.cluster.local:8080"}
+           "directory_url": "http://idp.idp.svc.cluster.local:8080", "group_paths": False}
 
 
 def test_managed_reaches_oauth_provider(tmp_path, idp_env, monkeypatch):
@@ -327,7 +328,8 @@ def test_managed_arguments(tmp_path, idp_env, monkeypatch):
     monkeypatch.setattr(origo, "ManagedSignIn", Recorder)
     env = {**idp_env, "MCP_MANAGED_SIGNIN_ISSUER": ASSERTION_ISSUER}
     bridge_oauth_provider_kwargs(bridge_oauth_from_env(tmp_path, env))
-    assert seen == {"issuer": ASSERTION_ISSUER, "tenant": None, "directory_url": None}
+    assert seen == {"issuer": ASSERTION_ISSUER, "tenant": None, "directory_url": None,
+                    "group_paths": False}
 
 
 @pytest.mark.parametrize("mutate, message", [
