@@ -116,7 +116,6 @@ async def test_a_stop_during_the_wait(env, statuses, monkeypatch, during):  # no
         elif during == "a status request":
             patch.setattr(FakeClient, "get_mcp_status", hang)
         else:
-            h.gateway._upstreams["docs"].failed_until = 1.0
             patch.setattr(h.gateway, "_upstream_tools", hang)
         run = asyncio.create_task(h.run(turn("hi")))
         async with asyncio.timeout(5):
@@ -172,6 +171,20 @@ async def test_a_short_outage_does_not_end_the_run(env, statuses):  # noqa: F811
     assert (await h.run(turn("hi"))).output == "echo: hi"
     assert len(client.asked) == 2 and len(asked) == 2
     assert FakeClient.instances[0].reconnects == ["gw"]
+
+
+async def test_an_outage_after_an_earlier_success_does_not_end_the_run(env, statuses):  # noqa: F811
+    """The old tools are kept for calls, but they don't count as a listing."""
+    statuses({**CONNECTED, "tools": []}, CONNECTED)
+    h = env.harness(profile(TOOLS))
+    h.gateway._client_factory = client = upstream_that([None, ConnectionError("down"), None])
+    assert await h.gateway._list_tools() != []
+    h.gateway._upstreams["docs"].shared.fresh_until = 0.0  # five minutes later
+    assert await h.gateway._list_tools() == []
+    assert h.gateway.upstreams_without_tools("chat") == ["docs"]
+    assert h.gateway._resolve("docs_lookup")[2] == "lookup"
+    assert (await h.run(turn("hi"))).output == "echo: hi"
+    assert len(client.asked) == 3 and FakeClient.instances[0].reconnects == ["gw"]
 
 
 async def test_an_ordinary_turn_does_not_ask_again(env, statuses):  # noqa: F811
@@ -232,6 +245,40 @@ async def test_a_profile_that_needs_no_tool_server_is_not_checked(env, statuses,
     asked = statuses(FAILED)
     assert (await env.harness(profile(capabilities)).run(turn("hi"))).output == "echo: hi"
     assert asked == []
+
+
+async def test_a_new_process_connects_inside_the_gateway_turn(env, statuses, monkeypatch):  # noqa: F811
+    """Claude Code asks for the tools as soon as it starts."""
+    statuses(CONNECTED)
+    h, seen, connect = env.harness(profile(TOOLS)), [], FakeClient.connect
+
+    async def recording(self):
+        seen.append(dict(h.gateway._active["chat"].secret_env))
+        await connect(self)
+
+    monkeypatch.setattr(FakeClient, "connect", recording)
+    await h.run(turn("hi", secret_env={"DOCS_TOKEN": "t"}))
+    assert seen == [{"DOCS_TOKEN": "t"}] and not h.gateway._active
+
+
+async def test_a_process_that_does_not_start_closes_the_gateway_turn(env, monkeypatch):  # noqa: F811
+    h = env.harness(profile(TOOLS))
+
+    async def broken(self):
+        raise RuntimeError("no such file")
+
+    monkeypatch.setattr(FakeClient, "connect", broken)
+    with pytest.raises(RuntimeError, match="no such file"):
+        await h.run(turn("hi", secret_env={"DOCS_TOKEN": "t"}))
+    assert not h.gateway._active
+
+
+async def test_two_turns_of_one_instance_still_wait_for_each_other(env, statuses):  # noqa: F811
+    statuses(CONNECTED)
+    h = env.harness(profile(TOOLS))
+    out = await asyncio.gather(h.run(turn("a")), h.run(turn("b", run_id="r2")))
+    assert [r.output for r in out] == ["echo: a", "echo: b"]
+    assert len(FakeClient.instances) == 1 and not h.gateway._active
 
 
 async def test_the_check_runs_inside_the_gateway_turn(env, statuses, monkeypatch):  # noqa: F811

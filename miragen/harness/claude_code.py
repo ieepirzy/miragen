@@ -721,10 +721,10 @@ class ClaudeCodeHarness(MiraRunEnv):
         it answers without tools and reports success. A profile with no tools
         is not checked.
 
-        The caller has opened the gateway turn: the gateway lists an upstream
-        with the turn's own credential. If the list is empty, the gateway asks
-        the upstreams that failed once more, and Claude Code fetches the list
-        again.
+        The caller has opened the gateway turn (before the process started, if
+        it is new): the gateway lists an upstream with the turn's own
+        credential. If the list is empty, the gateway asks the upstreams that
+        failed once more, and Claude Code fetches the list again.
 
         "failed" is waited on like "pending": Claude Code retries a refused
         connection or a 5xx for about 6 s and can still connect (seen on CLI
@@ -1070,7 +1070,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         return int(prev.get("seq") or 0) + 1 if prev else 1
 
     async def _agent_for(self, instance: str, *, ephemeral: bool,
-                         run_token: str | None = None, broker: str | None = None) -> _Agent:
+                         run_token: str | None = None, broker: str | None = None,
+                         before_start: Callable[[], None] = lambda: None) -> _Agent:
         if self.engineer and not ephemeral:
             check_miradesign_actor_name(self.profile, instance)
         cwd = None
@@ -1101,6 +1102,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                 await self._drop(instance)
             await self._evict_for_capacity()
             plugin_ready = self._plugin_ready  # as of before it starts
+            before_start()
             agent = await self._spawn(instance, ephemeral=ephemeral, cwd=cwd)
             # engineer: its plugin MCP servers connected with the run file as
             # the turn wrote it (_turn, before this call).
@@ -1209,9 +1211,25 @@ class ClaudeCodeHarness(MiraRunEnv):
         # A `lost` the client could see before this turn is now consumed; one
         # raised while starting this turn must survive it (next turn: fresh).
         lost_before = bool((self._load_state().get(instance) or {}).get("lost"))
+        # The gateway turn: open before a new process starts, because it asks
+        # for its tools at once and the gateway lists them with the turn's
+        # credential. For a process that is there already, only when it is
+        # this turn's go.
+        gateway_turn = contextlib.ExitStack()
+        log: Any = None
+
+        def open_turn() -> None:
+            nonlocal log
+            if log is None:
+                log = gateway_turn.enter_context(self.gateway.turn(
+                    instance, turn.run_id, secret_env=turn.secret_env))
+
         try:
             agent = await self._agent_for(instance, ephemeral=ephemeral, run_token=token,
-                                          broker=broker)
+                                          broker=broker, before_start=open_turn)
+        except BaseException:
+            gateway_turn.close()
+            raise
         finally:
             self._forget_mirarun(instance)
         chunks: list[str] = []
@@ -1226,8 +1244,8 @@ class ClaudeCodeHarness(MiraRunEnv):
                 agent.last_used = time.monotonic()
                 if self.engineer:
                     await self._sync_mcp_run_token(agent, token)
-                with self.gateway.turn(instance, turn.run_id,
-                                       secret_env=turn.secret_env) as log:
+                with gateway_turn:
+                    open_turn()
                     await self._require_tools(agent)
                     try:
                         async with asyncio.timeout(self.settings.turn_timeout_s):
@@ -1300,6 +1318,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
+            gateway_turn.close()  # if it was stopped before its go
             await uncancelled(self._finish(agent, ephemeral=ephemeral))
         if result is None:
             raise ClaudeCodeHarnessError("claude ended the turn without a result")
