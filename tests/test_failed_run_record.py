@@ -20,7 +20,7 @@ from miragen.factory import build_agent
 from miragen.harness import pydantic_ai as pydantic_ai_harness
 from miragen.harness.base import HarnessResult
 from miragen.models import AgentProfile, ToolCallRecord
-from miragen.run_control import STOPPED_ERROR
+from miragen.run_control import ENDING_UNKNOWN, NOT_STOPPED, STOPPED_ERROR
 from miragen.runs import RunStore
 
 BOOM = "provider went away"
@@ -31,6 +31,18 @@ def look(path: str) -> str:
     if path == "/broken":
         raise OSError("disk error")
     return f"contents of {path}"
+
+
+async def drops(path: str) -> str:
+    """Look at a file, over a connection that gets dropped."""
+    await dropped()
+
+
+async def dropped(**_kw):
+    """Waits for something that gets cancelled. Nobody stopped the run."""
+    answer = asyncio.get_running_loop().create_future()
+    answer.cancel()
+    await answer
 
 
 class Steps:
@@ -65,6 +77,7 @@ def says(*parts, tokens=(100, 10)) -> ModelResponse:
 
 
 LOOK = ToolCallPart("look", {"path": "/a"}, tool_call_id="c1")
+DROPS = ToolCallPart("drops", {"path": "/a"}, tool_call_id="c1")
 
 
 @pytest.fixture
@@ -74,7 +87,7 @@ async def world(tmp_path, monkeypatch):
             "name": "a", "mode": "interactive", "inject_timestamp": False,
             "triggers": [{"type": "http"}],
             "spec": {"model": "test", "instructions": "hi"}, **profile})
-        agent, limits = build_agent(prof, extra_tools=[look])
+        agent, limits = build_agent(prof, extra_tools=[look, drops])
         model = Steps(*steps)
         agent.model = FunctionModel(model.answer, stream_function=model.stream)
         monkeypatch.setattr(app_module, "_profile", prof)
@@ -334,22 +347,93 @@ async def test_a_run_that_fails_before_its_turn_has_an_ending_too(world, monkeyp
     assert app_module._daily_budget_status() == (0, 1000)
 
 
-async def test_a_launch_that_cannot_be_stored_does_not_read_as_running(world, monkeypatch):
+EVERY_START = pytest.mark.parametrize("start, path", [
+    *STARTS.args[1], pytest.param(by_route, "/run/stream", id="stream")])
+
+
+@EVERY_START
+async def test_a_cancellation_nobody_asked_for_fails_the_run(world, start, path):
+    """It stayed `running` for good."""
+    c, use = world
+    use(says(DROPS), says(TextPart("back")))
+    await start(c, path)
+    record, events = await ending(c)
+    assert (record.status, record.error, record.exit_reason) == ("failed", NOT_STOPPED, "error")
+    assert record.usage.requests == 1 and record.usage.input_tokens
+    assert [(t.tool_name, t.ok, t.outcome) for t in record.tool_calls] == [
+        ("drops", False, "unknown")]
+    assert record.timings and record.timing
+    assert events[-1]["type"] == "turn.failed" and events[-1]["error"] == {"message": NOT_STOPPED}
+    # Its slot is free, and so is the instance.
+    assert not app_module._live_runs and app_module._active_runs == 0
+    assert (await c.post("/run", json={"prompt": "go"})).json()["output"] == "back"
+
+
+@pytest.mark.parametrize("path", ["/run", "/run/stream"])
+async def test_a_memory_step_that_is_cancelled_fails_the_run(world, monkeypatch, path):
     c, use = world
     use(says(TextPart("never asked")))
+    monkeypatch.setattr(app_module, "_memory_context", dropped)
+    await by_route(c, path)
+    record, _events = await ending(c)
+    assert (record.status, record.error) == ("failed", NOT_STOPPED)
+    assert not app_module._live_runs and app_module._active_runs == 0
 
-    def broken(*_a, **_kw):
-        raise OSError("disk full")
 
+def disk_full(*_a, **_kw):
+    raise OSError("disk full")
+
+
+@pytest.fixture
+def launch(world, monkeypatch):
+    """Launch with a snapshot that can't be stored."""
+    c, use = world
+    use(says(TextPart("never asked")))
     monkeypatch.setattr(app_module, "resolve_edf", lambda *_a, **_kw: type("R", (), {
         "sha256": "0" * 64, "api_version": "v1", "secret_bindings": []})())
     monkeypatch.setattr(app_module, "_edf_compatibility", lambda _r: None)
-    monkeypatch.setattr(app_module, "build_run_snapshot", broken)
-    response = await c.post("/runs", json={"prompt": "go", "idempotency_key": "k", "edf": {}})
+    monkeypatch.setattr(app_module, "build_run_snapshot", disk_full)
+    return lambda: c.post("/runs", json={"prompt": "go", "idempotency_key": "k", "edf": {}})
+
+
+async def test_a_launch_that_cannot_be_stored_does_not_read_as_running(launch):
+    response = await launch()
     assert response.status_code == 500
     (record,) = app_module._run_store.list()
     assert (record.status, record.error) == ("failed", "disk full")
     assert not app_module._live_runs and app_module._active_runs == 0
+    again = await launch()
+    assert (again.json()["status"], again.json()["duplicate"]) == ("failed", True)
+
+
+async def test_a_launch_whose_ending_cannot_be_stored_does_not_answer_running(
+        launch, monkeypatch, caplog):
+    """The disk is full: neither the snapshot nor the ending can be written."""
+    with monkeypatch.context() as patch:
+        patch.setattr(app_module._run_store, "finish", disk_full)
+        assert (await launch()).status_code == 500
+        assert [r.exc_info[1].args for r in caplog.records if "how run" in r.getMessage()] == [
+            ("disk full",)]
+        assert (await launch()).status_code == 500  # still full
+    again = await launch()
+    (record,) = app_module._run_store.list()
+    assert again.status_code == 200 and again.json() == {
+        "run_id": record.run_id, "status": "interrupted", "snapshot_sha256": "0" * 64,
+        "duplicate": True}
+    assert (record.status, record.error) == ("interrupted", ENDING_UNKNOWN)
+
+
+async def test_a_launch_that_still_runs_answers_running(world, monkeypatch):
+    c, use = world
+    use()
+    harness = Closing(settled=False)
+    monkeypatch.setattr(app_module, "_harness", harness)
+    await by_route(c, "/runs")
+    again = await c.post("/runs", json={"prompt": "go", "idempotency_key": "k"})
+    assert (again.json()["status"], again.json()["duplicate"]) == ("running", True)
+    harness.closed.set()
+    record, _events = await ending(c)
+    assert (record.status, record.error) == ("failed", BOOM)
 
 
 class Recorder:
@@ -403,9 +487,6 @@ async def test_trouble_with_the_ending_does_not_hide_why_the_run_failed(
     async def context(**_kw):
         if breaks == "memory step":
             raise RuntimeError(BOOM)
-
-    def disk_full(*_a, **_kw):
-        raise OSError("disk full")
 
     monkeypatch.setattr(app_module, "_memory_context", context)
     monkeypatch.setattr(app_module, "_memory", memory)
