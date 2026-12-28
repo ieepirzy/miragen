@@ -413,18 +413,23 @@ async def test_what_the_real_cli_reports(tmp_path, monkeypatch, case, error):
     async with gateway.running(), served(None if case == "refused" else gateway.asgi) as url:
         h = ClaudeCodeHarness(prof, gateway, ClaudeCodeSettings(
             claude_home=tmp_path / "home", workdirs=tmp_path / "work", gateway_url=url))
+        noted = []
+        h.on_run_event = lambda run_id, event: noted.append((run_id, event["count"], event["tools"]))
         # Twice: the second process must not report a tool list cached by the first.
         for _ in range(2 if case == "connected" else 1):
             agent = await h._agent_for("chat", ephemeral=False)
             try:
                 with gateway.turn("chat", "r1"):
                     if error is None:
-                        await h._require_tools(agent)
+                        await h._require_tools(agent, "r1")
                     else:
                         with pytest.raises(ClaudeCodeHarnessError, match=error):
-                            await h._require_tools(agent)
+                            await h._require_tools(agent, "r1")
             finally:
                 agent.reserved -= 1
                 await h._drop("chat")
         assert len(asked) == {"refused": 0, "connected": 1}.get(case, 2)
+        # The names as the CLI reports them.
+        listed = [t.name for t in await gateway._list_tools()] if error is None else []
+        assert noted == [("r1", len(listed), listed)] * {"connected": 2, "back again": 1}.get(case, 0)
         await h.aclose()
