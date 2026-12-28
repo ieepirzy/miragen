@@ -880,6 +880,12 @@ def _append_run_event(run_id: str, event: dict) -> None:
         logger.warning("Failed to write a run event", exc_info=True)
 
 
+def _connect_run_events(harness: Any) -> None:
+    """Let a harness that reports events of its own add them to the run's stream."""
+    if hasattr(harness, "on_run_event"):
+        harness.on_run_event = _append_run_event
+
+
 def _daily_budget_status() -> tuple[int, int] | None:
     """(used, limit) today (UTC) if profile.limits.tokens_per_day is configured, else None.
 
@@ -1306,6 +1312,7 @@ async def lifespan(app: FastAPI):
             system_guidance=_speak_guidance,
             session_key_for=_bridge_memory.session_key if _bridge_memory is not None else None,
         )
+        _connect_run_events(_harness)
         _gateway_mount.inner = _gateway.asgi
         if _profile.watch:
             from miragen.watch import Inbox
