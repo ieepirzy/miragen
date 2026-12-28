@@ -54,7 +54,7 @@ from miragen.harness.grok_hermetic import hermetic_home_dir, write_hermetic_home
 from miragen.harness.base import (
     HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, cuttable,
     parse_harness_model,
-    usage_so_far,
+    turn_timed_out, usage_so_far,
 )
 from miragen.harness.gateway import ToolGateway
 from miragen.harness.procs import (
@@ -993,12 +993,6 @@ class GrokHarness(MiraRunEnv):
                 stderr_mark = agent.acp.stderr_mark()
                 with self.gateway.turn(instance, turn.run_id,
                                        secret_env=turn.secret_env) as log:
-                    def so_far() -> HarnessResult:
-                        return HarnessResult(
-                            output="".join(chunks), tool_calls=list(log.calls),
-                            usage=usage_so_far([anthropic_usage_fields(r) for r in responses],
-                                               context_tokens=context_tokens))
-
                     try:
                         async with asyncio.timeout(self.settings.turn_timeout_s):
                             after_tool = False
@@ -1040,7 +1034,6 @@ class GrokHarness(MiraRunEnv):
                                         on_text(text)
                                 elif kind == "error":
                                     failure = update  # the prompt's last update
-                                    turn.partial.result = so_far()
                                 elif kind == "end":
                                     end = update
                                     turn.partial.settled = True
@@ -1051,15 +1044,19 @@ class GrokHarness(MiraRunEnv):
                                 await self._update_instance(instance, handoff=None, handoff_extra=None)
                     except TimeoutError:
                         await self._wind_down(agent)
-                        raise GrokHarnessError(
-                            f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
+                        raise turn_timed_out(GrokHarnessError, self.settings.turn_timeout_s) from None
                     except asyncio.CancelledError:
                         # Stopped on request, or the caller went away: as for
                         # a timeout, the process must not carry on with it.
-                        turn.partial.result = so_far()
                         await self._wind_down(agent)
                         raise
                     finally:
+                        # However it ended: all there is of a failed or cut turn.
+                        turn.partial.result = HarnessResult(
+                            output="".join(chunks), tool_calls=self.gateway.calls_so_far(log),
+                            usage=_partial_usage(end.get("usage") or {}, responses=responses,
+                                                 tool_rounds=tool_rounds,
+                                                 context_tokens=context_tokens))
                         # Also when the turn timed out or the agent died: the
                         # slow tool is what a failed turn's waterfall is for.
                         self._harvest_waits(log, timer)
@@ -1634,6 +1631,18 @@ def purge_instance(settings: GrokSettings, instance: str) -> list[str]:
 
 
 _usage_keys_logged = False
+
+
+def _partial_usage(end: dict[str, Any], *, responses: list[dict], tool_rounds: int,
+                   context_tokens: int | None) -> RunUsage | None:
+    """The usage of a turn without a result: grok's own total when the turn got
+    as far as reporting one, else the sum of its answered model requests."""
+    usage = _usage(end, responses=responses, tool_rounds=tool_rounds,
+                   context_tokens=context_tokens) if end else None
+    if usage is not None and (usage.input_tokens or usage.output_tokens):
+        return usage
+    return usage_so_far([anthropic_usage_fields(r) for r in responses],
+                        context_tokens=context_tokens)
 
 
 def _usage(raw: dict[str, Any], *, responses: list[dict] | None = None, tool_rounds: int = 0,

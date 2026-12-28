@@ -76,7 +76,7 @@ from typing import Any
 
 from miragen.harness.base import (
     HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, cuttable,
-    parse_harness_model, usage_so_far,
+    parse_harness_model, turn_timed_out, usage_so_far,
 )
 from miragen.harness.engineer import (
     SubagentDepthPolicy, WorkspaceError, git_env, harness_spec, is_engineer, provision_workspace,
@@ -1306,17 +1306,12 @@ class ClaudeCodeHarness(MiraRunEnv):
                                 elif isinstance(message, ResultMessage):
                                     result = message
                                     turn.partial.settled = True
-                    except TimeoutError:
-                        agent.dead = True
-                        agent.seen = await watching(agent.proc, asyncio.wait_for(
-                            agent.client.interrupt(), INTERRUPT_S))
-                        raise ClaudeCodeHarnessError(
-                            f"turn exceeded {self.settings.turn_timeout_s:.0f}s; cancelled") from None
-                    except asyncio.CancelledError:
-                        # The caller went away (e.g. a dropped stream). The rest of
-                        # this turn would stay queued in the SDK's message stream
-                        # and be read as the next turn's reply, and its tool calls
-                        # would run under the next turn: stop it and respawn.
+                    except (TimeoutError, asyncio.CancelledError) as cut:
+                        # Out of time, or the caller went away (e.g. a dropped
+                        # stream). The rest of this turn would stay queued in the
+                        # SDK's message stream and be read as the next turn's reply,
+                        # and its tool calls would run under the next turn: stop it
+                        # and respawn.
                         agent.dead = True
 
                         async def interrupt() -> None:
@@ -1335,9 +1330,9 @@ class ClaudeCodeHarness(MiraRunEnv):
                                     elif isinstance(message, ResultMessage):
                                         result = message
                         agent.seen = await watching(agent.proc, interrupt())
-                        turn.partial.result = HarnessResult(
-                            output="".join(chunks), tool_calls=list(log.calls),
-                            usage=_partial_usage(result, responses))
+                        if isinstance(cut, TimeoutError):
+                            raise turn_timed_out(ClaudeCodeHarnessError,
+                                                 self.settings.turn_timeout_s) from None
                         raise
                     except ClaudeCodeHarnessError:
                         raise
@@ -1345,6 +1340,10 @@ class ClaudeCodeHarness(MiraRunEnv):
                         agent.dead = True  # the process is gone or confused: respawn + resume
                         raise ClaudeCodeHarnessError(
                             f"claude: {exc}; stderr: {' | '.join(list(agent.stderr)[-5:])}") from exc
+                    finally:  # however it ends: all there is of a failed or cut turn
+                        turn.partial.result = HarnessResult(
+                            output="".join(chunks), tool_calls=self.gateway.calls_so_far(log),
+                            usage=_partial_usage(result, responses))
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
@@ -1482,11 +1481,13 @@ def _usage(raw: dict[str, Any],
 
 
 def _partial_usage(result: Any, responses: dict) -> RunUsage | None:
-    """A cancelled turn's usage: the interrupted turn's own result when the
+    """The usage of a turn that failed or was cut: its own result when the
     CLI still gave one, else the answered requests (their output_tokens are
     provisional in the stream, so unknown here; see _calls)."""
     if result is not None and result.usage:
-        return _usage(result.usage, responses=responses)
+        usage = _usage(result.usage, responses=responses)
+        if usage.input_tokens or usage.output_tokens:
+            return usage
     return usage_so_far([{**anthropic_usage_fields(usage), "output_tokens": None}
                          for _at, _model, usage, _parent in responses.values()])
 
