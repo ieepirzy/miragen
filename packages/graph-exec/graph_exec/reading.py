@@ -77,6 +77,8 @@ class Reader:
                 while not waiting.done():
                     with contextlib.suppress(asyncio.CancelledError):
                         await asyncio.wait({waiting})
+                if not waiting.cancelled():
+                    waiting.exception()  # `Stopped`, say. Looked at, so asyncio does not log it
                 raise
 
 

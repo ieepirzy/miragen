@@ -5,6 +5,7 @@ output to hold up the whole process, so these are about the rule."""
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import sys
 import threading
@@ -170,7 +171,7 @@ async def test_the_usual_work_is_far_from_the_budget():
 
 # ── until when ───────────────────────────────────────────────────────────
 @pytest.mark.parametrize("how", ["cancel()", "task.cancel()", "time"])
-async def test_reading_ends_when_nobody_waits_for_it(how):
+async def test_reading_ends_when_nobody_waits_for_it(how, caplog):
     world = world_of(page='{"x":[' + '{"y":[]},' * 90_000 + '{"y":[1]}]}')
     graph = parse({"nodes": [node("a", "page"), node("b", args={"q": ["{{a.x[*].y[*]}}"] * 900})]}, world.traits)
     run = GraphRun(graph, world, Limits(graph_timeout_s=0.5 if how == "time" else 60))
@@ -185,6 +186,9 @@ async def test_reading_ends_when_nobody_waits_for_it(how):
     left = run.reader.left
     await asyncio.sleep(0.05)
     assert run.reader.left == left > 0 and run.nodes[1].status == "skipped"
+    del task, run
+    gc.collect()  # asyncio logs an error that nobody looked at when it is gone
+    assert not caplog.records
 
 
 async def test_a_child_ends_when_nobody_waits_for_it(monkeypatch):
