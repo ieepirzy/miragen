@@ -581,6 +581,15 @@ class TargetOperationProvenance(BaseModel):
     approval_ref: Optional[str] = None
 
 
+class LoadedHistory(BaseModel):
+    """The conversation a run was given before its own input."""
+
+    # Which turn it continued from: the `messages_run_id` that this turn's line
+    # in `<instance>.runs.jsonl` has.
+    messages_run_id: Optional[str] = None
+    message_count: int  # 0: it was empty
+
+
 class RunRecord(BaseModel):
     @model_validator(mode="before")
     @classmethod
@@ -625,6 +634,10 @@ class RunRecord(BaseModel):
     # adds its own recent transcript.
     session_rotated: Optional[str] = None
     use_history: bool = False
+    # Kept for the runs that never save a history of their own. None: the run
+    # used no history, its harness keeps its own session, or the record is
+    # from before the field.
+    loaded_history: Optional[LoadedHistory] = None
     # The named instance this run belongs to (instance model ADR). None =
     # an ephemeral run with no persistent state scope — the default for
     # scheduled fires and stateless HTTP runs, and what every pre-instance

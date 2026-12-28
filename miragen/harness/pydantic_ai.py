@@ -128,7 +128,7 @@ class PydanticAIHarness:
         if not turn.use_history:
             return None
         try:
-            return self._load_history(turn.instance) or None
+            return self._load_history(turn.instance, turn.run_id) or None
         except Exception:
             logger.warning("Failed to load history, starting fresh")
             return None
