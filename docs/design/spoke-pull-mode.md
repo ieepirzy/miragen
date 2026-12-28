@@ -55,6 +55,41 @@ listed in §6, which the spoke's own driver does not have.
      be off.
    - The generation is acknowledged after `deleted`. Until then the hub offers
      it again when the lease runs out, so a restart of the spoke loses nothing.
+
+   **An ephemeral generation waits for the pods of the earlier ones.** The hub
+   takes `stopped` and a later generation's reports as proof that
+   nothing of an earlier one runs, and deleting a Job does not wait for its
+   pod. While such a pod is left, the generation is neither acknowledged nor
+   reported, and the hub offers it again when the lease runs out.
+   - A pod is the Job's own when the Job's uid is its controller's. Status,
+     `pod_uid` and the agent's address come from that pod only. A pod in phase
+     `Succeeded` or `Failed` has ended and is not waited for.
+   - A new generation's Job is created at once. Its agent gets its deliveries,
+     and it is reported on the first tick after the earlier pod has gone.
+   - For `stopped` every pod that has not ended counts, the Job's own
+     included. If the Job was deleted before its pod was seen, the pod may
+     still be made, so the next offer decides.
+   - If the pod is still there when the generation is offered again, one
+     `apply_failed` report names it (once more after a restart of the spoke).
+   - On a lost node the pod stays until the node is back. An ordinary delete
+     does nothing, because the pod is already being deleted. It takes a forced
+     one (`kubectl delete pod --grace-period=0 --force`), and only once the node
+     is known to be off: the spoke then reports that nothing runs.
+   - A generation is started once, however often it is offered. If it ended
+     during the wait, or its Job is gone, it is not started again. (A spoke that
+     restarts after the Job has gone cannot know this. It starts the generation
+     again, unless its deadline has passed.) A deadline that passes meanwhile
+     does not end the wait, and a stop is never refused for its deadline.
+   - No other workload waits for the pod.
+
+   **Before an ephemeral workload is stopped or replaced**, its runs' last
+   events are relayed, like those of a Job that has ended (see below). Agents
+   that hang use up the time for this in a tick, so the claimed intents of slow
+   agents are handled last. Another workload may then wait for one more offer.
+
+   **The end is reported before it is acknowledged:** `stopped` of an ephemeral
+   workload, and any `deleted`. If the report is lost, the generation stays
+   unacknowledged and is offered again.
 2. **Watch.** The spoke reports a tracked workload's phase when it changes.
    - An ephemeral Job that has ended is deleted only after the hub took its
      final report, with a 204 answer. Its runs' events are relayed before
@@ -65,6 +100,11 @@ listed in §6, which the spoke's own driver does not have.
      lost, and a run that had finished stays `interrupted` too.
      The Job's `ttlSecondsAfterFinished` is a backstop of days, for a spoke
      that dies in between.
+   - It is deleted only if its generation was acknowledged. After a restart
+     the spoke does not know that, so it waits for two leases (120 seconds)
+     without an offer. They start again after a claim that failed, was cut
+     short or was full, because an offer may have been missed. The TTL alone
+     would leave the profile's ConfigMap.
    - An agent is a server, so its Job does not end on its own. It ends
      when the hub sets the intent to `stopped` or `deleted`, or at its
      deadline (`activeDeadlineSeconds`).

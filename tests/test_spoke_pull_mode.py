@@ -864,12 +864,10 @@ def _deleting(workload_class: str = "persistent") -> tuple[World, dict, dict]:
     """A running workload whose deletion was claimed, its intent as offered,
     and its pod: the cluster took the request, the pod is shutting down."""
     world = World()
+    world.k8s.pods_linger = True
     changes = {"deadline_at": None} if workload_class == "persistent" else {}
     intent = world.running(workload_class=workload_class, **changes)
-    kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
-    (unit,) = world.k8s.objects[kind].values()
     (pod,) = world.k8s.objects["pods"].values()
-    pod["metadata"]["ownerReferences"] = [{"uid": unit["metadata"]["uid"], "controller": True}]
     world.spoke.tick()
     intent = dict(intent, generation=2, desired_state="deleted", instance_count=0, attempt=2)
     world.hub.intents.append(intent)
@@ -964,7 +962,10 @@ def test_it_looks_twice_even_when_the_first_look_finds_nothing(late_pod):
     world.spoke.tick()
     assert (_said(world), _acked(world)) == (["deleting"], [])
     if late_pod:
-        world.k8s.add_pod(workload_name(UUID(intent["intent_id"])), phase="Pending")
+        name = workload_name(UUID(intent["intent_id"]))
+        world.k8s.objects["pods"]["late"] = {
+            "metadata": {"name": "late", "labels": {"miragen.io/workload": name}},
+            "status": {"phase": "Pending"}}
         world.spoke.tick()
         assert _said(world) == ["deleting"]
         world.k8s.objects["pods"].clear()
@@ -1011,10 +1012,9 @@ def test_a_pod_its_own_controller_made_again_is_still_the_workload():
 
 def test_a_pod_that_an_earlier_generations_job_left_behind_counts():
     world = World()
+    world.k8s.pods_linger = True
     intent = world.running()
-    (pod,) = world.k8s.objects["pods"].values()
     (job,) = world.k8s.objects["jobs"].values()
-    pod["metadata"]["ownerReferences"] = [{"uid": job["metadata"]["uid"], "controller": True}]
     world.hub.intents.append(dict(intent, generation=2, attempt=2))
     world.spoke.tick()
     (second,) = world.k8s.objects["jobs"].values()

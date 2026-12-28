@@ -39,6 +39,11 @@ class FakeKubernetes:
         self.objects: dict[str, dict[str, dict]] = {kind: {} for kind in self.KINDS}
         self.calls: list[tuple[str, str]] = []
         self.created = 0
+        # The pods of a deleted Job stay, as they do in a cluster until their
+        # containers have ended. Otherwise they go with it. The cluster marks
+        # them as going a moment after the Job is gone.
+        self.pods_linger = False
+        self.pods_marked = True
 
     def _parse(self, path: str) -> tuple[str, str]:
         for kind, group in self.KINDS.items():
@@ -90,14 +95,30 @@ class FakeKubernetes:
             obj["spec"].update(patch.get("spec", {}))
             return httpx.Response(200, json=obj)
         if request.method == "DELETE":
-            existed = store.pop(name, None) is not None
-            return httpx.Response(200 if existed else 404, json={})
+            gone = store.pop(name, None)
+            if kind == "jobs" and gone is not None:
+                for pod_name, pod in list(self.objects["pods"].items()):
+                    if pod["metadata"]["ownerReferences"][0]["uid"] != gone["metadata"]["uid"]:
+                        continue
+                    if not self.pods_linger:
+                        del self.objects["pods"][pod_name]
+                    elif self.pods_marked:
+                        pod["metadata"]["deletionTimestamp"] = "2026-10-23T10:00:00Z"
+            return httpx.Response(404 if gone is None else 200, json={})
         raise AssertionError(request.method)
 
-    def add_pod(self, workload: str, *, phase: str, ip: str = "10.0.0.7", state: dict | None = None):
-        self.objects["pods"][f"{workload}-pod"] = {
-            "metadata": {"name": f"{workload}-pod", "uid": "pod-uid-1",
-                         "labels": {"miragen.io/workload": workload}},
+    def add_pod(self, workload: str, *, phase: str, ip: str = "10.0.0.7", state: dict | None = None,
+                uid: str = "pod-uid-1"):
+        """A pod of the Job or StatefulSet that is there now."""
+        kind = "jobs" if workload in self.objects["jobs"] else "statefulsets"
+        owner = self.objects[kind][workload]
+        name = f"{workload}-{uid}"
+        self.objects["pods"][name] = {
+            "metadata": {"name": name, "uid": uid,
+                         "labels": {"miragen.io/workload": workload},
+                         "ownerReferences": [{"kind": owner["kind"], "name": workload,
+                                              "uid": owner["metadata"]["uid"],
+                                              "controller": True}]},
             "status": {
                 "phase": phase,
                 "podIP": ip,
@@ -256,6 +277,45 @@ def test_endpoint_and_internal_token_are_read_back():
     fake.add_pod(name, phase="Running", state={"running": {"startedAt": "x"}})
     assert driver.endpoint(NS, name) == "http://10.0.0.7:8000"
     assert driver.internal_token(NS, name, "ephemeral") == "internal-1"
+
+
+@pytest.mark.parametrize("earlier_first", [True, False])
+def test_the_pod_of_an_earlier_job_is_not_this_ones(earlier_first):
+    fake = FakeKubernetes()
+    fake.pods_linger = True
+    driver = _driver(fake)
+    name = "mw-" + "1" * 32
+    driver.apply(_workload())
+    fake.add_pod(name, phase="Running", state={"running": {"startedAt": "x"}})
+    driver.apply(_workload(generation=2))
+    status = driver.status(NS, name, "ephemeral")
+    assert (status.phase, status.pod_uid) == ("pending", None)
+    assert status.earlier_pods == (f"{name}-pod-uid-1",)
+    assert driver.endpoint(NS, name) is None
+    fake.add_pod(name, phase="Running", state={"running": {"startedAt": "y"}},
+                 uid="new", ip="10.0.0.8")
+    if not earlier_first:
+        fake.objects["pods"] = dict(reversed(fake.objects["pods"].items()))
+    status = driver.status(NS, name, "ephemeral")
+    assert (status.phase, status.pod_uid, status.pod_ip) == ("running", "new", "10.0.0.8")
+    assert status.earlier_pods == (f"{name}-pod-uid-1",)
+    assert driver.endpoint(NS, name) == "http://10.0.0.8:8000"
+    driver.delete(NS, name, "ephemeral")
+    status = driver.status(NS, name, "ephemeral")
+    assert status.phase == "absent"
+    assert set(status.earlier_pods) == {f"{name}-pod-uid-1", f"{name}-new"}
+    assert driver.endpoint(NS, name) is None
+
+
+def test_a_persistent_agent_is_reached_at_its_pod():
+    fake = FakeKubernetes()
+    driver = _driver(fake)
+    name = "mw-" + "1" * 32
+    driver.apply(_workload(workload_class="persistent", deadline_seconds=None))
+    fake.add_pod(name, phase="Running")
+    assert driver.endpoint(NS, name) == "http://10.0.0.7:8000"
+    driver.delete(NS, name, "persistent")
+    assert driver.status(NS, name, "persistent").earlier_pods == ()
 
 
 def test_list_managed_finds_both_classes():
