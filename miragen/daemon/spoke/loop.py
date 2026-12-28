@@ -420,7 +420,9 @@ class Spoke:
                 except (KeyError, ValueError):
                     logger.warning("skipping %s/%s: not a spoke workload", namespace, item.name)
                     continue
-                template = self.config.classes.get(item.workload_class)
+                template = self.config.template_for(
+                    item.workload_class, organization_id,
+                    item.annotations.get(PRINCIPAL_ANNOTATION))
                 self.workloads[intent_id] = TrackedWorkload(
                     organization_id=organization_id,
                     intent_id=intent_id,
@@ -801,8 +803,10 @@ class Spoke:
         }
         if _LABEL_VALUE.fullmatch(intent.product) and len(intent.product) <= 63:
             labels[PRODUCT_LABEL] = intent.product
+        allowed = self.config.label_keys_for(
+            intent.workload_class, intent.organization_id, intent.principal)
         for key, value in intent.network_labels.items():
-            if key not in self.config.network_label_keys:
+            if key not in allowed:
                 return f"network label '{key}' is not allowed by this spoke"
             if not _LABEL_VALUE.fullmatch(value) or len(value) > 63:
                 return f"network label '{key}' has an invalid value"
@@ -866,13 +870,16 @@ class Spoke:
 
     def handle_intent(self, intent: ClaimedIntent) -> None:
         reason = self.config.allows(intent.namespace, intent.workload_class,
-                                    intent.organization_id)
+                                    intent.organization_id, intent.principal)
         if reason is not None:
             self._refuse(intent, reason)
             return
         if intent.workload_class == "persistent" and intent.instance_count > 1:
             self._refuse(intent, "a persistent workload runs at most one instance")
             return
+        template = self.config.template_for(
+            intent.workload_class, intent.organization_id, intent.principal)
+        assert template is not None  # allows() has checked it
         labels = self._labels(intent)
         if isinstance(labels, str):
             self._refuse(intent, labels)
@@ -917,7 +924,7 @@ class Spoke:
             name=name,
             namespace=intent.namespace,
             workload_class=intent.workload_class,
-            template=self.config.classes[intent.workload_class],
+            template=template,
             profile_yaml=intent.profile_yaml,
             generation=intent.generation,
             running=running,

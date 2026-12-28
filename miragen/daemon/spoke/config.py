@@ -31,6 +31,12 @@ and templates this file names. Nothing here ever comes from the hub.
         env: {SETTING: plain text}        # what every pod of the class starts with
         env_certificate_files:            # the same, from a mounted PEM file, as
           EXTRA_CA_B64: /etc/ca/ca.crt    #   base64: certificates only, read at start
+      builder:                            # optional: a template of their own for the
+        base: persistent                  #   agents named here, and for nobody else
+        principals:
+          - {organization: <tenant uuid>, principal: agent.profile.builder}
+        network_label_keys: [access.mirarun.io/forge]  # labels only they may carry
+        ...                               # the rest as in its base, nothing inherited
     namespaces:                           # what each namespace may run, and for whom
       agents-tenant-a:
         classes: [ephemeral]
@@ -79,7 +85,10 @@ _LABEL_KEY = re.compile(r"^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?[A-Za-z0-9]([
 _PLAIN_PATH = re.compile(r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+)*/?")
 _TOP_KEYS = frozenset({"hub", "poll", "images", "classes", "namespaces", "network_label_keys",
                        "agent_timeout_seconds", "heartbeat"})
+# A principal as the hub writes it on an intent, in full: never a pattern.
+_PRINCIPAL = re.compile(r"[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+")
 _NAMESPACE_KEYS = frozenset({"classes", "organizations", "edf", "runtime_class"})
+_PRINCIPAL_CLASS_KEYS = ("base", "principals", "network_label_keys")
 _EDF_KEYS = ("presets", "tool_servers", "targets")
 
 
@@ -153,6 +162,21 @@ class NamespacePolicy:
 
 
 @dataclass(frozen=True)
+class PrincipalClass:
+    """A template for the agents it names and for nobody else. The hub never
+    asks for one: it asks for `base`, and the spoke picks this by who the
+    intent is for."""
+
+    name: str
+    base: str
+    # (organization, principal): a principal is unique only within its tenant.
+    principals: frozenset[tuple[UUID, str]]
+    template: WorkloadTemplate
+    # Labels only these agents may carry, besides the spoke's common ones.
+    network_label_keys: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class SpokeConfig:
     hub_url: str
     token_file: Path
@@ -160,6 +184,7 @@ class SpokeConfig:
     namespaces: dict[str, NamespacePolicy]
     images: frozenset[str]
     network_label_keys: frozenset[str] = frozenset()
+    principal_classes: tuple[PrincipalClass, ...] = ()
     interval_seconds: float = 5.0
     max_backoff_seconds: float = 60.0
     claim_limit: int = MAX_CLAIM_LIMIT
@@ -198,7 +223,26 @@ class SpokeConfig:
             for name, policy in sorted(self.namespaces.items())
         ]
 
-    def allows(self, namespace: str, workload_class: str, organization_id: UUID) -> str | None:
+    def principal_class(self, workload_class: str, organization_id: UUID,
+                        principal: str | None) -> PrincipalClass | None:
+        """The class of its own this agent has, if any."""
+        for own in self.principal_classes:
+            if own.base == workload_class and (organization_id, principal) in own.principals:
+                return own
+        return None
+
+    def template_for(self, workload_class: str, organization_id: UUID,
+                     principal: str | None) -> WorkloadTemplate | None:
+        own = self.principal_class(workload_class, organization_id, principal)
+        return own.template if own is not None else self.classes.get(workload_class)
+
+    def label_keys_for(self, workload_class: str, organization_id: UUID,
+                       principal: str | None) -> frozenset[str]:
+        own = self.principal_class(workload_class, organization_id, principal)
+        return self.network_label_keys | (own.network_label_keys if own else frozenset())
+
+    def allows(self, namespace: str, workload_class: str, organization_id: UUID,
+               principal: str | None = None) -> str | None:
         """None when allowed; otherwise why not, for the `refused` report."""
         policy = self.namespaces.get(namespace)
         if policy is None:
@@ -207,10 +251,11 @@ class SpokeConfig:
             return f"class '{workload_class}' is not allowed in this namespace"
         if organization_id not in policy.organizations:
             return "this namespace does not serve the intent's organization"
-        if workload_class not in self.classes:
+        template = self.template_for(workload_class, organization_id, principal)
+        if template is None:
             return f"no template for class '{workload_class}'"
         required = policy.runtime_class
-        if required is not None and self.classes[workload_class].runtime_class_name != required:
+        if required is not None and template.runtime_class_name != required:
             return f"class '{workload_class}' does not run under RuntimeClass '{required}'"
         return None
 
@@ -245,18 +290,28 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         raise SpokeConfigInvalid("images: at least one allowed image is required")
 
     classes: dict[str, WorkloadTemplate] = {}
+    own_classes: list[PrincipalClass] = []
     for name, body in _mapping(raw, "classes").items():
+        own: dict[str, Any] | None = None
         if name not in WORKLOAD_CLASSES:
-            raise SpokeConfigInvalid(f"classes.{name}: unknown workload class")
+            if not isinstance(body, dict) or not {"base", "principals"} <= set(body):
+                raise SpokeConfigInvalid(
+                    f"classes.{name}: unknown workload class (one of its own needs"
+                    " `base` and `principals`)")
+            body = dict(body)
+            own = {key: body.pop(key, None) for key in _PRINCIPAL_CLASS_KEYS}
         if not isinstance(body, dict):
             raise SpokeConfigInvalid(f"classes.{name} must be a mapping")
+        base = name if own is None else own["base"]
+        if base not in WORKLOAD_CLASSES:
+            raise SpokeConfigInvalid(f"classes.{name}.base must name a workload class")
         image = str(body.get("image") or "")
         if image not in images:
             raise SpokeConfigInvalid(f"classes.{name}.image is not in images")
         if not body.get("service_account_name"):
             raise SpokeConfigInvalid(f"classes.{name}.service_account_name is required")
-        if name == "persistent" and not body.get("storage_size"):
-            raise SpokeConfigInvalid("classes.persistent.storage_size is required")
+        if base == "persistent" and not body.get("storage_size"):
+            raise SpokeConfigInvalid(f"classes.{name}.storage_size is required")
         body = dict(body)
         certificate_files = body.pop("env_certificate_files", None)
         known = set(WorkloadTemplate.__dataclass_fields__)
@@ -279,7 +334,14 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
             raise SpokeConfigInvalid(
                 f"classes.{name}.model_gateway_url must be https://, or http:// to a"
                 " cluster-local Service (*.svc or *.svc.cluster.local)")
-        classes[name] = WorkloadTemplate(**body)
+        if own is None:
+            classes[name] = WorkloadTemplate(**body)
+        else:
+            own_classes.append(PrincipalClass(
+                name=name, base=base, template=WorkloadTemplate(**body),
+                principals=_principals(name, own["principals"]),
+                network_label_keys=_label_keys(f"classes.{name}.network_label_keys",
+                                               own["network_label_keys"])))
 
     namespaces: dict[str, NamespacePolicy] = {}
     for name, body in _mapping(raw, "namespaces").items():
@@ -320,10 +382,8 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
                     f" classes.{workload_class} runs under"
                     f" '{classes[workload_class].runtime_class_name}'")
 
-    label_keys = frozenset(str(k) for k in raw.get("network_label_keys") or ())
-    for key in label_keys:
-        if not _LABEL_KEY.fullmatch(key):
-            raise SpokeConfigInvalid(f"network_label_keys: '{key}' is not a label key")
+    label_keys = _label_keys("network_label_keys", raw.get("network_label_keys"))
+    _check_principal_classes(own_classes, namespaces, label_keys)
 
     heartbeat = raw.get("heartbeat") or {}
     if not isinstance(heartbeat, dict):
@@ -345,6 +405,7 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         namespaces=namespaces,
         images=images,
         network_label_keys=label_keys,
+        principal_classes=tuple(own_classes),
         interval_seconds=float(poll.get("interval_seconds", 5)),
         max_backoff_seconds=float(poll.get("max_backoff_seconds", 60)),
         claim_limit=max(1, min(int(poll.get("claim_limit", MAX_CLAIM_LIMIT)), MAX_CLAIM_LIMIT)),
@@ -356,6 +417,64 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         heartbeat_seconds=max(5.0, min(float(heartbeat.get("interval_seconds", 30)), 300.0)),
         heartbeat_address=address,
     )
+
+
+def _label_keys(where: str, raw: Any) -> frozenset[str]:
+    keys = frozenset(str(k) for k in raw or ())
+    for key in keys:
+        if not _LABEL_KEY.fullmatch(key):
+            raise SpokeConfigInvalid(f"{where}: '{key}' is not a label key")
+    return keys
+
+
+def _principals(name: str, raw: Any) -> frozenset[tuple[UUID, str]]:
+    where = f"classes.{name}.principals"
+    if not isinstance(raw, list) or not raw:
+        raise SpokeConfigInvalid(f"{where} must name at least one agent")
+    out = set()
+    for entry in raw:
+        if not isinstance(entry, dict) or set(entry) != {"organization", "principal"}:
+            raise SpokeConfigInvalid(f"{where}: each entry is {{organization, principal}}")
+        principal = entry["principal"]
+        if not isinstance(principal, str) or not _PRINCIPAL.fullmatch(principal):
+            raise SpokeConfigInvalid(f"{where}: '{principal}' is not a principal")
+        try:
+            out.add((UUID(str(entry["organization"])), principal))
+        except ValueError as exc:
+            raise SpokeConfigInvalid(f"{where}: {exc}") from exc
+    return frozenset(out)
+
+
+def _check_principal_classes(own_classes: list[PrincipalClass],
+                             namespaces: dict[str, NamespacePolicy],
+                             common_labels: frozenset[str]) -> None:
+    """No agent has two classes of its own, a class's labels stay its own, and
+    each class can run where its agents may."""
+    agents: set[tuple[str, UUID, str]] = set()
+    labels = set(common_labels)
+    for own in own_classes:
+        where = f"classes.{own.name}"
+        for organization_id, principal in own.principals:
+            if (own.base, organization_id, principal) in agents:
+                raise SpokeConfigInvalid(f"{where}: '{principal}' already has a class of its own")
+            agents.add((own.base, organization_id, principal))
+            serving = [policy for policy in namespaces.values()
+                       if own.base in policy.classes and organization_id in policy.organizations]
+            if not serving:
+                raise SpokeConfigInvalid(
+                    f"{where}: no namespace runs {own.base} agents of organization"
+                    f" {organization_id}")
+            for policy in serving:
+                if (policy.runtime_class is not None
+                        and own.template.runtime_class_name != policy.runtime_class):
+                    raise SpokeConfigInvalid(
+                        f"{where} does not run under RuntimeClass '{policy.runtime_class}',"
+                        " which a namespace of its agents requires")
+        shared = labels & own.network_label_keys
+        if shared:
+            raise SpokeConfigInvalid(
+                f"{where}.network_label_keys: {sorted(shared)} may be carried by others too")
+        labels |= own.network_label_keys
 
 
 def _edf_policy(namespace: str, raw: Any) -> EdfPolicy | None:

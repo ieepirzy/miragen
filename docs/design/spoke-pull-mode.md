@@ -259,6 +259,18 @@ Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
   - `run_as_user`/`run_as_group`/`fs_group`;
   - `backstop_ttl_seconds`;
   - for persistent only, `storage_size` and `storage_class_name`.
+- **`classes.<any other name>`** (optional): a template for the agents it names
+  and nobody else. It has the keys above, inherits nothing, and adds:
+  - `base`: `persistent` or `ephemeral`, what the hub asks for;
+  - `principals`: the agents, each `{organization, principal}` in full, as the
+    hub writes them on an intent. A principal is unique only within its tenant;
+  - `network_label_keys` (optional): labels only these agents may carry.
+
+  The spoke picks it by who the intent is for. The hub cannot ask for it by
+  name, and an intent of any other agent that carries one of its labels is
+  refused. Every other agent keeps its base class's template. A class that
+  names no agent, an agent with two such classes, or a label that others may
+  carry too stops the spoke at start.
 - **`namespaces.<name>`**: `classes` and `organizations`.
 - **`network_label_keys`**.
 - **`poll`**: `interval_seconds`, `max_backoff_seconds`, `claim_limit`.
@@ -425,7 +437,8 @@ hub.
     cluster (`ENGINEER_EXTRA_CA_B64: /etc/ca/ca.crt`). The file may hold PEM
     certificates only. It is read once, when the spoke starts; a file that is
     missing or holds anything else stops the spoke.
-  - The engineer image runs as uid and gid 10000 and owns its `/run/engineer`,
+  - The engineer image is for a class of its own (§ configuration), so no other
+    agent starts from it. It runs as uid and gid 10000 and owns its `/run/engineer`,
     so its class also needs `run_as_user`, `run_as_group` and `fs_group` 10000
     (the default is 1000).
   - The gateway URL is checked as a whole string, on the spoke and again in
