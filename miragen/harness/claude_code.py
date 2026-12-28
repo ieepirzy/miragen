@@ -504,6 +504,10 @@ class ClaudeCodeHarness(MiraRunEnv):
             "ENABLE_TOOL_SEARCH": "false",
             "DISABLE_AUTOUPDATER": "1",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            # No generated session title: a request to a Haiku model of its
+            # own, for a name nothing here reads. A model gateway that serves
+            # only the profile's model refuses it.
+            "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",
         }
         if self.tool_timeout_s:
             env["MCP_TOOL_TIMEOUT"] = str(self.tool_timeout_s * 1000)
