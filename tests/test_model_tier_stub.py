@@ -52,7 +52,7 @@ class StubAgent:
         self._raise = raise_exc
         self.prompts: list[str] = []
 
-    async def run(self, prompt, usage_limits=None, message_history=None):
+    async def run(self, prompt, usage_limits=None, message_history=None, usage=None):
         self.prompts.append(prompt)
         if self._raise is not None:
             raise self._raise
