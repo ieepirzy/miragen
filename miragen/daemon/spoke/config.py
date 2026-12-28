@@ -58,7 +58,9 @@ from uuid import UUID
 
 import yaml
 
-from miragen.daemon.spawn.kubernetes_workloads import WORKLOAD_CLASSES, WorkloadTemplate
+from miragen.daemon.spawn.kubernetes_workloads import (
+    WORKLOAD_CLASSES, WorkloadTemplate, env_problem,
+)
 from miragen.model_token import gateway_url_allowed
 
 logger = logging.getLogger(__name__)
@@ -226,6 +228,10 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         unknown = set(body) - known
         if unknown:
             raise SpokeConfigInvalid(f"classes.{name}: unknown keys {sorted(unknown)}")
+        env = body.get("env", {})
+        problem = env_problem(env) if isinstance(env, dict) else "must be a mapping"
+        if problem is not None:
+            raise SpokeConfigInvalid(f"classes.{name}.env: {problem}")
         gateway = body.get("model_gateway_url")
         if gateway is not None and not gateway_url_allowed(str(gateway)):
             raise SpokeConfigInvalid(

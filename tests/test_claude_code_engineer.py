@@ -1009,6 +1009,47 @@ async def test_a_turn_brings_its_own_broker_credential(env, tmp_path):
     assert not path.exists() and list(path.parent.iterdir()) == []
 
 
+def _plugin_script(tmp_path, monkeypatch, body: str) -> Path:
+    script = tmp_path / "setup.py"
+    script.write_text("import sys, pathlib\n"
+                      f"log = pathlib.Path({str(tmp_path / 'calls')!r})\n"
+                      "token = sys.stdin.read()\n"
+                      "with log.open('a') as f: f.write(sys.argv[1] + ' ' + token + '\\n')\n" + body)
+    monkeypatch.setenv("MIRAGEN_ENGINEER_PLUGIN_SETUP", str(script))
+    return tmp_path / "calls"
+
+
+async def test_the_miradesign_plugin_is_installed_once_before_the_first_session(
+        env, monkeypatch, tmp_path):
+    calls = _plugin_script(tmp_path, monkeypatch, "")
+    at_start: list[bool] = []
+
+    def script(client, prompt):
+        at_start.append(calls.exists())
+        yield from _echo(client, prompt)
+
+    env.script = script
+    h = env.harness(engineer_profile())
+    await h.run(turn("no token", instance="chat"))  # a person's own conversation: no plugin
+    assert at_start == [False]
+    for n in (1, 2):
+        await h.run(turn("work", instance="lane-a-engineer-1", run_id=f"w{n}",
+                         secret_env={"MIRADESIGN_TOKEN": f"rt-{n}"}))
+    assert at_start == [False, True, True]
+    assert calls.read_text() == "--miradesign-plugin rt-1\n"
+
+
+async def test_a_failed_plugin_setup_fails_the_turn_and_is_tried_again(env, monkeypatch, tmp_path):
+    calls = _plugin_script(tmp_path, monkeypatch, "sys.exit('no bundle for ' + token)\n")
+    h = env.harness(engineer_profile())
+    for _ in range(2):
+        with pytest.raises(ClaudeCodeHarnessError, match="no bundle for <redacted>"):
+            await h.run(turn("work", instance="lane-a-engineer-1",
+                             secret_env={"MIRADESIGN_TOKEN": "rt-1"}))
+    assert FakeClient.instances == []  # no engineer started that MiraDesign cannot see
+    assert len(calls.read_text().splitlines()) == 2
+
+
 async def test_the_workspace_is_cloned_with_the_turns_broker_credential(env, monkeypatch, tmp_path):
     used: list[str | None] = []
 

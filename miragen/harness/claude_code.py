@@ -161,6 +161,10 @@ RUN_TOKEN_DIR = "run-tokens"
 # The secret_env name an engineer's turn brings its GitHub broker credential
 # under.
 BROKER_CREDENTIAL_VAR = "MIRARUN_BROKER_CREDENTIAL"
+# Set by the engineer image's entrypoint when the MiraDesign plugin waits for
+# the first turn's run token (deploy/engineer/engineer_setup.py): the script.
+PLUGIN_SETUP_ENV = "MIRAGEN_ENGINEER_PLUGIN_SETUP"
+PLUGIN_SETUP_TIMEOUT_S = 180.0
 # spec.harness.subagent_model: pin → every subagent runs the session's model.
 SUBAGENT_MODEL_ENV = "CLAUDE_CODE_SUBAGENT_MODEL"
 # Without it an Agent call's own `model` still wins over the variable above
@@ -364,6 +368,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         # concurrent turns never overwrite or remove each other's file.
         # [lock, holders + waiters]; dropped when the count reaches 0.
         self._turn_slots: dict[str, list] = {}
+        self._plugin_lock = asyncio.Lock()
+        self._plugin_ready = False  # _plugin_on_first_turn
         self._spawn_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
         self._reaper: asyncio.Task | None = None
@@ -630,6 +636,41 @@ class ClaudeCodeHarness(MiraRunEnv):
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
+
+    async def _plugin_on_first_turn(self, token: str | None) -> None:
+        """Install the MiraDesign plugin with this turn's run token, once per
+        container, before any engineer process that could use it starts. A
+        failure fails the turn (an engineer MiraDesign cannot see must not
+        work) and the next turn tries again. A turn without a run token, a
+        person's plain conversation, goes on without the plugin."""
+        script = os.environ.get(PLUGIN_SETUP_ENV)
+        if not script or token is None or self._plugin_ready:
+            return
+        async with self._plugin_lock:
+            if self._plugin_ready:
+                return
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-I", script, "--miradesign-plugin",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE)
+            try:
+                async with asyncio.timeout(PLUGIN_SETUP_TIMEOUT_S):
+                    _, stderr = await process.communicate(token.encode())
+            except BaseException as exc:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                if isinstance(exc, TimeoutError):
+                    raise ClaudeCodeHarnessError(
+                        "the MiraDesign plugin setup timed out") from None
+                raise
+            if process.returncode != 0:
+                detail = stderr.decode("utf-8", "replace").replace(token, "<redacted>")
+                raise ClaudeCodeHarnessError(
+                    f"the MiraDesign plugin could not be set up: {detail.strip()[-400:]}")
+            settings_json = self.settings.claude_home / "settings.json"
+            if settings_json.is_file():
+                settings_json.chmod(0o444)  # as prepare() leaves it
+            self._plugin_ready = True
 
     async def _sync_mcp_run_token(self, agent: _Agent, token: str | None) -> None:
         """Make the MiraDesign MCP connection carry this turn's token. A
@@ -1074,6 +1115,7 @@ class ClaudeCodeHarness(MiraRunEnv):
         spec = harness_spec(self.profile)
         broker = ((turn.secret_env or {}).get(BROKER_CREDENTIAL_VAR) or None
                   if spec is not None and spec.git_broker is not None else None)
+        await self._plugin_on_first_turn(token)
         async with self._turn_slot(instance):
             with self._run_token(instance, token, broker):
                 return await self._turn_in(turn, instance, ephemeral, token, on_text, broker)
