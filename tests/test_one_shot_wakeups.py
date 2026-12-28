@@ -298,7 +298,8 @@ async def test_a_wakeup_disabled_while_its_skip_is_reported_is_not_tried_again(w
 @pytest.mark.parametrize("changes", [
     [{}], [{"enabled": False}], [{"enabled": False}, {"enabled": True}],
     [{"prompt": "edited", "instance": None}],
-], ids=["same", "off", "off-and-on", "edited"])
+    [{"schedule": {"at": "2026-01-01T09:00:00Z"}}],  # the same moment, now with its zone
+], ids=["same", "off", "off-and-on", "edited", "zone"])
 async def test_a_change_during_its_run_does_not_fire_a_wakeup_again(world, monkeypatch, changes):
     monkeypatch.setattr(app_module._profile.limits, "tokens_per_day", None)  # holds nothing back
 
@@ -310,12 +311,41 @@ async def test_a_change_during_its_run_does_not_fire_a_wakeup_again(world, monke
             await world.fired()  # the change booked the job anew, and the run still goes
 
     world.during_run = change
-    await world.book(in_minutes=0)
+    await world.book(at="2026-01-01T09:00:00")
     await world.fired()
     async with asyncio.timeout(10):
         while world.schedules.get(NAME) is not None:
             await asyncio.sleep(0.02)
     assert world.asked == ["Check the deploy."] and world.next_fire() is None
+
+
+async def test_a_wakeup_changed_to_a_recurring_schedule_during_its_run_is_kept(world):
+    async def change():
+        await world.change(schedule={"cron": "0 3 * * *"})
+
+    world.during_run = change
+    await world.book(in_minutes=0)
+    await world.fired()
+    assert world.schedules.get(NAME).schedule.cron == "0 3 * * *"
+    assert world.next_fire() is not None
+
+
+async def test_a_cancelled_run_does_not_leave_its_wakeup_marked_as_firing(world):
+    started = asyncio.Event()
+
+    async def wait():
+        started.set()
+        await asyncio.Event().wait()
+
+    world.during_run = wait
+    await world.book(in_minutes=0)
+    fire = asyncio.create_task(app_module._run_managed_schedule(NAME))
+    async with asyncio.timeout(10):
+        await started.wait()
+        assert len(app_module._firing) == 1
+        fire.cancel()
+        await asyncio.wait([fire])
+    assert fire.cancelled() and not app_module._firing
 
 
 async def test_a_wakeup_booked_again_by_its_own_run_is_kept(world):

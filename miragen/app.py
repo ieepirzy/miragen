@@ -1082,8 +1082,9 @@ async def _run_managed_schedule(
         prov["schedule_metadata"] = dict(binding.metadata)
     if binding.schedule.one_shot:
         # Next to fired_at, this shows a wake-up that came late.
-        prov["scheduled_for"] = _booked_for(binding.schedule).isoformat()
-        wakeup = (name, _booked_for(binding.schedule))
+        booked_for = _booked_for(binding.schedule)
+        prov["scheduled_for"] = booked_for.isoformat()
+        wakeup = (name, booked_for)
         if wakeup in _firing:
             return
         _firing.add(wakeup)
@@ -1102,7 +1103,11 @@ async def _run_managed_schedule(
     if not binding.schedule.one_shot:
         return
     current = _schedule_store.get(name)
-    if current is None or current.schedule != binding.schedule:
+    if (
+        current is None
+        or not current.schedule.one_shot
+        or _booked_for(current.schedule) != booked_for
+    ):
         # Cancelled, or booked again under its name for another time: that
         # is another wake-up, with a job of its own.
         return
