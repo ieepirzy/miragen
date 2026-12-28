@@ -192,13 +192,14 @@ class OpenRun:
 class EventSink(Protocol):
     def push_events(
         self, run_intent_id: UUID, run: dict[str, Any], page: dict[str, Any]
-    ) -> int | None:
+    ) -> int:
         """Hand one event page of a run to the hub, with the run's record.
         Both are the agent's own answers, unchanged: `GET /runs/{id}` (the
         projection needs its status, timings and usage) and
         `GET /runs/{id}/events?after=`. The hub skips events it already has
         and answers with its own cursor (`last_event_sequence`), which the
-        spoke resumes from."""
+        spoke resumes from. An answer without one did not come from the hub:
+        HubUnavailable, and the page is sent again."""
 
 
 class HubClient:
@@ -306,13 +307,16 @@ class HubClient:
 
     def push_events(
         self, run_intent_id: UUID, run: dict[str, Any], page: dict[str, Any]
-    ) -> int | None:
+    ) -> int:
         response = self._post(
             RUN_EVENTS_ROUTE.format(run_intent_id=run_intent_id),
             {"run": run, "events": page},
         )
         cursor = _json(response).get("last_event_sequence")
-        return cursor if isinstance(cursor, int) and cursor >= 0 else None
+        if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 0:
+            raise HubUnavailable(
+                f"hub answered {response.status_code} to an event page without its cursor")
+        return cursor
 
     def post_turn_result(self, delivery_id: UUID, record: dict[str, Any]) -> None:
         """A finished turn's record, for a `turn` or `answer` already settled."""

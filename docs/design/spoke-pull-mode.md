@@ -40,7 +40,8 @@ listed in §6, which the spoke's own driver does not have.
      final report, with a 204 answer. Its runs' events are relayed before
      that report, because on it the hub ends every run still open there as
      `interrupted`. The relay goes on until nothing is left, for at most 30
-     seconds. If the pod is already gone, what it had not relayed is
+     seconds per run. With many workloads or runs ending at once, some wait for
+     a later tick, and the workload is reported ended then. If the pod is already gone, what it had not relayed is
      lost, and a run that had finished stays `interrupted` too.
      The Job's `ttlSecondsAfterFinished` is a backstop of days, for a spoke
      that dies in between.
@@ -87,6 +88,41 @@ A hub that is unreachable means exponential backoff with jitter, capped at
 - while runs are being relayed, both return at once and the loop paces
   itself at `poll.interval_seconds`;
 - a claim that returns work means the spoke polls again at once.
+
+**Agents' time in a tick is limited**, because one tick handles its workloads
+one after another, and an agent runs code the spoke does not trust. Without
+limits, one that answers slowly holds up every other agent, the hub's
+60-second leases and the model tokens.
+
+| Limit | Seconds |
+|---|---|
+| One request, answer included (`agent_timeout_seconds`, 10 at most) | 10, and never more than what is left below |
+| One workload in one tick | 10 |
+| All workloads in one tick | 20 |
+| Together for workloads that answered promptly last time, once those 20 are spent | 10, at most 1 each |
+| Last events of one workload that is about to go | 10 in a tick; 30 in all for each run |
+| The same, for all such workloads in one tick | 20 |
+| One delivery that may be sent only once | 7 |
+| All such deliveries in one tick | 14 |
+| The hub, while events and results are relayed | 20 |
+
+- A workload that took over half a second goes last in the next tick, the one
+  that has waited longest first. The hub's time does not count.
+- Events and turn results are relayed in one pass over the workloads. Within a
+  workload, the run or result that has waited longest goes first, so none waits
+  for good behind another.
+- The hub's 20 seconds are checked after every request, inside a run too. One
+  request to the hub that has already started is finished. The last events of
+  a workload that is about to go use the same 20 seconds.
+- What finds no time is left for a later tick: a relay, a result and a token
+  are kept, and a delivery is offered again by the hub. A delivery that may be
+  sent only once waits in the spoke; if its lease ends first, it is settled
+  `rejected`, because it was never sent.
+- The last events of a workload are read only with a whole share. With less,
+  the workload waits, so that a healthy run is never cut off.
+- What was read from an agent is kept until it is used. An agent that answers
+  only one request per tick is relayed all the same.
+- A tick that had no time for everyone says so once in the log.
 
 ## 3. Configuration
 
