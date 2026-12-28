@@ -478,7 +478,8 @@ At least one of `tokens_per_run` / `tokens_per_day` must be set — an empty `li
 - **`tokens_per_run`** caps a run's [budget tokens](#what-a-budget-token-is), checked by the in-flight reserve; the model tier also wires it into PydanticAI's `UsageLimits(total_tokens_limit=...)`, whose total counts cache reads in full. Exceeding it ends the run with PydanticAI's own usage-limit error; the [run record](#run-records) is written with `status: failed`, `exit_reason: usage_limit` and that error as `error`.
 - **`tokens_per_day`** is a rolling UTC-day sum of budget tokens across this agent's run records, failed and stopped runs included (a run with no recorded usage — e.g. one that failed before the model responded — counts as 0, not unbounded). Checked before every run starts:
   - A cron/interval/startup run over budget is **skipped**, with a log line. If `on_exceeded: notify`, the `on_complete.notify` handler fires with a budget-exceeded message (not `log_to` or `post_to` — there's no run output to log).
-  - `POST /run` and `POST /run/async` return `429` with the used/limit counts and the UTC reset time in the message.
+  - `POST /run`, `/run/async`, `/run/stream`, `/runs` and `/instances/{name}/turns` return `429` with the used/limit counts and the UTC reset time in the message.
+  - A running run holds `tokens_per_run` of the day's budget until it ends, and without `tokens_per_run` all that is left. So what is left of the day divided by `tokens_per_run`, rounded up, is how many runs can go at once. A `429` for that reason says how many tokens are held: a retry can work once a run has ended.
   - The budget resets at UTC midnight — yesterday's records never count against today.
 
 #### What a budget token is
@@ -494,11 +495,13 @@ At least one of `tokens_per_run` / `tokens_per_day` must be set — an empty `li
 | cache writes, 5-minute TTL | `cache_write / input` (1 when the source gives no write rate, logged once per model) |
 | cache writes, 1-hour TTL | `cache_write_1h / input` (when absent, the dearest known write weight: the 5-minute weight or 1, whichever is higher; the dearer of the two TTL weights when the run doesn't report the split) |
 
-When a run reports per-request usage (`usage.calls`), each request is weighted by the model it reports; usage the requests don't account for is weighted by the run's model: the model its run record names, else the profile's (`spec.model`). Rates are always the source's current table, so today's spend follows today's rates. Each request rounds up, so the result is always a whole number.
+When a run reports per-request usage (`usage.calls`), each request is weighted by the model it reports; usage the requests don't account for is weighted by the run's model: the model its run record names, which is the profile's (`spec.model`) when the run started. So a new model in the profile does not weigh the earlier runs of the day again. A record from before every run named its model is weighted by the profile's current one. Rates are always the source's current table, so today's spend follows today's rates. Each request rounds up, so the result is always a whole number.
 
 A reported model is matched to a rates entry by, in order: the exact string (or without a provider snapshot date such as `-20260901`); the run's model when the reported id is its id without the `provider:` prefix (`anthropic:claude-x` ↔ `claude-x`); the reported id under the run model's provider prefix; then any entry whose id without the prefix is the reported id (a harness reports the API model behind its selector). When several entries match, each weight is the highest among them.
 
 **With a source, budgets never undercount.** For a model the source doesn't list, or one rated at zero (flat-rate subscription harnesses, whose ratios mean nothing), cache reads and writes count in full. Each such model is logged once.
+
+**After a change of model**, the day's earlier runs keep the weight of the model they ran on, so an agent that is over `tokens_per_day` can stay blocked until midnight UTC. That includes earlier runs that count in full because their model was mistyped, is rated at zero, or has just been taken out of the rates. Raising `tokens_per_day` frees the agent sooner; so does listing the earlier model in the rates, when it is missing there.
 
 **Upgrading.** Nothing changes until you configure a source: with none, budgets count exactly as before (cache reads left out), and the agent logs one line at startup saying so. Once a source is configured, cache reads start counting (at the model's ratio, or in full for models it can't weight), so cache-heavy agents spend their budgets faster. Check `tokens_per_run` / `tokens_per_day` on those agents, and make sure the source lists every model they use, harness models included.
 
@@ -616,7 +619,7 @@ The wire contract is the miragen-owned **[memory backend protocol](docs/memory-b
 
 ## Runtime tool library
 
-Default tools every agent gets across harnesses (`runtime_tools:` block; capability `runtime-tools/v1`). First member: **scheduling** — `schedule_wakeup(prompt, in_minutes|at|cron|every_minutes)` books a future run of the agent itself as a managed schedule binding (one-shots fire once then delete themselves; fires land on the same instance with full provenance/budget/admission), plus `list_schedules` and `cancel_schedule` (an agent can only cancel schedules it created). The agent gets them as tools. Interactive-mode agents never get them — a self-scheduled fire is self-activation.
+Default tools every agent gets across harnesses (`runtime_tools:` block; capability `runtime-tools/v1`). First member: **scheduling** — `schedule_wakeup(prompt, in_minutes|at|cron|every_minutes)` books a future run of the agent itself as a managed schedule binding (one-shots fire once then delete themselves, and one whose run can't start then, because the day's budget is spent or the instance is busy, [is tried again later](docs/design/managed-schedules.md#5-firing-semantics); fires land on the same instance with full provenance/budget/admission), plus `list_schedules` and `cancel_schedule` (an agent can only cancel schedules it created). The agent gets them as tools. Interactive-mode agents never get them — a self-scheduled fire is self-activation.
 
 ---
 
@@ -704,13 +707,13 @@ If the container is killed mid-run, the interrupted record is marked `interrupte
 
 ```
 GET /history?limit=20
-→ {"message_count": 12, "messages": [{"role": "user", "content": "..."}, ...], "run_id": null}
+→ {"message_count": 12, "messages": [{"role": "user", "content": "..."}, ...], "run_id": null, "from_start": null}
 
 GET /history?run_id=3f2a1b9c&instance=support
-→ {"message_count": 8, "messages": [...], "run_id": "3f2a1b9c..."}
+→ {"message_count": 8, "messages": [...], "run_id": "3f2a1b9c...", "from_start": true}
 ```
 
-Without `run_id`, returns the newest `limit` messages (default 20, max 200). With `run_id`, returns the message slice that existed right after that run saved history, correlated via the instance's `<instance>.runs.jsonl` sidecar; an unknown or non-history-saving `run_id` returns `404`. If the instance has no history yet, returns an empty list rather than erroring.
+Without `run_id`, returns the newest `limit` messages (default 20, max 200). With `run_id`, returns the history up to that run's last message, and nothing of a later run, correlated via the instance's `<instance>.runs.jsonl` sidecar. That is what the run saved, less what is gone since: older messages that `history_max_messages` dropped, and a last tool result that is now stored in one message with the next prompt. `from_start` says whether the messages go back to the start of the conversation: `false` when older ones were dropped, `null` when it can't be told, as when the first run's record has been pruned. Without `run_id` it is always `null`. An unknown or non-history-saving `run_id` returns `404`, and so does a run whose messages are not in the history (any more). A run saved by a version that did not yet write `messages_run_id` to the sidecar is cut by its number of messages, so its answer can hold later turns, and its `from_start` is always `null`: `true` or `false` means that nothing of a later run is in the answer. If the instance has no history yet, returns an empty list rather than erroring.
 
 ---
 

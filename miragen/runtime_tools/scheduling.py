@@ -161,7 +161,9 @@ def build_scheduling_tools(
         the timing arguments. One-shots (`at`/`in_minutes`) fire once and
         delete themselves; `cron` (5-field, UTC) and `every_minutes`
         recur until cancelled. The fire arrives as a normal scheduled run
-        of this agent, on this instance.
+        of this agent, on this instance. A one-shot whose run can't start
+        then (daily budget spent, instance busy) comes later: put the time
+        in the prompt if it matters.
 
         Args:
             prompt: The complete prompt the future run receives.
@@ -244,7 +246,9 @@ def build_scheduling_mcp(get_state) -> Any:
         run_id: str | None = None,
     ) -> str:
         """Schedule a future run of this agent with `prompt` — exactly one
-        timing argument. One-shots fire once then delete themselves.
+        timing argument. One-shots fire once then delete themselves. One
+        whose run can't start then (daily budget spent, instance busy)
+        comes later: put the time in the prompt if it matters.
 
         Args:
             prompt: The complete prompt the future run receives.
