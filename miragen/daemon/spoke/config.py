@@ -28,6 +28,9 @@ and templates this file names. Nothing here ever comes from the hub.
         limits: {cpu: "2", memory: 4Gi}
       persistent:
         ...                               # the same, plus storage_size
+        env: {SETTING: plain text}        # what every pod of the class starts with
+        env_certificate_files:            # the same, from a mounted PEM file, as
+          EXTRA_CA_B64: /etc/ca/ca.crt    #   base64: certificates only, read at start
     namespaces:                           # what each namespace may run, and for whom
       agents-tenant-a:
         classes: [ephemeral]
@@ -48,6 +51,7 @@ and templates this file names. Nothing here ever comes from the hub.
 
 from __future__ import annotations
 
+import base64
 import logging
 import re
 from dataclasses import dataclass, field
@@ -81,6 +85,35 @@ _EDF_KEYS = ("presets", "tool_servers", "targets")
 
 class SpokeConfigInvalid(Exception):
     """The spoke configuration is missing or unsafe."""
+
+
+# Whole PEM certificates and the blank space between them, nothing else: a key
+# (or any other text) in the file must never reach a pod's spec.
+_CERTIFICATES = re.compile(
+    rb"\s*(?:-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----\s*)+")
+_MAX_CERTIFICATE_BYTES = 64 * 1024
+
+
+def _certificate_env(where: str, raw: Any, env: dict[str, Any]) -> dict[str, str]:
+    """`env_certificate_files`: each named file's certificates, as base64."""
+    if not isinstance(raw, dict):
+        raise SpokeConfigInvalid(f"{where} must be a mapping")
+    values: dict[str, str] = {}
+    for name, path in raw.items():
+        if name in env:
+            raise SpokeConfigInvalid(f"{where}: '{name}' is also set in env")
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise SpokeConfigInvalid(f"{where}: '{name}' must name an absolute path")
+        try:
+            with open(path, "rb") as handle:
+                pem = handle.read(_MAX_CERTIFICATE_BYTES + 1)
+        except OSError as exc:
+            # The pods of this class would fail one by one without it.
+            raise SpokeConfigInvalid(f"{where}: cannot read '{path}': {exc.strerror}") from exc
+        if len(pem) > _MAX_CERTIFICATE_BYTES or _CERTIFICATES.fullmatch(pem) is None:
+            raise SpokeConfigInvalid(f"{where}: '{path}' must hold PEM certificates and nothing else")
+        values[name] = base64.b64encode(pem).decode("ascii")
+    return values
 
 
 MAX_AGENT_TIMEOUT_SECONDS = 10.0
@@ -224,6 +257,8 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
             raise SpokeConfigInvalid(f"classes.{name}.service_account_name is required")
         if name == "persistent" and not body.get("storage_size"):
             raise SpokeConfigInvalid("classes.persistent.storage_size is required")
+        body = dict(body)
+        certificate_files = body.pop("env_certificate_files", None)
         known = set(WorkloadTemplate.__dataclass_fields__)
         unknown = set(body) - known
         if unknown:
@@ -232,6 +267,13 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         problem = env_problem(env) if isinstance(env, dict) else "must be a mapping"
         if problem is not None:
             raise SpokeConfigInvalid(f"classes.{name}.env: {problem}")
+        if certificate_files is not None:
+            where = f"classes.{name}.env_certificate_files"
+            certificates = _certificate_env(where, certificate_files, env)
+            problem = env_problem(certificates)
+            if problem is not None:
+                raise SpokeConfigInvalid(f"{where}: {problem}")
+            body["env"] = {**env, **certificates}
         gateway = body.get("model_gateway_url")
         if gateway is not None and not gateway_url_allowed(str(gateway)):
             raise SpokeConfigInvalid(
