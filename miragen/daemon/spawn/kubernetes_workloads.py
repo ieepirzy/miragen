@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -543,27 +543,24 @@ class KubernetesWorkloadDriver:
     def _pods(self, namespace: str, name: str) -> list[dict]:
         return self._list(namespace, "pods", f"{WORKLOAD_LABEL}={name}")
 
-    def owner_uids(self, namespace: str, name: str, workload_class: str) -> set[str]:
-        """The uids of what owns the workload's pods now: its Job or
-        StatefulSet, and whatever made the pods that are there. Those can
-        differ, because a pod outlasts the Job that a later one replaced."""
-        unit = self._get(namespace, _unit_kind(workload_class), name)
-        uids = {_controller_uid(pod) for pod in self._pods(namespace, name)}
-        if unit is not None:
-            uids.add(unit["metadata"]["uid"])
-        return {uid for uid in uids if uid is not None}
+    def left_of(self, namespace: str, name: str,
+                workload_class: str) -> tuple[str | None, str | None]:
+        """What a workload that was deleted still has in the cluster: its Job's
+        or StatefulSet's uid, and what to wait for, in words. (None, None) when
+        nothing is left.
 
-    def remains(self, namespace: str, name: str, workload_class: str,
-                owners: Collection[str]) -> bool:
-        """Whether one of `owners` (uids) or a pod of theirs is left. A pod
-        stays in the list while it shuts down, and for as long as its node
-        does not answer. One that another owner made since does not count, even
-        under the same name. One without a controller does: it may be theirs."""
-        unit = self._get(namespace, _unit_kind(workload_class), name)
-        if unit is not None and unit["metadata"]["uid"] in owners:
-            return True
-        controllers = [_controller_uid(pod) for pod in self._pods(namespace, name)]
-        return any(uid is None or uid in owners for uid in controllers)
+        Everything with the workload's name or label counts, whoever owns it: a
+        name that was deleted never comes back, so whatever has it is to go. A
+        pod stays in the list while it shuts down, and for as long as its node
+        does not answer."""
+        kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
+        unit = self._get(namespace, kind, name)
+        pods = sorted(pod["metadata"]["name"] for pod in self._pods(namespace, name))
+        uid = unit["metadata"]["uid"] if unit is not None else None
+        if pods:
+            more = f" and {len(pods) - 1} more" if len(pods) > 1 else ""
+            return uid, f"waiting for pod {pods[0]}{more} to go"
+        return uid, f"waiting for {kind}/{name} to go" if unit is not None else None
 
     def status(self, namespace: str, name: str, workload_class: str) -> WorkloadStatus:
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
@@ -648,17 +645,6 @@ class KubernetesWorkloadDriver:
                     )
                 )
         return found
-
-
-def _unit_kind(workload_class: str) -> str:
-    return "jobs" if workload_class == "ephemeral" else "statefulsets"
-
-
-def _controller_uid(pod: dict) -> str | None:
-    for owner in pod["metadata"].get("ownerReferences") or []:
-        if owner.get("controller"):
-            return owner.get("uid")
-    return None
 
 
 def _container_state(pod: dict | None) -> dict:

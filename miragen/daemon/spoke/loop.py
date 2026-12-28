@@ -243,9 +243,11 @@ class Deletion:
     that has restarted."""
 
     intent: ClaimedIntent
-    owners: set[str] = field(default_factory=set)  # uids: what made its pods
-    asked: bool = False  # the cluster took the request to delete it
-    told: bool = False   # the hub knows that it is being deleted
+    asked: bool = False          # the cluster took the request to delete it
+    unit_uid: str | None = None  # the Job or StatefulSet that was asked for
+    told: bool = False           # the hub knows that it is being deleted,
+    reason: str | None = None    # and why it takes long, as last reported
+    ended: bool = False          # nothing is left; the next offer reports it
 
 
 @dataclass(frozen=True)
@@ -467,7 +469,7 @@ class Spoke:
         self._new_turns()
         if self.monotonic() >= self._next_resync:
             self.resync_open_runs()
-        for deletion in list(self.deletions.values()):
+        for deletion in [d for d in self.deletions.values() if not d.ended]:
             self._contained("deletion", deletion.intent.intent_id, self._carry_on, deletion)
         busy = False
         relaying = bool(self.runs or self.pending_settles or self.pending_results
@@ -573,6 +575,7 @@ class Spoke:
         try:
             self.hub.acknowledge(intent)
             self.pending_acks.pop(intent.intent_id, None)
+            self.deletions.pop(intent.intent_id, None)
             return True
         except LeaseLost:
             # A newer generation took the lease; the hub offers that one next.
@@ -629,7 +632,7 @@ class Spoke:
             self.workloads.pop(intent.intent_id, None)
             deletion = self.deletions.setdefault(intent.intent_id, Deletion(intent))
             deletion.intent = intent  # offered again: under its new lease
-            self._carry_on(deletion)
+            self._carry_on(deletion, offered=True)
             return
         self.deletions.pop(intent.intent_id, None)
 
@@ -703,44 +706,48 @@ class Spoke:
             return
         self._report_status(tracked)
 
-    def _carry_on(self, deletion: Deletion) -> None:
+    def _carry_on(self, deletion: Deletion, *, offered: bool = False) -> None:
         """Report `deleted` once nothing of the workload is left, and until
-        then, once, `deleting`. No time limit: a pod on a node that does not
-        answer may still run, and an API that fails says nothing about it."""
+        then `deleting`. No time limit: a pod on a node that does not answer
+        may still run, and an API that fails says nothing about it. Reported
+        again only when the hub offers the generation again, with the reason,
+        if that is a new one."""
         intent = deletion.intent
+        failed = False
         try:
-            gone = self._gone(deletion)
+            left = self._left(deletion)
         except SpawnOperationFailed as exc:
             logger.warning("deleting intent %s: %s", intent.intent_id, exc)
-            gone = False
-        if not gone:
-            if not deletion.told:
+            left, failed = str(exc)[:255], True
+        if left is not None:
+            # Nearly every pod is there at first: that needs no reason.
+            reason = left if deletion.told or failed else None
+            if not deletion.told or (offered and reason != deletion.reason):
                 self._observe(intent, Observation(
-                    intent.generation, intent.attempt, "deleting",
+                    intent.generation, intent.attempt, "deleting", reason,
                     k8s_namespace=intent.namespace))
-                deletion.told = True
+                deletion.told, deletion.reason = True, reason
             return
-        self.deletions.pop(intent.intent_id, None)
-        # Before the ack: if the report is lost, the hub offers the generation
-        # again, and it is reported then.
+        deletion.ended = True
+        # Before the ack: if the report or the lease is lost, the hub offers
+        # the generation again, and it is reported then.
         self._observe(intent, Observation(intent.generation, intent.attempt, "deleted",
                                           k8s_namespace=intent.namespace))
         self._ack(intent)
 
-    def _gone(self, deletion: Deletion) -> bool:
+    def _left(self, deletion: Deletion) -> str | None:
+        """What is left of the workload, None for nothing. The look that asks
+        for the delete never answers None: a controller may still make a pod,
+        from what it knew before, so a later one decides."""
         intent = deletion.intent
         name = workload_name(intent.intent_id)
-        if not deletion.asked:
-            deletion.owners |= self.driver.owner_uids(intent.namespace, name,
-                                                      intent.workload_class)
+        uid, left = self.driver.left_of(intent.namespace, name, intent.workload_class)
+        if not deletion.asked or uid not in (None, deletion.unit_uid):
+            # The first time, and when someone made it again since.
             self.driver.delete(intent.namespace, name, intent.workload_class, volumes=True)
-            deletion.asked = True
-            if deletion.owners:
-                # A controller may still make a pod, from what it knew before
-                # the request: a later tick looks.
-                return False
-        return not self.driver.remains(intent.namespace, name, intent.workload_class,
-                                       deletion.owners)
+            deletion.asked, deletion.unit_uid = True, uid
+            return left or "looking once more"
+        return left
 
     # -- watching ---------------------------------------------------------------
 
