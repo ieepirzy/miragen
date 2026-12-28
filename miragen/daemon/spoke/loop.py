@@ -167,7 +167,8 @@ _MODEL_PUSH_RETRY = timedelta(seconds=15)
 _ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopped", "deleted"})
 # Two of the hub's leases. It offers a generation again when the lease ends, so
 # one that was not offered for this long was acknowledged, if only by a spoke
-# that has restarted since.
+# that has restarted since. The time counts only while no offer can have been
+# missed (`Spoke._offers_known_since`).
 _UNOFFERED_SECONDS = 120.0
 
 
@@ -312,6 +313,9 @@ class Spoke:
     waiting: dict[UUID, ClaimedDelivery] = field(default_factory=dict)
     sent_once: OrderedDict[UUID, tuple[str, str | None]] = field(default_factory=OrderedDict)
     pod_waits: dict[UUID, PodWait] = field(default_factory=dict)
+    # Since when every claim of intents was answered, left none behind at the
+    # hub, and had each one looked at.
+    _offers_known_since: float = 0.0
 
     def __post_init__(self) -> None:
         if self.events is None:
@@ -479,9 +483,18 @@ class Spoke:
         relaying = bool(self.runs or self.pending_settles or self.pending_results
                         or self.pending_acks or self.waiting)
         wait = 0 if relaying else self.config.wait_seconds
-        for intent in self.hub.claim_intents(self.config.claim_limit, wait_seconds=wait // 5):
-            busy = True
-            self._contained("intent", intent.intent_id, self.handle_intent, intent)
+        complete = False
+        try:
+            intents = self.hub.claim_intents(self.config.claim_limit, wait_seconds=wait // 5)
+            # The last events of agents that hang share one time limit with
+            # those of the others, so they come last.
+            for intent in sorted(intents, key=lambda intent: self._slow_last(intent.intent_id)):
+                busy = True
+                self._contained("intent", intent.intent_id, self.handle_intent, intent)
+            complete = len(intents) < self.config.claim_limit
+        finally:
+            if not complete:
+                self._offers_known_since = self.monotonic()
         self.retry_acks()
         self.watch()
         self.retry_settles()
@@ -781,8 +794,8 @@ class Spoke:
             return False  # as in `_confirm`; reported on the tick after they went
         # A generation that may be offered again keeps its Job, and its place
         # here if the Job is gone: without either it would be started again.
-        acked = (tracked.acked
-                 or self.monotonic() - tracked.offered_at >= _UNOFFERED_SECONDS)
+        since = max(tracked.offered_at, self._offers_known_since)
+        acked = tracked.acked or self.monotonic() - since >= _UNOFFERED_SECONDS
         if status.phase == "absent" and tracked.workload_class == "ephemeral" and not acked:
             return False
         ended = status.terminal and acked

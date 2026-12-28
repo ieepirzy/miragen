@@ -60,10 +60,12 @@ listed in §6, which the spoke's own driver does not have.
      restarts after the Job has gone cannot know this. It starts the generation
      again, unless its deadline has passed.) A deadline that passes meanwhile
      does not end the wait, and a stop is never refused for its deadline.
-   - No other workload waits.
+   - No other workload waits for the pod.
 
    **Before an ephemeral workload is stopped or replaced**, its runs' last
-   events are relayed, like those of a Job that has ended (see below).
+   events are relayed, like those of a Job that has ended (see below). Agents
+   that hang use up the time for this in a tick, so the claimed intents of slow
+   agents are handled last. Another workload may then wait for one more offer.
 
    **The end is reported before it is acknowledged:** `stopped` of an ephemeral
    workload, and any `deleted`. If the report is lost, the generation stays
@@ -80,7 +82,9 @@ listed in §6, which the spoke's own driver does not have.
      that dies in between.
    - It is deleted only if its generation was acknowledged. After a restart
      the spoke does not know that, so it waits for two leases (120 seconds)
-     without an offer. The TTL alone would leave the profile's ConfigMap.
+     without an offer. They start again after a claim that failed, was cut
+     short or was full, because an offer may have been missed. The TTL alone
+     would leave the profile's ConfigMap.
    - An agent is a server, so its Job does not end on its own. It ends
      when the hub sets the intent to `stopped` or `deleted`, or at its
      deadline (`activeDeadlineSeconds`).

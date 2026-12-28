@@ -13,7 +13,7 @@ import pytest
 from miragen.daemon.spoke.agents import AgentClient
 from miragen.daemon.spoke.hub import HubUnavailable
 from miragen.daemon.spoke.loop import Spoke, workload_name
-from tests.test_spoke_pull_mode import World
+from tests.test_spoke_pull_mode import SlowAgents, World
 
 RUNNING = {"running": {"startedAt": "2026-10-23T10:00:00Z"}}
 NEXT = {"desired_state": "running", "instance_count": 1}
@@ -327,6 +327,26 @@ def test_a_generation_that_waits_keeps_its_own_runs():
     assert len(world.spoke.runs) == 1
 
 
+def test_agents_that_hang_hold_up_another_stop_by_one_offer_only():
+    """Reading last events has one time limit for all, and two use it up."""
+    world = World()
+    intents, hosts = [], ["10.1.0.1", "10.1.0.2", "10.1.0.3"]
+    for host in hosts:
+        intents.append(world.offer())
+        world.spoke.tick()
+        world.k8s.add_pod(_name(intents[-1]), phase="Running", state=RUNNING, ip=host)
+        world.deliver(intents[-1], kind="launch")
+    world.spoke.tick()
+    *hanging, healthy = intents
+    SlowAgents(world, dict.fromkeys(hosts[:2], 1e9))
+    for attempt in (1, 2):
+        world.hub.intents += [{**intent, "generation": 2, "attempt": attempt, **NEXT}
+                              for intent in hanging]
+        _offer(world, healthy, 2, STOPPED, attempt=attempt)
+        gone = _name(healthy) not in world.k8s.objects["jobs"]
+        assert gone == (attempt == 2)
+
+
 def test_nothing_else_waits_for_the_pod():
     world, intent = _world()
     other = world.offer()
@@ -392,6 +412,38 @@ def test_it_is_not_started_again_either_when_the_spoke_forgot_or_missed_the_wait
     assert _reports(world, 2) == [("failed", "new")]
     assert (_acked(world)[-1], _jobs_created(world)) == ((2, 2), 2)
     assert world.k8s.objects["jobs"] == {}
+
+
+@pytest.mark.parametrize("missed", ["answer lost", "not looked at", "more waiting"])
+def test_an_offer_that_was_missed_does_not_count_as_none(missed):
+    """The hub leased the generation, or had no room for it in the claim."""
+    world, intent = _world()
+    now = [1000.0]
+    world.spoke.monotonic = lambda: now[0]
+    other = world.running()
+    _offer(world, intent, 2, NEXT)
+    _new_pod_ended(world, intent)
+    now[0] += 60
+    if missed == "answer lost":
+        world.hub.fail["claim"] = 503
+    elif missed == "not looked at":
+        world.hub.fail["observations"] = 503
+        world.hub.intents += [{**other, "generation": 2, **STOPPED},
+                              {**intent, "generation": 2, "attempt": 2, **NEXT}]
+        world.k8s.objects["pods"].pop(f"{_name(other)}-pod-uid-1")
+    else:
+        for _ in range(world.spoke.config.claim_limit):
+            world.offer()
+    _tick(world)
+    _pod_goes(world, intent)
+    now[0] += 65
+    world.spoke.tick()
+    assert _reports(world, 2)[-1] == ("failed", "new")
+    _offer(world, intent, 2, NEXT, attempt=3)
+    assert _acked(world)[-1] == (2, 3)
+    created = [w for who, w in world.timeline if who == "k8s" and w.startswith("POST")
+               and w.endswith("/jobs")]
+    assert len(created) == 3 + (world.spoke.config.claim_limit if missed == "more waiting" else 0)
 
 
 def test_a_late_acknowledgement_of_the_earlier_generation_is_not_its_own():
