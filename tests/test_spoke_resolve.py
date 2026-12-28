@@ -12,7 +12,9 @@ from uuid import UUID
 import pytest
 
 from miragen.daemon.spoke.config import SpokeConfigInvalid
+from miragen.daemon.spoke import loop as spoke_loop
 from miragen.daemon.spoke import resolve as spoke_resolve
+from miragen.daemon.spoke.loop import workload_name
 from miragen.daemon.spoke.resolve import (
     EdfRefused,
     resolution_result,
@@ -23,7 +25,7 @@ from miragen.daemon.spoke.resolve import (
 from miragen.edf import resolve_edf
 from tests.spoke_fakes import offered_delivery, offered_intent
 from tests.test_kubernetes_workloads import NS
-from tests.test_spoke_pull_mode import TENANT, OTHER, World, _config
+from tests.test_spoke_pull_mode import TENANT, OTHER, SlowAgents, World, _config
 
 EDF = {
     "apiVersion": "mirarun.io/v1alpha1",
@@ -417,6 +419,57 @@ def test_a_launch_from_an_older_hub_carries_no_environment_and_is_not_checked():
     delivery = _launch(world, None)
     settled = _settle(world, delivery)
     assert settled["status"] == "accepted" and "snapshot_sha256" not in settled["result"]
+
+
+def test_a_slow_heartbeat_and_slow_resolves_take_no_agents_time(monkeypatch):
+    world = _world()
+    hosts = ["10.1.0.1", "10.1.0.2"]
+    intents = []
+    for host in hosts:
+        intent = world.offer(profile_yaml=PROFILE)
+        world.spoke.tick()
+        world.k8s.add_pod(workload_name(UUID(intent["intent_id"])), phase="Running",
+                          state={"running": {"startedAt": "t0"}}, ip=host)
+        intents.append(intent)
+    agents = SlowAgents(world, {hosts[0]: 29.0})
+    resolve, heartbeat = spoke_loop.resolve_allowed, world.spoke.hub.heartbeat
+
+    def slow_resolve(*args, **kwargs):
+        agents.now += 25.0
+        return resolve(*args, **kwargs)
+
+    def slow_heartbeat(body):
+        agents.now += 10.0
+        return heartbeat(body)
+
+    monkeypatch.setattr(spoke_loop, "resolve_allowed", slow_resolve)
+    world.spoke.hub.heartbeat = slow_heartbeat
+    environment = {"edf": EDF, "resolved_sha256": resolve_edf(EDF).sha256}
+    for _ in range(2):
+        resolving = _resolve_delivery(world)
+        launches = [world.deliver(intent, kind="launch", payload={
+            "instance": "main", "prompt": "go", "provenance": {}, "mirarun": {},
+            "environment": environment}) for intent in intents]
+        world.spoke._next_heartbeat = agents.now
+        world.timeline.clear()
+        beats = len(world.hub.heartbeats)
+        world.spoke.tick()
+
+        # The heartbeat went out, before anything else.
+        assert len(world.hub.heartbeats) == beats + 1
+        assert next(what for who, what in world.timeline if who == "hub") == "heartbeat"
+        # The slow agent had its whole share, and the prompt one its launch.
+        slow, prompt = (UUID(intent["intent_id"]) for intent in intents)
+        assert world.spoke._turns.spent[slow] == pytest.approx(10.0)
+        assert world.spoke._turns.work == pytest.approx(
+            10.0 - world.spoke._turns.spent[prompt])
+        assert _settle(world, launches[1])["result"]["snapshot_sha256"] == \
+            environment["resolved_sha256"]
+        assert launches[0]["delivery_id"] not in world.hub.settled
+        assert world.spoke.workloads[slow].slow and not world.spoke.workloads[prompt].slow
+        # Claimed first, resolved last.
+        assert _settle(world, resolving)["result"]["resolution"] == "resolved"
+        assert list(world.hub.settled)[-1] == resolving["delivery_id"]
 
 
 def test_the_edf_section_is_checked():

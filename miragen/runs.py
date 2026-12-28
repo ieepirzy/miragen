@@ -4,11 +4,14 @@ import json
 import os
 import uuid
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from pydantic_core import PydanticSerializationError
+
+from miragen.events import well_formed
 from miragen.models import (
     CallUsage,
     RunProvenance,
@@ -25,6 +28,9 @@ from miragen.models import (
 _PROMPT_MAX = 20_000
 _OUTPUT_MAX = 100_000
 _ARGS_MAX = 2_000
+# How long a finished run's caller has to read its end before a prune may
+# take the record. MiraRun reads within seconds; an hour covers an outage.
+_READ_WITHIN = timedelta(hours=1)
 
 
 class AmbiguousRunIdError(Exception):
@@ -146,7 +152,7 @@ class RunStore:
             "session_rotated": session_rotated,
         })
         self._write(updated)
-        self._prune()
+        self._prune(keep=self._path_for(updated))
         return updated
 
     def save(self, record: RunRecord) -> None:
@@ -256,14 +262,45 @@ class RunStore:
         self.root.mkdir(parents=True, exist_ok=True)
         path = self._path_for(record)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(record.model_dump_json())
+        try:
+            text = record.model_dump_json()
+        except PydanticSerializationError:
+            # Half a surrogate pair in the output or an error: without this
+            # the run could not even be recorded as finished.
+            text = RunRecord.model_validate(
+                well_formed(record.model_dump())).model_dump_json()
+        tmp.write_text(text)
         os.replace(tmp, path)
 
-    def _prune(self) -> None:
+    def _prune(self, *, keep: Path) -> None:
+        """Drop the oldest records past `retention`, but not one still in
+        use (`_in_use`) nor `keep`, the one that just finished: a long run can
+        be the oldest of all. They go in a later prune, so the store can hold
+        more than `retention` for a while."""
+        now = datetime.now(timezone.utc)
         files = sorted(self._existing_files())
         excess = len(files) - self.retention
         for path in files[:max(excess, 0)]:
+            if path == keep:
+                continue
+            record = _read_record(path)
+            if record is not None and _in_use(record, now):
+                continue
             path.unlink(missing_ok=True)
+
+
+def _in_use(record: RunRecord, now: datetime) -> bool:
+    """Whether someone may still need the record: the run is running, or it
+    was launched from outside (it has provenance) and ended so recently that
+    its caller may not have read how. The record is also how a retried launch
+    finds its run."""
+    if record.status == "running":
+        return True
+    return (
+        record.provenance is not None
+        and record.finished_at is not None
+        and now - record.finished_at < _READ_WITHIN
+    )
 
 
 def _budget_model(record: RunRecord, model: str | None) -> str | None:

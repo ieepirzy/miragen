@@ -81,6 +81,11 @@ class SpokeConfigInvalid(Exception):
     """The spoke configuration is missing or unsafe."""
 
 
+MAX_AGENT_TIMEOUT_SECONDS = 10.0
+# More at once could not all be handled within their 60-second leases.
+MAX_CLAIM_LIMIT = 8
+
+
 @dataclass(frozen=True)
 class EdfPolicy:
     """What an EDF resolved for a namespace may name (MiraRun ADR-050
@@ -122,7 +127,7 @@ class SpokeConfig:
     network_label_keys: frozenset[str] = frozenset()
     interval_seconds: float = 5.0
     max_backoff_seconds: float = 60.0
-    claim_limit: int = 8
+    claim_limit: int = MAX_CLAIM_LIMIT
     wait_seconds: int = 25
     # How often the spoke re-reads the hub's open runs and their cursors.
     resync_seconds: float = 300.0
@@ -132,7 +137,9 @@ class SpokeConfig:
     # How long the hub may answer every call with 401 before the spoke exits
     # so a restart re-reads a rotated token file.
     hub_unauthorized_exit_seconds: float = 300.0
-    agent_timeout_seconds: float = 30.0
+    # One agent request as a whole, its answer included. At most the 10
+    # seconds one workload gets in a tick (loop.py).
+    agent_timeout_seconds: float = MAX_AGENT_TIMEOUT_SECONDS
     # The heartbeat (MiraRun ADR-050 Decision 3): how often, and the address
     # it reports. None: the host name, as the spoke sees itself.
     heartbeat_seconds: float = 30.0
@@ -276,6 +283,11 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
     address = heartbeat.get("address")
     if address is not None and (not isinstance(address, str) or not 0 < len(address) <= 255):
         raise SpokeConfigInvalid("heartbeat.address must be a string of at most 255 characters")
+    agent_timeout = float(raw.get("agent_timeout_seconds", MAX_AGENT_TIMEOUT_SECONDS))
+    if not 0 < agent_timeout <= MAX_AGENT_TIMEOUT_SECONDS:
+        raise SpokeConfigInvalid(
+            f"agent_timeout_seconds must be over 0 and at most {MAX_AGENT_TIMEOUT_SECONDS:.0f}:"
+            " no agent gets longer in one pass")
 
     poll = raw.get("poll") or {}
     return SpokeConfig(
@@ -287,12 +299,12 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         network_label_keys=label_keys,
         interval_seconds=float(poll.get("interval_seconds", 5)),
         max_backoff_seconds=float(poll.get("max_backoff_seconds", 60)),
-        claim_limit=max(1, min(int(poll.get("claim_limit", 8)), 32)),
+        claim_limit=max(1, min(int(poll.get("claim_limit", MAX_CLAIM_LIMIT)), MAX_CLAIM_LIMIT)),
         wait_seconds=max(0, min(int(poll.get("wait_seconds", 25)), 25)),
         resync_seconds=float(poll.get("resync_seconds", 300)),
         kube_outage_exit_seconds=float(poll.get("kube_outage_exit_seconds", 300)),
         hub_unauthorized_exit_seconds=float(poll.get("hub_unauthorized_exit_seconds", 300)),
-        agent_timeout_seconds=float(raw.get("agent_timeout_seconds", 30)),
+        agent_timeout_seconds=agent_timeout,
         heartbeat_seconds=max(5.0, min(float(heartbeat.get("interval_seconds", 30)), 300.0)),
         heartbeat_address=address,
     )

@@ -16,10 +16,14 @@ The agent app's base-tier API (`miragen/app.py`), guarded by the agent's
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import httpx
 
+from miragen.daemon.spoke.deadline import DEADLINE, DeadlineTransport
 from miragen.daemon.spoke.redact import scrub
 
 TURN_KEY_MAX = 200  # TurnRequest.idempotency_key max_length
@@ -46,19 +50,44 @@ class AgentOutcomeUnknown(Exception):
 
 
 class AgentClient:
-    def __init__(self, *, timeout: float = 30.0, transport: httpx.BaseTransport | None = None):
-        self._client = httpx.Client(timeout=timeout, transport=transport)
+    def __init__(self, *, timeout: float = 30.0, transport: httpx.BaseTransport | None = None,
+                 monotonic: Callable[[], float] = time.monotonic):
+        """`timeout` limits a whole request, its answer included."""
+        self._client = httpx.Client(timeout=timeout, transport=transport or DeadlineTransport())
+        self._timeout = timeout
+        self._monotonic = monotonic
+        self._until: float | None = None
 
     def close(self) -> None:
         self._client.close()
 
+    @contextmanager
+    def within(self, seconds: float) -> Iterator[None]:
+        """Every request in the block together ends within `seconds`."""
+        before, self._until = self._until, self._monotonic() + seconds
+        try:
+            yield
+        finally:
+            self._until = before
+
+    def allow(self, seconds: float) -> None:
+        """Inside `within`: time that went to something else."""
+        if self._until is not None:
+            self._until += seconds
+
     def _send(
         self, method: str, endpoint: str, path: str, token: str, **kwargs: Any
     ) -> httpx.Response:
+        now = self._monotonic()
+        until = now + self._timeout
+        if self._until is not None:
+            if now >= self._until:
+                raise AgentUnreachable("no time left for this agent; not sent")
+            until = min(until, self._until)
         try:
             response = self._client.request(
                 method, endpoint.rstrip("/") + path,
-                headers={"X-Miragen-Token": token}, **kwargs,
+                headers={"X-Miragen-Token": token}, extensions={DEADLINE: until}, **kwargs,
             )
         except httpx.ConnectError as exc:
             raise AgentUnreachable(type(exc).__name__) from exc
@@ -92,7 +121,7 @@ class AgentClient:
         response = self._send("POST", endpoint, f"/instances/{instance}/turns", token, json=body)
         if response.status_code not in (200, 202):
             raise AgentRejected(response.status_code, _detail(response))
-        return response.json()
+        return _object(response)
 
     def put_model_credential(self, endpoint: str, token: str, credential: dict[str, str]) -> None:
         """Hand the agent its workload's refreshed model token."""
@@ -111,7 +140,7 @@ class AgentClient:
         response = self._send("POST", endpoint, f"/runs/{run_id}/{action}", token, **kwargs)
         if response.status_code != 200:
             raise AgentRejected(response.status_code, _detail(response))
-        return response.json()
+        return _object(response)
 
     def events(
         self, endpoint: str, token: str, run_id: str, *, after: int, limit: int = 200
@@ -123,7 +152,7 @@ class AgentClient:
         )
         if response.status_code != 200:
             raise AgentRejected(response.status_code, _detail(response))
-        return response.json()
+        return _object(response)
 
     def get_turn(
         self, endpoint: str, token: str, *, instance: str, turn_id: str
@@ -135,8 +164,7 @@ class AgentClient:
             return None
         if response.status_code != 200:
             raise AgentRejected(response.status_code, _detail(response))
-        record = response.json()
-        return record if isinstance(record, dict) else None
+        return _object(response)
 
     def run_record(self, endpoint: str, token: str, run_id: str) -> dict[str, Any] | None:
         """`GET /runs/{id}`, unchanged; None when the agent has no such run."""
@@ -145,8 +173,19 @@ class AgentClient:
             return None
         if response.status_code != 200:
             raise AgentRejected(response.status_code, _detail(response))
-        record = response.json()
-        return record if isinstance(record, dict) else None
+        return _object(response)
+
+
+def _object(response: httpx.Response) -> dict[str, Any]:
+    """The answer's JSON object. Anything else on a success (a proxy's page,
+    an answer cut short) leaves the outcome unknown."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise AgentOutcomeUnknown(f"agent answered {response.status_code} without a JSON object")
+    return body
 
 
 def _detail(response: httpx.Response) -> str:
