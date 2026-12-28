@@ -17,6 +17,11 @@ token (claude.ai custom connector), and, when configured, an agent run's
 run token (run_tokens.py). Every caller acts through the daemon's one
 memory principal. Results are JSON strings; a write counts only when its
 status says accepted/captured.
+
+With `store_groups` (MCP_STORE_GROUPS) the store_* tools also need the
+signed-in person to be in one of those groups, read from the verified token
+the mount guard checked. An agent run admitted by name is not a person and
+has no groups: it keeps the tools.
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ import json
 import logging
 import re
 import subprocess
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -137,9 +142,14 @@ def _sub_run(node: dict) -> dict:
             "child_count": len(node.get("children") or [])}
 
 
-def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
+def build_bridge_mcp(
+    get_plane: Callable[[], Any], *, store_groups: Iterable[str] = (),
+) -> FastMCP:
     """`get_plane` is a zero-arg callable returning the SessionPlane (read
-    per call so the mounted server sees what the lifespan wired)."""
+    per call so the mounted server sees what the lifespan wired).
+    `store_groups`: full group paths, one of which a signed-in person needs
+    for the store_* tools; empty means signing in is enough."""
+    needed_for_store = frozenset(store_groups)
     mcp = FastMCP(
         "miragen-bridge",
         instructions=INSTRUCTIONS,
@@ -171,7 +181,34 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         lifecycle, write, detail = await plane.lifecycle_for_project(identity)
         return plane, identity, lifecycle, write, detail
 
+    def _state(ctx: Context | None) -> dict:
+        """What the mount guard verified about this request's credential."""
+        try:
+            request = ctx.request_context.request if ctx is not None else None
+        except (AttributeError, LookupError, ValueError):
+            return {}
+        state = getattr(request, "scope", {}).get("state") if request is not None else None
+        return state if isinstance(state, dict) else {}
+
+    def _check_store_access() -> None:
+        """Refuse a caller outside `store_groups`. Every store_* tool gets
+        the store through _store, so none can leave this out."""
+        if not needed_for_store:
+            return
+        state = _state(mcp.get_context())
+        if isinstance(state.get("bridge_caller"), dict):
+            return  # an agent run, admitted by name (MCP_RUN_TOKEN_AGENTS)
+        groups = state.get("bridge_groups")
+        if isinstance(groups, list) and needed_for_store.intersection(
+                g for g in groups if isinstance(g, str)):
+            return
+        raise RuntimeError(
+            "the store_* tools need membership in the group "
+            f"{' or '.join(sorted(needed_for_store))}, which your sign-in does not show. "
+            "Ask an administrator to add you, then reconnect this connector.")
+
     def _store(plane):
+        _check_store_access()
         if plane.store is None:
             raise RuntimeError("the artifact store is disabled on this daemon (store.enabled: false)")
         if not plane.store.configured():
@@ -194,12 +231,7 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
 
     def _caller(ctx: Context | None) -> dict | None:
         """The run-token caller the mount guard verified, if any."""
-        try:
-            request = ctx.request_context.request if ctx is not None else None
-        except (AttributeError, LookupError, ValueError):
-            return None
-        state = getattr(request, "scope", {}).get("state") if request is not None else None
-        caller = state.get("bridge_caller") if isinstance(state, dict) else None
+        caller = _state(ctx).get("bridge_caller")
         return dict(caller) if isinstance(caller, dict) else None
 
     @mcp.tool()
