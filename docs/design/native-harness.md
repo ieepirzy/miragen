@@ -286,6 +286,11 @@ over, so it cannot change a state or call a tool. But it is still there, and may
 what it does outside. That is what containment in one process can give. Running
 plugins in their own process is the answer to the rest, and it is left to #250.
 
+**The profile's own tools are not a plugin's.** They run in the tool gateway, as under
+every harness of MiraGen. One that catches the stop and returns cannot make the turn
+go on. One that catches it and never ends does hold the turn, and so does an approval
+handler that does that.
+
 **One thing no limit can stop is an async function that blocks**, with `time.sleep` or a
 long calculation. It holds up every other instance in the process, and also whoever
 wants to stop it. Such work belongs in a plain function, or in `asyncio.to_thread`.
@@ -774,7 +779,10 @@ is open. It runs nothing again:
 | `started` | it was running; whether it took effect is not known. Look before repeating it. For a tool that dispatched others: how each of those ended | `unknown` |
 | `ended` | how it ended, and that its result is lost | the same again, for the hooks without a line of their own for this call |
 
-Then it tells the hooks what they have missed ([the promise](#reserving)).
+Then it tells the hooks what they have missed ([the promise](#reserving)). A rotation
+does the same before it starts the new log: a reservation in a conversation that
+nobody goes on with would never be given back. It takes 15 seconds at most, and a log
+that cannot be read is rotated without it.
 
 **Once a call has started, nothing says that it did not run**, whatever goes wrong
 after it. If its result is lost on the way, its outcome is `unknown`, and a hook
