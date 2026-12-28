@@ -109,10 +109,12 @@ They came out of the review, where most mistakes were a case of one of them.
    refers to it does not run, and the result says why. What a single failed call
    said can be used, with `when`: it is whole, and often the reason to go on. An
    empty output or value is not filled in either, and neither are `null`, `[]` and
-   `{}`: `rm -r build/{{dir}}` must not run without a `dir`. And what was filtered
-   by lines is not read as a list afterwards: a JSON list on one line passes
+   `{}`: `rm -r build/{{dir}}` must not run without a `dir`. And `each` does not
+   take what was filtered by lines for a list: a JSON list on one line passes
    `grep` whole, and a node that deletes would then go over all of it. The lines
-   of a JSON output can be looked at, but are not passed on.
+   of a JSON output can be looked at, but are not passed on. Only where JSON is
+   one line among others does a path (`files[*]`), or a `json` filter after the
+   `grep`, read that whole line, and the `grep` has to stand after the `json`.
 2. **A node's status is what its call said.** If a filter does not fit the output
    of a successful call, the call stays successful, the output is shown as it was,
    and the reason stands with it. Otherwise `when: failed` would repeat a change
