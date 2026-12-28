@@ -35,6 +35,24 @@ listed in §6, which the spoke's own driver does not have.
 
    Applying the same generation twice changes nothing, so a lease offered
    again is safe.
+
+   **An ephemeral generation waits for the pods of the earlier ones.** The hub
+   takes `stopped`, `deleted` and a later generation's reports as proof that
+   nothing of an earlier one runs, and deleting a Job does not wait for its
+   pod. While such a pod is left, the generation is neither acknowledged nor
+   reported, and the hub offers it again when the lease runs out.
+   - A pod is the Job's own when the Job's uid is its controller's. Status,
+     `pod_uid` and the agent's address come from that pod only. A pod in phase
+     `Succeeded` or `Failed` has ended and is not waited for.
+   - A new generation's Job is created at once. Its agent gets its deliveries,
+     and it is reported on the first tick after the earlier pod has gone.
+   - If the pod is still there when the generation is offered a second time,
+     one `apply_failed` report names it (once more after a restart of the
+     spoke). On a lost node it can stay until the node is back or an operator
+     deletes the pod.
+   - A deadline that passes meanwhile does not end the wait. A stop is never
+     refused for its deadline.
+   - No other workload waits.
 2. **Watch.** The spoke reports a tracked workload's phase when it changes.
    - An ephemeral Job that has ended is deleted only after the hub took its
      final report, with a 204 answer. Its runs' events are relayed before
