@@ -159,7 +159,9 @@ gone by then. The target answers with the acceptance it gave, and opens nothing.
 
 **While an import is `importing` or `prepared`, a check for that instance is
 refused**, with the import id in the answer. A check needs only the internal token,
-and nobody with only that should be able to disturb an import.
+and nobody with only that should be able to disturb an import that has begun. Before
+that they still can: a new check deletes the key that the last one made, and the
+bundle on its way then opens nowhere. That costs another export and nothing else.
 
 The construction is HPKE (RFC 9180) as the `cryptography` package has it since
 version 47: X25519, HKDF-SHA256 and ChaCha20-Poly1305, one message. Nothing in it
@@ -343,19 +345,32 @@ release: conversation out of sight, then
 
 The grant is the fencing token. The target cannot make one, because the private
 key never leaves the source. The source signs exactly one: the write that stores
-the grant also removes the key and locks the source for good. **That write is safely
-on the disk (`fsync`, of the file and its directory) before the grant leaves.** The
-grant names the target's runtime and that one import, so a second copy of the bundle
-on another machine cannot use it. An import id is used once, also when the import
-failed.
+the grant also removes the key and locks the source for good. The grant names the
+target's runtime and that one import, so a second copy of the bundle on another
+machine cannot use it. An import id is used once, also when the import failed.
+
+**Whatever a side signs or answers leaves only after the state it rests on is safely
+on the disk** (`fsync`, of each file and its directory). That goes for all of them:
+
+- the acceptance, after `prepared`: lost, nobody could ever run the instance;
+- the grant, after `handed_over`: lost, both sides could run it;
+- the receipt "dead", after the discard: lost, the target could still activate after
+  the source has taken the instance back;
+- the receipt "active", after `active`: lost, the source's copy could be deleted while
+  the target has forgotten that it started.
 
 **When a target accepts an import.** Only if the name is unused there: no record, no
-conversation, nothing in `.migration/`. Or if its record is `handed_over`, with the
-same uid and a lower epoch: the instance comes back. Anything else under that name is
-another instance, whose only copy may be the one kept here.
+conversation, nothing in `kept/`, `incoming/` or `stray/`. Or if its record is
+`handed_over`, with the same uid and a lower epoch: the instance comes back. Anything
+else under that name is another instance, whose only copy may be the one kept here. A
+receipt of an earlier import is no obstacle: after a discard the same target can be
+tried again, with a new import id.
 
 **When a source accepts an acceptance.** Only if it names this suspend and the last
-bundle that was exported.
+bundle that was exported, **and the conversation still has the sha256 that it had in
+that bundle**. An older miragen may have added a turn in between, which would
+otherwise be lost without a word. Then the source refuses, and the driver exports
+again.
 
 **Every step can be repeated after a lost answer, and gives the same answer.** For
 that, each side keeps what it has signed, and `status` shows it again: the target its
@@ -392,7 +407,8 @@ The issue's states, as the two records show them:
   never start. After release it is refused.
 - **Discard** at the target first sets the record back to `importing`, from which
   nothing can activate it. Then the files go, the target signs "import X is dead",
-  and the record goes last.
+  and the record goes last. For an instance that was coming back it does not go: the
+  `handed_over` record from before the import returns, and the kept copy is still there.
 - **A prepared import that nobody uses is discarded** after 24 hours
   (`MIRAGEN_MIGRATION_PREPARED_HOURS`). It holds private text and blocks the name.
   Discarding is safe at any moment. miragen looks when it starts, and every hour.
@@ -417,11 +433,13 @@ its acceptance. It signs one of the two, never both.
 |---|---|---|
 | `suspended`, `importing`, `prepared` | 503 with `Retry-After`, code `instance_suspended` | nothing ran; try again |
 | `handed_over` | 409, code `instance_moved`, with the new runtime's id | final |
+| any, while an operator has to look: a stray conversation, a record that is gone or cannot be read | 409, code `instance_unclear`, with the reason | nothing ran. A person has to look, and then send it again |
 
 The difference matters to the spoke, which settles a 4xx as rejected for good. It
 leaves a turn that got a 5xx open, and the hub offers it again. (Only a kind that
 may be sent once at most is settled `uncertain` after a 5xx. No such kind reaches
-an instance's turns.) A launch whose idempotency key is known already is answered
+an instance's turns.) So what waits for a person must not be a 503, or the hub would
+offer the turn for ever. A launch whose idempotency key is known already is answered
 with its first run in every state, since nothing runs.
 
 ### What protects each harness
@@ -496,6 +514,13 @@ What it does not show:
   tests of the code, with a crash at each step.
 - It knows one instance. That another one with the same name is refused is for those
   tests as well.
+- It takes every write as durable at once. What a power cut can undo is for the rule
+  above, that nothing leaves before its state is on the disk.
+- Three rules can be switched off in it and no question notices: that the small record
+  stays after the old copy is deleted, that an import is refused when something unknown
+  lies in `kept/` or `incoming/`, and that the receipt "active" is kept. Neither does one
+  notice when a discard drops the earlier `handed_over` record. The tests of the code
+  check these four.
 - Nothing in it needs the comparison of epochs at an import: the single grant is what
   keeps two sides from running. The comparison stays, for an observer outside.
 
@@ -581,13 +606,13 @@ The source keeps its records, so moving does not give the source its budget back
 | | Token | Why |
 |---|---|---|
 | status, check, suspend, roll back before release | the agent's internal token | it can already read the conversation, start turns and delete the instance |
-| export, release, import, activate, discard, take back, delete the old copy | also the operator token | they take the whole state out, bring foreign state in, or decide where an instance lives |
+| export, release, import, activate, discard, take back, delete the old copy, say that a stray conversation was looked at | also the operator token | they take the whole state out, bring foreign state in, or decide where an instance lives |
 
 The internal token is shared by everything that talks to the agent, and unless
 miragend is set up to isolate its agents, they all have the same one. So it cannot
 mean "operator", and it must not be enough to take another agent's state away. For
 the same reason `DELETE /instances/{name}`, which needs only the internal token, is
-refused in every state but `active`: 503 or 409, as for a turn.
+refused wherever a turn is: 503 or 409, with the same codes.
 
 **The agent's environment has only the sha256 of the operator token**,
 `MIRAGEN_MIGRATION_OPERATOR_SHA256`. The agent's own tools can read their
@@ -673,8 +698,9 @@ differ belongs in the document of the shared snapshot (#285).
 
 CRIU could stop a live Claude Code process with a background job and start it again on
 the same machine. Its images hold every secret in plain text, and nothing in CRIU stops
-a second restore, so it needs the handover above as well. This is #249's subject. What
-was tried for it is in this document's second version (commit e5fda366).
+a second restore, so it needs the handover above as well. What was tried, and what needs
+two real machines, is on
+[#249](https://github.com/ieepirzy/miragen/issues/249#issuecomment-8168023977).
 
 ## Not in v1
 
