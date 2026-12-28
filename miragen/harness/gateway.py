@@ -108,6 +108,11 @@ class _Upstream:
     tools: list[types.Tool] = field(default_factory=list)
     fetched_at: float = 0.0
     failed_until: float = 0.0
+    # list_again: one caller asks at a time; when it was done, and a hash of
+    # the turn credential it used.
+    asking: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    asked_at: float = 0.0
+    asked_with: int | None = None
 
 
 @dataclass
@@ -379,10 +384,35 @@ class ToolGateway:
         """The MCP servers that have not listed any tool so far."""
         return [up.name for up in self._upstreams.values() if not up.tools]
 
-    async def _upstream_tools(self, up: _Upstream) -> list[types.Tool]:
+    async def list_again(self, instance: str) -> bool:
+        """Ask the required upstreams whose listing failed once more, without
+        waiting for the backoff to pass: the turn of ``instance`` is about to
+        fail for want of tools. True if there are tools now. An upstream gets
+        one attempt at a time, and turns with the same credential that ask
+        meanwhile share its outcome."""
+        began = time.monotonic()
+
+        async def ask(up: _Upstream) -> None:
+            credential = hash(self._turn_token(up))
+            async with up.asking:
+                if up.tools or (up.asked_at >= began and up.asked_with == credential):
+                    return
+                try:
+                    await self._upstream_tools(up, again=True)
+                except Exception as exc:  # the caller says what is missing
+                    logger.warning("gateway: listing %s again failed: %s",
+                                   up.name, type(exc).__name__)
+                up.asked_at, up.asked_with = time.monotonic(), credential
+
+        with self._listing_for(instance):
+            await asyncio.gather(*(ask(up) for up in self._upstreams.values()
+                                   if up.failed_until and not up.tools and not up.optional))
+        return any(up.tools for up in self._upstreams.values())
+
+    async def _upstream_tools(self, up: _Upstream, *, again: bool = False) -> list[types.Tool]:
         if up.tools and time.monotonic() - up.fetched_at < _UPSTREAM_TOOLS_TTL_S:
             return up.tools
-        if time.monotonic() < up.failed_until:
+        if not again and time.monotonic() < up.failed_until:
             raise RuntimeError(f"{up.name} unreachable recently; backing off")
         try:
             async with self._session(up) as session:

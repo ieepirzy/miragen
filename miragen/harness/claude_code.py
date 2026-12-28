@@ -722,14 +722,16 @@ class ClaudeCodeHarness(MiraRunEnv):
         is not checked.
 
         The caller has opened the gateway turn: the gateway lists an upstream
-        with the turn's own credential.
+        with the turn's own credential. If the list is empty, the gateway asks
+        the upstreams that failed once more, and Claude Code fetches the list
+        again.
 
         "failed" is waited on like "pending": Claude Code retries a refused
         connection or a 5xx for about 6 s and can still connect (seen on CLI
         2.1.316)."""
         if not self.gateway.needs_tools:
             return
-        seen = "no status"
+        seen, empty = "no status", False
         try:
             async with asyncio.timeout(TOOL_SERVER_WAIT_S):
                 while True:
@@ -737,29 +739,37 @@ class ClaudeCodeHarness(MiraRunEnv):
                     server = next((s for s in (status or {}).get("mcpServers") or []
                                    if s.get("name") == GATEWAY_SERVER), {})
                     if server.get("status") == "connected":
-                        break
+                        # Only an empty list counts: the field is optional.
+                        if server.get("tools") != []:
+                            return
+                        if empty:
+                            break
+                        empty = True
+                        if not await self.gateway.list_again(agent.instance):
+                            break
+                        await agent.client.reconnect_mcp_server(GATEWAY_SERVER)
+                        continue
                     seen = str(server.get("status") or "not configured")
                     if server.get("error"):
                         seen += f": {str(server['error'])[:300]}"
                     await asyncio.sleep(TOOL_SERVER_POLL_S)
         except TimeoutError:
             agent.dead = True  # the next turn starts, and connects, a new process
-            raise ClaudeCodeHarnessError(
-                f"the tool server '{GATEWAY_SERVER}' was not connected after "
-                f"{TOOL_SERVER_WAIT_S:.0f}s ({seen}); no turn was started") from None
+            if not empty:
+                raise ClaudeCodeHarnessError(
+                    f"the tool server '{GATEWAY_SERVER}' was not connected after "
+                    f"{TOOL_SERVER_WAIT_S:.0f}s ({seen}); no turn was started") from None
         except Exception as exc:
             agent.dead = True
             raise ClaudeCodeHarnessError(
                 f"could not read the tool server's status: {exc}; stderr: "
                 f"{' | '.join(list(agent.stderr)[-5:])}; no turn was started") from exc
-        # Only an empty list counts: the field is optional.
-        if server.get("tools") == []:
-            agent.dead = True
-            silent = self.gateway.upstreams_without_tools()
-            raise ClaudeCodeHarnessError(
-                f"the tool server '{GATEWAY_SERVER}' is connected but lists no tools"
-                + (f" (none from: {', '.join(silent)})" if silent else "")
-                + "; no turn was started")
+        agent.dead = True
+        silent = self.gateway.upstreams_without_tools()
+        raise ClaudeCodeHarnessError(
+            f"the tool server '{GATEWAY_SERVER}' is connected but lists no tools"
+            + (f" (none from: {', '.join(silent)})" if silent else "")
+            + "; no turn was started")
 
     def _clear_run_tokens(self) -> None:
         """Remove run tokens a killed process left mid-turn. The harness is

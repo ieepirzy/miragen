@@ -106,6 +106,87 @@ async def test_a_connected_server_without_tools_ends_the_run(env, statuses):  # 
     assert FakeClient.instances[0].prompts == [] and FakeClient.instances[0].disconnected
 
 
+def upstream_that(outcomes):
+    """An MCP client whose listings go as scripted: an exception, or tools.
+    The last outcome stays. `asked` collects the headers of each attempt,
+    `most_at_once` how many were under way together."""
+    up, asked = memory_client_factory(upstream_server(), []), []
+
+    @contextlib.asynccontextmanager
+    async def client(url, headers=None):
+        asked.append(headers)
+        outcome = outcomes[min(len(asked), len(outcomes)) - 1]
+        client.now += 1
+        client.most_at_once = max(client.most_at_once, client.now)
+        await asyncio.sleep(0.02)
+        client.now -= 1
+        if isinstance(outcome, Exception):
+            raise outcome
+        async with up(url, headers) as streams:
+            yield streams
+    client.asked, client.now, client.most_at_once = asked, 0, 0
+    return client
+
+
+async def test_a_short_outage_does_not_end_the_run(env, statuses):  # noqa: F811
+    """The listing failed, so the gateway would leave the upstream alone for
+    two minutes. It is back: the turn asks again and starts."""
+    asked = statuses({**CONNECTED, "tools": []}, CONNECTED)
+    h = env.harness(profile(TOOLS))
+    h.gateway._client_factory = client = upstream_that([ConnectionError("down"), None])
+    assert await h.gateway._list_tools() == []
+    assert (await h.run(turn("hi"))).output == "echo: hi"
+    assert len(client.asked) == 2 and len(asked) == 2
+    assert FakeClient.instances[0].reconnects == ["gw"]
+
+
+async def test_an_ordinary_turn_does_not_ask_again(env, statuses):  # noqa: F811
+    statuses(CONNECTED)
+    h = env.harness(profile(TOOLS))
+    h.gateway._client_factory = client = upstream_that([ConnectionError("down")])
+    await h.gateway._list_tools()
+    await h.run(turn("hi"))
+    assert len(client.asked) == 1 and FakeClient.instances[0].reconnects == []
+
+
+async def test_the_second_attempt_shares_the_time_limit(env, statuses):  # noqa: F811
+    statuses({**CONNECTED, "tools": []})
+    h = env.harness(profile(TOOLS))
+
+    async def never(instance):
+        await asyncio.Event().wait()
+
+    h.gateway.list_again = never
+    async with asyncio.timeout(5):
+        with pytest.raises(ClaudeCodeHarnessError, match="lists no tools"):
+            await h.run(turn("hi"))
+    assert FakeClient.instances[0].prompts == []
+
+
+@pytest.mark.parametrize(("credentials", "attempts"), [
+    (["a"] * 6, 1),
+    # One credential may be refused where another isn't: never shared.
+    (["a", "a", "b", "b"], 2),
+])
+async def test_turns_that_ask_at_once_do_not_flood_the_upstream(credentials, attempts):
+    client = upstream_that([ConnectionError("down")])
+    gateway = ToolGateway(profile([{"MCP": {**TOOLS[0]["MCP"], "bearer_token_env": "T"}}]),
+                          env={}, upstream_client=client)
+    await gateway._list_tools()
+    client.asked.clear()
+    with contextlib.ExitStack() as turns:
+        for i, credential in enumerate(credentials):
+            turns.enter_context(gateway.turn(f"i{i}", f"r{i}", secret_env={"T": credential}))
+        asking = [gateway.list_again(f"i{i}") for i in range(len(credentials))]
+        assert not any(await asyncio.gather(*asking))
+        assert [h["Authorization"] for h in client.asked] == [
+            f"Bearer {c}" for c in sorted(set(credentials))]
+        assert len(client.asked) == attempts and client.most_at_once == 1
+        # A later turn does ask.
+        assert not await gateway.list_again("i0")
+        assert len(client.asked) == attempts + 1
+
+
 async def test_a_status_without_a_tool_list_is_enough(env, statuses):  # noqa: F811
     statuses({"name": "gw", "status": "connected"})
     assert (await env.harness(profile(TOOLS)).run(turn("hi"))).output == "echo: hi"
@@ -160,6 +241,7 @@ async def served(app):
     ("connected", None),
     ("refused", r"'gw' was not connected after .*\(failed: "),
     ("empty", r"lists no tools \(none from: docs\)"),
+    ("back again", None),
 ])
 async def test_what_the_real_cli_reports(tmp_path, monkeypatch, case, error):
     monkeypatch.setattr(claude_code, "TOOL_SERVER_WAIT_S", 30.0 if case != "refused" else 3.0)
@@ -169,12 +251,16 @@ async def test_what_the_real_cli_reports(tmp_path, monkeypatch, case, error):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
 
-    def unreachable(url, headers=None):
-        raise ConnectionError("down")
+    up, asked = memory_client_factory(upstream_server(), []), []
+
+    def upstream(url, headers=None):
+        asked.append(url)
+        if case == "empty" or (case == "back again" and len(asked) == 1):
+            raise ConnectionError("down")
+        return up(url, headers)
 
     prof = profile(TOOLS)
-    gateway = ToolGateway(prof, upstream_client=(
-        unreachable if case == "empty" else memory_client_factory(upstream_server(), [])))
+    gateway = ToolGateway(prof, upstream_client=upstream)
     async with gateway.running(), served(None if case == "refused" else gateway.asgi) as url:
         h = ClaudeCodeHarness(prof, gateway, ClaudeCodeSettings(
             claude_home=tmp_path / "home", workdirs=tmp_path / "work", gateway_url=url))
@@ -191,4 +277,5 @@ async def test_what_the_real_cli_reports(tmp_path, monkeypatch, case, error):
             finally:
                 agent.reserved -= 1
                 await h._drop("chat")
+        assert len(asked) == {"refused": 0, "connected": 1}.get(case, 2)
         await h.aclose()
