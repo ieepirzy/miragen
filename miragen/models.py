@@ -28,6 +28,9 @@ class ApprovalRequest(BaseModel):
     tool_name: str
     tool_args: dict
     request_id: str  # uuid4
+    # What the call leaves out, with the values the tool will take for it. Only when
+    # there is any and the harness knows it.
+    tool_defaults: dict | None = Field(default=None, exclude_if=lambda v: not v)
 
 
 class ApprovalResponse(BaseModel):

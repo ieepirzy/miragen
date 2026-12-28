@@ -10,6 +10,7 @@ from dataclasses import replace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from mcp import types
 
 import miragen.app as app_module
 from miragen.factory import register_approval_handler
@@ -148,7 +149,7 @@ async def test_whatever_a_plugin_raises_is_a_failure_of_the_plugin(agent, escape
     assert result.output == "done"
     assert {r["plugin"] for r in agent.lines("failed")} == {"hook", "last", "view"}
     [ended] = agent.lines("ended")
-    assert ended["outcome"] == ("unknown" if escape is cancels_itself else "failed")
+    assert ended["outcome"] == "failed"
     assert [c.tool_name for c in result.tool_calls] == [name]
     assert (await stopped(agent, "model_error", escape)).exit_reason == "error"
     agent.hook("tool.starting", escape, name="hook", kind="decide")
@@ -266,6 +267,22 @@ async def test_arguments_no_hook_could_be_shown_are_refused(agent, extra, runs):
                                 "or are nested too deep.")
     agent.restart()
     assert (await agent.run(reply("on we go"))).output == "on we go"
+
+
+async def test_a_schema_nobody_can_read_costs_only_its_tool(agent, monkeypatch, caplog):
+    agent.tools = [pay]
+    agent.harness
+    listing = agent.gateway._list_tools
+
+    async def lists():
+        return [*await listing(), *[types.Tool(name=f"deep{n}", inputSchema={"default": nested(n)})
+                                    for n in (200, 50_000)],
+                types.Tool(name="nan", inputSchema={"default": float("nan")})]
+    monkeypatch.setattr(agent.gateway, "_list_tools", lists)
+    assert (await agent.run(reply("", call("pay")), reply("ok"))).output == "ok"
+    tools = {tool.name: tool.parameters for tool in agent.requests[0].tools}
+    assert set(tools) == {"pay", "nan"} and tools["nan"] == {"default": "NaN"}
+    assert "'deep200' is left out" in caplog.text and "'deep50000' is left out" in caplog.text
 
 
 async def test_a_line_nobody_can_read_does_not_keep_the_session_from_rotating(agent):

@@ -216,6 +216,7 @@ class LiveSources:
                     "request_id": request.get("request_id"),
                     "tool_name": request.get("tool_name"),
                     "tool_args": request.get("tool_args"),
+                    "tool_defaults": request.get("tool_defaults"),
                     "created_at": pending.get("created_at"),
                     "expires_at": pending.get("expires_at"),
                     "delivery": pending.get("delivery"),

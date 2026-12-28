@@ -26,15 +26,25 @@ class Work:
 
     async def idle(self) -> None:
         """Return once none of it runs, cancelled or not."""
-        await uncancelled(self._idle())
+        await uncancelled(self.quiet())
 
-    async def _idle(self) -> None:
+    async def quiet(self) -> None:
+        """The same, but a cancellation ends the waiting."""
         while running := [asyncio.wrap_future(f) for f in list(self._futures)]:
             await asyncio.wait(running)
 
 
 _current: contextvars.ContextVar[Work | None] = contextvars.ContextVar(
     "miragen_tool_threads", default=None)
+
+
+def own_thread() -> Future:
+    """For work in a thread of its own instead of a pool's: what to resolve when it
+    is done."""
+    future: Future = Future()
+    if (work := _current.get()) is not None:
+        work.add(future)
+    return future
 
 
 class TrackedPool(ThreadPoolExecutor):

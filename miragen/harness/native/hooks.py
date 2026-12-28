@@ -10,17 +10,13 @@ next turn begins (loop.py), so it hears it at least once.
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import contextvars
 import copy
-import inspect
 import json
 import logging
 import re
-import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Container, Iterable, Iterator
+from collections.abc import Container, Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -28,7 +24,8 @@ from typing import Any
 from miragen.harness.native.api import UNCHANGED, Answer, Event, ToolFinished
 from miragen.harness.native.log import LAST_WORDS, REASONS, Log, Stopped, dumps
 from miragen.harness.native.parts import KINDS, Hook, allowed
-from miragen.plugins import Plugin, blame
+from miragen.harness.native.running import Junk, NoAnswer, call_plugin, fault
+from miragen.plugins import Plugin
 
 logger = logging.getLogger("miragen.native")
 
@@ -39,21 +36,6 @@ _FIELDS: dict[str, type] = {"note": str, "args": dict, "text": str, "structured"
 
 
 Notes = list[tuple[str, str]]  # who says it, what
-
-
-class Junk(TypeError):
-    """What a plugin's function gave back cannot be used. The text is ours."""
-
-
-class NoAnswer(TimeoutError):
-    """A plugin's function did not return in time."""
-
-
-def fault(exc: BaseException) -> str:
-    """What went wrong in a plugin, without repeating what it raised."""
-    if isinstance(exc, (Junk, NoAnswer)):
-        return f"{type(exc).__name__}: {exc}"
-    return blame(exc.__cause__ if isinstance(exc, Escaped) and exc.__cause__ else exc)
 
 
 @dataclass
@@ -69,87 +51,6 @@ class Outcome:
     changed_by: list[str] = field(default_factory=list)
     keep: str | None = None  # the text a hook asked to keep
     discard_by: str | None = None
-
-
-class Escaped(Exception):
-    """Raised for what a plugin raised, its cause, that would have ended the process
-    or passed for a cancellation nobody asked for."""
-
-
-@contextlib.contextmanager
-def contained() -> Iterator[None]:
-    """Around every call of a plugin's function: whatever it raises is a failure of
-    the plugin, unless this task really is being cancelled."""
-    task = asyncio.current_task()
-    assert task is not None
-    before = task.cancelling()
-    try:
-        yield
-    except (SystemExit, KeyboardInterrupt, asyncio.CancelledError) as exc:
-        if isinstance(exc, asyncio.CancelledError) and task.cancelling() > before:
-            raise
-        raise Escaped from exc
-
-
-_left: set[asyncio.Task] = set()  # what was given up and has not ended yet
-
-
-async def call_plugin(fn: Callable[..., Any], *args: Any, timeout_s: float | None) -> Any:
-    """Call a plugin's function, async or plain, within a time limit. An async one
-    runs in a task of its own, a plain one in a thread of its own. So one that
-    hangs, or cancels its own task, holds up neither the turn nor the process."""
-    task = asyncio.create_task(_called(fn, args))
-    try:
-        await asyncio.wait({task}, timeout=timeout_s)
-    finally:
-        if not task.done():
-            task.cancel()
-            _left.add(task)
-            task.add_done_callback(_forget)
-    if not task.done():
-        raise NoAnswer(f"no answer within {timeout_s:g} s")
-    if task.cancelled():
-        raise Escaped from asyncio.CancelledError()
-    return task.result()
-
-
-def _forget(task: asyncio.Task) -> None:
-    _left.discard(task)
-    if not task.cancelled():
-        task.exception()  # looked at, so that asyncio does not report it
-
-
-async def _called(fn: Callable[..., Any], args: tuple[Any, ...]) -> Any:
-    loop, context = asyncio.get_running_loop(), contextvars.copy_context()
-    done: asyncio.Future = loop.create_future()
-
-    def settle(value: Any, error: BaseException | None) -> None:
-        if done.done():
-            return
-        if isinstance(error, StopIteration):  # cannot be raised into a future
-            error = RuntimeError("StopIteration").with_traceback(error.__traceback__)
-        if error is None:
-            done.set_result(value)
-        else:
-            done.set_exception(error)
-
-    def work() -> None:
-        value, error = None, None
-        try:
-            value = context.run(fn, *args)
-        except BaseException as exc:
-            error = exc
-        try:
-            loop.call_soon_threadsafe(settle, value, error)
-        except RuntimeError:
-            pass  # the loop is gone; nobody waits for this any more
-
-    with contained():
-        if inspect.iscoroutinefunction(fn):
-            return await fn(*args)
-        threading.Thread(target=work, daemon=True, name="miragen-native-plugin").start()
-        value = await done
-        return await value if inspect.isawaitable(value) else value
 
 
 class States:
@@ -217,28 +118,29 @@ class Hooks:
         self._states = states
         self.hung: set[str] = set()  # those that did not answer in time
 
-    async def ask(self, event: Event, *, until: float | None = None,
-                  heard: Container[str] = frozenset()) -> Outcome:
-        """Ask all who mind, but those that have `heard` it. A refusal or a
+    async def ask(self, event: Event, *, kinds: Container[str] = KINDS,
+                  until: float | None = None, heard: Container[str] = frozenset()) -> Outcome:
+        """Ask all of these `kinds` who mind, but those that have `heard` it. A refusal or a
         failure ends the row, but not when it is about how something ended:
         everybody hears that. `until`: when (monotonic) all have to be done."""
         out = Outcome(event)
         for hook in self._hooks:
-            if hook.minds(event) and hook.label not in heard:
+            if hook.kind in kinds and hook.minds(event) and hook.label not in heard:
                 await self._one(hook, out, until)
                 if out.deny is not None or out.stop is not None or (
                         out.failed and event.name not in LAST_WORDS):
                     break
         return out
 
-    async def tell_late(self, event: Event, line: int, hooks: Iterable[str]) -> Notes:
+    async def tell_late(self, event: Event, line: int, hooks: Iterable[str],
+                        until: float | None = None) -> Notes:
         """What the log line `line` ended, once more for the hooks that failed to
         answer then. If one fails again it is not tried a third time."""
         notes: Notes = []
         for hook in self._hooks:
             if hook.label in hooks and hook.minds(event) and hook.label not in self.hung:
                 out = Outcome(event)
-                await self._one(hook, out, None, late=line)
+                await self._one(hook, out, until, late=line)
                 self._states.log.append("heard", of=line, hook=hook.label)
                 notes += out.notes
         return notes

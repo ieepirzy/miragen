@@ -1317,7 +1317,8 @@ async def lifespan(app: FastAPI):
             # Rotated sessions are separate plane sessions; compactions and
             # rotations reach the plane as compacting / closed.
             harness = _harness
-            _bridge_memory.session_seq = lambda name: (harness.session_info(name) or {}).get("seq", 1)
+            _bridge_memory.session_seq = getattr(harness, "session_seq", None) or (
+                lambda name: (harness.session_info(name) or {}).get("seq", 1))
             harness.on_lifecycle = _bridge_memory.lifecycle
         logger.info(
             f"Agent '{_profile.name}' built in {_profile.mode} mode (harness: {_harness.name})"

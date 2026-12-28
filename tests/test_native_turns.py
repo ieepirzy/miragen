@@ -6,11 +6,14 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import time
+import uuid
 from pathlib import Path
+from typing import Annotated
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, BeforeValidator, Field, SecretStr, field_validator
 
 import miragen.app as app_module
 from miragen.broker import get_broker
@@ -18,7 +21,7 @@ from miragen.factory import register_approval_handler
 from miragen.harness.base import InstanceBusyError, TurnStopped
 from miragen.harness.native import loop
 from miragen.harness.native.api import (
-    Answer, ContextFull, RequestRejected, ToolCall, Unavailable, View,
+    MADE_ANEW, Answer, ContextFull, RequestRejected, ToolCall, Unavailable, View,
 )
 from miragen.harness.native.harness import EXIT_REASONS
 from miragen.harness.native.log import REASONS
@@ -409,7 +412,14 @@ async def test_what_a_hook_makes_of_the_arguments_is_read_again(agent):
 
     def change(state, event):
         return Answer(args={"paths": '["/tmp/a"]' if event.call_id == "c1" else {"token": "s3cret"}})
+
+    def guard(state, event):  # it goes through them one by one, so a string would pass
+        guarded.append(event.args)
+        if any(path.startswith("/tmp") for path in event.args["paths"]):
+            return Answer(deny="not there") if event.call_id == "c3" else None
+    guarded = []
     agent.tools = [remove]
+    agent.hook("tool.starting", guard, name="judge", kind="decide")
     agent.over = {"approval_required": ["remove"], "approval_mode": "strict"}
     approver = Approver(True)
     agent.hook("tool.starting", change, name="change", kind="change")
@@ -417,6 +427,7 @@ async def test_what_a_hook_makes_of_the_arguments_is_read_again(agent):
     await agent.run(reply("", call("remove", paths=["b"]), call("remove", "c2", paths=["b"])),
                     reply("done"))
     assert got == [["/tmp/a"]] and judged[0] == {"paths": ["/tmp/a"]}
+    assert guarded == [{"paths": ["/tmp/a"]}]  # never what does not fit
     assert [request.tool_args for request in approver.asked] == [{"paths": ["/tmp/a"]}]
     assert "as changed by 'change', do not fit: paths: Input should be a valid list" in (
         agent.sent()[-1]) and "s3cret" not in agent.sent()[-1]
@@ -435,9 +446,86 @@ async def test_arguments_that_are_never_read_the_same_way_are_refused(agent):
     def grow(what: Growing) -> str:
         """Grow."""
         agent.ran.append(what)
-    agent.tools = [grow]
-    await agent.run(reply("", call("grow", what={"n": 1})), reply("done"))
-    assert agent.ran == [] and "do not mean the same" in agent.sent()[-1]
+
+    def open_with(key: SecretStr) -> str:
+        """Open."""
+        agent.ran.append(key)
+
+    def tag(tags: Annotated[list[str], BeforeValidator(lambda text: text.split(","))]) -> str:
+        """Tag."""
+        agent.ran.append(tags)
+    agent.tools = [grow, open_with, tag]
+    await agent.run(reply("", call("grow", what={"n": 1}), call("open_with", "c2", key="k" * 9),
+                          call("tag", "c3", tags="a,b")), reply("done"))
+    assert agent.ran == [] and "do not mean the same" in agent.sent()[2]
+    assert all("Not run: " in text for text in agent.sent()[2:]) and len(agent.sent()) == 5
+
+
+class Job(BaseModel):
+    title: str = Field(alias="name")
+    id: str = Field(default_factory=lambda: uuid.uuid4().hex)
+    force: bool = True
+    tags: list[str] = []
+
+
+@pytest.mark.parametrize("own", [False, True])
+async def test_what_a_call_leaves_out_is_shown_to_the_hooks_and_to_the_person(agent, own):
+    got, judged, seen = [], [], []
+
+    def remove(path: str, jobs: list[Job], at: Annotated[float, Field(default_factory=time.time)],
+               recursive: bool = True, limit: float = float("inf")) -> str:
+        """Remove."""
+        got.append((path, jobs, at, recursive))
+        return "gone"
+
+    def change(state, event):
+        seen.append(event.defaults)
+        return Answer(args={**event.args, "recursive": False}) if event.call_id == "c2" else None
+
+    def guard(state, event):
+        judged.append(event.defaults)
+        if event.call_id == "c3" and event.defaults.get("recursive"):
+            return Answer(deny="not all of it")
+    if own:
+        agent.tool(remove)
+    else:
+        agent.tools = [remove]
+    agent.hook("tool.starting", change, name="change", kind="change")
+    agent.hook("tool.starting", guard, kind="decide")
+    agent.over = {"approval_required": ["remove"], "approval_mode": "strict"}
+    approver = Approver(True)
+    jobs = [{"name": "a", "tags": ["x"]}, {"name": "b", "id": "7", "force": False, "tags": []}]
+    await agent.run(reply("", *[call("remove", id_, path="x", jobs=jobs) for id_ in ("c1", "c2", "c3")]),
+                    reply("done"))
+    left_out = {"jobs": [{"id": MADE_ANEW, "force": True}, {}], "at": MADE_ANEW, "recursive": True,
+                "limit": "Infinity"}
+    changed = {k: v for k, v in left_out.items() if k != "recursive"}
+    assert seen == [left_out] * 3 and judged == [left_out, changed, left_out]
+    assert [request.tool_defaults for request in approver.asked] == [left_out, changed]
+    assert [line["defaults"] for line in agent.lines("asked")] == [left_out] * 3
+    assert [(path, recursive) for path, _, _, recursive in got] == [("x", True), ("x", False)]
+    assert all(len(jobs[0].id) == 32 and jobs[1].id == "7" for _, jobs, _, _ in got)
+    assert "refused by 'guard': not all of it" in agent.sent()[-1]
+
+
+async def test_the_queue_shows_what_a_call_leaves_out_and_only_then(agent):
+    def remove(path: str, recursive: bool = True) -> str:
+        """Remove."""
+    agent.tools = [remove, shout]
+    agent.over = {"approval_required": ["*"], "approval_mode": "queue"}
+    turn = asyncio.create_task(agent.run(
+        reply("", call("remove", path="x"), call("remove", "c2", path="x", recursive=False),
+              call("shout", "c3", text="a")), reply("done")))
+    shown = []
+    async with asyncio.timeout(5):
+        while len(shown) < 3:
+            await asyncio.sleep(0.01)
+            for waiting in get_broker().pending():
+                request = waiting.model_dump(mode="json")["request"]
+                shown.append(request.get("tool_defaults", "none"))
+                get_broker().resolve(request["request_id"], ApprovalResponse(approved=True))
+        await turn
+    assert shown == [{"recursive": True}, "none", "none"]
 
 
 async def test_a_gate_that_crashes_denies(gated):

@@ -25,10 +25,11 @@ from miragen.harness.gateway import ToolGateway, TurnLog
 from miragen.harness.native import log as logs
 from miragen.harness.native import parts
 from miragen.harness.native.calls import serve
-from miragen.harness.native.hooks import call_plugin, fault
+from miragen.harness.native.clock import Limits
 from miragen.harness.native.log import Log, Stopped, Story
-from miragen.harness.native.loop import Limits, Turn
+from miragen.harness.native.loop import ENDING_S, Turn
 from miragen.harness.native.parts import NAME
+from miragen.harness.native.running import call_plugin, fault
 from miragen.harness.procs import ended
 from miragen.harness.served import ServedLedger
 from miragen.harness.timing import APPROVAL, MODEL, TOOL, TurnTimer
@@ -102,6 +103,7 @@ class NativeHarness:
         self._start = logs.next_start(settings.home)
         self._digests: dict[str, str | None] = {}  # of each session's log, after its last turn here
         self._busy: set[str] = set()
+        self._logs: dict[str, Log] = {}  # of the sessions with a turn, once they are open
         self.on_lifecycle: Callable[..., Any] | None = None
 
     # ── turns ────────────────────────────────────────────────────────────
@@ -167,9 +169,7 @@ class NativeHarness:
             turn.partial.settled = True  # a cancellation comes too late now
         try:
             async with self._session(key, folder, keep=folder == self.settings.session(key)) as log:
-                work = Turn(profile=self.profile, parts=self.parts, system=self._system, log=log,
-                            gateway=self.gateway, served=served, limits=self._limits, instance=key,
-                            timer=timer, effort=turn.effort, on_answer=settled)
+                work = self._work(key, log, served, timer, effort=turn.effort, on_answer=settled)
                 output = await work.run(turn.prompt, turn.extra_instructions, turn.mirarun)
             return output
         finally:
@@ -178,6 +178,11 @@ class NativeHarness:
                 turn.partial.result = HarnessResult(
                     output=output or work.last_text, usage=work.run_usage(),
                     tool_calls=list(served.calls), timings=timer.as_dict())
+
+    def _work(self, key: str, log: Log, served: TurnLog, timer: TurnTimer, **more: Any) -> Turn:
+        return Turn(profile=self.profile, parts=self.parts, system=self._system, log=log,
+                    gateway=self.gateway, served=served, limits=self._limits, instance=key,
+                    timer=timer, **more)
 
     @contextlib.asynccontextmanager
     async def _session(self, key: str, folder: Path, *, keep: bool) -> AsyncIterator[Log]:
@@ -189,8 +194,10 @@ class NativeHarness:
             files_max=self.settings.files_max_bytes))
         try:
             await ended(opening)
+            self._logs[key] = opening.result()
             yield opening.result()
         finally:
+            self._logs.pop(key, None)
             if opening.exception() is None:
                 log = opening.result()
                 digest = log.close()
@@ -216,6 +223,10 @@ class NativeHarness:
         own = logs.number(files[-1]) if files else 1
         return self.served.seq_for(instance, NAME, own) if self.served is not None else own
 
+    def session_seq(self, instance: str) -> int:
+        """For what only needs the number, and may ask at each call of a tool."""
+        return self._seq(instance, self.settings.session(instance))
+
     def session_info(self, instance: str) -> dict | None:
         folder = self.settings.session(instance)
         files = logs.log_files(folder)
@@ -224,19 +235,29 @@ class NativeHarness:
             return {"seq": self._seq(instance, folder), "turns": 0, "compactions": 0,
                     "context_tokens": 0, "rotation_pending": False, "fresh": True,
                     "maintenance_running": False, "harness": NAME} if switched else None
-        return {"seq": self._seq(instance, folder), **_summary(files[-1]),
+        if (log := self._logs.get(instance)) is not None:
+            says = _says(log)
+        else:
+            says = _summary(files[-1], opening=instance in self._busy)
+        return {"seq": self._seq(instance, folder), **says,
                 "compactions": 0, "rotation_pending": False, "maintenance_running": False,
                 "harness": NAME} | ({"fresh": True} if switched else {})
 
     async def rotate(self, instance: str, reason: str = "requested") -> dict:
         """The next message starts a new conversation, with empty plugin
-        states. The old log stays."""
+        states. The old log stays, with an ending for each call and turn that had
+        none: the new one knows nothing of them."""
         folder = self.settings.session(instance)
         if not logs.log_files(folder):
             raise KeyError(instance)
         self._not_busy(instance)
         self._busy.add(instance)
         try:
+            with contextlib.suppress(Stopped):  # what cannot be read or worked on is left as it is
+                async with self._session(instance, folder, keep=False) as log:
+                    if log.open or log.running or log.owed:
+                        await self._work(instance, log, TurnLog(run_id=None), TurnTimer(NAME)
+                                         ).catch_up(time.monotonic() + ENDING_S)
             await asyncio.to_thread(logs.rotate, folder, self._start)
         except Stopped as exc:
             raise InstanceBusyError(str(exc)) from exc
@@ -260,24 +281,32 @@ class NativeHarness:
             raise InstanceBusyError(f"instance '{instance}' has a running turn")
 
 
-def _summary(path: Path) -> dict[str, Any]:
+def _summary(path: Path, *, opening: bool) -> dict[str, Any]:
     """What the log says about the session. The app asks for it while it serves
-    others, so the log itself is read only when a turn did not come to its end."""
+    others, so the log itself is read only when a turn did not come to its end, and
+    not here when a turn is `opening` it: then this is as it was before."""
     size = path.stat().st_size
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
         known = json.loads((path.parent / "summary.json").read_text())
-        if (known["format"], known["log"], known["size"]) == (logs.FORMAT, path.name, size):
+        if (known["format"], known["log"]) == (logs.FORMAT, path.name) and (
+                opening or known["size"] == size):
             return known["says"]
+    if opening:
+        return _says(Story(), error="the session's log is being read")
     try:
         return _summarize(path, size, logs.read(path))
     except Stopped as exc:
         return _summarize(path, size, Story(), error=str(exc))
 
 
-def _summarize(path: Path, size: int, story: Story, **more: Any) -> dict[str, Any]:
-    says = {"turns": story.turns, "context_tokens": story.context_tokens,
+def _says(story: Story, **more: Any) -> dict[str, Any]:
+    return {"turns": story.turns, "context_tokens": story.context_tokens,
             "fresh": not story.turns, "plugins": {
                 name: value for name, (_, value) in sorted(story.states.items())}, **more}
+
+
+def _summarize(path: Path, size: int, story: Story, **more: Any) -> dict[str, Any]:
+    says = _says(story, **more)
     with contextlib.suppress(OSError):
         (path.parent / "summary.json").write_text(
             json.dumps({"format": logs.FORMAT, "log": path.name, "size": size, "says": says}))

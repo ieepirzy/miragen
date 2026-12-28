@@ -24,6 +24,7 @@ Lines are {"n": number, "at": unix seconds, "k": kind, ...}:
              unless "joins" is false
     asked    a call, before any hook or gate has seen it
     started  it is about to run, with the arguments it runs with
+    left     it did not end when it was told to; the turn goes on without it
     ended    its outcome; then its hooks, and the result follows as an entry
     hook     a hook's answer, and its new state
     heard    a hook has now heard, late, what the line `of` ended
@@ -159,7 +160,7 @@ class Story:
             self.mirarun = r.get("mirarun") or self.mirarun
         elif kind == "entry":
             self._entry(r)
-        elif kind in ("asked", "started", "ended"):
+        elif kind in ("asked", "started", "left", "ended"):
             self.open[r["id"]] = self.open.get(r["id"], {"run_id": self.run_id}) | r
         elif kind in ("hook", "state", "failed"):
             if "value" in r:
@@ -296,7 +297,8 @@ class Log(Story):
             raise _changed("found in an earlier turn")
         self.size = data.rfind(b"\n") + 1
         self._hash = hashlib.sha256(data[:self.size])
-        if digest is not None and self._hash.hexdigest() != digest:
+        # An empty one is new: another process has deleted the session.
+        if digest is not None and self.size and self._hash.hexdigest() != digest:
             raise _changed("it is not as it was after the last turn")
         if self.size != len(data):
             os.ftruncate(self._fd, self.size)

@@ -4,9 +4,12 @@ tool can do while it runs."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
+import functools
 import inspect
 import json
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -14,19 +17,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mcp import types
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from miragen.harness.gateway import ToolGateway
-from miragen.harness.native.api import Call, ModelReply, Scope, ToolCall
-from miragen.harness.native.hooks import (
-    Escaped, Notes, contained, fault, plugin_dir, state_name,
-)
+from miragen.harness.native.api import MADE_ANEW, Call, ModelReply, Scope, ToolCall
+from miragen.harness.native.clock import STOP_S, not_stopped
+from miragen.harness.native.hooks import Notes, plugin_dir, state_name
 from miragen.harness.native.log import DEPTH_MAX, Stopped, dumps
 from miragen.harness.native.parts import PluginTool, exposed
-from miragen.harness.threads import TOOL_THREADS
+from miragen.harness.native.running import Escaped, call_plugin, fault
 
 if TYPE_CHECKING:
     from miragen.harness.native.loop import Turn
+
+logger = logging.getLogger("miragen.native")
 
 # The call being served, for the gateway's "it starts" and for a plugin's tool:
 # the gateway runs a call in a task of its own, which inherits this.
@@ -47,17 +51,19 @@ def sound(reply: ModelReply) -> ModelReply:
     return reply if fixed == reply.calls else replace(reply, calls=fixed, raw=None, raw_kind="")
 
 
-def as_read(gateway: ToolGateway, name: str, args: dict[str, Any]) -> dict[str, Any]:
+def as_read(gateway: ToolGateway, name: str,
+            args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """The arguments as the tool will read them, for the hooks, the gate and the
     log to judge: a model may write a list as a string, and the tool gets the list.
-    Raises ValueError when they do not fit. Those for a server's tool stay as they
-    are: how it reads them is not known here."""
+    And what they leave out, with the tool's defaults. Raises ValueError when they
+    do not fit. Those for a server's tool stay as they are: how it reads them is not
+    known here."""
     try:
         kind, target, _ = gateway._resolve(name)
     except KeyError:
-        return args  # its server does not answer now; the gateway will say so
+        return args, {}  # its server does not answer now; the gateway will say so
     if kind != "local":
-        return args
+        return args, {}
     reader = target.fn_tool.fn_metadata
 
     def read(given: dict[str, Any]) -> Any:
@@ -65,8 +71,8 @@ def as_read(gateway: ToolGateway, name: str, args: dict[str, Any]) -> dict[str, 
     try:
         got = read(args)
         plain = json.loads(dumps(got.model_dump(mode="json", by_alias=True, exclude_unset=True)))
-        if read(plain) == got:
-            return plain
+        if _same(again := read(plain), got):
+            return plain, _left_out(_whole(got), _whole(again), plain) or {}
     except ValidationError as exc:  # without the values: a hook may have put in a secret
         raise ValueError("; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors(
             include_url=False, include_context=False, include_input=False))) from None
@@ -75,13 +81,52 @@ def as_read(gateway: ToolGateway, name: str, args: dict[str, Any]) -> dict[str, 
     raise ValueError("they do not mean the same when they are read again")
 
 
+def _same(one: Any, other: Any) -> bool:
+    """Equal in all that was given. A default can be another value each time."""
+    if isinstance(one, BaseModel):
+        given = one.model_fields_set
+        return type(one) is type(other) and given == other.model_fields_set and all(
+            _same(getattr(one, name), getattr(other, name)) for name in given)
+    if isinstance(one, dict):
+        return isinstance(other, dict) and one.keys() == other.keys() and all(
+            _same(value, other[key]) for key, value in one.items())
+    if isinstance(one, (list, tuple)):
+        return type(one) is type(other) and len(one) == len(other) and all(map(_same, one, other))
+    return one == other
+
+
+def _whole(model: BaseModel) -> dict[str, Any]:
+    """With the defaults, as JSON: what is none there is only named."""
+    return json.loads(json.dumps(model.model_dump(
+        mode="json", by_alias=True, warnings=False, fallback=lambda v: f"({type(v).__name__})")),
+        parse_constant=str)
+
+
+def _left_out(whole: Any, again: Any, given: Any) -> Any:
+    """What `whole` has and `given` has not, in the same shape. `again` is `whole`
+    from another reading."""
+    if isinstance(given, dict) and isinstance(whole, dict):
+        out = {}
+        for key, value in whole.items():
+            if key not in given:
+                out[key] = value if value == again.get(key) else MADE_ANEW
+            elif inner := _left_out(value, again.get(key), given[key]):
+                out[key] = inner
+        return out
+    if isinstance(given, list) and isinstance(whole, list):
+        inner = list(map(_left_out, whole, again, given))
+        return inner if any(inner) else None
+    return None
+
+
 async def through_gateway(serving: ServedCall) -> tuple[str, str]:
     """Approval, credentials, run record and the tool: (outcome, text)."""
     turn = serving.turn
     turn.served.on_start = _starts
     token = _serving.set(serving)
     try:
-        answer = await turn.gateway.call_tool(serving.name, serving.args, instance=turn.instance)
+        answer = await turn.gateway.call_tool(serving.name, serving.args, instance=turn.instance,
+                                              defaults=serving.defaults)
         text = _text(answer)
     except Stopped:
         raise
@@ -119,6 +164,7 @@ def _text(answer: types.CallToolResult) -> str:
 
 def _starts(approver_note: str | None) -> None:
     """The call this task serves has passed the gate and is about to run."""
+    not_stopped()  # an approval handler may have caught the stop, and approved
     serving = _serving.get()
     serving.turn.log.append("started", id=serving.id, tool=serving.name, args=serving.args)
     serving.started = True
@@ -128,13 +174,18 @@ def _starts(approver_note: str | None) -> None:
 
 class ServedCall(Call):
     def __init__(self, turn: Turn, call_id: str, name: str, args: dict[str, Any]):
-        self.id, self.name, self.args = call_id, name, args
+        self.id, self.name = call_id, name
         self.instance, self.run_id = turn.instance, turn.served.run_id
         self.turn = turn
         self.started = False
         self.over = False
         self.notes: Notes = []  # for the model, after the result
         self.tool: PluginTool | None = None  # set while a plugin's tool runs
+        self.read(args)
+
+    def read(self, args: dict[str, Any]) -> None:
+        """Take these arguments. Raises ValueError when they do not fit the tool."""
+        self.args, self.defaults = as_read(self.turn.gateway, self.name, args)
 
     @property
     def dir(self) -> Path:  # type: ignore[override]
@@ -144,6 +195,11 @@ class ServedCall(Call):
     def _plugin(self):
         assert self.tool is not None
         return self.tool.plugin
+
+    def left(self) -> None:
+        """It was told to stop, and did not in time."""
+        with contextlib.suppress(Stopped):  # then the turn ends for that
+            self.turn.log.append("left", id=self.id, tool=self.name)
 
     async def update(self, scope: Scope, fn: Callable[[Any], Any], *, state: str = "") -> Any:
         if inspect.iscoroutinefunction(fn):
@@ -166,14 +222,8 @@ def serve(tool: PluginTool) -> Callable[..., Any]:
         if tool.call_param is not None:
             kwargs[tool.call_param] = call
         try:
-            with contained():
-                if inspect.iscoroutinefunction(tool.fn):
-                    value = await tool.fn(**kwargs)
-                else:
-                    # The pool the gateway watches: a stopped run waits for the thread.
-                    context = contextvars.copy_context()
-                    value = await asyncio.get_running_loop().run_in_executor(
-                        TOOL_THREADS, lambda: context.run(tool.fn, **kwargs))
+            value = await call_plugin(functools.partial(tool.fn, **kwargs), timeout_s=None,
+                                      stopping_s=STOP_S, left=call.left)
             text = dumps(value) if isinstance(value, dict) else None
         except Exception as exc:
             # A result like any other, for the hooks to clean. Raised, the gateway
@@ -192,9 +242,17 @@ def serve(tool: PluginTool) -> Callable[..., Any]:
 async def list_tools(gateway: ToolGateway, before: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The tools the model gets, by name, as ToolSpec takes them. Those of a
     server that does not answer stay as they were `before`."""
-    asked = time.monotonic()
-    tools = {t.name: {"name": t.name, "description": t.description or "",
-                      "parameters": t.inputSchema} for t in await gateway._list_tools()}
+    asked, tools = time.monotonic(), {}
+    for t in await gateway._list_tools():
+        try:  # a default can be infinite, which JSON has no number for
+            spec = json.loads(json.dumps({"name": t.name, "description": t.description or "",
+                                          "parameters": t.inputSchema}), parse_constant=str)
+            dumps(spec, DEPTH_MAX)
+        except (TypeError, ValueError, RecursionError):
+            logger.warning("the tool '%s' is left out: its schema is not JSON, or nested too deep",
+                           t.name)
+        else:
+            tools[t.name] = spec
     silent = {entry["upstream"] for entry in gateway.listings
               if entry["start"] >= asked and not entry["ok"]}
     for tool in before:

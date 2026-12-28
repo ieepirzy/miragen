@@ -67,6 +67,7 @@ awaiting_approval: contextvars.ContextVar[set[str] | None] = contextvars.Context
 
 async def decide_approval(
     profile: AgentProfile, tool_name: str, tool_args: dict[str, Any],
+    tool_defaults: dict[str, Any] | None = None,
 ) -> ApprovalResponse:
     """Harness-neutral approval decision for a call that IS gated.
 
@@ -81,6 +82,7 @@ async def decide_approval(
         tool_name=tool_name,
         tool_args=tool_args,
         request_id=str(uuid.uuid4()),
+        tool_defaults=tool_defaults,
     )
 
     handler_fn = get_approval_handler()
