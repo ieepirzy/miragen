@@ -1,8 +1,7 @@
 """Strict fakes for the spoke's tests: a hub that validates every request
 body and every response it sends against MiraRun's published spoke contract
 (tests/contracts/spoke-api.openapi.json, copied from mirarun
-docs/contracts/spoke-api/openapi.json at feat/workload-tokens
-de7d886), and enforces the hub's leases, write-once turn results and event
+docs/contracts/spoke-api/openapi.json at d6060588), and enforces the hub's leases, write-once turn results and event
 cursors; plus a fake agent. tests/test_hub_contract.py runs the same client
 against the real router."""
 
@@ -10,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -74,6 +74,11 @@ def _refuse(status: int, detail: str) -> httpx.Response:
     return httpx.Response(status, json={"detail": detail})
 
 
+# The published hub's limits on a settle: its result's JSON, and the body.
+MAX_SETTLE_RESULT_BYTES = 256 * 1024
+MAX_SETTLE_BODY_BYTES = 1024 * 1024
+
+
 class StrictHub:
     def __init__(self, timeline: Timeline) -> None:
         self.timeline = timeline
@@ -95,6 +100,11 @@ class StrictHub:
         self.now = NOW
         # "reject": refuse a replayed page (stricter); "skip": the published hub.
         self.replays = "reject"
+        # False: a hub from before the heartbeat route (MiraRun ADR-050), 404.
+        self.heartbeat_route = True
+        self.heartbeats: list[dict] = []
+        # What happens at the hub while a claim of deliveries waits for one.
+        self.while_waiting: Callable[[], None] | None = None
 
     def _injected(self, kind: str) -> int | None:
         planned = self.fail.get(kind)
@@ -122,6 +132,10 @@ class StrictHub:
         if injected is not None:
             return _refuse(injected, "injected")
         body = json.loads(request.content) if request.content else None
+        if kind == "heartbeat" and not self.heartbeat_route:
+            return _refuse(404, "Not Found")
+        if kind == "settle" and len(request.content) > MAX_SETTLE_BODY_BYTES:
+            return _refuse(413, "body exceeds the size limit")
         try:
             validate_request(request.method, full, body)
         except ContractViolation as exc:
@@ -151,12 +165,18 @@ class StrictHub:
             return httpx.Response(200, json={"runs": self.open})
         if kind == "token":
             return self._token(parts[2])
+        if kind == "heartbeat":
+            self.heartbeats.append(body)
+            return httpx.Response(200, json={"heartbeat_seconds": 30, "stale_after_seconds": 120})
         raise AssertionError(f"unexpected hub route {path}")
 
     def _claim(self, path: str, limit: int) -> httpx.Response:
         if path == "intents/claim":
             out, self.intents = self.intents[:limit], self.intents[limit:]
             return httpx.Response(200, json={"intents": out})
+        if self.while_waiting is not None:
+            happens, self.while_waiting = self.while_waiting, None
+            happens()
         out, self.deliveries = self.deliveries[:limit], self.deliveries[limit:]
         for item in out:
             self.claimed[item["delivery_id"]] = item
@@ -172,9 +192,15 @@ class StrictHub:
         if body["attempt"] != claimed["attempt"]:
             return _refuse(409, "the lease is no longer yours")
         result = body.get("result")
-        if claimed["kind"] != "launch" and result is not None:
-            # Settled means dispatched: only an accepted launch carries a result.
-            return _refuse(422, "only an accepted launch carries a result")
+        if claimed["kind"] not in ("launch", "resolve") and result is not None:
+            # Settled means dispatched: only an accepted launch carries a
+            # result, and a resolve its outcome (MiraRun ADR-050 D4).
+            return _refuse(422, "only an accepted launch or resolve carries a result")
+        if claimed["kind"] == "resolve" and status == "accepted" and not (
+                result and result.get("resolution") in ("resolved", "invalid")):
+            return _refuse(422, "an accepted resolve needs its result.resolution")
+        if len(json.dumps(result, separators=(",", ":"))) > MAX_SETTLE_RESULT_BYTES:
+            return _refuse(422, f"payload is larger than {MAX_SETTLE_RESULT_BYTES} bytes")
         if claimed["kind"] == "launch" and status == "accepted" and not (
                 result and result.get("run_id")):
             return _refuse(422, "an accepted launch needs its result.run_id")

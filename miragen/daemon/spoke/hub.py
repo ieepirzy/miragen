@@ -33,7 +33,10 @@ The contract is MiraRun's published `docs/contracts/spoke-api/openapi.json`
   The same reply again is 200 and a different one is 409; it is accepted
   after the settle, and after the lease has expired;
 - `OPEN_RUNS_ROUTE`: `GET`, the spoke's accepted, unfinished runs, with the
-  hub's cursor for each, so a restarted spoke resumes relaying.
+  hub's cursor for each, so a restarted spoke resumes relaying;
+- `HEARTBEAT_ROUTE`: `POST`, what the spoke says about itself (version,
+  address, served namespaces, capabilities, start time), at start and every
+  `heartbeat.interval_seconds`. A hub that answers 404 has no such route.
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ from uuid import UUID
 import httpx
 
 from miragen.daemon.spoke.redact import scrub
+from miragen.daemon.spoke.wire import Unsendable, encode
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +64,12 @@ MAX_CLAIM_WAIT_SECONDS = 25
 TURN_RESULT_ROUTE = API_PREFIX + "/deliveries/{delivery_id}/result"
 OPEN_RUNS_ROUTE = API_PREFIX + "/runs/open"
 MODEL_TOKEN_ROUTE = API_PREFIX + "/workloads/{organization_id}/{intent_id}/token"
+# What the spoke says about itself (MiraRun ADR-050 Decision 3). A hub from
+# before that route answers 404; the spoke then asks only now and then.
+HEARTBEAT_ROUTE = API_PREFIX + "/heartbeat"
+# Far below the client's own timeout, which covers a claim's long poll: a hub
+# that hangs on the heartbeat must not hold up the claims behind it.
+HEARTBEAT_TIMEOUT_SECONDS = 10.0
 
 
 class HubUnavailable(Exception):
@@ -138,10 +148,14 @@ class ClaimedDelivery:
     # A launch's run-scoped credentials, minted by the hub for this claim
     # only. Forwarded to the agent's turn, never stored, never in repr.
     credentials: dict[str, Any] | None = field(default=None, repr=False)
+    # The workload's generation when the hub handed this over. None from a
+    # hub that does not say.
+    generation: int | None = None
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> ClaimedDelivery:
         run_intent = item.get("run_intent_id")
+        generation = item.get("generation")
         credentials = item.get("credentials")
         lease = item.get("lease_expires_at")
         return cls(
@@ -157,6 +171,7 @@ class ClaimedDelivery:
             attempt=int(item["attempt"]),
             lease_expires_at=_timestamp(lease) if lease else None,
             credentials=dict(credentials) if isinstance(credentials, dict) else None,
+            generation=int(generation) if generation is not None else None,
         )
 
 
@@ -193,13 +208,14 @@ class OpenRun:
 class EventSink(Protocol):
     def push_events(
         self, run_intent_id: UUID, run: dict[str, Any], page: dict[str, Any]
-    ) -> int | None:
+    ) -> int:
         """Hand one event page of a run to the hub, with the run's record.
         Both are the agent's own answers, unchanged: `GET /runs/{id}` (the
         projection needs its status, timings and usage) and
         `GET /runs/{id}/events?after=`. The hub skips events it already has
         and answers with its own cursor (`last_event_sequence`), which the
-        spoke resumes from."""
+        spoke resumes from. An answer without one did not come from the hub:
+        HubUnavailable, and the page is sent again."""
 
 
 class HubClient:
@@ -241,9 +257,20 @@ class HubClient:
     def close(self) -> None:
         self._client.close()
 
-    def _post(self, path: str, body: dict[str, Any], *, lease: bool = False) -> httpx.Response:
+    def _post(self, path: str, body: dict[str, Any], *, lease: bool = False,
+              timeout: float | None = None) -> httpx.Response:
         try:
-            response = self._client.post(path, json=body)
+            content, replaced = encode(body)
+        except Unsendable as exc:
+            raise HubRefused(422, "not sent: the body cannot be written as JSON") from exc
+        if replaced:
+            # The path names the run or the delivery.
+            logger.warning("body for %s: replaced %d characters or numbers that JSON cannot carry",
+                           path, replaced)
+        try:
+            response = self._client.post(
+                path, content=content, headers={"Content-Type": "application/json"},
+                **({} if timeout is None else {"timeout": timeout}))
         except httpx.HTTPError as exc:
             raise HubUnavailable(type(exc).__name__) from exc
         self._seen(response)
@@ -307,13 +334,16 @@ class HubClient:
 
     def push_events(
         self, run_intent_id: UUID, run: dict[str, Any], page: dict[str, Any]
-    ) -> int | None:
+    ) -> int:
         response = self._post(
             RUN_EVENTS_ROUTE.format(run_intent_id=run_intent_id),
             {"run": run, "events": page},
         )
         cursor = _json(response).get("last_event_sequence")
-        return cursor if isinstance(cursor, int) and cursor >= 0 else None
+        if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 0:
+            raise HubUnavailable(
+                f"hub answered {response.status_code} to an event page without its cursor")
+        return cursor
 
     def post_turn_result(self, delivery_id: UUID, record: dict[str, Any]) -> None:
         """A finished turn's record, for a `turn` or `answer` already settled."""
@@ -328,6 +358,12 @@ class HubClient:
         if not all(isinstance(body.get(k), str) for k in ("env", "token", "expires_at")):
             raise HubUnavailable("malformed token response")
         return {"env": body["env"], "token": body["token"], "expires_at": body["expires_at"]}
+
+    def heartbeat(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Version, address, served namespaces, capabilities and start time.
+        The answer is read tolerantly: whatever it says beyond what the
+        spoke understands is ignored."""
+        return _json(self._post(HEARTBEAT_ROUTE, body, timeout=HEARTBEAT_TIMEOUT_SECONDS))
 
     def open_runs(self) -> list[OpenRun]:
         body = _json(self._get(OPEN_RUNS_ROUTE))

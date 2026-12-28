@@ -1228,7 +1228,8 @@ class HarnessSpec(_ProfileModel):
             "engineer (mirarun ADR-041 §4) — built-in tools with bypassPermissions "
             "(the container is the boundary), user settings (not the repository's) and plugins, a "
             "git worktree per instance, broker-wired git/gh, subagent depth limit, "
-            "and the ask_human gateway tool."
+            "and the ask_human gateway tool. WebFetch and WebSearch only when "
+            "spec.capabilities names them."
         ),
     )
     subagent_depth: int = Field(
