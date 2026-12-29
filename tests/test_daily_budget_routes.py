@@ -67,6 +67,15 @@ async def test_a_spent_budget_refuses_the_run_before_it_starts(world, path, body
     assert app_module._active_runs == 0 and not app_module._busy_instances
 
 
+async def test_a_budget_spent_to_the_last_token_is_not_called_held(world):
+    c, _store, asked, spend = world
+    spend(100)
+    answer = await c.post("/run/stream", json={"prompt": "hi"})
+    assert answer.status_code == 429 and asked == []
+    assert answer.json()["detail"] == (
+        "daily token budget exceeded (100/100 tokens), resets at 00:00 UTC")
+
+
 async def test_a_stream_within_the_budget_goes_through(world):
     c, _store, asked, spend = world
     spend(15)
@@ -105,5 +114,5 @@ async def test_nothing_starts_while_running_streams_hold_the_rest_of_the_budget(
     assert refused.status_code == 429
     assert refused.json()["detail"] == (
         f"daily token budget exceeded ({15 + held}/1000 tokens, {held} of them held for running "
-        "runs: a retry can work once one has ended), resets at 00:00 UTC")
+        "runs: a retry can work once they have ended), resets at 00:00 UTC")
     assert (await c.post("/run/stream", json={"prompt": "hi"})).status_code == 200

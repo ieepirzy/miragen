@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 from pydantic import field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from miragen import plugins as plugins_module
 from miragen.credentials import credential_plan
@@ -75,7 +76,8 @@ def test_a_name_has_one_owner(agent):
     ("x", plug("x", 2, nothing), "written for plugin API 2; this miragen speaks 1"),
     ("x", plug("x", 1, lambda r: 1 / 0), "registering it failed: ZeroDivisionError at tests/test_native_plugins.py"),
     ("x", plug("x", 1, nothing, needs=frozenset({"run_code"})), "posture: engineer"),
-    ("harness", plug("harness", 1, nothing), "not a name a plugin can have"),
+    *((name, plug(name, 1, nothing), "not a name a plugin can have")
+      for name in ("harness", "approver", "undo", "user", "system")),
     ("x", plug("x", 1, registering(("hook", ("tool.start", nothing), {}))),
      "there is no event 'tool.start'"),
     ("x", plug("x", 1, registering(("model", (nothing,), {}))),
@@ -194,6 +196,29 @@ def test_reading_the_settings_can_neither_tell_them_nor_end_the_process(agent, r
         agent.check()
     assert f"plugin 'keyed': registering it failed: {raises.__name__} at tests/" in str(caught.value)
     assert "s3cret" not in str(caught.value)
+
+
+@pytest.mark.parametrize("raised, said", [
+    (ValueError("s3cret is no key"), "the plugin's own check refused it (ValueError)"),
+    (AssertionError("s3cret is no key"), "the plugin's own check refused it (AssertionError)"),
+    (PydanticCustomError("no_key", "s3cret is no key"), "the plugin's own check refused it (no_key)"),
+    (PluginError("it has to start with lab-"), "it has to start with lab-")])
+def test_only_what_a_check_says_on_purpose_is_quoted(agent, monkeypatch, raised, said):
+    class Keyed(BaseModel):
+        api_key: str
+        limit: int = 1
+
+        @field_validator("api_key")
+        @classmethod
+        def known(cls, key):
+            raise raised
+    monkeypatch.setenv("LAB_API_KEY", "s3cret")
+    agent.plugin("keyed", nothing, settings=Keyed)
+    agent.plugins["keyed"] = {"api_key": "${LAB_API_KEY}", "limit": "many"}
+    with pytest.raises(PluginError) as caught:
+        agent.check()
+    assert str(caught.value) == (f"plugin 'keyed': api_key: {said}; limit: Input should be a valid "
+                                 "integer, unable to parse string as an integer")
 
 
 def test_reading_the_settings_has_the_limit_of_loading(agent, monkeypatch):

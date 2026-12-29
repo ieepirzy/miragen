@@ -34,6 +34,7 @@ spoke_api = pytest.importorskip("mirarun.api.spoke")
 wd = pytest.importorskip("mirarun.domain.workloads")
 aw = pytest.importorskip("mirarun.application.workloads")
 wt = pytest.importorskip("mirarun.domain.workload_tokens")
+conversations = pytest.importorskip("mirarun.adapters.miragen.conversations")
 fastapi = pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
@@ -44,6 +45,8 @@ from miragen.daemon.spoke.hub import (
     HubRefused,
     Observation,
 )
+from miragen.daemon.spoke.loop import _reduced
+from miragen.models import RunUsage, ToolCallRecord
 from miragen.runs import RunStore
 
 pytestmark = pytest.mark.hub_contract
@@ -231,6 +234,26 @@ def test_a_finished_turn_record_is_accepted_by_the_hubs_checks(world, tmp_path):
     recorded = next(kw for kind, kw in service.calls if kind == "result")
     assert recorded["delivery_id"] == delivery_id
     assert recorded["result"]["output"] == "the reply"
+
+
+def test_a_record_too_large_for_the_hub_is_accepted_reduced(world, tmp_path):
+    """miragen#275: the hub refuses the full record of a turn with many tool
+    calls, takes the reduced one, and its own parsers read both kinds."""
+    service, hub = world
+    store = RunStore(root=tmp_path / "runs")
+    record = store.start(agent_name="analyst", trigger="launch", prompt="hi",
+                         instance="main", use_history=True)
+    finished = store.finish(
+        record, status="succeeded", output="the reply", usage=RunUsage(requests=3, input_tokens=7),
+        tool_calls=[ToolCallRecord(tool_name="read", args="x" * 2000, ok=True)] * 150)
+    full = finished.model_dump(mode="json")
+    with pytest.raises(HubRefused) as refused:
+        hub.post_turn_result(uuid4(), full)
+    assert refused.value.status_code == 422
+    hub.post_turn_result(uuid4(), _reduced(full))
+    recorded = next(kw for kind, kw in service.calls if kind == "result")["result"]
+    turn = conversations.parse_turn_record(recorded)
+    assert (turn.status, turn.output, turn.input_tokens) == ("succeeded", "the reply", 7)
 
 
 def test_open_runs_are_read_with_their_cursors(world):
