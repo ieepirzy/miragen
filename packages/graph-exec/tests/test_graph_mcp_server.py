@@ -283,7 +283,7 @@ async def test_the_operators_time_limit(project):
     sleep = Command("sleep", (sys.executable, "-c", "import time; time.sleep(60)"))
     service = build(Config(roots=(project,), commands=(sleep,), time_limit_s=1))
     result = await service.run({"nodes": [{"id": "a", "tool": "sleep"}, READ | {"id": "b", "needs": ["a"]}]})
-    assert text(result).startswith("timeout: a (the graph is over its limit of 1 s; it may have taken effect)")
+    assert text(result).startswith("may have been done: a\ntimeout: a (the graph is over its limit of 1 s; ")
 
 
 def test_the_definition_stays_the_same(project):

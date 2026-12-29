@@ -76,10 +76,12 @@ to write instead.
   structured content; all of a graph together eight times that. Past it a call keeps
   the start and the end of its output, and no other node gets it.
 - **A change that was made is named when something failed**, because a model may send
-  the whole graph again: the result starts with "do not run again, already done: ...".
+  the whole graph again: the result starts with "do not run again, already done: ...",
+  and with "may have been done: ..." for one that was cut off while it ran.
   A node that could not use the output of such a change says so as well, before it
   says what to write instead. Of an `each` that was only partly made, the calls that
-  were are named (`s[0]`), not the node: the others are still to be done.
+  were are named (`s[0]`), not the node: the others are still to be done. What a change
+  said is shown if the node that was to use it made no call, whatever `show` says.
 - **Nothing is evaluated.** No expressions, no code. A pattern with special
   characters is compiled and matched in a child process with an empty
   environment, 5 seconds and 256 MB. Where the system cannot limit a process's
@@ -182,17 +184,18 @@ Before you switch it on:
   and `pip install --user` all install below it.
 - Start it as `graph-exec-mcp`, not with `python -m` in the project, and keep the
   project out of `PYTHONPATH`. It refuses to start if Python looks for modules in the
-  folders, but it can only see that when its own are loaded: a file that was put there
-  under the name of one of them runs once.
+  folders, but do not count on that: a file that was put there under the name of one of
+  its modules runs before the check, at every start, and can switch it off.
 - **Copy your harness's read rules into `refuse`** (see below). Secrets are recognised
   by the names of files and folders only.
 - Set `time_limit_s` below what your harness gives an MCP call. A graph may take 600
-  seconds otherwise, and a node 120. If the harness gives up first, or its HTTP
-  connection drops, nobody gets the result, and the programs may run on until that
-  limit. Patterns that take nearly their 5 seconds each can keep a thread and a core
-  busy for as long.
-- What commands print is kept for seven days or longer, and every server with the same
-  folders and refused names can read it (see "What it writes").
+  seconds otherwise, and a node 120, or up to 600 if the model asks for it
+  (`timeout_s`). If the harness gives up first, or its HTTP connection drops, nobody
+  gets the result, and the programs may run on until that limit. Patterns that take
+  nearly their 5 seconds each can keep a thread and a core busy for as long.
+- What was too long for a result is kept, of what commands print as well as of files:
+  for seven days or longer, or until there is too much of it. Every server with the
+  same folders and refused names can read it (see "What it writes").
 
 **The harness sees one call.** Its permission rules, its hooks and its log see
 `run_graph` and the graph as text, never the calls inside. A rule like "do not
@@ -253,7 +256,7 @@ What it writes: the log, if you want one, and the outputs that were too long for
 result, so that the model can read the rest. Those are in `~/.cache/graph-exec` (or
 `$XDG_CACHE_HOME`), a folder for each set of roots and refused names, for this user
 only. Every server with the same set can read them, what a command printed included.
-At most 256 MB in each; files older than seven days are deleted when a server starts
+At most 256 MB and 500 files in each, the oldest go first; files older than seven days are deleted when a server starts
 or writes there, so they stay for longer if none does. With `--root ~` the cache has
 to be somewhere else: set `XDG_CACHE_HOME`.
 

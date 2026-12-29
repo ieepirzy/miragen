@@ -20,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import itertools
 import json
 import logging
 import time
@@ -701,23 +700,19 @@ def call_name(run: NodeRun, call: CallRun) -> str:
 
 
 def already_done(nodes: Iterable[NodeRun], most: int) -> str:
-    """The changes that were made, in at most `most` names. The words come
-    first: the end can be cut off. Of an `each` only those calls that were
-    made: the others are still to be done."""
-    names = []
+    """The changes that were made, and those that nobody knows of, in at most
+    `most` names of each. The words come first: the end can be cut off."""
+    done, maybe = [], []
     for node in nodes:
-        made = [call.status == "ok" for call in node.calls] if node.node.exclusive else []
-        if any(made) and all(made):
-            names.append(node.node.id)
-            continue
-        at = 0
-        for ok, group in itertools.groupby(made):
-            first, at = at, at + len(list(group))
-            if ok:
-                ends = [call_name(node, node.calls[i]) for i in dict.fromkeys((first, at - 1))]
-                names.append(" to ".join(ends))
-    more = f", and {len(names) - most} more" if len(names) > most else ""
-    return f"do not run again, already done: {', '.join(names[:most])}{more}" if names else ""
+        if node.node.exclusive:
+            # It ends with the first call that does not succeed. The others are
+            # still to be done.
+            if made := sum(call.status == "ok" for call in node.calls):
+                ends = [call_name(node, node.calls[at]) for at in dict.fromkeys((0, made - 1))]
+                done.append(node.node.id if made == len(node.calls) else " to ".join(ends))
+            maybe += [call_name(node, call) for call in node.calls if call.outcome == "unknown"]
+    return "; ".join(f"{words}: {', '.join(names[:most])}" + (f", and {len(names) - most} more" if len(names) > most else "")
+                     for words, names in (("do not run again, already done", done), ("may have been done", maybe)) if names)
 
 
 def both_ends(text: str, most: int) -> str:

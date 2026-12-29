@@ -282,7 +282,7 @@ async def test_a_change_that_was_cut_off_says_how_far_it_came():
 
     world.add("rm", remove)
     result = await go(world, node("del", "rm", each=list("abcde"), args=ITEM, timeout_s=1))
-    assert result.text == ("do not run again, already done: del[0] to del[1]\n"
+    assert result.text == ("do not run again, already done: del[0] to del[1]; may have been done: del[2]\n"
                            "timeout: del (2 done, [2] unknown, 2 not run; over its limit of 1 s; "
                            "it may have taken effect)\n")
 

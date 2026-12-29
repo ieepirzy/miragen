@@ -17,6 +17,7 @@ from graph_exec import refs
 from graph_exec.engine import CallRun, GraphRun, NodeRun, already_done, both_ends, call_name
 from graph_exec.protocol import Spill
 from graph_exec.reading import Reader, TooMuch, spend
+from graph_exec.spec import referred
 
 # The order the statuses are listed in: what needs attention first.
 _LISTED = ("failed", "timeout", "unknown", "denied", "unread", "cancelled", "skipped", "ok")
@@ -85,6 +86,12 @@ async def render(run: GraphRun, spill: Spill | None = None) -> GraphResult:
 
 def _render(run: GraphRun, nodes: list[NodeRun], spill: Spill | None) -> GraphResult:
     most = run.limits.result_chars
+    # What a change said cannot be had again. If a node was to use it and made
+    # no call, it is shown, whatever `show` says.
+    lost = {name for node in nodes if not (node.calls or node.status == "ok")
+            and not (node.by_condition and node.node.when == "failed") for name in referred(node.node)}
+    nodes = [replace(node, node=replace(node.node, show=True)) if node.node.exclusive and node.node.id in lost
+             else node for node in nodes]
     head, sections = _summary(nodes, most)
     spilled: dict[str, str] = {}
     body = _sections(sections, most - len(head), spill, spilled)
