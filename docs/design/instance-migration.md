@@ -569,15 +569,25 @@ whole value and each secret in it: the entries of a list, strings in JSON, a pas
 in an address, the lines of a private key. A variable that ends in `_FILE` counts with
 what the file holds. The rules are in `miragen/migration/secret_parts.py` (#316).
 
-- **Nobody can accept a hit. The way on is to change that credential**, and the answer
-  says which variable it is. The old value is then no longer live. The conversation is
-  not changed for it.
+- **The whole value stops an export, and so does a part whose own name says secret**
+  (`client_secret`, `password`, `webhook_url`) or that has no name of its own. Nobody can
+  accept such a hit. **The way on is to change that credential**, and the answer says
+  which variable it is. The old value is then no longer live. The conversation is not
+  changed for it.
+- **A part with another name next to a secret does not stop it.** It can be anything: a
+  tenant's id, which nobody can change, or one more key. A hit is listed in the answer
+  and in the manifest, by variable and name (`X_KEYS: 'laptop'`), never the value. The
+  person looks whether it is a secret, and changes it if so.
 - Some values are not searched for: under 12 characters, plain words, a list written in
   a way that the search does not know. The answer names every such variable, with the
   name inside the value where it has one: `SITE_COOKIE: 'consent'`.
-- Next to a secret with a name of its own, what is known to be harmless is neither
-  searched for nor named: the project, the region, the user, the public addresses in a
-  service account. The list is short and in the code (`_HARMLESS`).
+- Some parts next to a secret are not worth a line and are neither searched for nor
+  named: the project, the region, the user (a short list in the code, `_HARMLESS`), and
+  addresses with nothing in them that opens anything, like `http://localhost:3000/hook`.
+- In an address the password is searched for. The part before it, the user, is only
+  searched for when there is no password, or one of the known stand-ins (`x`,
+  `x-oauth-basic`). A token there in front of another short password is not found; the
+  answer names the variable.
 - In a variable with an ordinary name, only what opens an address and what a name inside
   the value calls a secret is found (`AccountKey=...`, an `Authorization` header). Any
   other secret there is not found and not named. Neither is one that is encoded or split,

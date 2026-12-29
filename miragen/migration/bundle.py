@@ -98,6 +98,9 @@ class Manifest(_Model):
     requirements: Requirements
     environment: Environment | None
     left_behind: Few[str]
+    # Variables of the source, with the name inside (`X_KEYS: 'laptop'`), whose value is
+    # in here: it stands next to a secret there and may be one too.
+    to_look_at: Few[str]
     parts: Few[Part]
 
 
