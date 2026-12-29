@@ -50,15 +50,18 @@ ANSWERED = claude._CALL_1["input_tokens"] + 11447 + 16500
 
 
 async def test_claude_error_result_keeps_its_usage(claude_env):
+    """Also when it counts a request that never came through the stream."""
     def script(c, _prompt):
         yield claude._block("Working on it.", "msg_1", claude._CALL_1)
-        yield claude.result(c.session_id, is_error=True, subtype="error_during_execution",
+        end = claude.result(c.session_id, is_error=True, subtype="error_during_execution",
                             result_text="Claude usage limit reached")
+        end.usage = claude._TOTAL
+        yield end
 
     claude_env.script = script
     result, reason = await fails(claude_env.harness(), claude.turn("hi"),
                                  ClaudeCodeHarnessError, "usage limit")
-    assert (result.usage.input_tokens, result.usage.output_tokens) == (107, 3)
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (4 + 18053 + 39394, 123)
     assert result.output == "Working on it." and reason is None
 
 
@@ -100,13 +103,78 @@ async def test_claude_that_runs_out_of_time_keeps_what_it_did(claude_env, report
             yield claude._block("Working on it.", "msg_1", claude._CALL_1)
             await asyncio.sleep(600)
         elif reports:
-            yield claude.result(c.session_id)
+            yield claude._final(c.session_id, {**claude._CALL_1, "output_tokens": 77})
 
     claude_env.script = script
     result, reason = await fails(claude_env.harness(turn_timeout_s=0.3), claude.turn("hi"),
                                  ClaudeCodeHarnessError, "exceeded")
     assert reason == "timeout" and result.output == "Working on it."
-    assert result.usage.input_tokens == (107 if reports else ANSWERED)
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (
+        ANSWERED, 77 if reports else None)
+    assert bool(result.usage.calls) is reports  # the result adds up: its breakdown stays
+
+
+@pytest.mark.parametrize("cut", ["it runs out of time", "a person stops it"])
+async def test_claude_that_is_cut_keeps_what_it_says_after_the_interrupt(claude_env, cut):
+    """The text still under way, and the result behind it, which has the real usage."""
+    asked = []
+
+    async def script(c, _prompt):
+        asked.append(1)
+        if len(asked) == 1:
+            yield claude._block("Working on it.", "msg_1", claude._CALL_1)
+            await asyncio.sleep(600)
+        yield claude._block(" Looked at", "msg_2", claude._CALL_2)
+        yield claude._block("a helper's words", "msg_3", claude._CALL_2, parent="toolu_1")
+        yield claude._block(" two files.", "msg_2", claude._CALL_2)
+        yield claude._final(c.session_id, claude._TOTAL)
+
+    claude_env.script = script
+    turn = claude.turn("hi")
+    if cut == "it runs out of time":
+        await fails(claude_env.harness(turn_timeout_s=0.3), turn, ClaudeCodeHarnessError, "exceeded")
+    else:
+        run = asyncio.create_task(claude_env.harness().run(turn))
+        async with asyncio.timeout(10):
+            while not asked:
+                await asyncio.sleep(0.01)
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+    result = turn.partial.result
+    assert result.output == "Working on it. Looked at two files."
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (4 + 18053 + 39394, 123)
+
+
+@pytest.mark.parametrize("cut_in", ["its text", "a tool's input"])
+async def test_claude_counts_the_request_that_was_cut(claude_env, cut_in):
+    """As the CLI does it: its result has only the finished requests. The text
+    of a cut answer comes after the interrupt, unless its block was complete."""
+    asked = []
+    second = claude._block("Here is the", "msg_2", claude._CALL_2)
+
+    async def script(c, _prompt):
+        asked.append(1)
+        if len(asked) == 1:
+            yield claude._block("Let me look.", "msg_1", claude._CALL_1)
+            yield claude._tool_use("msg_1", claude._CALL_1)
+            yield claude._block("a helper's words", "msg_3", claude._CALL_2, parent="toolu_1")
+            if cut_in == "a tool's input":
+                yield second
+            await asyncio.sleep(600)
+        if cut_in == "its text":
+            yield second
+        yield claude._final(c.session_id, {**claude._CALL_1, "output_tokens": 77})
+
+    claude_env.script = script
+    result, _ = await fails(claude_env.harness(turn_timeout_s=0.3), claude.turn("hi"),
+                            ClaudeCodeHarnessError, "exceeded")
+    # The text after a tool call is a paragraph of its own.
+    assert result.output == "Let me look.\n\nHere is the"
+    usage = result.usage
+    assert (usage.requests, usage.input_tokens, usage.output_tokens) == (2, 4 + 18053 + 39394, 77)
+    assert (usage.cached_input_tokens, usage.cache_write_tokens,
+            usage.cache_write_1h_tokens) == (39394, 18053, 18053)
 
 
 # ── Codex ────────────────────────────────────────────────────────────────

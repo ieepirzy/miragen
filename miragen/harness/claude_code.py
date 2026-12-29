@@ -68,7 +68,7 @@ import tempfile
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1279,12 +1279,31 @@ class ClaudeCodeHarness(MiraRunEnv):
         finally:
             self._forget_mirarun(instance)
         chunks: list[str] = []
+        after_tool = False
         result: Any = None
         context: int | None = None
         # Per model request: (first-seen time, model, usage, parent_tool_use_id),
         # keyed by API message id (one response arrives as one message per
         # content block, each repeating the response's usage).
         responses: dict[str, tuple[datetime, str | None, dict, str | None]] = {}
+
+        def said(message: AssistantMessage, tell: Callable[[str], None] | None = None) -> None:
+            """Add the text of the agent's own message to the turn's."""
+            nonlocal after_tool
+            for block in message.content:
+                if isinstance(block, ToolUseBlock):
+                    after_tool = True
+                elif isinstance(block, TextBlock) and block.text:
+                    text = block.text
+                    # Text around a tool call arrives as separate messages;
+                    # keep them apart.
+                    if after_tool and chunks and not chunks[-1].endswith("\n"):
+                        text = "\n\n" + text
+                    after_tool = False
+                    chunks.append(text)
+                    if tell:
+                        tell(text)
+
         try:
             async with agent.lock:
                 agent.last_used = time.monotonic()
@@ -1296,7 +1315,6 @@ class ClaudeCodeHarness(MiraRunEnv):
                     try:
                         async with asyncio.timeout(self.settings.turn_timeout_s):
                             await agent.client.query(self._compose(turn))
-                            after_tool = False
                             async for message in agent.client.receive_response():
                                 if isinstance(message, AssistantMessage):
                                     _note_response(responses, message)
@@ -1306,19 +1324,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                                         # The last model call's prompt = the context
                                         # size (the result's usage sums every call).
                                         context = _context_tokens(message.usage)
-                                    for block in message.content:
-                                        if isinstance(block, ToolUseBlock):
-                                            after_tool = True
-                                        elif isinstance(block, TextBlock) and block.text:
-                                            text = block.text
-                                            # Text around a tool call arrives as
-                                            # separate messages; keep them apart.
-                                            if after_tool and chunks and not chunks[-1].endswith("\n"):
-                                                text = "\n\n" + text
-                                            after_tool = False
-                                            chunks.append(text)
-                                            if on_text:
-                                                on_text(text)
+                                    said(message, on_text)
                                 elif isinstance(message, ResultMessage):
                                     result = message
                                     turn.partial.settled = True
@@ -1336,13 +1342,12 @@ class ClaudeCodeHarness(MiraRunEnv):
                             async with asyncio.timeout(INTERRUPT_S):
                                 await agent.client.interrupt()
                                 # An interrupted turn still ends with a result,
-                                # which carries the real usage.
+                                # which has the output tokens (_partial_usage).
                                 async for message in agent.client.receive_response():
                                     if isinstance(message, AssistantMessage):
                                         _note_response(responses, message)
                                         if not message.parent_tool_use_id:
-                                            chunks += [b.text for b in message.content
-                                                       if isinstance(b, TextBlock)]
+                                            said(message)
                                     elif isinstance(message, ResultMessage):
                                         result = message
                         agent.seen = await watching(agent.proc, interrupt())
@@ -1499,13 +1504,24 @@ def _usage(raw: dict[str, Any],
 def _partial_usage(result: Any, responses: dict) -> RunUsage | None:
     """The usage of a turn that failed or was cut: its own result when the
     CLI still gave one, else the answered requests (their output_tokens are
-    provisional in the stream, so unknown here; see _calls)."""
+    provisional in the stream, so unknown here; see _calls).
+
+    The CLI's result counts only finished requests. The model has read the
+    one that was cut in the middle of its answer all the same: when the main
+    agent's requests together have more input than the result, the input is
+    theirs, and only the output is the result's."""
+    def answered(entries: Iterable[tuple]) -> RunUsage | None:
+        return usage_so_far([{**anthropic_usage_fields(usage), "output_tokens": None}
+                             for _at, _model, usage, _parent in entries])
+
     if result is not None and result.usage:
         usage = _usage(result.usage, responses=responses)
         if usage.input_tokens or usage.output_tokens:
+            main = answered(entry for entry in responses.values() if not entry[3])
+            if main is not None and (main.input_tokens or 0) > (usage.input_tokens or 0):
+                return main.model_copy(update={"output_tokens": usage.output_tokens})
             return usage
-    return usage_so_far([{**anthropic_usage_fields(usage), "output_tokens": None}
-                         for _at, _model, usage, _parent in responses.values()])
+    return answered(responses.values())
 
 
 def _note_response(responses: dict, message: Any) -> None:
