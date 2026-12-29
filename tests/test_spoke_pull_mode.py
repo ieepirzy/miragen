@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -26,7 +27,7 @@ from miragen.daemon.spoke.hub import (
     HubUnavailable,
     OpenRun,
 )
-from miragen.daemon.spoke.loop import Spoke, workload_name
+from miragen.daemon.spoke.loop import _HUB_SECONDS, Spoke, workload_name
 from tests.spoke_fakes import (
     NOW,
     FakeAgent,
@@ -1057,6 +1058,75 @@ def test_one_workloads_refused_report_does_not_stop_the_tick():
     assert phases.count("running") == 1  # the other one was refused, the tick went on
 
 
+def _ended_job(world):
+    intent = world.offer()
+    world.spoke.tick()
+    name = workload_name(UUID(intent["intent_id"]))
+    world.k8s.objects["jobs"][name]["status"] = {"failed": 1}
+    world.k8s.add_pod(name, phase="Failed", state={"terminated": {"exitCode": 1}})
+    return name
+
+
+def test_a_status_report_the_hub_refuses_as_invalid_goes_up_bare():
+    world = World()
+    name = _ended_job(world)
+    world.hub.fail["observations"] = 422
+    world.spoke.tick()
+    assert world.hub.reports[-1][1] == {"generation": 1, "attempt": 1, "phase": "failed"}
+    assert name not in world.k8s.objects["jobs"]  # the hub has its ending: cleaned up
+
+
+def test_a_status_report_refused_even_bare_is_tried_again_later():
+    world = World()
+    name = _ended_job(world)
+    world.hub.fail["observations"] = [422, 413]
+    before = list(world.timeline).count(("hub", "observations"))
+    for _ in range(3):
+        world.spoke.tick()
+    assert list(world.timeline).count(("hub", "observations")) == before + 2
+    # The hub has not heard the ending, so the Job stays.
+    assert name in world.k8s.objects["jobs"] and world.spoke.workloads
+    world.spoke.monotonic = lambda: 10.0
+    world.spoke.tick()
+    assert world.hub.reports[-1][1]["phase"] == "failed" and "exit_code" in world.hub.reports[-1][1]
+    assert name not in world.k8s.objects["jobs"] and not world.spoke.workloads
+    assert world.spoke._held == {}
+
+
+@pytest.mark.parametrize("status, sent_at_once", [(404, False), (409, False), (401, True)])
+def test_a_status_report_refused_otherwise_goes_up_once_in_a_tick(status, sent_at_once):
+    world = World()
+    _ended_job(world)
+    before = list(world.timeline).count(("hub", "observations"))
+    world.hub.fail["observations"] = status
+    with pytest.raises(HubRefused) if sent_at_once else nullcontext():
+        world.spoke.tick()
+    assert list(world.timeline).count(("hub", "observations")) == before + 1
+    world.spoke.tick()  # a refused token says nothing about the report
+    assert list(world.timeline).count(("hub", "observations")) == before + 1 + sent_at_once
+
+
+def test_a_refused_status_does_not_hold_back_the_next_phase():
+    world = World()
+    world.hub.fail["observations"] = [422, 422]
+    name = _ended_job(world)
+    assert world.hub.reports == []
+    world.spoke.tick()
+    assert world.hub.reports[-1][1]["phase"] == "failed"
+    assert name not in world.k8s.objects["jobs"]
+
+
+def test_a_refused_status_does_not_hold_back_the_next_generation():
+    world = World()
+    world.hub.fail["observations"] = [422, 422]
+    intent = world.offer(workload_class="persistent", deadline_at=None)
+    world.spoke.tick()
+    world.offer(workload_class="persistent", deadline_at=None, intent_id=intent["intent_id"],
+                generation=2)
+    world.spoke.tick()
+    assert [(r["generation"], r["phase"]) for _, r in world.hub.reports] == [(2, "pending")]
+
+
 def test_a_deleted_intent_removes_everything_including_the_volume():
     world = World()
     intent = world.offer(workload_class="persistent", deadline_at=None)
@@ -1368,6 +1438,116 @@ def test_a_turn_result_the_hub_no_longer_knows_is_dropped():
     world.hub.fail["result"] = 404
     world.spoke.tick()
     assert world.spoke.pending_results == {}
+
+
+def _finished_turn(world, **record):
+    intent = world.running()
+    delivery = world.deliver(intent)
+    world.spoke.tick()
+    world.agent.turn_status["turn-1"] = "succeeded"
+    world.agent.turn_record = record
+    return intent, delivery
+
+
+def test_a_turn_result_too_large_for_the_hub_goes_up_reduced():
+    world = World()
+    _finished_turn(
+        world,
+        prompt="p" * 1000,
+        error="e" * 10_000,
+        usage={"requests": 2, "input_tokens": 10, "output_tokens": 5,
+               "calls": [{"input_tokens": 5}, {"input_tokens": 5}]},
+        tool_calls=[{"tool_name": "read", "args": "x" * 2000, "ok": True}] * 200,
+        timings={"spans": []},
+    )
+    world.spoke.tick()
+    assert [body["result"] for _, body in world.hub.results] == [{
+        "run_id": "turn-1", "status": "succeeded", "output": "the reply", "error": "e" * 4_000,
+        "usage": {"requests": 2, "input_tokens": 10, "output_tokens": 5},
+        "truncated": True,
+        "omitted": ["error", "prompt", "timings", "tool_calls", "usage.calls"]}]
+    assert world.spoke.pending_results == {}
+
+
+@pytest.mark.parametrize("reply", [
+    "x" * 300 * 1024, "x" * 2 * 1024 * 1024,  # the hub: 422, then 413
+    "\u6f22" * 50_000, "\U0001f600" * 30_000])  # few characters, six or twelve bytes each
+def test_a_reply_too_large_for_the_hub_is_cut_to_fit_and_said_so(reply):
+    world = World()
+    _finished_turn(world, output=reply)
+    world.spoke.tick()
+    result = world.hub.results[0][1]["result"]
+    kept = result.pop("output")
+    assert result == {"run_id": "turn-1", "status": "succeeded", "truncated": True,
+                      "omitted": ["output"]}
+    assert reply.startswith(kept) and len(json.dumps(kept)) > 190 * 1024
+    assert world.spoke.pending_results == {}
+
+
+def test_a_refused_turn_result_with_nothing_to_leave_out_is_not_sent_twice():
+    world = World()
+    _finished_turn(world)
+    world.hub.fail["result"] = 422
+    world.spoke.tick()
+    assert list(world.timeline).count(("hub", "result")) == 1
+    assert world.hub.results == [] and len(world.spoke.pending_results) == 1
+
+
+def test_a_turn_result_refused_even_reduced_is_tried_again_later(caplog):
+    world = World()
+    _, delivery = _finished_turn(world, prompt="p")
+    world.hub.fail["result"] = [422, 422]
+    world.spoke.tick()
+    world.spoke.tick()
+    assert list(world.timeline).count(("hub", "result")) == 2
+    said = caplog.records[-1].getMessage()
+    assert "turn-1" in said and delivery["delivery_id"] in said
+    world.spoke.monotonic = lambda: 10.0
+    world.spoke.tick()
+    assert world.hub.results[0][1]["result"]["prompt"] == "p"  # in full, now that it is taken
+    assert world.spoke.pending_results == {}
+
+
+def test_a_refused_turn_result_does_not_hold_up_a_later_one():
+    world = World()
+    intent, _ = _finished_turn(world, prompt="p")
+    later = world.deliver(intent)
+    world.hub.fail["result"] = [422, 422]
+    world.spoke.tick()
+    world.agent.turn_status["turn-2"] = "succeeded"
+    world.spoke.tick()
+    assert [path for path, _ in world.hub.results] == [
+        f"deliveries/{later['delivery_id']}/result"]
+
+
+def test_the_reduced_turn_result_is_retried_when_the_hub_is_away():
+    world = World()
+    _finished_turn(world, prompt="p")
+    world.hub.fail["result"] = [422, 503]
+    with pytest.raises(HubUnavailable):
+        world.spoke.tick()
+    assert len(world.spoke.pending_results) == 1
+    world.spoke.monotonic = lambda: 10.0  # after the pause a failed one gets
+    world.hub.fail["result"] = 422
+    world.spoke.tick()
+    assert world.hub.results[0][1]["result"]["omitted"] == ["prompt"]
+    assert world.spoke.pending_results == {}
+
+
+def test_both_posts_of_a_refused_turn_result_are_on_the_hubs_time():
+    world = World()
+    _finished_turn(world, prompt="p")
+    now, post = [0.0], world.spoke.hub.post_turn_result
+
+    def slow(delivery_id, record):
+        now[0] += 3.0
+        post(delivery_id, record)
+
+    world.spoke.monotonic = lambda: now[0]
+    world.spoke.hub.post_turn_result = slow
+    world.hub.fail["result"] = 422
+    world.spoke.tick()
+    assert len(world.hub.results) == 1 and world.spoke._turns.hub == _HUB_SECONDS - 6.0
 
 
 def test_a_turn_whose_outcome_is_unknown_is_left_for_the_hub_to_offer_again():

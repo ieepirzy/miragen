@@ -199,6 +199,18 @@ the image, and the profile **names** it. A profile cannot download, install or
 point at a package, and an installed plugin that no profile names is not
 imported.
 
+**What naming one allows.** You trust the package, and everything it depends on, as
+much as MiraGen itself. Its code can read the provider's key and every other secret
+in the agent's environment, the sessions of all instances and the credentials of a
+turn. It can act without asking anyone, and it can change what a person is shown.
+The rules in this note keep a plugin that makes mistakes in its place, not one that
+means harm.
+
+**What installing one allows.** MiraGen does not import it unless a profile names
+it, but installing alone can already run code: a build script, or a `.pth` file,
+which Python reads at every start. It can also replace files of other packages. So
+the image should have no plugin that no profile needs.
+
 Everything is checked when the profile loads, and any problem refuses the
 profile with the plugin's name in the message:
 
@@ -816,11 +828,15 @@ after a move (#177).
 
 **When the log was changed by something else**, the turn ends as `log_changed`,
 and the session refuses turns from then on, also after a restart: a file
-`changed` in the directory says so. A rotation is the way out; it keeps the old
+`log-0001.changed` beside it says so. A rotation is the way out; it keeps the old
 log for a look. The harness compares the file's size and place at each line and
-its hash between turns, as long as it runs. That finds accidents. (A log that is
-gone altogether is no change: another process has deleted the session, and the next
-message starts a new one.) **It does not
+its hash between turns, as long as it runs. That finds accidents.
+
+**A log that was emptied or deleted was changed too**: a guard that counts for the
+session would start at zero, and nobody would be told. Only when the whole directory
+is gone has somebody deleted the session, and the next message starts a new one. All
+this holds as long as the process runs: after a restart, an empty log cannot be told
+from a session whose first process died before it wrote a line. **It does not
 protect against a hostile command**: that runs as the same user, and could
 rewrite the log, hook state included, and make the process restart. The answer
 to that is a second user in the container. For this version, finding accidents is
