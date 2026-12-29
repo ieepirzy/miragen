@@ -483,7 +483,7 @@ def test_a_saved_text_that_outlived_its_line_does_not_stop_the_next_one(folder):
     assert log.name_for(5) == "0001-00005"
     log.save("0001-00005.original.txt", "lost")
     assert log.name_for(5) == "0001-00005~" and log.name_for(50) == "0001-00050"
-    log.save("0001-00005~.txt", "lost too")
+    (folder / "files" / "0001-00005~.txt").symlink_to("nothing")  # is no free name either
     assert log.name_for(5) == "0001-00005~~"
     log.close()
 
