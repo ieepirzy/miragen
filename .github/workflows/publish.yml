@@ -20,9 +20,10 @@ jobs:
     uses: ./.github/workflows/test.yml
     secrets: inherit
 
-  # Builds of two commits can end in either order, and a failed one can be run
-  # again much later. Whichever ends last becomes `main` and `latest`. So only
-  # main's newest commit publishes: its images contain the older one's changes.
+  # Builds of two commits can end in either order, and whichever ends last becomes
+  # `main` and `latest`. So only main's newest commit publishes: its images contain
+  # the older one's changes. Asked here, so that an older run is skipped and not red,
+  # and again before each push: "Re-run failed jobs" keeps this job's old answer.
   newest:
     needs: test
     runs-on: ubuntu-latest
@@ -31,22 +32,21 @@ jobs:
     outputs:
       publish: ${{ steps.newest.outputs.publish }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Is this still main's newest commit?
         id: newest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          newest=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)
-          if [ "$newest" = "$GITHUB_SHA" ]; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "Nothing published: $GITHUB_REF_NAME is at $newest by now." >> "$GITHUB_STEP_SUMMARY"
-          fi
+          code=0
+          why=$(bash .github/scripts/is-newest.sh) || code=$?
+          case $code in
+            0) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            1) echo "publish=false" >> "$GITHUB_OUTPUT"
+               echo "Nothing published: $why." >> "$GITHUB_STEP_SUMMARY" ;;
+            *) exit "$code" ;;
+          esac
 
   publish:
     needs: newest
@@ -74,6 +74,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: latest=false  # or a version tag would set it too
           tags: |
             type=ref,event=branch,suffix=
             type=semver,pattern={{version}}
@@ -83,6 +84,11 @@ jobs:
       - name: Record build start
         id: build_start
         run: echo "ts=$(date +%s.%N)" >> "$GITHUB_OUTPUT"
+
+      - name: Stop if main has moved on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/is-newest.sh
 
       - name: Build and push
         id: build
@@ -143,6 +149,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository_owner }}/miragend
+          flavor: latest=false  # or a version tag would set it too
           tags: |
             type=ref,event=branch,suffix=
             type=semver,pattern={{version}}
@@ -152,6 +159,11 @@ jobs:
       - name: Record build start
         id: build_start
         run: echo "ts=$(date +%s.%N)" >> "$GITHUB_OUTPUT"
+
+      - name: Stop if main has moved on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/is-newest.sh
 
       - name: Build and push
         id: build
@@ -216,12 +228,18 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository_owner }}/miragen-engineer
+          flavor: latest=false  # or a version tag would set it too
           tags: |
             type=ref,event=branch,suffix=
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=long
             type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Stop if main has moved on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/is-newest.sh
 
       - name: Build and push
         id: build
