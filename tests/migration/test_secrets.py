@@ -13,7 +13,9 @@ from miragen.migration.errors import CannotCarry
 from miragen.migration.secrets import (
     LiveValues,
     SecretScan,
+    is_credential_path,
     live_values,
+    may_be_credential,
     refuse_live_values,
     to_look_at,
 )
@@ -42,6 +44,36 @@ def listed(environ: dict[str, str], text: str) -> list[str]:
     found = SecretScan(live_values(environ)).content("x", text.encode())
     refuse_live_values(found)
     return [one.name for one in found if one.kind == "beside_secret"]
+
+
+# ── Files by name ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("path", [
+    ".env", "sub/.env.local", ".env-prod", ".env~", "prod.env", "secrets.env", ".envrc.local",
+    "auth.json", "a/.CREDENTIALS.json", ".netrc", ".git-credentials", ".npmrc", "server.pem",
+    "id_rsa", "id_ed25519_work", "id_ed25519.bak", "client_secret_123.json", "kubeconfig",
+    ".ssh/config", "home/.aws/credentials", ".docker/config.json", ".kube/config",
+    ".config/gh/hosts.yml", ".config/gcloud/application_default_credentials.json",
+    "x/.config/gcloud/legacy/a.db", ".cargo/credentials.toml", ".cargo/credentials",
+    ".m2/settings.xml",
+])
+def test_a_name_that_says_credentials(path):
+    assert is_credential_path(path)
+
+
+@pytest.mark.parametrize("path", [
+    ".env.example", "example.env", "keys.py", "tokens.md", "docker/config.json", "id_ed25519.pub",
+    "config/gh/hosts.yml", "environment.yml", "env", "my.config/gcloud.md",
+])
+def test_a_name_that_says_nothing(path):
+    assert not is_credential_path(path)
+
+
+@pytest.mark.parametrize("name", [".env", "config.json", "HOSTS.yml", "gcloud", "credentials.toml"])
+def test_a_name_that_needs_its_directory_to_tell(name):
+    assert may_be_credential(name)
+    assert not may_be_credential("notes.txt")
 
 
 # ── Values of the environment ────────────────────────────────────────────────
@@ -674,3 +706,11 @@ def test_a_long_run_of_backslashes_is_read_once():
     started = time.monotonic()
     assert SCAN.content("x", b"sk-" + b"\\" * 200_000) == []
     assert time.monotonic() - started < 5
+
+
+def test_an_address_with_a_password_only_when_asked():
+    text = f"pull {address('hunter2-hunter2', 'git.example.com/a.git')} main".encode()
+    assert SCAN.content("x", text) == []
+    [finding] = SCAN.with_addresses().content("x", text)
+    assert finding.name == "url_credentials"
+    assert SCAN.with_addresses().content("x", LIVE.encode())
