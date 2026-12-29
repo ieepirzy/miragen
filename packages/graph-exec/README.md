@@ -162,8 +162,10 @@ wants to stop a graph and keep what there is.
 
 For a harness that cannot run a graph itself (Claude Code, Codex, Grok Build, ...)
 there is an MCP server with one tool, `run_graph`. It cannot call the harness's
-own tools. It brings its own, and they only read: `read`, `list` and `search`
-(needs ripgrep). Commands are off until you allow them one by one.
+own tools. It brings its own, and they only read: `read`, `list`, `search` (needs
+ripgrep) and `git` (`log`, `show`, `diff`, `blame`, `status`, `ls-files` and
+`branch`, with a fixed list of flags). Commands are off until you allow them one by
+one.
 
 ```bash
 pip install "graph-exec[mcp] @ git+https://github.com/ieepirzy/miragen#subdirectory=packages/graph-exec"
@@ -205,7 +207,19 @@ read `secrets/`" does not reach them. What is allowed is decided here:
   that usually hold secrets (`.env`, `*.pem`, `id_rsa*`, `.aws`, `.git`, ...) are
   refused by name; `REFUSED` in `graph_exec/local/paths.py` is the whole list. No
   such list is complete, and what is in a file is not looked at. Upper and lower case
-  are the same, and so are the two ways to store an `ä`.
+  are the same, and so are the two ways to store an `ä`. `git show` and `git diff`
+  leave these files out too, and say which.
+- git never sees the repository's own settings, nor yours: they can name programs
+  that it then starts (filters, gpg, a file-system monitor, hooks). It works in a
+  private folder with settings of ours and copies of what says where the branches
+  are, so nothing is written or locked in the repository. A `.git`, or objects, that
+  lead out of the folders are refused. The one exception is a linked worktree, whose
+  main repository names it.
+- **On Linux 5.13 or later, Landlock keeps git to the repository**: beside the system's
+  libraries, the kernel lets it open only the folder with the files, the objects and its
+  private folder, whatever is in the repository or happens to it meanwhile. If git does
+  not start like that, the server says so when it starts, and git runs without it. What
+  is known to lead git out is refused then as well, but see "Known limits".
 - A command runs only if you put it in the configuration file. That file, the log
   and the cache (see below) cannot be in the folders, nor lead through one by a
   link: the server does not start then.
@@ -256,16 +270,31 @@ What it writes: the log, if you want one, and the outputs that were too long for
 result, so that the model can read the rest. Those are in `~/.cache/graph-exec` (or
 `$XDG_CACHE_HOME`), a folder for each set of roots and refused names, for this user
 only. Every server with the same set can read them, what a command printed included.
-At most 256 MB and 500 files in each, the oldest go first; files older than seven days are deleted when a server starts
-or writes there, so they stay for longer if none does. With `--root ~` the cache has
-to be somewhere else: set `XDG_CACHE_HOME`.
+At most 256 MB and 500 files in each, the oldest go first; files older than seven days
+are deleted when a server starts or writes there, so they stay for longer if none does.
+With `--root ~` the cache has to be somewhere else: set `XDG_CACHE_HOME`. While git runs
+there is its private folder, `graph-exec-git-...` in the temporary folder; it is gone
+after the call, unless the server itself was killed.
 
 Known limits:
 
 - ripgrep opens files by itself. If a file is replaced by a link at the moment it
   searches, the result can hold text from outside the folders. `read` and `list`
   cannot be led out like that.
+- Without Landlock (macOS, an older Linux, some containers) git can be led out too: if
+  a file or a folder is swapped for a link at any time while it runs, the answer can
+  come from another repository, and a submodule's `.git` file can point to one outside.
+- Of a refused file only the contents are held back. Its name comes back in `ls-files`,
+  `log --name-only` and `status`, also if it is in a refused folder that `list` does
+  not show.
 - A second name for a refused file (a hard link) is not recognised.
+- Because git does not run filters here, a file that Git LFS or another filter keeps
+  in another form can appear as changed. Your own list of ignored files
+  (`core.excludesFile`) does not count either. A named pipe called `.gitignore`,
+  `.gitattributes` or `.mailmap` holds git up until the time limit.
+- git gets 1 GB of memory (not on macOS, which cannot limit it), and an index of 100 MB
+  at most. Its own error messages are not passed on, because they can quote any file:
+  the model gets a short reason, sometimes only the exit code.
 - `search` leaves out what `.gitignore` and `.ignore` name, binary files, and names with
   a line break. `list` shows them. For `search`, a `?` in `refuse` is up to six
   characters: `id?.txt` also hides `id123.txt` from it.
@@ -281,26 +310,26 @@ Known limits:
 
 ### What it costs and saves
 
-The definition of `run_graph` is 495 tokens (524 with title and annotations; one more
+The definition of `run_graph` is 542 tokens (571 with title and annotations; one more
 line for each command). Counted with `o200k_base` on compact JSON; another
 provider's tokenizer gives other numbers.
 
 `benchmarks/orient.py` counts one scripted task, getting to know a repository:
-a listing, the start of two files, a search, and the start of the four files it
-found. Run on this repository:
+a listing, the start of two files, the log, the status, a search, and the start of
+the four files it found. Run on this repository:
 
 | | requests | definitions | written by the model | results | input sent, all requests |
 |---|---|---|---|---|---|
-| one call at a time | 9 | 216 | 150 | 2,233 | 12,327 |
-| side by side, then the reads | 3 | 216 | 150 | 2,233 | 4,086 |
-| one graph, nothing cut | 2 | 495 | 128 | 2,171 | 3,289 |
-| one graph, as shipped | 2 | 495 | 128 | 2,061 | 3,179 |
+| one call at a time | 11 | 300 | 184 | 2,493 | 17,470 |
+| side by side, then the reads | 3 | 300 | 184 | 2,493 | 4,926 |
+| one graph, nothing cut | 2 | 542 | 170 | 2,428 | 3,682 |
+| one graph, as shipped | 2 | 542 | 170 | 2,114 | 3,368 |
 
 No model took part. The numbers say what a graph saves **if** the model writes
 it, and correctly at the first attempt; how often models do was not measured.
 Input that a provider has cached costs less than these totals suggest. Compared
 with a model that already sends independent calls side by side, a graph saves
-one request here, not seven.
+one request here, not nine.
 
 ## Tests
 

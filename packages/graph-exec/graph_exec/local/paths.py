@@ -14,7 +14,7 @@ import os
 import re
 import stat
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -160,16 +160,26 @@ _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 def open_place(place: Place, *, folder: bool = False) -> int:
     """An open file (or folder) at `place`. No component may be a link; a file
     must be a regular one, so nothing here can hang or act."""
-    fd = os.open(place.root, _DIR)
+    root = os.open(place.root, _DIR)
     try:
-        last = len(place.parts) - 1
-        for at, part in enumerate(place.parts):
+        return open_in(root, place.parts, folder=folder)
+    finally:
+        os.close(root)
+
+
+def open_in(start: int, parts: Sequence[str], *, folder: bool = False) -> int:
+    """The same from a folder that is open already, and stays open: whatever
+    has been put in its place since, this is the one that was opened."""
+    fd = os.open(".", _DIR, dir_fd=start)
+    try:
+        last = len(parts) - 1
+        for at, part in enumerate(parts):
             step = os.open(part, _DIR if folder or at < last else _FILE, dir_fd=fd)
             os.close(fd)
             fd = step
         kind = os.fstat(fd).st_mode
         if folder != stat.S_ISDIR(kind) or not (folder or stat.S_ISREG(kind)):
-            raise Wrong(f"{place.path.name} is not a " + ("folder" if folder else "regular file"))
+            raise Wrong(f"{parts[-1] if parts else 'this'} is not a " + ("folder" if folder else "regular file"))
     except BaseException:
         os.close(fd)
         raise

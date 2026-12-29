@@ -24,9 +24,11 @@ class Done:
 
 
 async def run(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], keep: int,
-              merge: bool = False, stop_when_full: bool = True) -> Done:
-    """Run `argv` without a shell and without input. However this ends, by
-    itself or cancelled, the program and what it started have ended too.
+              merge: bool = False, stop_when_full: bool = True, stdin: int = asyncio.subprocess.DEVNULL,
+              fds: Sequence[int] = ()) -> Done:
+    """Run `argv` without a shell, and without input unless `stdin` is an open
+    file. However this ends, by itself or cancelled, the program and what it
+    started have ended too. `fds`: open files that it gets as well.
 
     `keep`: how many bytes of output. After that the program is stopped, or
     with `stop_when_full=False` the rest is dropped. `merge`: stderr goes into
@@ -37,7 +39,7 @@ async def run(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], keep: i
         # Pipes of our own: asyncio's `wait()` would wait for its pipes too,
         # and a program left in the background holds them open.
         process = await asyncio.create_subprocess_exec(
-            *argv, cwd=cwd, env={**env, MARK: mark}, stdin=asyncio.subprocess.DEVNULL,
+            *argv, cwd=cwd, env={**env, MARK: mark}, stdin=stdin, pass_fds=fds,
             stdout=out.end, stderr=out.end if merge else err.end, start_new_session=True)
         out.close_end()
         err.close_end()

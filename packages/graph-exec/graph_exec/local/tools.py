@@ -55,6 +55,10 @@ class LocalTools:
         if self._git and self.paths.holds(Path(tempfile.gettempdir()) / "x"):
             # Its private folder would not be private.
             self._git, self.no_git = "", "the temporary folder is in a folder this server reads"
+        # Why git runs without Landlock, or not at all.
+        self.no_wall = git.does_not_start(self._git, wall=True) if self._git else ""
+        if self.no_wall and (why := git.does_not_start(self._git, wall=False)):
+            self._git, self.no_git, self.no_wall = "", why, ""
         # Looked up once: later the agent could have put another one in its place.
         self._starts = {one.name: self._program(one) for one in config.commands}
         self._log = config.log
@@ -175,7 +179,7 @@ class LocalTools:
             return await files.search(self.paths, self._rg, self._env, args, keep)
         if tool == "git" and self._git:
             return await git.git(self.paths, self._git, _strings(args.get("args")),
-                                 str(args.get("cwd") or "."), keep)
+                                 str(args.get("cwd") or "."), keep, wall=not self.no_wall)
         if (command := self.commands.get(tool)) is not None:
             return await self._command(command, _strings(args.get("args")), keep)
         raise Refused(f"there is no tool '{tool}' here")
