@@ -362,7 +362,8 @@ class Log(Story):
         """What the saved texts of this line are called. A power loss can take lines
         and leave the files that they named, so not like one that is there."""
         name = f"{self.stem}-{line:05d}"
-        while any((self.folder / "files").glob(f"{name}.*")):
+        while any(os.path.lexists(self.folder / "files" / f"{name}{end}")
+                  for end in (".txt", ".original.txt")):
             name += "~"
         return name
 

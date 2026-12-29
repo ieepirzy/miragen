@@ -143,6 +143,10 @@ async def test_a_server_that_refuses_the_credential_takes_its_tools_back(agent, 
     for _ in range(2):  # asked, and not asked because it has just failed
         await agent.run(reply("ok"))
         assert agent.listed() == [*kept, "note"]
+    agent.expire()
+    servers.fails = ConnectionError("down")  # which takes nothing back
+    await agent.run(reply("ok"))
+    assert agent.listed() == [*kept, "note"]
 
 
 @pytest.mark.parametrize("order", [["mail", "web"], ["web", "mail"]])
