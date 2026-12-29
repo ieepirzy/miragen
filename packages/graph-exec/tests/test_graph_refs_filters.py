@@ -79,12 +79,12 @@ def test_text_brought_in_by_a_reference_is_not_read_again():
 ])
 async def test_filters(chain, text, want):
     assert all(filters.check(one) is None for one in chain)
-    assert (await filters.apply(tuple(chain), text))[0] == want
+    assert (filters.apply(tuple(chain), text))[0] == want
 
 
 async def test_head_counts_the_lines_of_a_tool_that_also_gave_a_list():
     """Its text is what the model saw; it did not ask for the list."""
-    assert await filters.apply(({"head": 1},), "a.py\nb.py", ["x", "y", "z"]) == (
+    assert filters.apply(({"head": 1},), "a.py\nb.py", ["x", "y", "z"]) == (
         "a.py", None, "", "lines")
 
 
@@ -92,7 +92,7 @@ async def test_a_pattern_that_never_ends_is_stopped(monkeypatch):
     monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 0.5)
     began = time.monotonic()
     with pytest.raises(filters.FilterError, match="use a simpler pattern"):
-        await filters.apply(({"grep": "(a+)+$"},), "a" * 40 + "!")
+        filters.apply(({"grep": "(a+)+$"},), "a" * 40 + "!")
     assert time.monotonic() - began < 5
 
 
@@ -104,9 +104,9 @@ async def test_a_pattern_is_neither_compiled_nor_run_in_this_process(monkeypatch
         with monkeypatch.context() as patch:
             patch.setattr(re, "compile", never)
             assert filters.check({"grep": pattern}) is None
-            assert await filters.wrong_patterns([pattern]) == {}
-            assert (await filters.apply(({"grep": pattern},), "aa\nb"))[0]
-    assert (await filters.apply(({"grep": "a b"},), "a\na b\n"))[0] == "a b"
+            assert filters.wrong_patterns([pattern]) == {}
+            assert (filters.apply(({"grep": pattern},), "aa\nb"))[0]
+    assert (filters.apply(({"grep": "a b"},), "a\na b\n"))[0] == "a b"
 
 
 async def test_the_child_gets_nothing_of_this_process(monkeypatch, tmp_path):
@@ -117,14 +117,14 @@ sys.stdin.read()
 print(json.dumps([" ".join(os.environ)]))
 """)
     with pytest.raises(filters.FilterError) as error:
-        await filters.apply(({"grep": "a*"},), "a")
+        filters.apply(({"grep": "a*"},), "a")
     assert "SOME_API_KEY" not in str(error.value) and "PATH" not in str(error.value)
 
 
 async def test_a_file_in_the_working_folder_is_not_run_by_the_child(monkeypatch, tmp_path):
     (tmp_path / "json.py").write_text("raise SystemExit(1)")
     monkeypatch.chdir(tmp_path)
-    assert (await filters.apply(({"grep": "a*"},), "a"))[0] == "a"
+    assert (filters.apply(({"grep": "a*"},), "a"))[0] == "a"
 
 
 # About 140 groups in each other: every step back needs a copy of them all.
@@ -134,13 +134,13 @@ HUNGRY = "(" * 140 + "a|b" + ")" * 140 + "*c"
 async def test_a_pattern_cannot_take_all_the_memory(monkeypatch):
     monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 20.0)
     with pytest.raises(filters.FilterError, match="takes too much memory"):
-        await filters.apply(({"grep": HUNGRY},), "ab" * 100_000)  # 700 MB if nothing stops it
+        filters.apply(({"grep": HUNGRY},), "ab" * 100_000)  # 700 MB if nothing stops it
 
 
 async def test_the_longest_output_fits_into_the_childs_memory(monkeypatch):
     monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 20.0)
     lines = Limits().output_chars // 2
-    text, *_ = await filters.apply(({"grep": "."},), "\U0001f600\n" * lines)
+    text, *_ = filters.apply(({"grep": "."},), "\U0001f600\n" * lines)
     assert text.count("\n") == lines - 1
 
 
@@ -154,21 +154,21 @@ def test_the_child_ends_by_itself():
 
 async def test_a_system_without_such_limits_can_still_grep(monkeypatch):
     monkeypatch.setattr(filters, "GREP_MEMORY", "not a number here")
-    assert (await filters.apply(({"grep": "a*b"},), "ab\nc"))[0] == "ab"
+    assert (filters.apply(({"grep": "a*b"},), "ab\nc"))[0] == "ab"
 
 
 async def test_a_child_that_breaks_is_not_an_empty_answer(monkeypatch):
     monkeypatch.setattr(filters, "_CHILD", "raise SystemExit(3)")
     with pytest.raises(filters.FilterError, match="could not be run"):
-        await filters.apply(({"grep": "a*"},), "a")
-    assert await filters.wrong_patterns(["a*"]) == {}
+        filters.apply(({"grep": "a*"},), "a")
+    assert filters.wrong_patterns(["a*"]) == {}
 
 
 async def test_a_pattern_that_takes_long_to_compile_is_stopped(monkeypatch):
     monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 0.2)
     monkeypatch.setattr(filters, "_CHILD", "import time; time.sleep(30)")
     began = time.monotonic()
-    assert "too long to read" in (await filters.wrong_patterns(["x", "a*"]))["a*"]
+    assert "too long to read" in (filters.wrong_patterns(["x", "a*"]))["a*"]
     assert time.monotonic() - began < 5
 
 
@@ -207,4 +207,11 @@ def test_how_deep_a_value_is():
 
 async def test_json_from_something_else_says_what_it_got():
     with pytest.raises(filters.FilterError, match="not JSON \\(it starts: 'hello'\\)"):
-        await filters.apply(({"json": "a"},), "hello")
+        filters.apply(({"json": "a"},), "hello")
+
+
+def test_what_a_path_found_nothing_in_is_not_read_again():
+    """After a path that ends at `null`, the next one is not for all of it."""
+    with pytest.raises(filters.FilterError, match="not JSON .it starts: ''"):
+        filters.apply(({"json": "a"}, {"json": "b"}), '{"a": null, "b": 1}')
+    assert filters.apply(({"json": "a"}, {"head": 1}), '{"a": null, "b": 1}').text == ""

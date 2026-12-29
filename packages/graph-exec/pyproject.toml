@@ -26,6 +26,13 @@ classifiers = [
 # The engine is standard library only, so any harness can carry it.
 dependencies = []
 
+[project.optional-dependencies]
+# The MCP server. The SDK brings starlette and uvicorn.
+mcp = ["mcp>=1.30,<2"]
+
+[project.scripts]
+graph-exec-mcp = "graph_exec.mcp_server:main"
+
 [project.urls]
 Homepage = "https://github.com/ieepirzy/miragen/tree/main/packages/graph-exec"
 Repository = "https://github.com/ieepirzy/miragen"

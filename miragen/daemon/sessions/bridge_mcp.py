@@ -17,6 +17,9 @@ token (claude.ai custom connector), and, when configured, an agent run's
 run token (run_tokens.py). Every caller acts through the daemon's one
 memory principal. Results are JSON strings; a write counts only when its
 status says accepted/captured.
+
+An agent run admitted read-only gets READ_ONLY_TOOLS and nothing else. The
+server holds it to that for every call, whatever tool the agent asks for.
 """
 
 from __future__ import annotations
@@ -28,9 +31,10 @@ import subprocess
 from typing import Any, Callable
 
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
-from miragen.daemon.sessions.store import StoreAPIError, StoreUnavailable
+from miragen.daemon.sessions.store import StoreAPIError, StoreInvalidId, StoreUnavailable
 from miragen.memory.response_budget import (
     RESPONSE_BUDGET_CHARS,
     cursor_at,
@@ -66,6 +70,46 @@ INSTRUCTIONS = (
 # type itself — it can only select a session the daemon already knows.
 HARNESS_SESSION_HEADER = "x-harness-session"
 _SESSION_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}:[A-Za-z0-9._-]{1,128}$")
+
+
+# All that a read-only agent run may call. A list of what is allowed, so a tool
+# added later stays closed to it until it is named here. They read the artifact
+# store and write nothing.
+READ_ONLY_TOOLS = frozenset({
+    "store_get_artifact", "store_lineage", "store_list_namespaces", "store_run_tree",
+    "store_search",
+})
+
+
+def _verified_caller(ctx: Context | None) -> dict | None:
+    """The run-token caller the mount guard verified, if any."""
+    try:
+        request = ctx.request_context.request if ctx is not None else None
+    except (AttributeError, LookupError, ValueError):
+        return None
+    state = getattr(request, "scope", {}).get("state") if request is not None else None
+    caller = state.get("bridge_caller") if isinstance(state, dict) else None
+    return dict(caller) if isinstance(caller, dict) else None
+
+
+class _BridgeMCP(FastMCP):
+    """Every tool call and every tool list passes here, so no tool has to
+    check for itself whether its caller may only read."""
+
+    def _read_only(self) -> bool:
+        caller = _verified_caller(self.get_context())
+        # A run that does not say which it is may only read.
+        return caller is not None and caller.get("read_only") is not False
+
+    async def list_tools(self):
+        tools = await super().list_tools()
+        return [t for t in tools if t.name in READ_ONLY_TOOLS] if self._read_only() else tools
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]):
+        if name not in READ_ONLY_TOOLS and self._read_only():
+            raise ToolError(f"{name} is not available to this agent: it may only read, with "
+                            f"{', '.join(sorted(READ_ONLY_TOOLS))}")
+        return await super().call_tool(name, arguments)
 
 
 def _dump(value: Any) -> str:
@@ -140,7 +184,7 @@ def _sub_run(node: dict) -> dict:
 def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
     """`get_plane` is a zero-arg callable returning the SessionPlane (read
     per call so the mounted server sees what the lifespan wired)."""
-    mcp = FastMCP(
+    mcp = _BridgeMCP(
         "miragen-bridge",
         instructions=INSTRUCTIONS,
         stateless_http=True,
@@ -182,7 +226,8 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         try:
             result = await coro
         except StoreAPIError as exc:
-            plane.stats.note_store(True)
+            if not isinstance(exc, StoreInvalidId):  # that one asked the store nothing
+                plane.stats.note_store(True)
             return {"status": "rejected", "detail": str(exc), "http_status": exc.status_code}
         except StoreUnavailable as exc:
             plane.stats.note_store(False, str(exc))
@@ -191,16 +236,6 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         return result
 
     # ── orientation ──────────────────────────────────────────────────────────
-
-    def _caller(ctx: Context | None) -> dict | None:
-        """The run-token caller the mount guard verified, if any."""
-        try:
-            request = ctx.request_context.request if ctx is not None else None
-        except (AttributeError, LookupError, ValueError):
-            return None
-        state = getattr(request, "scope", {}).get("state") if request is not None else None
-        caller = state.get("bridge_caller") if isinstance(state, dict) else None
-        return dict(caller) if isinstance(caller, dict) else None
 
     @mcp.tool()
     async def bridge_status(ctx: Context | None = None) -> str:
@@ -216,7 +251,7 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
             "principal": described["principal"], "loimi": described["loimi"],
             "store": described["store"], "known_projects": projects,
             "default_project": plane.config.mcp.default_project,
-            "caller": _caller(ctx),
+            "caller": _verified_caller(ctx),
             "naming": "project = remote URL ('github.com/org/repo'), slug, repository name, "
                       "or a session key ('claude-code:<session_id>')",
         })
@@ -337,7 +372,7 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         # Reading a checkout on this host is for the person (daemon bearer or
         # sign-in) whose sessions these are, not for an agent run: a run
         # token could otherwise name any local session from bridge_sessions.
-        if _caller(ctx) is not None:
+        if _verified_caller(ctx) is not None:
             return _dump({"status": "rejected", "detail": (
                 "local checkout inspection is not available to run-token callers")})
         plane = get_plane()

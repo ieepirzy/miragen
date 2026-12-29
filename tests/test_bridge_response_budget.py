@@ -21,9 +21,19 @@ from miragen.memory_mcp import build_memory_mcp
 from tests.test_sessions_plane import Harness
 
 PROJECT = "github.com/org/repo"
-RUN = "run-budget"
+RUN = "00000000-0000-4000-8000-000000000001"
+SMALL = "00000000-0000-4000-8000-000000000002"
+ROOT = "00000000-0000-4000-8000-000000000003"
 WARN = 32_000
 LONG = "Muuttokuorman budjettimittaus, varastointi ja pakkaus; \"the bridge\" keeps it.\n"
+
+
+def _aid(i: int) -> str:
+    return f"00000000-0000-4000-a000-{i:012d}"
+
+
+def _sub(i: int) -> str:
+    return f"00000000-0000-4000-9000-{i:012d}"
 
 
 def _long(i: int, chars: int) -> str:
@@ -45,7 +55,7 @@ def _bridge(tmp_path):
 
 
 def _artifact(i: int, content: str, sources=()) -> dict:
-    aid = f"a-{i:04d}"
+    aid = _aid(i)
     return {"id": aid, "kind": "report", "content": content, "properties": {"title": content[:120]},
             "producer": {"agent_id": "assistant", "run_id": RUN}, "sources": list(sources),
             "namespaces": [{"namespace": "mira", "tier": "provenance", "status": "confirmed",
@@ -309,9 +319,9 @@ async def test_store_run_tree_pages_its_artifacts_and_cuts_a_long_one_inside(tmp
                 assert cut["fields"]["content_ref"] == 60_015
                 assert cut["read_whole"] == f"store_get_artifact(artifact_id={big['id']!r})"
         offset = page["next_artifacts_offset"]
-    assert seen == [f"a-{i:04d}" for i in range(250)] + [big["id"]]
-    h.fake_store.runs["small"] = {**h.fake_store.runs[RUN], "id": "small"}
-    small = await _call(mcp, "store_run_tree", {"run_id": "small"})
+    assert seen == [_aid(i) for i in range(250)] + [big["id"]]
+    h.fake_store.runs[SMALL] = {**h.fake_store.runs[RUN], "id": SMALL}
+    small = await _call(mcp, "store_run_tree", {"run_id": SMALL})
     assert small["artifacts"] == [] and "artifacts_page" not in small
 
 
@@ -320,11 +330,11 @@ async def test_store_run_tree_pages_its_sub_runs_with_the_ids_to_open_them(tmp_p
     h, mcp = _bridge(tmp_path)
     _seed_store(h, count=own_artifacts)
     for i in range(400):
-        rid = f"sub-{i:03d}"
+        rid = _sub(i)
         h.fake_store.runs[rid] = {**h.fake_store.runs[RUN], "id": rid, "parent_run_id": RUN,
                                   "task": f"part {i}: " + LONG}
     inner = _artifact(5000, "from a sub-run")
-    inner["producer"] = {"agent_id": "assistant", "run_id": "sub-007"}
+    inner["producer"] = {"agent_id": "assistant", "run_id": _sub(7)}
     h.fake_store.artifacts[inner["id"]] = inner
     seen, offset = [], 0
     while offset is not None:
@@ -334,7 +344,7 @@ async def test_store_run_tree_pages_its_sub_runs_with_the_ids_to_open_them(tmp_p
         assert page["total"] == 400 and page["returned"] == len(result["children"]) > 0
         seen += result["children"]
         offset = page["next_children_offset"]
-    assert [c["run"]["id"] for c in seen] == [f"sub-{i:03d}" for i in range(400)]
+    assert [c["run"]["id"] for c in seen] == [_sub(i) for i in range(400)]
     assert seen[7]["run"]["task"].startswith("part 7") and seen[7]["artifact_count"] == 1
     opened = await _call(mcp, "store_run_tree", {"run_id": seen[7]["run"]["id"]})
     assert [a["id"] for a in opened["artifacts"]] == [inner["id"]]
@@ -350,12 +360,12 @@ async def test_a_large_lineage_tree_comes_flattened_in_pages(tmp_path):
         for source in sources:
             seed(source, depth - 1, width)
 
-    seed("root", 3, 8)  # 1 + 8 + 64 + 512 nodes
+    seed(ROOT, 3, 8)  # 1 + 8 + 64 + 512 nodes
     nodes, cursor, pages = [], None, 0
     while True:
-        result = await _call(mcp, "store_lineage", {"artifact_id": "root", "max_depth": 50,
+        result = await _call(mcp, "store_lineage", {"artifact_id": ROOT, "max_depth": 50,
                                                     "cursor": cursor})
-        assert result["total_nodes"] == 585 and result["id"] == "root"
+        assert result["total_nodes"] == 585 and result["id"] == ROOT
         nodes += result["nodes"]
         pages += 1
         cursor = result["next_cursor"]
@@ -365,16 +375,16 @@ async def test_a_large_lineage_tree_comes_flattened_in_pages(tmp_path):
             break
     assert pages > 1 and len(nodes) == 585
     with pytest.raises(ToolError, match="other arguments"):
-        await mcp.call_tool("store_lineage", {"artifact_id": "root", "direction": "down",
+        await mcp.call_tool("store_lineage", {"artifact_id": ROOT, "direction": "down",
                                               "max_depth": 50, "cursor": first_cursor})
-    assert nodes[0]["artifact"]["id"] == "root"
+    assert nodes[0]["artifact"]["id"] == ROOT
     assert nodes[0]["parent"] is None and nodes[0]["depth"] == 0
     assert {n["artifact"]["id"] for n in nodes} == set(h.fake_store.artifacts)
     # Which node derives from which survives the flattening.
     assert all(n["parent"] == n["artifact"]["id"].rsplit(".", 1)[0]
                and n["via_edge"] == "derived_from" for n in nodes[1:])
-    seed("small", 1, 3)
-    plain = await _call(mcp, "store_lineage", {"artifact_id": "small"})
+    seed(SMALL, 1, 3)
+    plain = await _call(mcp, "store_lineage", {"artifact_id": SMALL})
     assert len(plain["children"]) == 3 and "nodes" not in plain
 
 
