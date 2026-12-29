@@ -164,7 +164,7 @@ async def test_a_change_that_was_made_is_never_called_failed():
     ]}, world, Limits(reading=1_000))
     lines, rest = result.text.split("\n\n", 1)
     assert lines.splitlines() == [
-        "do not run again, already done: ship, filtered, each, after",
+        "already done, look before you run any again: ship, filtered, each, after",
         f"failed: burn ({TOO_MUCH}: take less from the outputs before it)",
         f"done, output not read: filtered ({TOO_MUCH})", f"done, output not read: each (2 done; {TOO_MUCH})",
         "skipped: undo (the calls it needs succeeded)", "skipped: tell (filtered is done, and its output was not read)",
@@ -214,8 +214,14 @@ async def test_a_failure_anywhere_names_the_changes_that_were_made():
     assert (await first_line(*changes)).startswith("ok: ")  # nothing failed
     assert (await first_line(*changes, node("undo", "change", needs=["deploy"], when="failed"))).startswith("skipped: undo")
     assert (await first_line(node("read", "look"), node("bad", "break"))).startswith("failed: bad")  # no change
-    assert await first_line(node("bad", "break"), node("undo", "change", needs=["bad"], when="failed")) \
-        == "do not run again, already done: undo"
+    # The engine cannot know what these undid, and that has to be done again.
+    for when in ("failed", "always"):
+        last = node("undo", "change", needs=["bad"], when=when)
+        assert await first_line(*changes, node("bad", "break"), last) \
+            == "already done, look before you run any again: deploy, rel, undo"
+    for nothing in (node("no", "refuse", needs=["bad"], when="failed"), node("look", needs=["bad"], when="failed"),
+                    node("undo", "change", needs=["read"], when="failed")):  # denied, only reads, not needed
+        assert await first_line(*changes, node("bad", "break"), nothing) == "do not run again, already done: deploy, rel"
 
     many = [node(f"c{i}", "change") for i in range(13)]
     assert await first_line(*many, node("bad", "break"), limits=Limits(result_chars=2_000)) \
@@ -280,6 +286,14 @@ async def test_a_change_that_was_cut_off_is_named_where_nothing_is_left_out():
     assert line == "may have been done: " + ", ".join(f"v{i}" for i in range(10)) + ", and 2 more"
 
 
+async def test_who_cannot_use_a_change_that_may_be_undone_later_does_not_forbid_it():
+    nodes = [node("s", "change"), node("t", args={"q": "{{s.x}}"}), node("undo", "change", needs=["t"], when="failed")]
+    result = await run_graph({"nodes": nodes}, World())
+    assert result.run.nodes[1].reason.startswith("already done, look before you run any again: s. ")
+    result = await run_graph({"nodes": nodes[:2]}, World())
+    assert result.run.nodes[1].reason.startswith("do not run again, already done: s. ")
+
+
 async def test_what_a_change_said_is_shown_if_nobody_could_use_it():
     """It cannot be run again to see it. A tool that only reads can."""
     world = World()
@@ -291,10 +305,60 @@ async def test_what_a_change_said_is_shown_if_nobody_could_use_it():
             result = await run_graph({"nodes": [node("s", tool), node("bad", "miss"), user]}, world)
             assert not result.run.nodes[2].calls and (f"\n== s\n{rows}" in result.text) is shown, result.text
             assert ("lines hidden" in result.text) is not shown
+            result = await run_graph({"nodes": [node("s", tool, show=False), node("bad", "miss"), user]}, world)
+            assert "ok: s (1 lines hidden)" in result.text and rows not in result.text  # somebody wanted that
     # Not if it was used, nor if what was to use it is not needed.
     result = await run_graph({"nodes": [node("s", "rows"), node("bad", "miss"), node("t", args={"q": "{{s[0]}}"}),
                                         node("undo", "change", args={"q": "{{s}}"}, when="failed")]}, world)
     assert "ok: s (1 lines hidden)" in result.text and rows not in result.text
+
+
+@pytest.mark.parametrize("most", [2_000, 8_000])
+@pytest.mark.parametrize("size", [30, 500, 100_000])
+async def test_what_a_change_said_leaves_the_others_their_room(most, size):
+    """What went wrong comes first: its output, and the reasons."""
+    async def wrong(call):
+        return ToolResult("failed", "THE ERROR\n" + "line of the log\n" * 40, reason="exit 1")
+
+    async def long(call):
+        return ToolResult("failed", "", reason=f"{call.args['q']} " + "why " * 46 + "END")
+    world = World()
+    world.add("said", fixed("row of it\n" * (size // 10)))
+    world.add("wrong", wrong)
+    world.add("long", long)
+    for count in (1, 3, 15):
+        names = [f"e{i}" for i in range(count)]
+        user = node("t", args={"q": " ".join("{{%s}}" % name for name in names)}, needs=["bad"])
+        result = await run_graph({"nodes": [*(node(name, "said") for name in names), node("bad", "wrong"), user]},
+                                 world, Limits(result_chars=most))
+        assert "\n== bad\nTHE ERROR\n" + "line of the log\n" * 40 in result.text
+        assert result.text.index("== bad") < result.text.index("== e0") and len(result.text) <= most
+        others = [node(f"x{i}", "long", args={"q": str(i)}) for i in range(min(most // 350, 30 - count))]
+        result = await run_graph({"nodes": [*(node(name, "said") for name in names), node("bad", "miss"), user, *others]},
+                                 world, Limits(result_chars=most))
+        assert result.text.count(" END)") == len(others) and "== e0" in result.text and len(result.text) <= most
+
+
+async def test_what_a_change_said_keeps_a_little_room():
+    """However much there is of the others, one of these outputs is shown, or
+    how it begins and ends."""
+    async def wrong(call):
+        return ToolResult("failed", "x" * int(call.args["q"]), reason=f"{call.args['why']} " + "why " * 47)
+    world = World()
+    world.add("said", fixed("row of it\n" * 500))
+    world.add("wrong", wrong)
+    for length, count in (*((length, 1) for length in (*range(800, 2_300, 50), 9_000)), *((0, count) for count in range(1, 20))):
+        result = await run_graph({"nodes": [
+            node("e", "said"), *(node(f"b{i}", "wrong", args={"q": str(length), "why": str(i)}) for i in range(count)),
+            node("t", args={"q": "{{e}}"}, needs=["b0"])]}, world, Limits(result_chars=2_000))
+        assert len(result.text) <= 2_000 and result.text.count("row of it\n") > 20, (length, count)
+
+
+async def test_many_short_outputs_are_all_shown_if_there_is_room():
+    world = World()
+    world.add("said", fixed("0123456789" * 3))
+    result = await run_graph({"nodes": [node(f"n{i}", "said") for i in range(20)]}, world, Limits(result_chars=2_000))
+    assert result.text.count("0123456789" * 3) == 20 and "do not fit" not in result.text
 
 
 async def test_the_words_stay_when_the_names_have_no_room():

@@ -19,7 +19,8 @@ from graph_exec.local.config import Command, Config
 from graph_exec.local.paths import Paths, Place, open_place
 from graph_exec.local.tools import LocalTools
 
-needs_rg = pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")
+# In CI they fail without it: skipped tests of what may be read are noticed by nobody.
+needs_rg = pytest.mark.skipif(shutil.which("rg") is None and not os.environ.get("CI"), reason="ripgrep is not installed")
 
 
 @pytest.fixture

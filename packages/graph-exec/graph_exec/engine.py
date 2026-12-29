@@ -437,7 +437,8 @@ class GraphRun:
             # of it again would make the same change twice. First, because the
             # end of a reason can be cut off.
             sources = referred(node)
-            if done := already_done([self._by_id[name] for name in node.needs if name in sources], 3):
+            if done := already_done([self._by_id[name] for name in node.needs if name in sources], 3,
+                                    undone=any(one.exclusive and one.when != "ok" for one in self.graph.nodes)):
                 stop.reason = f"{done}. {stop.reason}"
         raise stop
 
@@ -699,9 +700,11 @@ def call_name(run: NodeRun, call: CallRun) -> str:
     return run.node.id if call.index is None else f"{run.node.id}[{call.index}]"
 
 
-def already_done(nodes: Iterable[NodeRun], most: int) -> str:
+def already_done(nodes: Iterable[NodeRun], most: int, *, undone: bool) -> str:
     """The changes that were made, and those that nobody knows of, in at most
-    `most` names of each. The words come first: the end can be cut off."""
+    `most` names of each. The words come first: the end can be cut off.
+    `undone`: a later change may have taken them back, and then they have to be
+    made again."""
     done, maybe = [], []
     for node in nodes:
         if node.node.exclusive:
@@ -712,7 +715,8 @@ def already_done(nodes: Iterable[NodeRun], most: int) -> str:
                 done.append(node.node.id if made == len(node.calls) else " to ".join(ends))
             maybe += [call_name(node, call) for call in node.calls if call.outcome == "unknown"]
     return "; ".join(f"{words}: {', '.join(names[:most])}" + (f", and {len(names) - most} more" if len(names) > most else "")
-                     for words, names in (("do not run again, already done", done), ("may have been done", maybe)) if names)
+                     for words, names in (("already done, look before you run any again" if undone else
+                                           "do not run again, already done", done), ("may have been done", maybe)) if names)
 
 
 def both_ends(text: str, most: int) -> str:
