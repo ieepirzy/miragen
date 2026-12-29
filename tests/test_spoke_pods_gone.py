@@ -180,7 +180,7 @@ def test_a_pod_that_comes_meanwhile_is_waited_for():
 def test_the_first_generation_is_not_absent_at_once_when_the_next_ones_start_failed():
     """The failed start had deleted its Job a moment ago."""
     world, intent, now = _never_seen()
-    world.k8s_fail.add(f"POST /api/v1/namespaces/{NS}/configmaps")
+    world.k8s_fail.add(f"PUT /api/v1/namespaces/{NS}/configmaps")
     _offer(world, intent, 2, NEXT)
     world.k8s_fail.clear()
     world.spoke.tick()
@@ -235,7 +235,8 @@ def test_a_job_that_is_gone_is_not_absent_while_the_hub_may_offer_it_again():
     assert _reports(world, 1)[-1] == ("absent", None) and _jobs_created(world) == 1
 
 
-def test_a_job_of_another_generation_says_nothing_about_this_one():
+@pytest.mark.parametrize("generation", ["1", "2"])
+def test_another_job_says_nothing_about_this_generation(generation):
     """One that somebody else made, or a start that was not answered."""
     world, intent = _world()
     _clock(world)
@@ -244,7 +245,25 @@ def test_a_job_of_another_generation_says_nothing_about_this_one():
     _pod_goes(world, intent)
     job = world.k8s.objects["jobs"][_name(intent)]
     job["metadata"].update(uid="another", annotations={
-        **job["metadata"]["annotations"], "miragen.io/generation": "2"})
+        **job["metadata"]["annotations"], "miragen.io/generation": generation})
     _new_pod_ended(world, intent)
     world.spoke.tick()
     assert _reports(world, 1) == before and world.k8s.objects["jobs"] != {}
+
+
+def test_a_job_that_comes_after_the_last_report_does_not_go_with_the_ended_one():
+    world, intent = _world()
+    _pod_goes(world, intent)
+    _new_pod_ended(world, intent)
+    look = world.spoke.driver.look
+    (job,) = world.k8s.objects["jobs"].values()
+
+    def then_replaced(*args, **kwargs):
+        job["metadata"]["uid"] = "another"
+        return look(*args, **kwargs)
+
+    world.spoke.driver.look = then_replaced
+    world.spoke.tick()
+    world.spoke.tick()
+    assert _reports(world, 1)[-1] == ("failed", "new")
+    assert world.k8s.objects["jobs"] != {} and world.k8s.objects["configmaps"] != {}

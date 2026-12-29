@@ -99,7 +99,13 @@ class FakeKubernetes:
                 return httpx.Response(404, json={"reason": "NotFound"})
             return httpx.Response(200, json=store[name])
         if request.method == "PUT":
-            store[name] = json.loads(request.content)
+            body = json.loads(request.content)
+            if name not in store:
+                return httpx.Response(404, json={"reason": "NotFound"})
+            uid = store[name]["metadata"]["uid"]
+            if body["metadata"].setdefault("uid", uid) != uid:
+                return httpx.Response(409, json={"reason": "Conflict"})
+            store[name] = body
             return httpx.Response(200, json=store[name])
         if request.method == "PATCH":
             if name not in store:
@@ -107,6 +113,10 @@ class FakeKubernetes:
             patch = json.loads(request.content)
             obj = store[name]
             if request.headers["Content-Type"] == "application/json-patch+json":
+                first, *patch = patch
+                assert (first["op"], first["path"]) == ("test", "/metadata/uid")
+                if first["value"] != obj["metadata"]["uid"]:
+                    return httpx.Response(422, json={"reason": "Invalid"})
                 for op in patch:
                     assert op["op"] == "add"
                     *parents, last = op["path"].strip("/").split("/")
@@ -268,10 +278,10 @@ def test_only_the_unit_that_was_looked_at_is_deleted(workload_class):
     (unit,) = units.values()
     unit["metadata"]["uid"] = "came since"
     with pytest.raises(SpawnOperationFailed, match="409"):
-        driver.delete(NS, workload.name, workload_class, found=found, volumes=True)
+        driver.delete(NS, workload.name, workload_class, found, volumes=True)
     assert units and fake.objects["configmaps"]
-    driver.delete(NS, workload.name, workload_class, volumes=True,
-                  found=driver.look(NS, workload.name, workload_class))
+    driver.delete(NS, workload.name, workload_class,
+                  driver.look(NS, workload.name, workload_class), volumes=True)
     assert not units and not fake.objects["configmaps"]
 
 
@@ -281,9 +291,10 @@ def test_an_agents_volume_is_only_deleted_when_that_is_asked_for():
     driver.apply(workload)
     volumes = fake.objects["persistentvolumeclaims"]
     volumes[f"state-{workload.name}-0"] = {"metadata": {"name": f"state-{workload.name}-0"}}
-    driver.delete(NS, workload.name, "persistent")
+    driver.delete(NS, workload.name, "persistent", driver.look(NS, workload.name, "persistent"))
     assert volumes and not fake.objects["statefulsets"]
-    driver.delete(NS, workload.name, "persistent", volumes=True)
+    driver.delete(NS, workload.name, "persistent", driver.look(NS, workload.name, "persistent"),
+                  volumes=True)
     assert not volumes
 
 
@@ -300,6 +311,58 @@ def test_a_job_that_came_after_the_look_is_not_replaced(there_before):
     with pytest.raises(SpawnOperationFailed, match="409"):
         driver.apply(_workload(generation=2), found)
     assert fake.objects["jobs"] == jobs
+
+
+def _taken_by_another(fake: FakeKubernetes, kind: str) -> dict:
+    """Another object of the name, in place of the one that was there."""
+    (thing,) = fake.objects[kind].values()
+    thing["metadata"]["uid"] = "came since"
+    return json.loads(json.dumps(fake.objects))
+
+
+@pytest.mark.parametrize("taken", ["statefulsets", "configmaps"])
+@pytest.mark.parametrize("change", ["another generation", "a stop", "a stop as it is"])
+def test_only_the_statefulset_and_profile_that_were_looked_at_are_changed(change, taken):
+    fake = FakeKubernetes()
+    driver, workload = _driver(fake), _workload(workload_class="persistent")
+    driver.apply(workload)
+    found = driver.look(NS, workload.name, "persistent")
+    others = _taken_by_another(fake, taken)
+    if change == "a stop as it is" and taken == "configmaps":
+        driver.stop_as_it_is(NS, found, 2, {})
+        assert fake.objects["configmaps"] == others["configmaps"]
+        return
+    with pytest.raises(SpawnOperationFailed, match="422" if taken == "statefulsets" else "409"):
+        if change == "a stop as it is":
+            driver.stop_as_it_is(NS, found, 2, {})
+        else:
+            driver.apply(_workload(workload_class="persistent", generation=2,
+                                   running=change != "a stop"), found)
+    assert fake.objects[taken] == others[taken]
+
+
+@pytest.mark.parametrize("workload_class", ["ephemeral", "persistent"])
+def test_a_profile_that_came_after_the_look_is_not_overwritten(workload_class):
+    fake = FakeKubernetes()
+    driver, workload = _driver(fake), _workload(workload_class=workload_class)
+    found = driver.look(NS, workload.name, workload_class)
+    driver.apply(workload)
+    others = json.loads(json.dumps(fake.objects))
+    with pytest.raises(SpawnOperationFailed, match="409"):
+        driver.apply(_workload(workload_class=workload_class, profile_yaml="name: b\n"), found)
+    driver.delete(NS, workload.name, workload_class, found, volumes=True)
+    assert fake.objects == others
+
+
+def test_only_the_profile_that_was_looked_at_is_deleted():
+    fake = FakeKubernetes()
+    driver, workload = _driver(fake), _workload()
+    driver.apply(workload)
+    found = driver.look(NS, workload.name, "ephemeral")
+    _taken_by_another(fake, "configmaps")
+    with pytest.raises(SpawnOperationFailed, match="409"):
+        driver.delete(NS, workload.name, "ephemeral", found)
+    assert fake.objects["configmaps"] != {}
 
 
 def test_ephemeral_not_running_is_deleted():
@@ -385,7 +448,7 @@ def test_the_pod_of_an_earlier_job_is_not_this_ones(earlier_first):
     assert (status.phase, status.pod_uid, status.pod_ip) == ("running", "new", "10.0.0.8")
     assert status.earlier_pods == (f"{name}-pod-uid-1",)
     assert driver.endpoint(NS, name) == "http://10.0.0.8:8000"
-    driver.delete(NS, name, "ephemeral")
+    driver.delete(NS, name, "ephemeral", driver.look(NS, name, "ephemeral"))
     status = driver.status(NS, name, "ephemeral")
     assert status.phase == "absent"
     assert set(status.earlier_pods) == {f"{name}-pod-uid-1", f"{name}-new"}
@@ -399,7 +462,7 @@ def test_a_persistent_agent_is_reached_at_its_pod():
     driver.apply(_workload(workload_class="persistent", deadline_seconds=None))
     fake.add_pod(name, phase="Running")
     assert driver.endpoint(NS, name) == "http://10.0.0.7:8000"
-    driver.delete(NS, name, "persistent")
+    driver.delete(NS, name, "persistent", driver.look(NS, name, "persistent"))
     assert driver.status(NS, name, "persistent").earlier_pods == ()
 
 

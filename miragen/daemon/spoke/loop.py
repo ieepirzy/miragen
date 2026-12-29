@@ -1000,7 +1000,7 @@ class Spoke:
         if not self._drain_runs(intent.intent_id):
             return  # not acknowledged: the hub offers it again
         try:
-            self.driver.delete(intent.namespace, name, intent.workload_class, found=found)
+            self.driver.delete(intent.namespace, name, intent.workload_class, found)
         except SpawnOperationFailed as exc:
             self._apply_failed(intent, str(exc))
             return
@@ -1131,7 +1131,7 @@ class Spoke:
         job_uid = None
         try:
             if workload is None:  # only to be stopped: `allows` checks the rest
-                self.driver.stop_as_it_is(intent.namespace, name, intent.generation, annotations)
+                self.driver.stop_as_it_is(intent.namespace, found, intent.generation, annotations)
             else:
                 job_uid = self.driver.apply(workload, found)
         except SpawnOperationFailed as exc:
@@ -1200,8 +1200,7 @@ class Spoke:
             reason = self._not_theirs(intent, found)
             if reason is not None:
                 return reason
-            self.driver.delete(intent.namespace, name, intent.workload_class,
-                               found=found, volumes=True)
+            self.driver.delete(intent.namespace, name, intent.workload_class, found, volumes=True)
             deletion.asked, deletion.unit_uid = True, found.uid
             return found.left or "looking once more"
         return found.left
@@ -1212,10 +1211,10 @@ class Spoke:
         """Report the phase if it changed. True when the workload has ended
         and can go."""
         status = self.driver.status(tracked.namespace, tracked.name, tracked.workload_class)
-        if tracked.workload_class == "ephemeral" and status.generation != tracked.generation:
+        if tracked.workload_class == "ephemeral" and status.unit_uid != tracked.job_uid:
             self._job_gone(tracked.intent_id, None, tracked)
             if status.phase != "absent":
-                return False  # replaced, by a start that was not answered
+                return False  # another Job took its place
         tracked.pod_seen = tracked.pod_seen or status.pod_uid is not None
         if self._still_earlier(tracked, status) is not None:
             return False  # as in `_confirm`; reported on the tick after they went
@@ -1292,7 +1291,11 @@ class Spoke:
                 # call above returned), so the Job can go. Its backstop TTL
                 # covers a spoke that dies between the two.
                 try:
-                    self.driver.delete(tracked.namespace, tracked.name, "ephemeral")
+                    found = self.driver.look(tracked.namespace, tracked.name, "ephemeral",
+                                             pods=False)
+                    if found.uid not in (None, tracked.job_uid):
+                        continue  # another Job took its place
+                    self.driver.delete(tracked.namespace, tracked.name, "ephemeral", found)
                 except SpawnOperationFailed as exc:
                     logger.warning("deleting %s failed, retrying next tick: %s", tracked.name, exc)
                     continue

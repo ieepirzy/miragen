@@ -90,19 +90,22 @@ def test_an_edf_is_not_resolved_under_another_organizations_namespace():
 # -- runs and results ------------------------------------------------------------
 
 
-def _open(intent: dict, organization: UUID, run_intent: str, after: int) -> dict:
+def _open(intent: dict, organization: UUID, run_intent: str, after: int, run: str) -> dict:
     return {"organization_id": str(organization), "run_intent_id": run_intent,
-            "intent_id": intent["intent_id"], "run_id": "run-7", "last_event_sequence": after}
+            "intent_id": intent["intent_id"], "run_id": run, "last_event_sequence": after}
 
 
 @pytest.mark.parametrize("order", [1, -1])
-def test_a_run_goes_up_only_for_the_organization_whose_agent_had_it(order):
-    """Both name the same run of the agent, and another position in it."""
+@pytest.mark.parametrize("run", ["run-7", "run-8"])
+def test_a_run_goes_up_only_for_the_organization_whose_agent_had_it(run, order):
+    """The other one names the same run of the agent and another position in
+    it, or another run."""
     world, intent = _world()
     _restart(world)
     own, others = str(uuid4()), str(uuid4())
     world.hub.cursors.update({own: 1, others: 3})
-    world.hub.open = [_open(intent, TENANT, own, 1), _open(intent, OTHER, others, 3)][::order]
+    world.hub.open = [_open(intent, TENANT, own, 1, "run-7"),
+                      _open(intent, OTHER, others, 3, run)][::order]
     world.agent.events = [{"seq": n, "type": "e"} for n in (1, 2, 3, 4)]
     world.spoke.resync_open_runs()
     world.spoke.tick()
