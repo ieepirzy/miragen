@@ -60,8 +60,9 @@ committed last year.
   does not say secret ([Secrets](instance-migration.md#secrets)).
 
 The bundle is encrypted for one known target, so these do not stop an export. **Only a
-credential that the agent has now, in its environment, does.** It is searched for in files, in
-names and link targets, and in everything git has, also inside its compressed objects.
+credential that the agent has now, in its environment and under a name that says so, does.** It
+is searched for in files, in names and link targets, and in everything git has, also inside its
+compressed objects.
 
 ## Inside `.git`
 
