@@ -589,7 +589,8 @@ not found.**
   name inside the value where it has one: `SITE_COOKIE: 'consent'`.
 - Some parts next to a secret are not worth a line and are neither searched for nor
   named: the project, the region, the user (a short list in the code, `_HARMLESS`), and
-  an address without a user, a query or anything long, unless its name says webhook.
+  an address without a user, a query or anything long, unless its name says webhook. So
+  a key in the host of such an address, or in a short piece of it, is not found.
 - In an address the password is searched for. The part before it, the user, is only
   searched for when there is no password, or one of the known stand-ins (`x`,
   `x-oauth-basic`). A token there in front of another short password is not found; the

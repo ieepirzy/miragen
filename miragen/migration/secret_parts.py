@@ -61,6 +61,7 @@ _AROUND = " \t\r\n\"'`{}[]()<>-:"
 # `name: value` or `name=value`, and not the `=` at the end of base64 or `https://`.
 _PAIR = re.compile(r"([\w.-]+)[\"']?\s*(?::(?!//)|=)\s*(?![=\s])(.+)", re.DOTALL)
 _SECTION = re.compile(r"\[[\w .-]{1,40}\]")  # of an INI file
+_IS_NETRC = re.compile(r"^[ \t]*(?:machine\s+\S+|default)\s+(?:login|password|account)\s", re.MULTILINE)
 _NETRC = re.compile(r"(?<!\S)(machine|login|password|account)\s+(\S+)")
 _SCHEME = re.compile(r"(?:Basic|Bearer|Token|ApiKey)\s+(\S.*)", re.IGNORECASE | re.DOTALL)
 
@@ -68,7 +69,7 @@ _LOGIN = re.compile(r"://([^/?#\s]*)@")
 _QUERY = re.compile(r"[?&]([\w.-]+)=([^&#\s\"']+)")
 _ADDRESS = re.compile(r"[a-zA-Z][\w+.-]*://\S+")
 _HOST = re.compile(r"://[^/?#\s|,;&]*")
-_LOCAL = re.compile(r"[a-z][\w+.-]*://(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?"
+_LOCAL = re.compile(r"[a-z][\w+.-]*://(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]?)(?::\d+)?"
                     r"(?:[/?#][\w./?#=&%~+-]*)?", re.IGNORECASE)
 # Some take a token as the user name, and one of these in place of a password.
 _NO_PASSWORD = ("", "x", "X", "x-oauth-basic")
@@ -107,7 +108,8 @@ def _says_secret_inside(name: str, value: Any = None) -> bool:
     """A name in a value. There PWD is a password."""
     if _says_secret("_" + name) or any(_SIGNATURE.search("_" + form) for form in _forms(name)):
         return True
-    return _is_webhook(name) and not (isinstance(value, str) and _is_open_address(value))
+    return _is_webhook(name) and not (
+        isinstance(value, str) and (_LOCAL.fullmatch(value) or _is_open_address(value)))
 
 
 def _is_webhook(name: str) -> bool:
@@ -159,9 +161,9 @@ class SecretParts:
     def _add(self, text: str, part: Part) -> None:
         """An address that opens nothing is not worth a look. That of a webhook may have
         a short key in it, or one in its host, or be public: only this machine's own is
-        left out."""
+        left out, whatever is in it."""
         is_open = (part.webhook or not part.secret) and _is_open_address(text)
-        if is_open and (not part.webhook or _LOCAL.fullmatch(text)):
+        if _LOCAL.fullmatch(text) if part.webhook else is_open:
             self._no_secret |= _runs(text)
         elif not _can_be_told(text):
             self.missed.add(part.name)
@@ -336,7 +338,7 @@ class SecretParts:
 
 def _items(text: str) -> list[str]:
     """What stands between commas or line ends. In a netrc file each name with its value."""
-    if re.search(r"^\s*machine\s", text, re.MULTILINE):
+    if _IS_NETRC.search(text):
         text = _NETRC.sub(r"\n\1=\2\n", text)
     return _BETWEEN.split(text)
 
@@ -361,11 +363,9 @@ def _is_named(node: Any) -> bool:
 
 
 def _is_open_address(text: str) -> bool:
-    """Nothing in it that could open something: no user, no query and nothing long in its
-    path. Or it leads to this machine."""
-    return _LOCAL.fullmatch(text) is not None or (
-        _ADDRESS.fullmatch(text) is not None and "?" not in text and "@" not in text
-        and not any(map(_can_be_told, _runs(_HOST.sub(" ", text)))))
+    """Nothing in it that could open something: no user, no query and nothing long in its path."""
+    return (_ADDRESS.fullmatch(text) is not None and "?" not in text and "@" not in text
+            and not any(map(_can_be_told, _runs(_HOST.sub(" ", text)))))
 
 
 def _runs(text: str) -> set[str]:
