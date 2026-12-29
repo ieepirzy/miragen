@@ -820,11 +820,15 @@ after a move (#177).
 
 **When the log was changed by something else**, the turn ends as `log_changed`,
 and the session refuses turns from then on, also after a restart: a file
-`changed` in the directory says so. A rotation is the way out; it keeps the old
+`log-0001.changed` beside it says so. A rotation is the way out; it keeps the old
 log for a look. The harness compares the file's size and place at each line and
-its hash between turns, as long as it runs. That finds accidents. (A log that is
-gone altogether is no change: another process has deleted the session, and the next
-message starts a new one.) **It does not
+its hash between turns, as long as it runs. That finds accidents.
+
+**A log that was emptied or deleted was changed too**: a guard that counts for the
+session would start at zero, and nobody would be told. Only when the whole directory
+is gone has somebody deleted the session, and the next message starts a new one. All
+this holds as long as the process runs: after a restart, an empty log cannot be told
+from a session whose first process died before it wrote a line. **It does not
 protect against a hostile command**: that runs as the same user, and could
 rewrite the log, hook state included, and make the process restart. The answer
 to that is a second user in the container. For this version, finding accidents is
