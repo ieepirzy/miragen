@@ -118,6 +118,7 @@ class _Listing:
     fresh_until: float = 0.0
     failed_until: float = 0.0
     asked_at: float = 0.0  # when list_again was last done
+    asking: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)  # list_again
 
     @property
     def fresh(self) -> bool:
@@ -147,7 +148,6 @@ class _Upstream:
     # instance -> the tool names it was last given from `own`. They outlive
     # the turn: its process still goes by them in the next one.
     shown: dict[str, frozenset[str]] = field(default_factory=dict)
-    asking: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)  # list_again
 
 
 @dataclass
@@ -332,6 +332,9 @@ class ToolGateway:
         # Recent tool listings, per upstream (Mira#86): a harness attaches the
         # ones that happened during a turn (an agent's tools/list on spawn).
         self.listings: collections.deque[dict] = collections.deque(maxlen=200)
+        # instance -> the servers that failed in the last list its process
+        # fetched, and when they may be asked again for it (lists_more).
+        self._lacked: dict[str, tuple[frozenset[str], float]] = {}
         self.server = Server("miragen-gateway")
         self.server.list_tools()(self._list_tools)
         self.server.call_tool(validate_input=True)(self._call_tool_handler)
@@ -449,14 +452,13 @@ class ToolGateway:
     async def list_again(self, instance: str) -> bool:
         """Ask the required upstreams whose listing failed once more, without
         waiting for the backoff to pass: the turn of ``instance`` is about to
-        fail for want of tools. True if there are tools now. An upstream gets
-        one attempt at a time, and turns with the same credential that ask
-        meanwhile share its outcome."""
+        fail for want of tools. True if there are tools now. Turns with the
+        same credential that ask meanwhile share one attempt."""
         began = time.monotonic()
 
         async def ask(up: _Upstream) -> None:
             listing = self._listing(up)
-            async with up.asking:
+            async with listing.asking:
                 # Fresh, not merely there: old tools stay after a failure.
                 if listing.fresh or listing.asked_at >= began:
                     return
@@ -471,18 +473,42 @@ class ToolGateway:
             await asyncio.gather(*(ask(up) for up in self._upstreams.values() if not up.optional))
         return len(self.upstreams_without_tools(instance)) < len(self._upstreams)
 
+    async def lists_more(self, instance: str) -> bool:
+        """Whether the process of ``instance``, which keeps the list it fetched
+        when it started, would get more tools now and lose none: a server that
+        failed then is back. For a required server only, and at most once per
+        _UPSTREAM_BACKOFF_S, whatever the turn's credential: one that is still
+        down must not slow every turn."""
+        lacked, ask_after = self._lacked.get(instance, (frozenset(), 0.0))
+        if time.monotonic() < ask_after or all(
+                self._upstreams[name].optional for name in lacked):
+            return False
+        with self._listing_for(instance):
+            await self._list_tools_for(instance)
+            now = self._failed()
+        self._lacked[instance] = lacked, time.monotonic() + _UPSTREAM_BACKOFF_S
+        return now < lacked  # a part of them, so none that the process has is missing
+
+    def _failed(self) -> frozenset[str]:
+        """The servers whose last listing failed, for the calling turn's credential."""
+        return frozenset(up.name for up in self._upstreams.values()
+                         if not self._listing(up).fresh)
+
     async def _upstream_tools(self, up: _Upstream, *, again: bool = False) -> list[types.Tool]:
-        listing = self._listing(up)
+        # Read together: a turn may open or end while the server is asked, and
+        # what one credential was shown is not for the others.
+        listing, turn_token = self._listing(up), self._turn_token(up)
         if listing.tools and listing.fresh:
             self._show(up, listing)
             return listing.tools
         if not again and time.monotonic() < listing.failed_until:
             raise RuntimeError(f"{up.name} unreachable recently; backing off")
         try:
-            listed = await self._ask_for_tools(up)
-        except Exception:
+            listed = await self._ask_for_tools(up, turn_token)
+        except Exception as exc:
             listing.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
-            if up.auth is not None:
+            # That the server is slow says nothing about the sign-in.
+            if up.auth is not None and not isinstance(exc, TimeoutError):
                 up.auth.invalidate()
             raise
         tools = [t for t in listed if up.allowed is None or t.name in up.allowed]
@@ -491,15 +517,17 @@ class ToolGateway:
         self._show(up, listing)
         return tools
 
-    async def _ask_for_tools(self, up: _Upstream) -> list[types.Tool]:
+    async def _ask_for_tools(self, up: _Upstream, turn_token: str | None) -> list[types.Tool]:
         """What the server lists. Raises TimeoutError at the limit, whatever the
         client still waits for: it says goodbye when it is cancelled, and a
         server that went silent doesn't answer that either."""
         async def ask() -> list[types.Tool]:
-            async with self._session(up) as session:
+            async with self._session(up, turn_token) as session:
                 return (await session.list_tools()).tools
 
         task = asyncio.create_task(ask())
+        # By the time it fails, perhaps nobody waits for it any more.
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
         try:
             await asyncio.wait({task}, timeout=_OPTIONAL_LISTING_S if up.optional else _LISTING_S)
             if not task.done():
@@ -507,7 +535,6 @@ class ToolGateway:
             return task.result()
         finally:
             if not task.done():
-                task.add_done_callback(lambda t: t.cancelled() or t.exception())  # nobody asks
                 task.cancel()
                 asyncio.get_running_loop().call_later(_GOODBYE_S, task.cancel)
 
@@ -541,7 +568,7 @@ class ToolGateway:
             _CURRENT.reset(token)
 
     @contextlib.asynccontextmanager
-    async def _session(self, up: _Upstream) -> AsyncIterator[ClientSession]:
+    async def _session(self, up: _Upstream, turn_token: str | None) -> AsyncIterator[ClientSession]:
         # miragen authenticates to the upstream with its own credential; the
         # caller's Authorization (the gateway bearer) is never forwarded.
         token = up.token
@@ -550,7 +577,7 @@ class ToolGateway:
         run_id, instance = _CURRENT.get()
         # The calling turn's run-scoped credential for this upstream, if it
         # carries one, wins over the deployment-level value.
-        token = self._turn_token(up) or token
+        token = turn_token or token
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         # Which agent/run/instance is calling, for upstream attribution (a
         # harness session binds its MCP credentials once, so identity can't
@@ -573,7 +600,11 @@ class ToolGateway:
     async def _list_tools(self) -> list[types.Tool]:
         caller = self._caller_instance()
         with self._listing_for(caller):
-            return await self._list_tools_for(caller)
+            tools = await self._list_tools_for(caller)
+            if caller is not None:
+                _remember(self._lacked, caller,
+                          (self._failed(), time.monotonic() + _UPSTREAM_BACKOFF_S))
+            return tools
 
     async def _list_tools_for(self, caller: str | None) -> list[types.Tool]:
         out: list[types.Tool] = []
@@ -746,7 +777,7 @@ class ToolGateway:
 
         async def call() -> types.CallToolResult:
             opened = time.monotonic()
-            async with self._session(target) as session:
+            async with self._session(target, self._turn_token(target)) as session:
                 ready = time.monotonic()
                 timing["connect_ms"] = round(timing.get("connect_ms", 0) + (ready - opened) * 1000, 1)
                 try:
@@ -839,13 +870,13 @@ class ToolGateway:
         token = _CURRENT.set((None, None))
         try:
             try:
-                async with self._session(target) as session:
+                async with self._session(target, None) as session:
                     return await session.call_tool(raw, arguments)
             except Exception:
                 if target.auth is None:
                     raise
                 target.auth.invalidate()
-                async with self._session(target) as session:
+                async with self._session(target, None) as session:
                     return await session.call_tool(raw, arguments)
         finally:
             _CURRENT.reset(token)
