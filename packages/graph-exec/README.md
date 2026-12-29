@@ -74,6 +74,13 @@ to write instead.
   not react to it. One output can have a million characters, and so can its
   structured content; all of a graph together eight times that. Past it a call keeps
   the start and the end of its output, and no other node gets it.
+- **A change that was made is named when something failed**, because a model may send
+  the whole graph again: the result starts with "do not run again, already done: ...",
+  and with "may have been done: ..." for one that was cut off while it ran.
+  A node that could not use the output of such a change says so as well, before it
+  says what to write instead. Of an `each` that was only partly made, the calls that
+  were are named (`s[0]`), not the node: the others are still to be done. What a change
+  said is shown if the node that was to use it made no call, whatever `show` says.
 - **Nothing is evaluated.** No expressions, no code. A pattern with special
   characters is compiled and matched in a child process with an empty
   environment, 5 seconds and 256 MB. Where the system cannot limit a process's
@@ -128,6 +135,10 @@ What only the host can get right:
   starts: `left=Left(seconds=..., calls=...)`. That is read once. If your turn can
   get shorter while a graph runs, use `GraphRun` and call its `cancel()`: it ends
   the graph and keeps what there is. Cancelling `run_graph` loses it.
+- A node has 120 seconds from its first call on, and a graph 600 (`node_timeout_s`,
+  `graph_timeout_s`; a node can ask for up to `max_node_timeout_s`). Patterns that
+  take nearly their 5 seconds each can keep a thread and a core busy for all of that
+  time. Set less if your host cannot have that.
 - `Limits(output_chars=...)` above the default needs more memory for patterns
   too: raise `filters.GREP_MEMORY` with it. One call into C goes over at most one
   output, so this is also what the event loop can have to wait for: about a tenth of

@@ -72,7 +72,7 @@ def _walk(value: Any, steps: list[tuple[str | None, str | None]], done: str) -> 
             if name not in value:
                 known = ", ".join(str(key)[:80] for key in islice(value, 8)) or "nothing"
                 raise RefError(f"{here} has no '{name}' (it has: {known})")
-            value, done = value[name], f"{done}.{name}"
+            value, done = value[name], _shown(f"{done}.{name}")
             continue
         if not isinstance(value, list):
             raise RefError(f"{here} is {_kind(value)}, not a list: no '[{index}]'")
@@ -84,8 +84,13 @@ def _walk(value: Any, steps: list[tuple[str | None, str | None]], done: str) -> 
         position = int(index or 0)
         if not -len(value) <= position < len(value):
             raise RefError(f"{here} has {len(value)} items: no '[{index}]'")
-        value, done = value[position], f"{done}[{index}]"
+        value, done = value[position], _shown(f"{done}[{index}]")
     return value
+
+
+def _shown(path: str) -> str:
+    """For an error. It is written once for every item below it."""
+    return path if len(path) <= 200 else f"{path[:100]}...{path[-90:]}"
 
 
 def _kind(value: Any) -> str:

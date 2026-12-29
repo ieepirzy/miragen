@@ -107,7 +107,7 @@ async def test_a_filter_that_does_not_fit_does_not_undo_a_success(wrong):
     assert world.version == 1
     # `use` would hide the output of t, but what was not filtered is shown.
     assert "ok: t (the filter did not fit)" in result.text
-    assert "== t\n(the filter did not fit: the output is not JSON" in result.text
+    assert "== t\n(done, do not run it again; the filter did not fit: the output is not JSON" in result.text
     assert ")\nnow v1\n" in result.text
     assert "is not what its filter was to leave" in result.text
 
@@ -118,7 +118,7 @@ async def test_whatever_a_filter_raises_the_call_succeeded():
     result = await go(world, node("a", "odd", filter=[{"json": "at"}]),
                       node("again", "change", needs=["a"], when="failed"))
     assert statuses(result) == {"a": "ok", "again": "skipped"} and world.version == 0
-    assert "(the filter did not fit: TypeError" in result.text
+    assert "; the filter did not fit: TypeError" in result.text
 
 
 async def test_time_that_ends_in_the_filter_does_not_undo_a_success():
@@ -128,7 +128,7 @@ async def test_time_that_ends_in_the_filter_does_not_undo_a_success():
                       node("again", "change", needs=["t"], when="failed"),
                       node("use", "change", args={"v": "{{t}}"}))
     assert statuses(result) == {"t": "ok", "again": "skipped", "use": "failed"} and world.version == 0
-    assert "(the filter did not fit: there was no time for it)\naaaa" in result.text
+    assert "; the filter did not fit: there was no time for it)\naaaa" in result.text
 
 
 @pytest.mark.parametrize("pattern", ["a*\0", "a*\ud800"])
@@ -282,7 +282,8 @@ async def test_a_change_that_was_cut_off_says_how_far_it_came():
 
     world.add("rm", remove)
     result = await go(world, node("del", "rm", each=list("abcde"), args=ITEM, timeout_s=1))
-    assert result.text == ("timeout: del (2 done, [2] unknown, 2 not run; over its limit of 1 s; "
+    assert result.text == ("do not run again, already done: del[0] to del[1]; may have been done: del[2]\n"
+                           "timeout: del (2 done, [2] unknown, 2 not run; over its limit of 1 s; "
                            "it may have taken effect)\n")
 
 
