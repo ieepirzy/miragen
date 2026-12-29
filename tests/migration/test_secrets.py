@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from base64 import b64encode
 
 import pytest
 
@@ -83,6 +84,7 @@ def test_a_name_that_needs_its_directory_to_tell(name):
     "GITHUB_TOKEN_RO", "SESSION_SECRET_B64", "SSH_PASSPHRASE", "DB_PWD", "SENTRY_DSN",
     "MIRAGEN_OTLP_AUTH", "session_cookie", "REPUBLIC_API_KEY", "PUBLIC_CLOUD_TOKEN",
     "OPENAI_API_KEY_PROD", "API_TOKEN_V2", "STRIPE_KEY_LIVE", "HTTP_AUTHORIZATION",
+    "BASIC_AUTH_VALUE", "PRIVATE_KEY_PEM", "GCP_CREDENTIALS_JSON", "CLIENT_KEY_DATA", "CREDENTIALS_JSON_B64",
 ])
 def test_a_variable_whose_name_says_secret(name):
     assert live_values({name: f" {LIVE}\n"}).searched == {name: (LIVE,)}
@@ -97,7 +99,7 @@ def test_a_variable_that_holds_no_secret(name):
 @pytest.mark.parametrize("name", [
     "OAUTH_TOKEN_URL", "LANGFUSE_PUBLIC_KEY", "PUBLIC_KEY_FILE", "AWS_ACCESS_KEY_ID", "KEYBOARD",
     "API_KEY_OF_THE_TEAM", "tokens_by_name", "SECRET_SANTA", "PASSWORD_PLAIN", "CREDENTIALS_NEW",
-    "GCP_CREDS", "DBPASS", "GH_PAT_CI", "BASIC_AUTH_VALUE", "SLACK_WEBHOOK_URL", "BLOB_SIGNATURE",
+    "GCP_CREDS", "DBPASS", "GH_PAT_CI", "SLACK_WEBHOOK_URL", "BLOB_SIGNATURE",
 ])
 def test_a_variable_that_may_hold_one_by_its_name_is_named(name):
     assert live_values({name: LIVE}) == LiveValues(skipped=(name,))
@@ -255,6 +257,62 @@ def test_an_address_with_something_in_it_is_listed_as_a_whole(docs):
         assert live_values(environ).skipped == ()
 
 
+SHORT_HOOKS = ["https://hooks.example.com/catch/1234567/ab3de7k/", "https://eoab3de7kfg12x9.example.com",
+               "http://localhost.example.com/ab3de7k", "http://127.0.0.1.example.com/ab3de7k",
+               "http://127.example.com/ab3de7k", "https://my-app.example.com/webhooks/github"]
+
+
+@pytest.mark.parametrize("hook", SHORT_HOOKS)
+@pytest.mark.parametrize("environ", [
+    lambda hook: {"HOOK_SECRETS": json.dumps({"signing_secret": LIVE, "webhook_url": hook})},
+    lambda hook: {"HOOK_SECRETS": json.dumps({"signing_secret": LIVE, "webhook_urls": [hook, "http://localhost"]})},
+    lambda hook: {"HOOK_SECRETS": json.dumps({"webhook_url": hook, "a": LIVE})},
+    lambda hook: {"HOOK_SECRETS": f"signing_secret={LIVE}\nwebhook_url={hook}"},
+    lambda hook: {"HOOK_SECRETS": json.dumps({"signing_secret": LIVE, "webhook": {"url": hook, "token": KEYS[0]}})},
+    lambda hook: {"SETTINGS": json.dumps({"a": {"webhook_url": hook}})},
+    lambda hook: {"SETTINGS": f"a=b;webhook_url={hook}"},
+])
+def test_the_address_of_a_webhook_with_nothing_long_in_it_is_listed(hook, environ):
+    [name] = listed(environ(hook), f"see {hook} there")
+    assert name in ("HOOK_SECRETS: 'webhook_url'", "HOOK_SECRETS: 'webhook_urls'", "HOOK_SECRETS: 'url'",
+                    "SETTINGS: 'webhook_url'")
+
+
+def test_the_address_of_a_webhook_is_listed_without_its_last_slash_and_inside_another_address():
+    environ = {"SETTINGS": json.dumps({"webhook_url": SHORT_HOOKS[0]})}
+    assert listed(environ, SHORT_HOOKS[0].rstrip("/")) == ["SETTINGS: 'webhook_url'"]
+    environ = {"SETTINGS": f"https://example.com/register?webhook_url={SHORT_HOOKS[1]}"}
+    assert listed(environ, SHORT_HOOKS[1]) == ["SETTINGS"]
+
+
+@pytest.mark.parametrize("hook", [
+    "http://localhost", "http://localhost:3000/hook?source=dev", "HTTP://LocalHost/a#b", "http://[::1]:80/hook",
+    "http://127.0.0.1:3000/webhooks/github-events-v2", "https://127.1.2.3/hook/",
+])
+def test_the_address_of_a_webhook_on_this_machine_is_not_worth_a_look(hook):
+    for environ in ({"HOOK_SECRETS": json.dumps({"signing_secret": LIVE, "webhook_url": hook, "callback": hook})},
+                    {"HOOK_SECRETS": f"signing_secret={LIVE}\nwebhook_url={hook}"},
+                    {"SETTINGS": json.dumps({"webhook_url": hook})}):
+        assert listed(environ, f"see {hook} there") == [] and live_values(environ).skipped == ()
+
+
+@pytest.mark.parametrize("hook", [
+    f"http://localhost@hooks.example.com/{KEYS[0]}",
+    address("3000", f"hooks.example.com/{KEYS[0]}", scheme="http", user="localhost"),
+    f"http://localhost|https://hooks.example.com/{KEYS[0]}", f"http://localhost.example.com/{KEYS[0]}",
+    f"http://localhost:x/{KEYS[0]}", f"http://localhost/a,{KEYS[0]}",
+])
+def test_what_only_begins_like_an_address_on_this_machine_stops(hook):
+    for environ in ({"HOOK_SECRETS": json.dumps({"signing_secret": LIVE, "webhook_url": hook})},
+                    {"SETTINGS": json.dumps({"webhook_url": hook})}):
+        assert is_found(environ, hook)
+
+
+def test_a_token_in_an_address_on_this_machine_still_counts():
+    environ = {"SETTINGS": json.dumps({"webhook_url": f"http://localhost:3000/hook?token={KEYS[0]}"})}
+    assert is_found(environ, KEYS[0])
+
+
 def test_the_address_of_a_webhook_at_home_makes_no_secret_of_it_and_nothing_else_of_the_rest():
     environ = {"SVC_KEYS": json.dumps({"webhook_url": "http://localhost:3000/hook", "laptop": KEYS[0]})}
     assert is_found(environ, KEYS[0])
@@ -313,6 +371,59 @@ def test_each_secret_with_a_name_is_found_and_what_is_left_out_is_named(value, l
 def test_keys_that_are_written_in_a_way_nobody_thought_of_are_at_least_named(value):
     [skipped] = live_values({"SVC_KEYS": value}).skipped
     assert skipped in ("SVC_KEYS", "SVC_KEYS: 'webhook_uri'")
+
+
+def test_a_part_whose_name_cannot_be_shown_has_the_name_of_what_it_is_in():
+    value = {"token": LIVE, "laptop": {"token": KEYS[1], "team-4711": KEYS[0]}}
+    assert listed({"SVC_KEYS": json.dumps(value)}, KEYS[0]) == ["SVC_KEYS: 'laptop'"]
+    value = {"token": LIVE, "laptop": {"team-4711_token": "short"}}
+    assert live_values({"SVC_KEYS": json.dumps(value)}).skipped == ("SVC_KEYS: 'laptop'",)
+
+
+KUBECONFIG = f"""\
+apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority-data: {b64encode(b"certificate-1" * 9).decode()}
+    server: https://k8s-4711-a.example.com:6443
+  name: cluster-4711-a
+contexts:
+- context:
+    cluster: cluster-4711-a
+    user: admin-4711-abc
+  name: admin-4711-abc@cluster-4711-a
+current-context: admin-4711-abc@cluster-4711-a
+kind: Config
+users:
+- name: admin-4711-abc
+  user:
+    client-certificate-data: {b64encode(b"certificate-2" * 9).decode()}
+    client-key-data: {b64encode(private_key(bytes(range(256))).encode()).decode()}
+"""
+
+
+@pytest.mark.parametrize("name", ["KUBE_CONFIG", "KUBE_CREDENTIALS"])
+def test_the_key_in_a_kubeconfig_stops_an_export_and_nothing_else_in_it_does(name):
+    environ = {name: KUBECONFIG}
+    lines = dict(line.strip(" -").split(": ", 1) for line in KUBECONFIG.splitlines() if ": " in line)
+    assert is_found(environ, lines.pop("client-key-data"))
+    listed(environ, "\n".join(lines.values()))  # would raise
+
+
+def test_what_a_netrc_and_a_file_of_profiles_have_besides_their_keys_is_listed():
+    for netrc in (f"machine git-4711.example.com login someone-4711 password {KEYS[0]}\n",
+                  f"machine git-4711.example.com\n  login someone-4711\n  password {KEYS[0]}\n"):
+        environ = {"GIT_CREDENTIALS": netrc}
+        assert is_found(environ, KEYS[0])
+        assert listed(environ, "git-4711.example.com") == ["GIT_CREDENTIALS: 'machine'"]
+        assert listed(environ, "someone-4711") == ["GIT_CREDENTIALS: 'login'"]
+        assert is_found({"NETRC": netrc}, KEYS[0])
+    environ = {"CLOUD_CREDENTIALS": f"# made on 2024-05-16 by ops-4711-team\n[prod-account-01]\n"
+                                    f"secret_access_key = {KEYS[0]}\n# old_access_key = {KEYS[1]}\n"}
+    assert is_found(environ, KEYS[0]) and is_found(environ, KEYS[1])
+    assert listed(environ, "ops-4711-team") == ["CLOUD_CREDENTIALS: 'comment'"]
+    assert listed(environ, "prod-account-01") == ["CLOUD_CREDENTIALS: 'section'"]
+    assert is_found({"CLOUD_CREDENTIALS": f"[{KEYS[0]}]\n# {KEYS[1]}"}, KEYS[1])
 
 
 @pytest.mark.parametrize("value", [

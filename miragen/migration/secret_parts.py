@@ -28,7 +28,8 @@ from urllib.parse import unquote
 _SECRET_NAME = re.compile(
     r"(?:(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|COOKIE)S?|AUTHORIZATION"
     r"|(?:^|_)(?:PASS|PAT|PW|DSN|AUTH|HEADERS?)|_PWD)"
-    r"(?:_(?:V?[0-9]+|RO|RW|B64|BASE64|PROD(?:UCTION)?|LIVE|TEST|STAGING|DEV))?(?:_FILE)?$")
+    r"(?:_(?:V?[0-9]+|RO|RW|B64|BASE64|PROD(?:UCTION)?|LIVE|TEST|STAGING|DEV"
+    r"|DATA|PEM|VALUE|JSON))*(?:_FILE)?$")
 _PUBLIC_KEY = re.compile(r"(?:^|_)PUBLIC_KEYS?(?:_|$)")
 # Any other name with one of these is not searched for, and the answer says so. PATH is
 # no PAT and AUTHOR no AUTH; the socket of an ssh agent opens nothing elsewhere.
@@ -36,7 +37,7 @@ _MAY_BE_SECRET = re.compile(
     r"KEY|TOKEN|SECRET|PASSW|PASSPHRASE|CREDENTIAL|COOKIE|CREDS|SIGNATURE|WEBHOOK|PASS(?:_|$)"
     r"|(?:^|_)(?:AUTH(?!_SOCK)|PAT)(?:_|$)")
 # Names inside a value that say it there as well. Who has the address of a webhook can
-# use it, unless it is one like http://localhost:3000/hook.
+# use it.
 _SIGNATURE = re.compile(r"_SIG(?:NATURE)?$")
 _WEBHOOK = re.compile(r"WEBHOOKS?(?:_UR[IL]S?)?$")
 # Not worth a look when they are next to a secret: half of all conversations have the
@@ -60,12 +61,15 @@ _AROUND = " \t\r\n\"'`{}[]()<>-:"
 # `name: value` or `name=value`, and not the `=` at the end of base64 or `https://`.
 _PAIR = re.compile(r"([\w.-]+)[\"']?\s*(?::(?!//)|=)\s*(?![=\s])(.+)", re.DOTALL)
 _SECTION = re.compile(r"\[[\w .-]{1,40}\]")  # of an INI file
+_NETRC = re.compile(r"(?<!\S)(machine|login|password|account)\s+(\S+)")
 _SCHEME = re.compile(r"(?:Basic|Bearer|Token|ApiKey)\s+(\S.*)", re.IGNORECASE | re.DOTALL)
 
 _LOGIN = re.compile(r"://([^/?#\s]*)@")
 _QUERY = re.compile(r"[?&]([\w.-]+)=([^&#\s\"']+)")
 _ADDRESS = re.compile(r"[a-zA-Z][\w+.-]*://\S+")
 _HOST = re.compile(r"://[^/?#\s|,;&]*")
+_LOCAL = re.compile(r"[a-z][\w+.-]*://(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?"
+                    r"(?:[/?#][\w./?#=&%~+-]*)?", re.IGNORECASE)
 # Some take a token as the user name, and one of these in place of a password.
 _NO_PASSWORD = ("", "x", "X", "x-oauth-basic")
 
@@ -87,6 +91,7 @@ class Part(NamedTuple):
 
     name: str = ""  # inside the value, as the answer may show it
     secret: bool = True  # by its own name, or by the variable's if it has none
+    webhook: bool = False  # then an address that does not look like one is worth a look
 
 
 def _forms(name: str) -> set[str]:
@@ -102,8 +107,11 @@ def _says_secret_inside(name: str, value: Any = None) -> bool:
     """A name in a value. There PWD is a password."""
     if _says_secret("_" + name) or any(_SIGNATURE.search("_" + form) for form in _forms(name)):
         return True
-    return (any(map(_WEBHOOK.search, _forms(name)))
-            and not (isinstance(value, str) and _is_open_address(value)))
+    return _is_webhook(name) and not (isinstance(value, str) and _is_open_address(value))
+
+
+def _is_webhook(name: str) -> bool:
+    return any(map(_WEBHOOK.search, _forms(name)))
 
 
 def _is_harmless(name: str) -> bool:
@@ -149,14 +157,18 @@ class SecretParts:
         self.beside = {name: left for name, texts in self.beside.items() if (left := texts - self.found)}
 
     def _add(self, text: str, part: Part) -> None:
-        if not part.secret and _is_open_address(text):
+        """An address that opens nothing is not worth a look. That of a webhook may have
+        a short key in it, or one in its host, or be public: only this machine's own is
+        left out."""
+        is_open = (part.webhook or not part.secret) and _is_open_address(text)
+        if is_open and (not part.webhook or _LOCAL.fullmatch(text)):
             self._no_secret |= _runs(text)
         elif not _can_be_told(text):
             self.missed.add(part.name)
-        elif part.secret:
+        elif part.secret and not is_open:
             self.found.add(text)
         else:
-            self.beside.setdefault(part.name, set()).add(text)
+            self.beside.setdefault(part.name, set()).add(text.rstrip("/") if is_open else text)
 
     def _value(self, text: str, part: Part) -> None:
         self._add(text, part)
@@ -172,8 +184,8 @@ class SecretParts:
             if (fields := _fields(node)) is not None:
                 for name, value in fields:
                     headers = isinstance(value, dict) and name.lower().endswith("headers")
-                    if value and _says_secret_inside(name, value) and not headers:
-                        self._document(value, Part(_label(name)))
+                    if value and _says_secret_inside(name) and not headers:
+                        self._document(value, Part(_label(name), webhook=_is_webhook(name)))
                     else:
                         waiting += [name, value]
             elif isinstance(node, list):
@@ -183,10 +195,10 @@ class SecretParts:
                     waiting.append(document)
                     continue
                 self._addresses(node, "")
-                for item in _BETWEEN.split(node):
+                for item in _items(node):
                     pair = _PAIR.match(item.strip(_AROUND))
-                    if pair and _says_secret_inside(pair[1], pair[2]):
-                        self._inside(pair[2], Part(_label(pair[1])))
+                    if pair and _says_secret_inside(pair[1]):
+                        self._inside(pair[2], Part(_label(pair[1]), webhook=_is_webhook(pair[1])))
 
     def _addresses(self, text: str, name: str) -> None:
         """What opens an address is a secret, whatever the name says."""
@@ -205,7 +217,8 @@ class SecretParts:
         if "://" in text:
             for inner, value in _QUERY.findall(text):
                 self._names([inner])
-                if _says_secret_inside(inner, value):
+                if _says_secret_inside(inner):
+                    part = Part(name, webhook=_is_webhook(inner))
                     self._add(value, part)
                     self._add(unquote(value), part)
 
@@ -219,12 +232,15 @@ class SecretParts:
                 self.missed.add(part.name)
         rest = _PEM.sub("\n", text)
         items = []
-        for item in _BETWEEN.split(rest):
-            if _SECTION.fullmatch(item.strip()) and not _can_be_told(item.strip(" []")):
-                continue
+        for item in _items(rest):
+            kind = "section" if _SECTION.fullmatch(item.strip()) else ""
             item = item.strip(_AROUND)
+            if item.startswith("#"):
+                kind, item = "comment", item.lstrip("# ")
+            if kind == "section" and not _can_be_told(item):
+                continue
             pair = _PAIR.match(item)
-            items.append((pair[1], pair[2]) if pair else ("", item))
+            items.append((pair[1], pair[2]) if pair else (kind, item))
         for inner, item in self._to_search(items, part):
             for form in {item, unquote(item)}:
                 self._inside(form, inner)
@@ -257,20 +273,22 @@ class SecretParts:
         named = [(name, value) for name, value in named if value]
         self._names(name for name, _ in named)
         if not any(_says_secret_inside(*field) for field in named):
-            return [(above, value) for _, value in named]
+            return [(Part(_label(name) or above.name, webhook=True) if _is_webhook(name) else above, value)
+                    for name, value in named]
         left = []
         for name, value in named:
             texts = value if isinstance(value, list) else [value]
+            webhook = above.webhook or _is_webhook(name)
             if not name:
                 left.append((above, value))
-            elif _says_secret_inside(name, value):
-                left.append((Part(_label(name) or above.name), value))
+            elif _says_secret_inside(name):
+                left.append((Part(_label(name) or above.name, webhook=webhook), value))
             elif _is_harmless(name) and all(isinstance(text, str) for text in texts):
                 for text in texts:
                     self._ordinary(text)
                     self._no_secret |= _runs(text)
             else:
-                left.append((Part(_label(name) or above.name, secret=False), value))
+                left.append((Part(_label(name) or above.name, secret=False, webhook=webhook), value))
         return left
 
     def _names(self, names: Iterable[str]) -> None:
@@ -316,6 +334,13 @@ class SecretParts:
                     self._no_secret.add(run)
 
 
+def _items(text: str) -> list[str]:
+    """What stands between commas or line ends. In a netrc file each name with its value."""
+    if re.search(r"^\s*machine\s", text, re.MULTILINE):
+        text = _NETRC.sub(r"\n\1=\2\n", text)
+    return _BETWEEN.split(text)
+
+
 def _fields(node: Any) -> list[tuple[str, Any]] | None:
     """What has a name in it, also when that is written {"name": "X_KEY", "value": "..."}."""
     if isinstance(node, dict):
@@ -336,9 +361,11 @@ def _is_named(node: Any) -> bool:
 
 
 def _is_open_address(text: str) -> bool:
-    """Nothing in it opens anything: no user, no query and nothing long in its path."""
-    return (_ADDRESS.fullmatch(text) is not None and "?" not in text and "@" not in text
-            and not any(map(_can_be_told, _runs(_HOST.sub(" ", text)))))
+    """Nothing in it that could open something: no user, no query and nothing long in its
+    path. Or it leads to this machine."""
+    return _LOCAL.fullmatch(text) is not None or (
+        _ADDRESS.fullmatch(text) is not None and "?" not in text and "@" not in text
+        and not any(map(_can_be_told, _runs(_HOST.sub(" ", text)))))
 
 
 def _runs(text: str) -> set[str]:
