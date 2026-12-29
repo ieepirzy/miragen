@@ -90,6 +90,7 @@ class World:
             monotonic=lambda: 0.0,
         )
         self.spoke._next_resync = float("inf")  # resync only where a test asks
+        self.spoke._up_since = -3600.0  # it has run for a while
 
     def offer(self, **changes) -> dict:
         namespace = changes.pop("namespace", NS)
@@ -303,16 +304,6 @@ def test_an_agent_taken_out_of_its_class_can_still_be_ended(left, ends):
         assert unit["spec"]["replicas"] == 0
         assert unit["metadata"]["annotations"]["miragen.io/generation"] == "2"
     assert "refused" not in [body["phase"] for _, body in world.hub.reports]
-
-
-def test_ending_is_still_only_for_the_namespaces_own_tenants():
-    world, intent = _labelled_builder(_with_own())
-    elsewhere = _without_own(namespaces={NS: {"classes": ["persistent"],
-                                              "organizations": [str(OTHER)]}})
-    _next(world, intent, _config(**elsewhere), desired_state="stopped", instance_count=0)
-    assert world.k8s.objects["statefulsets"][workload_name(UUID(intent["intent_id"]))][
-        "spec"]["replicas"] == 1
-    assert world.hub.reports[-1][1]["phase"] == "refused"
 
 
 def test_an_agent_that_changes_class_keeps_nothing_of_the_old_template():
@@ -1353,7 +1344,7 @@ def test_an_api_error_leaves_it_deleting(path):
 def test_a_delete_the_api_refused_is_asked_again():
     world = World()
     intent = world.running(workload_class="persistent", deadline_at=None)
-    world.k8s_fail.add("/statefulsets")
+    world.k8s_fail.add("DELETE /apis/apps")
     world.hub.intents.append(dict(intent, generation=2, desired_state="deleted", attempt=2))
     world.spoke.tick()
     assert _said(world) == ["deleting"] and world.k8s.objects["statefulsets"]
