@@ -113,14 +113,14 @@ async def test_more_names_can_be_refused(world):
 async def test_a_refused_name_counts_in_every_way_it_can_be_written(world, form):
     """A Mac keeps "ä" as an "a" and two dots."""
     (world / "tyo\u0308ntekija\u0308t").mkdir()
-    names = ["tyo\u0308ntekija\u0308t/lista.csv", "TYÖNTEKIJÄT.csv", "Työntekijät", "maße.csv", "MASSE.csv", "Клиенты",
-             "mäki", "ma\u0308ki", "m\u1ebfki"]
+    names = ["tyo\u0308ntekija\u0308t/lista.csv", "TYÖNTEKIJÄT.csv", "Työntekijät", "maße.csv", "MASSE.csv", "MAẞE2.csv", "Клиенты",
+             "mäki", "ma\u0308ki", "m\u1ebfki", "ΛΌΓΟΣ", "λόγος", "λόγοσ"]
     for name in names:
         (world / name).write_text("salary 4711\n" * 100)
     (world / "types.py").write_text("4711\n")
-    refuse = [unicodedata.normalize(form, name) for name in ("työ*", "maße*", "клиенты", "m?ki")]
+    refuse = [unicodedata.normalize(form, name) for name in ("työ*", "maße*", "клиенты", "m?ki", "λόγοσ")]
     tools = LocalTools(Config(roots=(world,), refuse=tuple(refuse)), limits=Limits(output_chars=60))
-    assert [(await call(tools, "read", path=name)).status for name in names] == ["denied"] * 9
+    assert [(await call(tools, "read", path=name)).status for name in names] == ["denied"] * len(names)
     assert not set(names) & set((await call(tools, "list", depth=5)).text.replace("/", "\n").split("\n"))
     # As much for a right guess as for a wrong one, and other names are found.
     for guess, found in (("salary 4711", ""), ("salary 4712", ""), ("^4711", "types.py:1:4711")):
@@ -134,6 +134,19 @@ async def test_what_ripgrep_still_finds_in_a_refused_file_is_dropped(world):
     (world / ".\u017f\u017fh/key").write_text("hunter2\n")
     for more in ({}, {"files": True}):
         assert (await call(LocalTools(Config(roots=(world,))), "search", pattern="hunter2", **more)).text == ""
+
+
+@needs_rg
+async def test_a_line_break_in_a_name_does_not_hide_the_refused_folder_before_it(world):
+    folder = world / "\u212aeys"  # the Kelvin sign is a "k" to us, and not to ripgrep
+    folder.mkdir()
+    for file in (folder / "a\nb.csv", world / "c\nd.csv", world / "found.csv"):
+        file.write_text("PIN=4711\n")
+    tools = LocalTools(Config(roots=(world,), refuse=("keys",)))
+    assert (await call(tools, "read", path="\u212aeys/a\nb.csv")).status == "failed"
+    assert (await call(tools, "search", pattern="4711")).text == "found.csv:1:PIN=4711"
+    for more in ({"files": True}, {"files": True, "glob": "*.csv"}):
+        assert (await call(tools, "search", pattern="4711", **more)).text == "found.csv"
 
 
 async def test_a_file_that_becomes_a_link_after_the_check_is_not_followed(world):

@@ -57,6 +57,10 @@ def _folded(name: str) -> str:
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name).casefold())
 
 
+# Letters that upper() and lower() of the others do not give.
+_ALSO = {"ß": "ẞ", "σ": "ς", "Σ": "ς"}
+
+
 def _any_form(char: str) -> str:
     """A letter as ripgrep's globs need it: they know the case of ASCII only,
     and take a `?` for one byte."""
@@ -65,7 +69,7 @@ def _any_form(char: str) -> str:
     if char.isascii():
         return char
     return "{" + ",".join(sorted({unicodedata.normalize(form, one) for form in ("NFC", "NFD")
-                                  for one in (char, char.lower(), char.upper(), char.casefold())})) + "}"
+                                  for one in (char, char.lower(), char.upper(), char.casefold(), _ALSO.get(char, char))})) + "}"
 
 
 class Paths:

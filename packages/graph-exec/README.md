@@ -171,10 +171,28 @@ pip install "graph-exec[mcp] @ git+https://github.com/ieepirzy/miragen#subdirect
 {"mcpServers": {"graph-exec": {"command": "graph-exec-mcp", "args": ["--root", "/path/to/project"]}}}
 ```
 
-Install it outside the folders it reads: an agent that can change the server's own
-files, or its Python, decides what the next start does. It does not start from
-there. "In the folders" below always means those the server reads. If the agent can
-write elsewhere too, above `--root` for example, that is for you to know.
+"In the folders" below always means those the server reads. If the agent can write
+elsewhere too, above `--root` for example, that is for you to know.
+
+Before you switch it on:
+
+- **Install it outside the folders**: an agent that can change the server's own files,
+  or its Python, decides what the next start does. It does not start from there. A
+  root that has the installation in it, such as `~`, does not work: `pipx`, `uv tool`
+  and `pip install --user` all install below it.
+- Start it as `graph-exec-mcp`, not with `python -m` in the project, and keep the
+  project out of `PYTHONPATH`. It refuses to start if Python looks for modules in the
+  folders, but it can only see that when its own are loaded: a file that was put there
+  under the name of one of them runs once.
+- **Copy your harness's read rules into `refuse`** (see below). Secrets are recognised
+  by the names of files and folders only.
+- Set `time_limit_s` below what your harness gives an MCP call. A graph may take 600
+  seconds otherwise, and a node 120. If the harness gives up first, or its HTTP
+  connection drops, nobody gets the result, and the programs may run on until that
+  limit. Patterns that take nearly their 5 seconds each can keep a thread and a core
+  busy for as long.
+- What commands print is kept for seven days or longer, and every server with the same
+  folders and refused names can read it (see "What it writes").
 
 **The harness sees one call.** Its permission rules, its hooks and its log see
 `run_graph` and the graph as text, never the calls inside. A rule like "do not
@@ -183,9 +201,8 @@ read `secrets/`" does not reach them. What is allowed is decided here:
 - Only files below the given folders, links followed first. Files and folders
   that usually hold secrets (`.env`, `*.pem`, `id_rsa*`, `.aws`, `.git`, ...) are
   refused by name; `REFUSED` in `graph_exec/local/paths.py` is the whole list. No
-  such list is complete, and what is in a file is not looked at. Copy your
-  harness's own read rules into `refuse`. Upper and lower case are the same, and so
-  are the two ways to store an `ä`.
+  such list is complete, and what is in a file is not looked at. Upper and lower case
+  are the same, and so are the two ways to store an `ä`.
 - A command runs only if you put it in the configuration file. That file, the log
   and the cache (see below) cannot be in the folders, nor lead through one by a
   link: the server does not start then.
@@ -222,8 +239,11 @@ Before you allow a command:
   refused. Anything else your patterns let through is passed on, absolute paths too.
   `\d` and `\w` also take digits and letters of other scripts: `[0-9]` does not.
 - `read_only = true` lets a command run beside others, and keeps the tool marked as
-  one that only reads. Say it only of a command that changes nothing. The others run
-  one at a time, whichever graph they come from.
+  one that only reads. That is your word, nothing checks it: say it only of a command
+  that changes nothing. The others run one at a time, whichever graph they come from.
+- A model can send a graph again after a failure. The result says first which changes
+  were made, but nothing stops a second one. Do not allow a command that must never
+  run twice.
 
 `--http 127.0.0.1:8765` serves streamable HTTP at `/mcp` instead of stdio, for one
 user. It needs a token of 24 characters or more in `GRAPH_EXEC_TOKEN`
@@ -243,8 +263,11 @@ Known limits:
   searches, the result can hold text from outside the folders. `read` and `list`
   cannot be led out like that.
 - A second name for a refused file (a hard link) is not recognised.
-- `search` leaves out what `.gitignore` and `.ignore` name, and binary files. `list`
-  shows them.
+- `search` leaves out what `.gitignore` and `.ignore` name, binary files, and names with
+  a line break. `list` shows them. For `search`, a `?` in `refuse` is up to six
+  characters: `id?.txt` also hides `id123.txt` from it.
+- The Turkish `ı` is not the same letter as `I`: `kılıç*` in `refuse` does not hold back
+  `KILIÇ.csv`. Write both.
 - At most four graphs run at the same time, and eight searches and commands for all
   of them together. The others wait, and their harness's time runs.
 - When the server is stopped or a call is cancelled, it ends what it started. It

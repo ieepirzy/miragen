@@ -207,8 +207,9 @@ async def search(paths: Paths, rg: str, env: Mapping[str, str], args: Mapping[st
         argv.append("--ignore-case")
     if glob := args.get("glob"):
         argv.append(f"--glob={glob}")
-    # These count more than the glob above, wherever they stand.
-    argv += [f"--iglob=!{name}" for name in paths.refused_globs]
+    # These count more than the glob above, wherever they stand. Nothing with a
+    # line break in its name: we could not tell what is a name in what comes out.
+    argv += [f"--iglob=!{name}" for name in (*paths.refused_globs, "*\n*")]
     argv += ["--regexp", pattern, "--", os.path.join(".", *place.parts)]
     done = await procs.run(argv, cwd=place.root, env=env, keep=keep)
     text = _matches(paths, place.root, done.out, names_only)

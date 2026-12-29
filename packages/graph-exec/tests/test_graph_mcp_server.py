@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import signal
 import socket
 import sys
@@ -46,7 +47,7 @@ def project(tmp_path, monkeypatch):
 def command(project: Path, *more: str) -> StdioServerParameters:
     env = {**os.environ, "XDG_CACHE_HOME": str(project.parent / "cache"), "PYTHONUNBUFFERED": "1"}
     return StdioServerParameters(command=sys.executable, env=env, cwd=project,
-                                 args=["-m", "graph_exec.mcp_server", "--root", str(project), *more])
+                                 args=["-P", "-m", "graph_exec.mcp_server", "--root", str(project), *more])
 
 
 @contextlib.asynccontextmanager
@@ -364,3 +365,32 @@ def test_it_says_why_there_is_no_search(project, monkeypatch, capsys):
 def test_a_server_does_not_run_from_a_folder_it_reads(project):
     with pytest.raises(SystemExit, match="install it outside"):
         main(["--root", str(Path(mcp_server.__file__).parents[1])])
+
+
+@pytest.mark.parametrize("what", ["python", "script", "a link to the script"])
+def test_nor_with_a_python_or_a_script_in_one(project, tmp_path, monkeypatch, what):
+    (there := tmp_path / "outside").write_text("")
+    (ours := project / "bin").symlink_to(there) if "link" in what else (ours := project / "bin").write_text("")
+    monkeypatch.setattr(sys, "argv" if "script" in what else "executable", [str(ours)] if "script" in what else str(ours))
+    with pytest.raises(SystemExit, match=re.escape(f"runs from {ours}, in a folder it reads")):
+        main(["--root", str(project)])
+
+
+@pytest.mark.parametrize("entry", ["", ".", "{project}", "{project}/not/there", "{link}"])
+def test_nor_with_modules_from_one(project, tmp_path, monkeypatch, entry):
+    (link := tmp_path / "link").symlink_to(project)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, "path", [*sys.path, entry.format(project=project, link=link)])
+    with pytest.raises(SystemExit, match="Python looks for modules in .* start graph-exec-mcp, not python -m"):
+        main(["--root", str(project)])
+
+
+async def test_it_starts_beside_a_folder_it_reads(project, tmp_path):
+    """And `python -m` in the project does not: it looks there first."""
+    for more, says in ((["-P"], ""), ([], "Python looks for modules in")):
+        started = command(project)
+        done = await asyncio.create_subprocess_exec(
+            sys.executable, *more, *[arg for arg in started.args if arg != "-P"], cwd=project, env=started.env,
+            stdin=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        said = (await done.communicate())[1].decode()
+        assert (done.returncode, says in said) == (1 if says else 0, True), said

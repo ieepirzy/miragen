@@ -37,7 +37,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from graph_exec import DirSpill, GraphError, GraphResult, Limits, __version__, help_text, input_schema
 from graph_exec.local.config import Config, ConfigError, load
-from graph_exec.local.paths import REFUSED
+from graph_exec.local.paths import REFUSED, Paths
 from graph_exec.local.tools import TOKEN_ENV, LocalTools
 from graph_exec.runner import run_graph
 
@@ -216,6 +216,19 @@ def build(config: Config) -> Service:
     return Service(tools, limits, DirSpill(folder, most_bytes=KEPT_BYTES))
 
 
+def _in_reach(paths: Paths) -> str:
+    """Why the agent could decide what the next start of this server does."""
+    for ours in (__file__, sys.executable, sys.argv[0]):
+        if os.path.lexists(ours) and paths.holds(Path(ours)):
+            return (f"this server runs from {ours}, in a folder it reads, so the agent could "
+                    "change it: install it outside")
+    for folder in sys.path:
+        if paths.holds(Path(folder).absolute() / "x"):
+            return (f"Python looks for modules in {Path(folder).absolute()}, a folder this server reads, so the agent "
+                    "could put its own there: take it out of PYTHONPATH, and start graph-exec-mcp, not python -m")
+    return ""
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="graph-exec-mcp", description=(
         "An MCP server with one tool that runs a graph of calls. It only reads, unless the "
@@ -231,10 +244,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         if asked.root:
             config = Config(**{**vars(config), "roots": tuple(asked.root)})
         service = build(config)
-        for ours in (__file__, sys.executable):
-            if service.tools.paths.holds(Path(ours)):
-                raise ConfigError(f"this server runs from {ours}, in a folder it reads, so the agent could "
-                                  "change it: install it outside")
+        if why := _in_reach(service.tools.paths):
+            raise ConfigError(why)
         if service.tools.no_search:
             print(f"graph-exec-mcp: without search: {service.tools.no_search}", file=sys.stderr)
         if asked.http:
