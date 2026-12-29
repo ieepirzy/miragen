@@ -31,6 +31,13 @@ jobs:
           pip install -e ./packages/grok-build-client -e ./packages/graph-exec
           pip install -e ".[dev,claude-code]"
 
+      # The graph server's file search is ripgrep. Without it, the tests of what
+      # that search may show are skipped, and nobody notices.
+      - name: Install ripgrep
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ripgrep
+
       # Coverage is measured on every leg so the command stays identical
       # across the matrix; only 3.12's reports are published, because the
       # code-health snapshot needs one deterministic source and coverage
