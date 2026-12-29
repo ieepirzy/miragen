@@ -38,15 +38,26 @@ listed in §6, which the spoke's own driver does not have.
      serves, and the hub-requested network labels allowed. A refused
      intent is reported `refused` and acknowledged, so it is not offered
      again, and it is never applied.
+   - **Look at whose the workload is.** The spoke writes the organization's
+     label on everything it makes. Before every order, a start included, it
+     reads what is there under the workload's name: the Job or StatefulSet and
+     the profile's ConfigMap, and the pods too before a stop or a delete. If
+     one of them carries another organization's label, the order is refused and
+     nothing is changed. If the cluster does not answer, the order is not
+     acknowledged but reported with the reason (as `apply_failed`, or as
+     `deleting` once a deletion has begun), and the next offer looks again.
+     This guards against a mistake of the hub. It does not guard against a hub
+     that someone else has taken over: that one can name the right
+     organization.
    - **What the allowlist no longer lets run can still be ended.** A stop or a
-     delete needs a namespace that is served, and a workload that is the
-     intent's organization's own. If the namespace no longer serves that
-     organization, the cluster decides: the Job or StatefulSet and every pod
-     under the workload's name must carry the organization's label, which the
-     spoke wrote when it made them. Otherwise it is refused, and so it is when
-     nothing is there under that name. (Once the labels have said so, they need
-     not be there again: the objects go one by one. A spoke that restarts after
-     the last one has gone does not know this, and refuses.)
+     delete needs a namespace that is served. If the namespace no longer serves
+     the intent's organization, everything found under the workload's name must
+     carry that organization's label, not merely no other one. Otherwise it is
+     refused, and so it is when nothing is there under that name. (Once the
+     labels have said so, they need not be there again: the objects go one by
+     one, the ConfigMap last. A spoke that restarts after that one has gone
+     does not know this, and refuses.) Such a stop only scales down what is
+     there: no profile and no template is written, and nothing is created.
    - **Render it from the spoke's own class template and apply it.** The
      hub sends no pod spec, image, or environment.
    - **Acknowledge** the generation under the lease.
@@ -303,8 +314,19 @@ Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
   `storage_class_name` count only when its volume is first made. An agent
   whose class, label or template is gone can still be stopped and deleted, and
   so can one whose organization is (§2).
-- **`namespaces.<name>`**: `classes` and `organizations`.
-- **`network_label_keys`**.
+- **`namespaces.<name>`**: `classes` and `organizations`. Both must be there.
+
+  **To take an organization off**, remove it from `organizations`, and from
+  the `principals` of every class of its own; `organizations: []` serves nobody
+  any more. Nothing new starts for it then. But nothing stops by itself
+  either: a persistent agent that runs goes on, and still gets its turns and
+  the model tokens for them. The hub can still stop it, and delete it with its
+  volume (§2). So keep the namespace in the file until its workloads are gone:
+  in a namespace that is not named here, the spoke touches nothing, and every
+  stop and delete is refused. At start the spoke logs a warning that names the
+  workloads whose organization is not on the list.
+- **`network_label_keys`**. None may begin with `miragen.io/`: those are the
+  spoke's own.
 - **`poll`**: `interval_seconds`, `max_backoff_seconds`, `claim_limit`.
 - **`heartbeat`** (optional): `interval_seconds` (5 to 300, default 30) and
   `address` (default: the host name).

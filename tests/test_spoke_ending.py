@@ -1,21 +1,41 @@
-"""Who may stop or delete a workload: an organization the namespace serves,
-and one that was taken off the list, for what is its own in the cluster.
-Nobody may end another tenant's workload."""
+"""Whose workload an order may touch. The labels in the cluster are looked at
+for every one: an organization the namespace serves reaches nothing that
+carries another one's label, and one that was taken off the list may still
+stop and delete what carries its own."""
 
 from __future__ import annotations
 
+import logging
 from uuid import UUID, uuid4
 
 import pytest
 
+from miragen.daemon.spawn.kubernetes_workloads import Found
+from miragen.daemon.spoke.config import SpokeConfigInvalid
 from miragen.daemon.spoke.loop import ORGANIZATION_LABEL, workload_name
 from tests.test_kubernetes_workloads import NS
-from tests.test_spoke_earlier_pod import DELETED, STOPPED, _acked, _offer, _reports, _restart
+from tests.test_spoke_earlier_pod import (
+    DELETED,
+    NEXT,
+    STOPPED,
+    _acked,
+    _offer,
+    _reports,
+    _restart,
+)
 from tests.test_spoke_pull_mode import OTHER, TENANT, World, _config
 
 CLASSES = ["ephemeral", "persistent"]
 NOTHING_THERE = ("this namespace does not serve the intent's organization, and nothing is"
                  " there under the workload's name to show whose it is")
+
+
+ANOTHERS = "what is there under the workload's name carries another organization's label"
+
+
+def _serve(world: World, *organizations: UUID) -> None:
+    world.spoke.config = _config(namespaces={NS: {
+        "classes": CLASSES, "organizations": [str(item) for item in organizations]}})
 
 
 def _taken_off(workload_class: str) -> tuple[World, dict, str]:
@@ -26,8 +46,7 @@ def _taken_off(workload_class: str) -> tuple[World, dict, str]:
     intent = world.running(workload_class=workload_class)
     world.spoke.tick()
     assert _reports(world, 1)[-1][0] == "running"
-    world.spoke.config = _config(namespaces={NS: {"classes": CLASSES,
-                                                  "organizations": [str(OTHER)]}})
+    _serve(world, OTHER)
     return world, intent, workload_name(UUID(intent["intent_id"]))
 
 
@@ -147,29 +166,35 @@ def test_an_end_that_a_restarted_spoke_refuses_says_why():
 def test_the_cluster_is_not_asked_about_another_namespace_or_class(changes):
     world, intent, name = _taken_off("persistent")
     before, asked = len(world.timeline), []
-    world.spoke.driver.labels_of = lambda *args: asked.append(args)
+    world.spoke.driver.look = lambda *args, **kwargs: asked.append(args)
     _offer(world, intent, 2, STOPPED, **changes)
     assert _phases(world, 2) == ["refused"] and _untouched(world, name, before)
     assert asked == []
 
 
 @pytest.mark.parametrize("workload_class", CLASSES)
-@pytest.mark.parametrize("fails", ["unit", "pods"])
-def test_a_cluster_that_does_not_answer_is_not_a_refusal(workload_class, fails):
+@pytest.mark.parametrize("fails", ["unit", "pods", "profile"])
+@pytest.mark.parametrize("desired,phase", [(STOPPED, "stopped"), (DELETED, "deleted")])
+@pytest.mark.parametrize("served", [False, True])
+def test_a_cluster_that_does_not_answer_is_not_a_refusal(
+        workload_class, fails, desired, phase, served):
     """A refusal is acknowledged, so the hub would never offer the end again."""
     world, intent, name = _taken_off(workload_class)
+    if served:
+        _serve(world, TENANT)
     kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
     before = len(world.timeline)
-    world.k8s_fail.add("/pods" if fails == "pods" else f"/{kind}")
-    _offer(world, intent, 2, STOPPED)
-    assert "refused" not in _phases(world, 2) and _acked(world) == [(1, 1)]
+    world.k8s_fail.add({"unit": f"/{kind}", "pods": "/pods", "profile": "/configmaps"}[fails])
+    _offer(world, intent, 2, desired)
+    assert _phases(world, 2) == ["apply_failed"] and _acked(world) == [(1, 1)]
+    assert "failed: 500" in world.hub.reports[-1][1]["reason"]
     assert _untouched(world, name, before)
     world.k8s_fail.clear()
-    _offer(world, intent, 2, STOPPED, attempt=2)
+    _offer(world, intent, 2, desired, attempt=2)
     world.k8s.objects["pods"].clear()
-    _offer(world, intent, 2, STOPPED, attempt=3)
+    _offer(world, intent, 2, desired, attempt=3)
     world.spoke.tick()
-    assert _phases(world, 2)[-1] == "stopped"
+    assert _phases(world, 2)[-1] == phase
 
 
 def test_such_an_organization_starts_nothing():
@@ -179,10 +204,213 @@ def test_such_an_organization_starts_nothing():
     assert _phases(world, 2) == ["refused"] and _untouched(world, name, before)
 
 
-def test_the_hubs_labels_do_not_say_whose_a_workload_is():
-    world = World(network_label_keys=[ORGANIZATION_LABEL])
-    intent = world.offer(network_labels={ORGANIZATION_LABEL: OTHER.hex})
+@pytest.mark.parametrize("key", [ORGANIZATION_LABEL, "miragen.io/product", "miragen.io/other"])
+def test_the_hub_cannot_be_let_write_the_spokes_own_labels(key):
+    """They say whose a workload is."""
+    with pytest.raises(SpokeConfigInvalid, match=f"'{key}' is the spoke's own label"):
+        _config(network_label_keys=[key])
+
+
+# -- an organization the namespace serves ----------------------------------------
+
+
+def _objects(world: World, workload_class: str, where: str) -> dict:
+    return world.k8s.objects[{"its pod": "pods", "its profile": "configmaps"}.get(
+        where, "jobs" if workload_class == "ephemeral" else "statefulsets")]
+
+
+@pytest.mark.parametrize("workload_class", CLASSES)
+@pytest.mark.parametrize("desired", [NEXT, STOPPED, DELETED])
+@pytest.mark.parametrize("owner_is_served", [True, False])
+def test_an_order_for_a_served_organization_leaves_anothers_workload_alone(
+        workload_class, desired, owner_is_served):
+    world, intent, name = _taken_off(workload_class)
+    if owner_is_served:
+        _serve(world, OTHER, TENANT)
+    before = len(world.timeline)
+    _offer(world, intent, 2, desired, organization_id=str(OTHER))
     world.spoke.tick()
-    job = world.k8s.objects["jobs"][workload_name(UUID(intent["intent_id"]))]
-    for item in (job, job["spec"]["template"]):
-        assert item["metadata"]["labels"][ORGANIZATION_LABEL] == TENANT.hex
+    assert _phases(world, 2) == ["refused"] and _untouched(world, name, before)
+    assert world.hub.reports[-1][1]["reason"] == ANOTHERS
+
+
+@pytest.mark.parametrize("workload_class", CLASSES)
+@pytest.mark.parametrize("desired,where", [(NEXT, "its profile"), (STOPPED, "its profile"),
+                                           (DELETED, "its profile"), (STOPPED, "its pod"),
+                                           (DELETED, "its pod")])
+def test_one_object_with_anothers_label_is_enough(workload_class, desired, where):
+    """The others are gone already, or carry no label."""
+    world, intent, name = _taken_off(workload_class)
+    for kind, store in world.k8s.objects.items():
+        if store is not _objects(world, workload_class, where):
+            store.clear()
+    before = len(world.timeline)
+    _offer(world, intent, 2, desired, organization_id=str(OTHER))
+    assert _phases(world, 2) == ["refused"]
+    assert not [what for who, what in list(world.timeline)[before:] if who == "k8s"]
+
+
+@pytest.mark.parametrize("workload_class", CLASSES)
+@pytest.mark.parametrize("desired,phase", [(NEXT, "pending"), (STOPPED, "stopped"),
+                                           (DELETED, "deleted")])
+def test_what_carries_no_label_is_a_served_organizations_to_touch(workload_class, desired, phase):
+    world = World()
+    intent = world.running(workload_class=workload_class)
+    world.spoke.tick()
+    for store in world.k8s.objects.values():
+        for thing in store.values():
+            thing["metadata"].get("labels", {}).pop(ORGANIZATION_LABEL, None)
+    for attempt in (1, 2, 3):
+        _offer(world, intent, 2, desired, attempt=attempt)
+        world.spoke.tick()
+        if desired is not NEXT:
+            world.k8s.objects["pods"].clear()
+    assert _acked(world)[-1][0] == 2 and "refused" not in _phases(world, 2)
+    assert phase in _phases(world, 2) or desired is NEXT
+
+
+def test_a_start_does_not_ask_for_the_pods():
+    world = World()
+    world.k8s_fail.add("/pods")
+    intent = world.offer(workload_class="persistent", deadline_at=None)
+    world.spoke.tick()
+    assert workload_name(UUID(intent["intent_id"])) in world.k8s.objects["statefulsets"]
+
+
+@pytest.mark.parametrize("workload_class", CLASSES)
+def test_a_start_that_cannot_look_first_changes_nothing(workload_class):
+    world = World()
+    intent = world.running(workload_class=workload_class)
+    world.spoke.tick()
+    before = len(world.timeline)
+    world.k8s_fail.add("GET /api/v1/namespaces/" + NS + "/configmaps")
+    _offer(world, intent, 2, NEXT)
+    assert _phases(world, 2) == ["apply_failed"] and _acked(world) == [(1, 1)]
+    assert _untouched(world, workload_name(UUID(intent["intent_id"])), before)
+
+
+def test_the_log_names_the_object_and_the_hub_does_not_hear_of_it(caplog):
+    world, intent, name = _taken_off("persistent")
+    with caplog.at_level(logging.WARNING):
+        _offer(world, intent, 2, STOPPED, organization_id=str(OTHER))
+    assert f"statefulsets/{name} ({TENANT.hex})" in caplog.text
+    assert TENANT.hex not in str(world.hub.reports[-1]) and name not in (
+        world.hub.reports[-1][1]["reason"])
+
+
+# -- an organization that was taken off ------------------------------------------
+
+
+def test_what_was_shown_in_one_namespace_does_not_count_in_another():
+    world, intent, name = _taken_off("ephemeral")
+    world.spoke.config = _config(namespaces={space: {
+        "classes": CLASSES, "organizations": [str(OTHER)]} for space in (NS, "agents-other")})
+    look = world.spoke.driver.look
+    world.spoke.driver.look = lambda namespace, *args, **kwargs: (
+        look(namespace, *args, **kwargs) if namespace == NS else Found("jobs", name))
+    world.k8s.pods_linger = False
+    _offer(world, intent, 2, STOPPED)
+    world.k8s.objects["pods"].clear()
+    _offer(world, intent, 2, STOPPED, attempt=2)
+    assert _phases(world, 2) == ["stopped"]
+    _offer(world, intent, 3, STOPPED, namespace="agents-other")
+    assert _phases(world, 3) == ["refused"]
+    assert world.hub.reports[-1][1]["reason"] == NOTHING_THERE
+
+
+@pytest.mark.parametrize("cause", ["the volume was not deleted", "a person deleted the unit"])
+def test_a_deletion_that_was_half_done_is_finished_after_a_restart(cause):
+    """The profile is deleted last, so it still says whose the rest is."""
+    world, intent, name = _taken_off("persistent")
+    volumes = world.k8s.objects["persistentvolumeclaims"]
+    volumes[f"state-{name}-0"] = {"metadata": {"name": f"state-{name}-0", "uid": "volume-1"}}
+    if cause == "the volume was not deleted":
+        world.k8s_fail.add("DELETE /api/v1/namespaces/" + NS + "/persistentvolumeclaims")
+        _offer(world, intent, 2, DELETED)
+        world.k8s_fail.clear()
+    else:
+        world.k8s.objects["statefulsets"].clear()
+    world.k8s.objects["pods"].clear()
+    assert world.k8s.objects["statefulsets"] == {} and volumes
+    _restart(world)
+    _offer(world, intent, 2, DELETED, attempt=2)
+    world.spoke.tick()
+    assert _phases(world, 2)[-1] == "deleted" and _acked(world)[-1] == (2, 2)
+    assert volumes == {} and world.k8s.objects["configmaps"] == {}
+
+
+def test_a_stop_only_scales_down():
+    """What the hub sends for an organization that is not served is not written."""
+    world, intent, name = _taken_off("persistent")
+    (profile,) = world.k8s.objects["configmaps"].values()
+    unit = world.k8s.objects["statefulsets"][name]
+    was = (dict(profile["data"]), str(unit["spec"]["template"]))
+    before = len(world.timeline)
+    _offer(world, intent, 2, STOPPED, profile_yaml="name: changed\n")
+    (profile,) = world.k8s.objects["configmaps"].values()
+    unit = world.k8s.objects["statefulsets"][name]
+    assert (dict(profile["data"]), str(unit["spec"]["template"])) == was
+    assert unit["spec"]["replicas"] == 0
+    writes = [what for who, what in list(world.timeline)[before:] if who == "k8s"]
+    assert writes == [f"PATCH /apis/apps/v1/namespaces/{NS}/statefulsets/{name}"]
+
+
+def test_a_stop_after_the_delete_makes_nothing():
+    world, intent, _ = _taken_off("persistent")
+    world.k8s.pods_linger = False
+    _offer(world, intent, 2, DELETED)
+    world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert _phases(world, 2)[-1] == "deleted"
+    _offer(world, intent, 3, STOPPED)
+    assert world.k8s.objects["statefulsets"] == world.k8s.objects["configmaps"] == {}
+    assert "refused" not in _phases(world, 3)
+
+
+@pytest.mark.parametrize("workload_class", CLASSES)
+def test_what_another_organization_made_during_the_deletion_stays(workload_class):
+    world, intent, name = _taken_off(workload_class)
+    _offer(world, intent, 2, DELETED)
+    units = _objects(world, workload_class, "the unit")
+    assert name not in units
+    world.k8s.objects["pods"].clear()
+    units[name] = {"metadata": {"name": name, "uid": "new", "labels": {
+        ORGANIZATION_LABEL: OTHER.hex}}, "spec": {"replicas": 1, "template": {"spec": {
+            "containers": [{}]}}}}
+    world.spoke.tick()
+    world.spoke.tick()
+    _offer(world, intent, 2, DELETED, attempt=2)
+    assert name in units and "deleted" not in _phases(world, 2)
+    assert "lacks its label" in world.hub.reports[-1][1]["reason"]
+
+
+# -- the operator's file ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("body", [{}, {"organizations": None}, {"organizations": str(TENANT)}])
+def test_a_namespace_must_say_whom_it_serves(body):
+    with pytest.raises(SpokeConfigInvalid, match="organizations must be a list"):
+        _config(namespaces={NS: {"classes": CLASSES, **body}})
+
+
+def test_the_last_organization_can_be_taken_off_and_its_agent_ended(caplog):
+    world, intent, name = _taken_off("persistent")
+    _serve(world)
+    with caplog.at_level(logging.WARNING):
+        world.spoke.recover()
+    assert f"{NS} serves no organization any more" in caplog.text
+    assert f"{name} ({TENANT})" in caplog.text
+    _offer(world, intent, 2, NEXT)
+    assert _phases(world, 2) == ["refused"]
+    _offer(world, intent, 3, DELETED)
+    world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert _phases(world, 3)[-1] == "deleted"
+
+
+def test_a_start_says_nothing_of_the_organizations_when_all_are_served(caplog):
+    world = World()
+    world.running(workload_class="persistent")
+    with caplog.at_level(logging.WARNING):
+        _restart(world)
+    assert "no longer serves" not in caplog.text and "any more" not in caplog.text

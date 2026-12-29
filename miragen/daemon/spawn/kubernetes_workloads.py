@@ -176,6 +176,38 @@ class WorkloadStatus:
 
 
 @dataclass(frozen=True)
+class Found:
+    """What the cluster has under a workload's name, whoever owns it. A pod
+    stays in the list while it shuts down, and for as long as its node does
+    not answer."""
+
+    kind: str
+    name: str
+    unit: dict | None = None     # the Job or StatefulSet
+    profile: dict | None = None  # the profile's ConfigMap, which is deleted last
+    pods: Sequence[dict] = ()
+
+    @property
+    def uid(self) -> str | None:
+        return self.unit["metadata"]["uid"] if self.unit is not None else None
+
+    @property
+    def left(self) -> str | None:
+        """What a deletion waits for, in words, None for nothing."""
+        if self.pods:
+            return _waiting_for(self.pods)
+        return f"waiting for {self.kind}/{self.name} to go" if self.unit is not None else None
+
+    def label(self, key: str) -> dict[str, str | None]:
+        """The label's value on each object that is there."""
+        found = {f"{self.kind}/{self.name}": self.unit,
+                 f"configmaps/{profile_configmap_name(self.name)}": self.profile,
+                 **{f"pods/{pod['metadata']['name']}": pod for pod in self.pods}}
+        return {what: (item["metadata"].get("labels") or {}).get(key)
+                for what, item in found.items() if item is not None}
+
+
+@dataclass(frozen=True)
 class ManagedWorkload:
     name: str
     namespace: str
@@ -559,8 +591,9 @@ class KubernetesWorkloadDriver:
 
     def stop_as_it_is(self, namespace: str, name: str, generation: int,
                       annotations: Mapping[str, str]) -> None:
-        """Stop a persistent workload whose template is no longer known: no
-        pod, and everything else left as it was."""
+        """Stop a persistent workload whose template is no longer known, or
+        whose organization is no longer served: no pod, and everything else
+        left as it was."""
         existing = self._get(namespace, "statefulsets", name)
         if existing is None:
             return
@@ -583,32 +616,11 @@ class KubernetesWorkloadDriver:
     def _pods(self, namespace: str, name: str) -> list[dict]:
         return self._list(namespace, "pods", f"{WORKLOAD_LABEL}={name}")
 
-    def left_of(self, namespace: str, name: str,
-                workload_class: str) -> tuple[str | None, str | None]:
-        """What a workload that was deleted still has in the cluster: its Job's
-        or StatefulSet's uid, and what to wait for, in words. (None, None) when
-        nothing is left.
-
-        Everything with the workload's name or label counts, whoever owns it: a
-        name that was deleted never comes back, so whatever has it is to go. A
-        pod stays in the list while it shuts down, and for as long as its node
-        does not answer."""
+    def look(self, namespace: str, name: str, workload_class: str, *, pods: bool = True) -> Found:
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
-        unit = self._get(namespace, kind, name)
-        pods = self._pods(namespace, name)
-        uid = unit["metadata"]["uid"] if unit is not None else None
-        if pods:
-            return uid, _waiting_for(pods)
-        return uid, f"waiting for {kind}/{name} to go" if unit is not None else None
-
-    def labels_of(self, namespace: str, name: str, workload_class: str) -> list[dict[str, str]]:
-        """The labels of what the cluster has under a workload's name: its Job
-        or StatefulSet, and every pod. Empty when it has none of them."""
-        kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
-        unit = self._get(namespace, kind, name)
-        found = [] if unit is None else [unit]
-        return [dict(item["metadata"].get("labels") or {})
-                for item in found + self._pods(namespace, name)]
+        return Found(kind, name, unit=self._get(namespace, kind, name),
+                     profile=self._get(namespace, "configmaps", profile_configmap_name(name)),
+                     pods=self._pods(namespace, name) if pods else ())
 
     def live_pods(self, namespace: str, name: str) -> tuple[str, ...]:
         """The workload's pods that have not ended, by name, whichever Job
@@ -707,7 +719,10 @@ class KubernetesWorkloadDriver:
         """The agent API guard the spoke set, read back from the unit's own
         spec, so a restarted spoke can still reach agents it started."""
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
-        unit = self._get(namespace, kind, name)
+        return self.token_of(self._get(namespace, kind, name))
+
+    @staticmethod
+    def token_of(unit: dict | None) -> str | None:
         if unit is None:
             return None
         spec = unit["spec"]["template"]["spec"]

@@ -99,6 +99,7 @@ from uuid import UUID
 
 from miragen.daemon.spawn.base import SpawnOperationFailed
 from miragen.daemon.spawn.kubernetes_workloads import (
+    Found,
     KubernetesWorkloadDriver,
     Workload,
     WorkloadStatus,
@@ -447,7 +448,10 @@ class Spoke:
         and annotations. Event cursors are not recovered (see the design
         note): a run's relay restarts only when the hub delivers to it again."""
         for namespace, policy in self.config.namespaces.items():
-            unpinned = []
+            unpinned, unserved = [], []
+            if not policy.organizations:
+                logger.warning("%s serves no organization any more: nothing new starts there",
+                               namespace)
             for item in self.driver.list_managed(namespace):
                 try:
                     intent_id = UUID(item.annotations[INTENT_ANNOTATION])
@@ -477,11 +481,18 @@ class Spoke:
                 if policy.runtime_class is not None and self.driver.runtime_class(
                         namespace, item.name, item.workload_class) != policy.runtime_class:
                     unpinned.append(item.name)
+                if organization_id not in policy.organizations:
+                    unserved.append(f"{item.name} ({organization_id})")
             if unpinned:
                 logger.warning(
                     "%s: %s do not run under RuntimeClass '%s', which the namespace requires;"
                     " they get no work until they are applied again",
                     namespace, ", ".join(sorted(unpinned)), policy.runtime_class)
+            if unserved:
+                logger.warning(
+                    "%s: %s belong to organizations it no longer serves; they stay as they are,"
+                    " turns included, until the hub stops or deletes them",
+                    namespace, ", ".join(sorted(unserved)))
         self.resync_open_runs()
 
     def resync_open_runs(self) -> None:
@@ -837,13 +848,12 @@ class Spoke:
         """The pod's labels, or why not. The hub repeats an intent's network
         labels on every generation, so one that ends a workload may carry a
         label this spoke no longer allows. It is left out, and ends it still."""
-        own = {
+        labels = {
             INTENT_LABEL: intent.intent_id.hex,
             ORGANIZATION_LABEL: intent.organization_id.hex,
         }
         if _LABEL_VALUE.fullmatch(intent.product) and len(intent.product) <= 63:
-            own[PRODUCT_LABEL] = intent.product
-        labels = {}
+            labels[PRODUCT_LABEL] = intent.product
         allowed = self.config.label_keys_for(
             intent.workload_class, intent.organization_id, intent.principal)
         for key, value in intent.network_labels.items():
@@ -854,22 +864,33 @@ class Spoke:
             if not _LABEL_VALUE.fullmatch(value) or len(value) > 63:
                 return f"network label '{key}' has an invalid value"
             labels[key] = value
-        # Last: whose a workload is, the hub's labels never decide (`_not_theirs`).
-        return {**labels, **own}
+        return labels
 
-    def _not_theirs(self, intent: ClaimedIntent) -> str | None:
-        """Why the workload is not the intent's organization's. It is, None,
-        when everything the cluster has under its name says so. When nothing
-        is left, what it said before counts: an end takes several looks."""
+    def _not_theirs(self, intent: ClaimedIntent, found: Found) -> str | None:
+        """Why the intent's organization may not touch what was found, None
+        when it may: a mistake of the hub must not reach what is another
+        organization's. One that is served may have whatever does not carry
+        another's label. Of one that is not, everything must carry its own.
+        When nothing is left, what was found before counts: an end takes
+        several looks."""
+        own, labels = intent.organization_id.hex, found.label(ORGANIZATION_LABEL)
+        served = self.config.serves(intent.namespace, intent.organization_id)
+        wrong = {what: label for what, label in labels.items()
+                 if label != own and not (served and label is None)}
+        if wrong:
+            logger.warning("intent %s is for organization %s, but the cluster has %s",
+                           intent.intent_id, own, ", ".join(
+                               f"{what} ({label or 'no label'})" for what, label in wrong.items()))
+        if served:
+            return ("what is there under the workload's name carries another"
+                    " organization's label") if wrong else None
         workload = (intent.namespace, intent.organization_id, intent.intent_id)
-        found = self.driver.labels_of(intent.namespace, workload_name(intent.intent_id),
-                                      intent.workload_class)
-        if not found:
-            return None if workload in self._theirs else (
-                ", and nothing is there under the workload's name to show whose it is")
-        if any(labels.get(ORGANIZATION_LABEL) != intent.organization_id.hex for labels in found):
-            return ", and what is there under the workload's name lacks its label"
-        self._theirs.add(workload)
+        if labels and not wrong:
+            self._theirs.add(workload)
+        if wrong or workload not in self._theirs:
+            return "this namespace does not serve the intent's organization, and " + (
+                "what is there under the workload's name lacks its label" if wrong
+                else "nothing is there under the workload's name to show whose it is")
         return None
 
     def _apply_failed(self, intent: ClaimedIntent, reason: str) -> None:
@@ -894,12 +915,12 @@ class Spoke:
             self._apply_failed(intent, reason)
             wait.told = True
 
-    def _end(self, intent: ClaimedIntent, name: str, earlier: TrackedWorkload | None) -> None:
+    def _end(self, intent: ClaimedIntent, name: str, earlier: TrackedWorkload | None,
+             uid: str | None) -> None:
         """Stop an ephemeral workload. Nothing of it stays."""
         if not self._drain_runs(intent.intent_id):
             return  # not acknowledged: the hub offers it again
         try:
-            uid, _ = self.driver.left_of(intent.namespace, name, intent.workload_class)
             self.driver.delete(intent.namespace, name, intent.workload_class)
         except SpawnOperationFailed as exc:
             self._apply_failed(intent, str(exc))
@@ -954,22 +975,37 @@ class Spoke:
             reason = self.config.allows(intent.namespace, intent.workload_class,
                                         intent.organization_id, intent.principal)
         else:
-            reason = self.config.allows_ending(
-                intent.namespace, intent.workload_class, intent.organization_id,
-                functools.partial(self._not_theirs, intent))
+            reason = self.config.allows_ending(intent.namespace, intent.workload_class)
+        name = workload_name(intent.intent_id)
+        deletion = self.deletions.get(intent.intent_id)
+        if reason is None and deletion is not None and intent.desired_state == "deleted" and (
+                deletion.intent.organization_id == intent.organization_id):
+            deletion.intent = intent  # offered again: under its new lease
+            self._carry_on(deletion, offered=True)
+            return
+        if reason is None:
+            try:
+                # A start touches no pod, so it does not ask for them.
+                found = self.driver.look(intent.namespace, name, intent.workload_class,
+                                         pods=not running)
+            except SpawnOperationFailed as exc:
+                self._apply_failed(intent, str(exc))
+                return
+            reason = self._not_theirs(intent, found)
         if reason is not None:
             self._refuse(intent, reason)
             return
         if intent.workload_class == "persistent" and intent.instance_count > 1:
             self._refuse(intent, "a persistent workload runs at most one instance")
             return
+        # Without a template it is only stopped, as it is.
         template = self.config.template_for(
-            intent.workload_class, intent.organization_id, intent.principal)
+            intent.workload_class, intent.organization_id, intent.principal
+        ) if self.config.serves(intent.namespace, intent.organization_id) else None
         labels = self._labels(intent, running=running)
         if isinstance(labels, str):
             self._refuse(intent, labels)
             return
-        name = workload_name(intent.intent_id)
         ephemeral = intent.workload_class == "ephemeral"
         earlier = self.workloads.get(intent.intent_id) if ephemeral else None
 
@@ -977,13 +1013,12 @@ class Spoke:
             if not self._drain_runs(intent.intent_id):
                 return  # not acknowledged: the hub offers it again
             self.workloads.pop(intent.intent_id, None)
-            deletion = self.deletions.setdefault(intent.intent_id, Deletion(intent))
-            deletion.intent = intent  # offered again: under its new lease
+            deletion = self.deletions[intent.intent_id] = Deletion(intent)
             self._carry_on(deletion, offered=True)
             return
         self.deletions.pop(intent.intent_id, None)
         if ephemeral and not running:
-            self._end(intent, name, earlier)
+            self._end(intent, name, earlier, found.uid)
             return
         if earlier is not None and earlier.generation == intent.generation:
             # Offered again, because it was not acknowledged. It is started only
@@ -1007,10 +1042,7 @@ class Spoke:
             ATTEMPT_ANNOTATION: str(intent.attempt),
             PRINCIPAL_ANNOTATION: intent.principal,
         }
-        token = (
-            self.driver.internal_token(intent.namespace, name, intent.workload_class)
-            or self.new_token()
-        )
+        token = self.driver.token_of(found.unit) or self.new_token()
         workload = template and Workload(
             name=name,
             namespace=intent.namespace,
@@ -1094,16 +1126,20 @@ class Spoke:
     def _left(self, deletion: Deletion) -> str | None:
         """What is left of the workload, None for nothing. The look that asks
         for the delete never answers None: a controller may still make a pod,
-        from what it knew before, so a later one decides."""
+        from what it knew before, so a later one decides. Everything with the
+        workload's name or label counts: a deleted name never comes back."""
         intent = deletion.intent
         name = workload_name(intent.intent_id)
-        uid, left = self.driver.left_of(intent.namespace, name, intent.workload_class)
-        if not deletion.asked or uid not in (None, deletion.unit_uid):
+        found = self.driver.look(intent.namespace, name, intent.workload_class)
+        if not deletion.asked or found.uid not in (None, deletion.unit_uid):
             # The first time, and when someone made it again since.
+            reason = self._not_theirs(intent, found)
+            if reason is not None:
+                return reason
             self.driver.delete(intent.namespace, name, intent.workload_class, volumes=True)
-            deletion.asked, deletion.unit_uid = True, uid
-            return left or "looking once more"
-        return left
+            deletion.asked, deletion.unit_uid = True, found.uid
+            return found.left or "looking once more"
+        return found.left
 
     # -- watching ---------------------------------------------------------------
 

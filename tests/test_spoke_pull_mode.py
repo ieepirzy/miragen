@@ -1343,7 +1343,7 @@ def test_an_api_error_leaves_it_deleting(path):
 def test_a_delete_the_api_refused_is_asked_again():
     world = World()
     intent = world.running(workload_class="persistent", deadline_at=None)
-    world.k8s_fail.add("/statefulsets")
+    world.k8s_fail.add("DELETE /apis/apps")
     world.hub.intents.append(dict(intent, generation=2, desired_state="deleted", attempt=2))
     world.spoke.tick()
     assert _said(world) == ["deleting"] and world.k8s.objects["statefulsets"]

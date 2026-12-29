@@ -6,6 +6,7 @@ from __future__ import annotations
 import pytest
 
 from miragen.daemon.spoke.loop import _LOOK_AGAIN_SECONDS
+from tests.test_kubernetes_workloads import NS
 from tests.test_spoke_earlier_pod import (
     NEXT,
     RUNNING,
@@ -196,7 +197,7 @@ def test_a_job_that_was_there_again_meanwhile_starts_the_time_anew():
 def test_the_first_generation_is_not_absent_at_once_when_the_next_ones_start_failed():
     """The failed start had deleted its Job a moment ago."""
     world, intent, now = _never_seen()
-    world.k8s_fail.add("/configmaps")
+    world.k8s_fail.add(f"POST /api/v1/namespaces/{NS}/configmaps")
     _offer(world, intent, 2, NEXT)
     world.k8s_fail.clear()
     world.spoke.tick()

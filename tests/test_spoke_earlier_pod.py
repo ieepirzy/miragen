@@ -15,6 +15,7 @@ from miragen.daemon.spawn.kubernetes_workloads import WORKLOAD_LABEL
 from miragen.daemon.spoke.agents import AgentClient
 from miragen.daemon.spoke.hub import HubUnavailable
 from miragen.daemon.spoke.loop import Spoke, workload_name
+from tests.test_kubernetes_workloads import NS
 from tests.test_spoke_pull_mode import SlowAgents, World
 
 RUNNING = {"running": {"startedAt": "2026-10-23T10:00:00Z"}}
@@ -337,7 +338,7 @@ def test_a_start_still_looks_for_the_first_ones_pod_when_the_job_is_gone(second)
     intent = world.offer()
     world.spoke.tick()
     if second == "failed to start":
-        world.k8s_fail.add("/configmaps")
+        world.k8s_fail.add(f"POST /api/v1/namespaces/{NS}/configmaps")
     _offer(world, intent, 2, NEXT if second == "failed to start" else STOPPED)
     world.k8s_fail.clear()
     assert world.k8s.objects["jobs"] == {} and _acked(world) == [(1, 1)]
