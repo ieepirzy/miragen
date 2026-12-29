@@ -24,6 +24,7 @@ ISSUER = "urn:example:workload"
 AUDIENCE = "memory"
 TENANT = "acme"
 AGENT = "agent.acme.profile.engineer"
+READER = "agent.acme.profile.reader"
 JWKS_URL = "https://issuer.example/workload-jwks.json"
 KID = "k1"
 
@@ -193,11 +194,22 @@ def test_half_configuration_refuses_to_start(missing):
     {"MCP_RUN_TOKEN_AGENTS": "agent.other.profile.engineer"},
     {"MCP_RUN_TOKEN_AGENTS": "agent.acme.engineer"},
     {"MCP_RUN_TOKEN_AGENTS": "*"},
+    {"MCP_RUN_TOKEN_READ_ONLY_AGENTS": "agent.other.profile.reader"},
+    {"MCP_RUN_TOKEN_READ_ONLY_AGENTS": "*"},
+    {"MCP_RUN_TOKEN_READ_ONLY_AGENTS": AGENT},  # in both lists
     {"MCP_RUN_TOKEN_JWKS_ALLOW_HTTP": "maybe"},
 ])
 def test_bad_settings_refuse_to_start(override):
     with pytest.raises(BridgeOAuthConfigError):
         bridge_run_tokens_from_env({**FULL_ENV, **override})
+
+
+def test_read_only_agents_are_a_list_of_their_own():
+    both = bridge_run_tokens_from_env({**FULL_ENV, "MCP_RUN_TOKEN_READ_ONLY_AGENTS": READER})
+    assert READER not in both.agents and both.read_only_agents == {READER}
+    alone = bridge_run_tokens_from_env(
+        {**FULL_ENV, "MCP_RUN_TOKEN_AGENTS": "", "MCP_RUN_TOKEN_READ_ONLY_AGENTS": READER})
+    assert alone.agents == frozenset() and alone.read_only_agents == {READER}
 
 
 def test_plain_http_jwks_only_with_the_explicit_opt_in():
@@ -248,7 +260,7 @@ def test_bridge_status_names_the_verified_caller(tmp_path):
         assert res.status_code == 200
         status = json.loads(res.json()["result"]["content"][0]["text"])
         assert status["caller"] == {"kind": "run_token", "principal": AGENT, "run_id": "run-123",
-                                    "originator": "oidc:person-1", "root": None}
+                                    "originator": "oidc:person-1", "root": None, "read_only": False}
         assert status["principal"] == "assistant"  # the daemon's memory principal
 
 
@@ -320,6 +332,94 @@ async def test_a_run_token_cannot_inspect_a_local_checkout(tmp_path, monkeypatch
     # ephemeral backend does not implement).
     assert inspected and allowed != refused
     assert allowed["http_status"] == 404 and "resources/lookup" in allowed["detail"]
+
+
+def _rpc(client, token, method, **params):
+    res = client.post("/mcp", headers=_bearer(token),
+                      json={"jsonrpc": "2.0", "id": 4, "method": method, "params": params})
+    assert res.status_code == 200, res.text
+    return res.json()["result"]
+
+
+def test_a_read_only_agent_reads_the_store_and_reaches_no_other_tool(tmp_path):
+    h = Harness(tmp_path)
+    settings = _settings(read_only_agents=frozenset({READER}))
+    app = create_app(None, token="secret", sessions=h.plane, bridge_oauth=None,
+                     bridge_run_tokens=_verifier(settings=settings))
+    reader, writer = _token(sub=READER, act={"sub": READER}), _token()
+    with TestClient(app) as client:
+        every = {t["name"] for t in _rpc(client, writer, "tools/list")["tools"]}
+        # Written out: a tool added to the list has to be added here as well.
+        reads = {"store_get_artifact", "store_lineage", "store_list_namespaces",
+                 "store_run_tree", "store_search"}
+        assert {t["name"] for t in _rpc(client, reader, "tools/list")["tools"]} == reads
+        assert reads < every
+
+        # Refused by the server, though the agent was never shown the tool.
+        for name in sorted(every - reads) + ["no_such_tool"]:
+            refused = _rpc(client, reader, "tools/call", name=name, arguments={})
+            assert refused["isError"] is True, name
+            assert "may only read" in refused["content"][0]["text"], name
+
+        # A whole valid write, by both: only the writer's reaches the store.
+        write = {"name": "store_open_run", "arguments": {"task": "t", "project": "github.com/org/repo"}}
+        assert _rpc(client, reader, "tools/call", **write)["isError"] is True
+        assert h.fake_store.runs == {}
+        assert _rpc(client, writer, "tools/call", **write)["isError"] is False
+        assert len(h.fake_store.runs) == 1
+
+        found = _rpc(client, reader, "tools/call", name="store_search", arguments={"q": "x"})
+        assert found["isError"] is False
+        # The same connection's next caller is judged on its own token.
+        assert {t["name"] for t in _rpc(client, writer, "tools/list")["tools"]} == every
+
+
+@pytest.mark.parametrize("bad", ["", "..", "x", "../../x/y", "{id}/../../x", "{id}?a=b", "{id}#a",
+                                 "{id}/tree", "{id}\n", "%2e%2e", " {id}"])
+def test_an_id_that_is_no_uuid_never_reaches_the_store(tmp_path, bad):
+    h = Harness(tmp_path)
+    settings = _settings(read_only_agents=frozenset({READER}))
+    app = create_app(None, token="secret", sessions=h.plane, bridge_oauth=None,
+                     bridge_run_tokens=_verifier(settings=settings))
+    good = "00000000-0000-4000-8000-000000000001"
+    calls = [("store_get_artifact", "artifact_id"), ("store_lineage", "artifact_id"),
+             ("store_run_tree", "run_id")]
+    with TestClient(app) as client:
+        for token in (_token(sub=READER, act={"sub": READER}), _token()):
+            for tool, name in calls:
+                h.fake_store.requests.clear()
+                result = _rpc(client, token, "tools/call", name=tool,
+                              arguments={name: bad.replace("{id}", good)})
+                assert json.loads(result["content"][0]["text"])["status"] == "rejected", tool
+                assert h.fake_store.requests == [], tool
+                _rpc(client, token, "tools/call", name=tool, arguments={name: good})
+                [(method, path)] = h.fake_store.requests
+                assert method == "GET" and path.startswith("/v0/") and good in path, tool
+
+
+async def test_every_store_path_checks_what_goes_into_it(tmp_path):
+    from miragen.daemon.sessions.store import StoreInvalidId
+
+    store = Harness(tmp_path).plane.store
+    for call in (store.close_run("../x", "failed"), store.get_run("../x"), store.run_tree("../x"),
+                 store.supersede_artifact("../x"), store.get_artifact("../x"),
+                 store.lineage("../x"), store.namespace_artifacts("../x")):
+        with pytest.raises(StoreInvalidId):
+            await call
+
+
+def test_a_read_only_list_needs_a_guarded_mount(tmp_path):
+    verifier = _verifier(settings=_settings(read_only_agents=frozenset({READER})))
+    with pytest.raises(BridgeOAuthConfigError, match="READ_ONLY"):
+        create_app(None, token="", sessions=Harness(tmp_path).plane, bridge_oauth=None,
+                   bridge_run_tokens=verifier)
+
+
+def test_a_token_cannot_say_that_it_may_write(tmp_path):
+    verifier = _verifier(settings=_settings(read_only_agents=frozenset({READER})))
+    caller = verifier.caller(_token(sub=READER, act={"sub": READER}, read_only=False))
+    assert caller is not None and caller.read_only is True
+    assert verifier.caller(_token(read_only=True)).read_only is False
 
 
 def test_run_tokens_off_by_default(tmp_path):

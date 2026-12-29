@@ -3,6 +3,7 @@ callers of the API; they name files and settings, never content."""
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 
 
@@ -47,3 +48,8 @@ def quoted(names: Sequence[str], *, most: int = 5, longest: int = 60) -> str:
     shown = [ascii(name if len(name) <= longest else name[:longest] + "...")
              for name in names[:most]]
     return ", ".join(shown) + (f" and {len(names) - most} more" if len(names) > most else "")
+
+
+def in_time(deadline: float, what: str) -> None:
+    if time.monotonic() >= deadline:
+        raise CannotCarry(f"{what} took too long")

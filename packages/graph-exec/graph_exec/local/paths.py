@@ -1,0 +1,176 @@
+"""Which files the tools may touch.
+
+A path is resolved first, symbolic links included, and then has to lie inside
+one of the roots and to have no refused name in it. It is opened one component
+at a time without following links, so a link that is put there in between does
+not lead out either. ripgrep opens files by itself; it is given the resolved
+path, and that last step does not hold for it.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import stat
+import unicodedata
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+# Names that often hold secrets, and git's own folders: their config can hold a
+# token in a remote's address. Any file or folder with such a name is refused,
+# with all that is in it. `*` and `?` as in a shell, in any case.
+REFUSED = (
+    "*.git", ".git-credentials", ".gitconfig", ".env*", "*.env", "*.pem", "*.pem.*", "*.pem~",
+    "*.key", "*.key.*", "*.key~", "*.p8", "*.p12", "*.pfx", "*.jks", "*.kdbx", "id_rsa*",
+    "id_ed25519*", "id_ecdsa*", "id_dsa*", ".ssh", ".gnupg", ".aws", ".azure", ".kube", "kubeconfig*",
+    "*.kubeconfig", ".docker", ".dockercfg", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".htpasswd",
+    "credentials", "credentials.json", ".credentials.json", "application_default_credentials.json",
+    "service-account*.json", "auth.json", "secrets.json", "secrets.toml", "secrets.y*ml", "*.tfstate",
+    "*.tfstate.*", "*.tfvars", "*.tfvars.json", ".vault-token",
+)
+
+
+class Refused(Exception):
+    """This server does not do that. Nothing was run."""
+
+
+class Wrong(Exception):
+    """That cannot work as it was asked for."""
+
+
+@dataclass(frozen=True)
+class Place:
+    root: Path
+    parts: tuple[str, ...]  # below the root, no links among them
+
+    @property
+    def path(self) -> Path:
+        return self.root.joinpath(*self.parts)
+
+
+def _folded(name: str) -> str:
+    """The one form in which names are compared: upper and lower case are the
+    same, and so are the two ways to write an "ä" (a Mac keeps it as an "a" and
+    two dots)."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name).casefold())
+
+
+# Letters that upper() and lower() of the others do not give.
+_ALSO = {"ß": "ẞ", "σ": "ς", "Σ": "ς"}
+
+
+def _any_form(char: str) -> str:
+    """A letter as ripgrep's globs need it: they know the case of ASCII only,
+    and take a `?` for one byte."""
+    if char == "?":
+        return "{?,??,???,????,?????,??????}"
+    if char.isascii():
+        return char
+    return "{" + ",".join(sorted({unicodedata.normalize(form, one) for form in ("NFC", "NFD")
+                                  for one in (char, char.lower(), char.upper(), char.casefold(), _ALSO.get(char, char))})) + "}"
+
+
+class Paths:
+    def __init__(self, roots: Iterable[str | os.PathLike[str]], *, refuse: Iterable[str] = (),
+                 also_read: Path | None = None) -> None:
+        """Relative paths start at the first root. `also_read`: the folder of
+        kept outputs, for reading only."""
+        self.roots = tuple(dict.fromkeys(Path(os.path.realpath(root)) for root in roots))
+        if not self.roots or not all(root.is_dir() for root in self.roots):
+            raise ValueError("every root must be a folder that exists")
+        self.also_read = Path(os.path.realpath(also_read)) if also_read else None
+        self.refused = tuple(map(_folded, (*REFUSED, *refuse)))
+        # ripgrep gets them too, and reads brackets and braces in its own way.
+        if any(not pattern.strip() or set(pattern) & set("/\\[]{}\0") for pattern in self.refused):
+            raise ValueError('a refused name is one name, such as "*.sqlite", without "/", '
+                             "brackets or braces")
+        self._refused = re.compile("|".join(map(fnmatch.translate, self.refused)))
+        self.refused_globs = tuple("".join(map(_any_form, unicodedata.normalize("NFC", pattern)))
+                                   for pattern in (*REFUSED, *refuse))
+
+    @property
+    def home(self) -> Path:
+        return self.roots[0]
+
+    def refused_name(self, parts: Iterable[str]) -> str | None:
+        for part in parts:
+            if self._refused.match(_folded(part)):
+                return part
+        return None
+
+    def check(self, text: str, parts: Iterable[str]) -> None:
+        if (name := self.refused_name(parts)) is not None:
+            raise Refused(f"{text}: this server does not read '{name}'")
+
+    def find(self, text: str, *, kept_outputs: bool = False) -> Place:
+        """Where `text` leads, if it may be read."""
+        if "\n" in text.strip("\n"):
+            raise Wrong('a path is one line. For one call per line of an output use "each"')
+        text = text.strip("\n")
+        if not text or "\0" in text:
+            raise Wrong("the path is empty")
+        plain = os.path.normpath(self.home / text)
+        real = Path(os.path.realpath(plain))
+        roots = [*self.roots]
+        if kept_outputs and self.also_read is not None:
+            roots.append(self.also_read)
+        for root in roots:
+            if real.is_relative_to(root):
+                parts = real.relative_to(root).parts
+                self.check(text, parts)
+                # The name of a link counts too, not only what it leads to.
+                if Path(plain).is_relative_to(root):
+                    self.check(text, Path(plain).relative_to(root).parts)
+                return Place(root, parts)
+        raise Refused(f"{text} is outside the folders this server reads: "
+                      + ", ".join(map(str, self.roots)))
+
+    def holds(self, path: Path) -> bool:
+        """Whether someone who can write in the roots can decide what `path`
+        is: the file, or a folder or link on the way to it, is in one."""
+        at, left, links = Path("/"), [*reversed(path.absolute().parts[1:])], 0
+        while left:
+            part = left.pop()
+            step = at.parent if part == ".." else at / part
+            if any(root in step.parents for root in self.roots):
+                return True
+            if step.is_symlink() and links < 40:
+                links += 1
+                target = Path(os.readlink(step))
+                left += reversed(target.parts[1:] if target.is_absolute() else target.parts)
+                at = Path("/") if target.is_absolute() else at
+            else:
+                at = step
+        return False
+
+    def show(self, path: Path) -> str:
+        """As the model can use it again: relative to the first root if it is
+        in there."""
+        if path.is_relative_to(self.home):
+            return str(path.relative_to(self.home))
+        return str(path)
+
+
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def open_place(place: Place, *, folder: bool = False) -> int:
+    """An open file (or folder) at `place`. No component may be a link; a file
+    must be a regular one, so nothing here can hang or act."""
+    fd = os.open(place.root, _DIR)
+    try:
+        last = len(place.parts) - 1
+        for at, part in enumerate(place.parts):
+            step = os.open(part, _DIR if folder or at < last else _FILE, dir_fd=fd)
+            os.close(fd)
+            fd = step
+        kind = os.fstat(fd).st_mode
+        if folder != stat.S_ISDIR(kind) or not (folder or stat.S_ISREG(kind)):
+            raise Wrong(f"{place.path.name} is not a " + ("folder" if folder else "regular file"))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
