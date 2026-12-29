@@ -260,7 +260,7 @@ class _Agent:
     broker_credential: str | None = None
     # Whether the plugin left for the first turn was there when it started.
     plugin_ready: bool = False
-    # Whether a turn has seen it with its tools: it keeps that list from then on.
+    # Whether a turn has seen it with the tools of its last list, which it keeps.
     has_tools: bool = False
 
     @property
@@ -722,16 +722,17 @@ class ClaudeCodeHarness(MiraRunEnv):
             return
         agent.mcp_run_token = digest
 
-    def _note_tools(self, run_id: str | None, tools: list[dict] | None) -> None:
+    def _note_tools(self, run_id: str | None, tools: list[dict] | None, waited_s: float) -> None:
         """Record which tools the turn starts with, in the log and the run's
-        events: their names only. `count` is None when Claude Code did not
-        say (the field is optional)."""
+        events: their names only, and how long the turn waited for them.
+        `count` is None when Claude Code did not say (the field is optional)."""
         names = [str(tool.get("name")) for tool in tools or [] if isinstance(tool, dict)]
         noted = {
             "server": GATEWAY_SERVER,
             "count": None if tools is None else len(names),
             "tools": [name[:TOOL_NAME_MAX] for name in names[:TOOLS_LISTED_MAX]],
             "omitted": max(0, len(names) - TOOLS_LISTED_MAX),
+            "waited_s": round(waited_s, 2),
         }
         logger.info("claude-code harness: tools listed %s", json.dumps({"run_id": run_id, **noted}))
         if run_id is not None and self.on_run_event is not None:
@@ -750,16 +751,19 @@ class ClaudeCodeHarness(MiraRunEnv):
 
         A process keeps the list that it fetched when it started. If a server
         was missing from it and is back, a later turn makes it fetch another.
+        A process that is still at it when the turn is stopped isn't used again:
+        it would get its list after the turn, so without the turn's credential.
 
         "failed" is waited on like "pending": Claude Code retries a refused
         connection or a 5xx for about 6 s and can still connect (seen on CLI
         2.1.316)."""
         if not self.gateway.needs_tools:
             return
-        seen, empty = "no status", False
+        seen, empty, began = "no status", False, time.monotonic()
         try:
             async with asyncio.timeout(TOOL_SERVER_WAIT_S):
                 if agent.has_tools and await self.gateway.lists_more(agent.instance):
+                    agent.has_tools = False
                     await agent.client.reconnect_mcp_server(GATEWAY_SERVER)
                 while True:
                     status = await agent.client.get_mcp_status()
@@ -769,7 +773,8 @@ class ClaudeCodeHarness(MiraRunEnv):
                         # Only an empty list counts: the field is optional.
                         if server.get("tools") != []:
                             agent.has_tools = True
-                            self._note_tools(run_id, server.get("tools"))
+                            self._note_tools(run_id, server.get("tools"),
+                                             time.monotonic() - began)
                             return
                         if empty:
                             break
@@ -782,6 +787,9 @@ class ClaudeCodeHarness(MiraRunEnv):
                     if server.get("error"):
                         seen += f": {str(server['error'])[:300]}"
                     await asyncio.sleep(TOOL_SERVER_POLL_S)
+        except asyncio.CancelledError:
+            agent.dead = agent.dead or not agent.has_tools
+            raise
         except TimeoutError:
             agent.dead = True  # the next turn starts, and connects, a new process
             if not empty:
