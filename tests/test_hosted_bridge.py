@@ -573,7 +573,8 @@ class TestBridgeMcp:
         assert closed["status"] == "failed"
         again = _text(await mcp.call_tool("store_close_run", {"run_id": opened["id"]}))
         assert again == {"status": "rejected", "detail": "store answered 409: closed", "http_status": 409}
-        missing = _text(await mcp.call_tool("store_get_artifact", {"artifact_id": "nope"}))
+        missing = _text(await mcp.call_tool("store_get_artifact", {
+            "artifact_id": "00000000-0000-4000-8000-000000000000"}))
         assert missing["status"] == "rejected" and missing["http_status"] == 404
 
     async def test_store_outage_is_persistence_unavailable(self, tmp_path):
