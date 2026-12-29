@@ -16,6 +16,7 @@ sdk = pytest.importorskip("claude_agent_sdk")
 import uvicorn  # noqa: E402
 
 from miragen.harness import claude_code  # noqa: E402
+from miragen.harness import gateway as gateway_module  # noqa: E402
 from miragen.harness.claude_code import (  # noqa: E402
     ClaudeCodeHarness, ClaudeCodeHarnessError, ClaudeCodeSettings, bundled_cli,
 )
@@ -297,10 +298,32 @@ async def test_turns_that_ask_at_once_do_not_flood_the_upstream(credentials, att
         assert not any(await asyncio.gather(*asking))
         assert [h["Authorization"] for h in client.asked] == [
             f"Bearer {c}" for c in sorted(set(credentials))]
-        assert len(client.asked) == attempts and client.most_at_once == 1
+        # Side by side: nobody waits for the attempt of another credential.
+        assert len(client.asked) == attempts == client.most_at_once
         # A later turn does ask.
         assert not await gateway.list_again("i0")
         assert len(client.asked) == attempts + 1
+
+
+async def test_a_process_fetches_its_list_again_when_there_is_more(env, statuses):  # noqa: F811
+    """Not one that has just started: it is fetching its first."""
+    statuses(CONNECTED)
+    h, more = env.harness(profile(TOOLS)), [True, False]
+
+    async def lists_more(instance):
+        assert instance == "chat" and "chat" in h.gateway._active
+        return more.pop(0)
+
+    h.gateway.lists_more = lists_more
+    reconnects = []
+    for i in range(3):
+        await h.run(turn(f"{i}", run_id=f"r{i}"))
+        reconnects.append(list(FakeClient.instances[0].reconnects))
+    assert reconnects == [[], ["gw"], ["gw"]] and len(FakeClient.instances) == 1
+
+
+def test_a_server_can_be_asked_twice_within_the_wait_for_the_tools():
+    assert 2 * gateway_module._LISTING_S < claude_code.TOOL_SERVER_WAIT_S
 
 
 async def test_a_status_without_a_tool_list_is_enough(env, statuses):  # noqa: F811
@@ -467,3 +490,56 @@ async def test_what_the_real_cli_reports(tmp_path, monkeypatch, case, error):
         listed = [t.name for t in await gateway._list_tools()] if error is None else []
         assert noted == [("r1", len(listed), listed)] * {"connected": 2, "back again": 1}.get(case, 0)
         await h.aclose()
+
+
+@pytest.mark.skipif(bundled_cli() is None, reason="no CLI bundled with claude-agent-sdk")
+@pytest.mark.parametrize("names", [("silent", "docs"), ("docs", "silent"), ("refusing", "docs")])
+async def test_the_real_cli_gets_the_tools_of_a_server_that_is_back(tmp_path, monkeypatch, names):
+    """One server accepts the connection and never answers, or refuses it: the
+    others' tools are there. In the third turn it is back, and the same process
+    has them all."""
+    monkeypatch.setattr(gateway_module, "_LISTING_S", 1.0)
+    monkeypatch.setattr(gateway_module, "_UPSTREAM_BACKOFF_S", 0.0)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    up, down = memory_client_factory(upstream_server(), []), True
+
+    @contextlib.asynccontextmanager
+    async def upstream(url, headers=None):
+        if "silent" in url and down:
+            await asyncio.Event().wait()
+        if "refusing" in url and down:
+            raise ConnectionError("down")
+        async with up(url, headers) as streams:
+            yield streams
+
+    prof = profile([{"MCP": {"name": n, "url": f"http://{n}.invalid/mcp"}} for n in names])
+    gateway = ToolGateway(prof, upstream_client=upstream)
+    async with gateway.running(), served(gateway.asgi) as url:
+        h = ClaudeCodeHarness(prof, gateway, ClaudeCodeSettings(
+            claude_home=tmp_path / "home", workdirs=tmp_path / "work", gateway_url=url))
+        noted = []
+        h.on_run_event = lambda run_id, event: noted.append(event["tools"])
+        agent = await h._agent_for("chat", ephemeral=False)
+        try:
+            for i in range(3):
+                down = i < 2
+                with gateway.turn("chat", f"r{i}"):
+                    await h._require_tools(agent, f"r{i}")
+            # What the model gets, by the first message of a turn.
+            async with asyncio.timeout(30):
+                await agent.client.query("hi")
+                async for message in agent.client.receive_messages():
+                    if isinstance(message, sdk.SystemMessage) and message.subtype == "init":
+                        break
+        finally:
+            agent.reserved -= 1
+            await h._drop("chat")
+            await h.aclose()
+    docs, everything = (sorted(f"{name}_{tool}" for name in some
+                               for tool in ("lookup", "delete_everything"))
+                        for some in (["docs"], names))
+    assert [sorted(tools) for tools in noted] == [docs, docs, everything]
+    assert {t for t in message.data["tools"] if "gw" in t} == {f"mcp__gw__{t}" for t in everything}

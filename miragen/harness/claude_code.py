@@ -158,7 +158,7 @@ MCP_RECONNECT_TIMEOUT_S = 30.0
 _MCP_UNKNOWN = "unknown"
 # How long a turn waits for the gateway to be connected before it fails, and how
 # often it asks. As long as Claude Code's own limit for one connection
-# (MCP_TIMEOUT, 30 s): a slow tool listing that worked before still does.
+# (MCP_TIMEOUT, 30 s). The gateway gives each of its servers less.
 TOOL_SERVER_WAIT_S = 30.0
 TOOL_SERVER_POLL_S = 0.25
 # What the record of a turn's tools holds at most: names, and characters of one.
@@ -260,6 +260,8 @@ class _Agent:
     broker_credential: str | None = None
     # Whether the plugin left for the first turn was there when it started.
     plugin_ready: bool = False
+    # Whether a turn has seen it with its tools: it keeps that list from then on.
+    has_tools: bool = False
 
     @property
     def busy(self) -> bool:
@@ -746,6 +748,9 @@ class ClaudeCodeHarness(MiraRunEnv):
         credential. If the list is empty, the gateway asks the upstreams that
         failed once more, and Claude Code fetches the list again.
 
+        A process keeps the list that it fetched when it started. If a server
+        was missing from it and is back, a later turn makes it fetch another.
+
         "failed" is waited on like "pending": Claude Code retries a refused
         connection or a 5xx for about 6 s and can still connect (seen on CLI
         2.1.316)."""
@@ -754,6 +759,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         seen, empty = "no status", False
         try:
             async with asyncio.timeout(TOOL_SERVER_WAIT_S):
+                if agent.has_tools and await self.gateway.lists_more(agent.instance):
+                    await agent.client.reconnect_mcp_server(GATEWAY_SERVER)
                 while True:
                     status = await agent.client.get_mcp_status()
                     server = next((s for s in (status or {}).get("mcpServers") or []
@@ -761,6 +768,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                     if server.get("status") == "connected":
                         # Only an empty list counts: the field is optional.
                         if server.get("tools") != []:
+                            agent.has_tools = True
                             self._note_tools(run_id, server.get("tools"))
                             return
                         if empty:
