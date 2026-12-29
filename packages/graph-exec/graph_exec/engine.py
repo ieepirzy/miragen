@@ -386,9 +386,6 @@ class GraphRun:
         except _Stop as stop:
             self._end(run, stop.status, stop.reason)
             return
-        except TooMuch:
-            self._end(run, "failed", f"{TOO_MUCH}: take less from the outputs before it")
-            return
         if node.exclusive:
             for call in run.calls:
                 if run.status is not None or asyncio.current_task() in self._stopping:
@@ -425,10 +422,31 @@ class GraphRun:
         self._end(run, first.status, first.reason if first.index is None else "")
 
     def _planned(self, node: Node) -> list[CallRun]:
-        items = self._items(node)
-        if items is None:
-            return [self._prepare(node, None, None)]
-        return [self._prepare(node, i, item) for i, item in enumerate(items)]
+        try:
+            items = self._items(node)
+            if items is None:
+                return [self._prepare(node, None, None)]
+            return [self._prepare(node, i, item) for i, item in enumerate(items)]
+        except TooMuch:
+            stop = _Stop("failed", "there is too much in its args: make them shorter" if node.id in self._as_written
+                         else f"{TOO_MUCH}: take less from the outputs before it")
+        except _Stop as exc:
+            stop = exc
+        if stop.status == "failed" and (done := self._done(node)):
+            # Such a reason says how to write the graph better. Whoever sends all
+            # of it again would make the same change twice. First, because the
+            # end of a reason can be cut off.
+            stop.reason = f"{done}. {stop.reason}"
+        raise stop
+
+    def _done(self, node: Node) -> str:
+        """What it takes something from and is not to run a second time."""
+        sources = referred(node)
+        done = [name for name in node.needs if name in sources and (run := self._by_id[name]).node.exclusive
+                and any(call.status == "ok" for call in run.calls)]
+        if len(done) > 1:
+            return f"{', '.join(done)} are done: do not run them again"
+        return f"{done[0]} is done: do not run it again" if done else ""
 
     def _items(self, node: Node) -> list[Any] | None:
         each = node.each

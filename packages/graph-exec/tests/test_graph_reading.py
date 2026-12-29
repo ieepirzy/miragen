@@ -32,6 +32,12 @@ def node(name, tool="look", **more):
     return {"id": name, "tool": tool, **more}
 
 
+def world_with_a_change(name, said):
+    world = World()
+    world.add(name, fixed(said))
+    return world
+
+
 def world_of(**outputs):
     world = World()
     for name, tool in outputs.items():
@@ -167,12 +173,53 @@ async def test_a_change_that_was_made_is_never_called_failed():
     assert [n["status"] for n in result.to_dict()["nodes"]][2:5] == ["ok", "unread", "unread"]
 
 
+async def test_who_cannot_use_the_output_of_a_change_says_that_it_was_made():
+    """The advice is for the next graph. Sent as it is, with the advice
+    followed, it would make the change twice."""
+    world = World()
+    rows = json.dumps([f"x{i}" for i in range(40)])
+    for name, said in (("long", "line\n" * 300_000), ("log", "[INFO] line\n" * 100_000), ("many", rows), ("mixed", f"note\n{rows}")):
+        world.add(name, fixed(said))
+        world.add(f"read_{name}", fixed(said), read_only=True)
+    for before, first in (("", "s is done: do not run it again. "), ("read_", "")):
+        for source, user, advice in (
+                (node("s", before + "long"), node("t", args={"q": "{{s}}"}), "the output of s was too long and part of it is missing: narrow that call"),
+                (node("s", before + "log", filter=[{"head": 2}]), node("t", args={"q": "{{s}}"}), "the output of s was cut and starts like JSON"),
+                (node("s", before + "many"), node("t", each="s", args={"q": "{{item}}"}), "s has 40 items and at most 16 can be run"),
+                (node("s", before + "many", filter=[{"grep": "x1"}]), node("t", args={"q": "{{s}}"}), "the output of s is JSON, and its filter counts lines"),
+                (node("s", before + "many", filter=[{"grep": "x1"}]), node("t", each="s", args={"q": "{{item}}"}), "the output of s is JSON, and its filter counts lines"),
+                (node("s", before + "mixed", filter=[{"grep": "x1"}]), node("t", each="s", args={"q": "{{item}}"}), "the filter of s counts lines, and it left all of a JSON list"),
+                (node("s", before + "many"), node("t", args={"q": "{{s[99]}}"}), "s[99]: the output has 40 items")):
+            result = await run_graph({"nodes": [source, user]}, world)
+            assert result.run.nodes[1].reason.startswith(first + advice) and f"failed: t ({first}{advice}" in result.text
+    # Also if there is little room for reasons, for several, and with the budget used up.
+    nodes = [node("s", "many"), node("u", "change", each=[1, 2], args={"q": "{{item}}"}), node("r", "read_many"),
+             node("t", args={"q": "{{s[99]}} {{u}} {{r}}"}), *(node(f"p{i}", "read_long", needs=["t"], when="always") for i in range(9))]
+    result = await run_graph({"nodes": nodes}, world, Limits(result_chars=2_000))
+    assert "failed: t (s, u are done: do not run them again. s[99]: " in result.text
+    result = await run_graph({"nodes": [node("s", "many"), node("t", args={"q": "{{s[0]}}"})]}, world, Limits(reading=100))
+    assert result.run.nodes[1].reason == f"s is done: do not run it again. {TOO_MUCH}: take less from the outputs before it"
+
+
+async def test_only_a_change_that_was_made_is_said_to_be_done():
+    result = await run_graph({"nodes": [
+        node("bad", "break"), node("a", args={"q": "{{bad.x}}"}, when="always"),
+        node("ok", "change"), node("b", args={"q": "{{bad.x}}"}, needs=["ok"], when="always"),
+        node("none", "empty"), node("c", args={"q": "{{none}}"})]}, world_with_a_change("empty", ""))
+    a, b, c = (result.run.nodes[i] for i in (1, 3, 5))
+    assert a.status == b.status == "failed" and c.status == "skipped"
+    assert "is done" not in a.reason + b.reason + c.reason
+
+
 @pytest.mark.parametrize("work, least", [
     (lambda: filters.lines("\n" * 9_000), 9_000), (lambda: filters.apply(({"grep": "a"},), "b\n" * 9_000), 18_000),
     (lambda: refs.walk([{"x": 1}] * 9_000, "[*].x"), 72_000), (lambda: refs.dumps("x" * 288_000), 14_400),
     (lambda: [refs.dumps(one) for one in [{}] * 5_000], 100_000), (lambda: refs.dumps([1 / 3] * 5_000), 28_000), (lambda: filters.nothing("x" * 288_000), 14_400), (lambda: filters.parsed(json.dumps("x" * 288_000)), 14_400),
-    (lambda: size([1] * 9_000, M), 36_000), (lambda: filters._grep("a.", ["b"]), 200_000)],
-    ids=["lines", "grep", "path", "dumps", "small dumps", "dumps numbers", "nothing", "json", "size", "child"])
+    (lambda: size([1] * 9_000, M), 36_000), (lambda: filters._grep("a.", ["b"]), 200_000),
+    (lambda: filters._grep("a" * 300, ["a" * 1_000] * 100), 65_000), (lambda: refs.dumps([10 ** 4_290] * 20), 50_000),
+    (lambda: filters.parsed("[" + "7" * 4_290 + "]"), 2_600)],
+    ids=["lines", "grep", "path", "dumps", "small dumps", "dumps numbers", "nothing", "json", "size", "child",
+         "long pattern", "dumps long numbers", "long numbers"])
 async def test_all_that_goes_through_an_output_is_counted(work, least):
     reader = Reader(M)
     await reader.read(work)
@@ -185,7 +232,10 @@ async def test_all_that_goes_through_an_output_is_counted(work, least):
     lambda: filters.lines_of("a\n" * 50_000), lambda: filters.nothing("[" + " " * 200_000 + "x"),
     lambda: filters._grep("a" * 150 + "b" + "a" * 149, ["a" * 200_000]), lambda: filters._grep("x", ["a"] * 50_000),
     lambda: refs.walk([{"x": [1]}] * 10_000, "[*].x[*]"), lambda: size([[]] * 30_000, M),
-], ids=["small dumps", "dumps numbers", "dumps text", "json lists", "json numbers", "lines", "nothing", "long pattern", "grep", "path", "size"])
+    lambda: filters._grep("a" * 150 + "b" + "a" * 149, ["a" * 2_400] * 50), lambda: refs.dumps([10 ** 4_290] * 20),
+    lambda: refs.walk({"k" * 90_000: [1] * 20_000}, "." + "k" * 90_000 + "[*]"),
+], ids=["small dumps", "dumps numbers", "dumps text", "json lists", "json numbers", "lines", "nothing", "long pattern", "grep", "path", "size",
+        "long pattern, short lines", "long numbers", "long key"])
 async def test_all_of_the_budget_is_some_seconds_of_work_whatever_it_is(work):
     """About 5, and several times that on a slow machine or with coverage. This
     is for what gets far away from it; the test above has the prices."""
@@ -394,6 +444,18 @@ def test_after_enough_problems_the_graph_is_not_looked_at_any_further(monkeypatc
         with pytest.raises(GraphError, match="and at least 11 more"):
             parse(spec, world.traits)
         assert 0 < len(looked) < 25
+
+
+async def test_a_graph_with_too_much_in_itself_says_so():
+    nodes = [node("a", each=[[[]] * 3_900] * 16, args={"q": ["{{item}}"] * 4})]
+    run, = (await run_graph({"nodes": nodes}, World())).run.nodes
+    assert (run.status, run.reason, run.calls) == ("failed", "there is too much in its args: make them shorter", [])
+
+
+def test_a_long_path_is_cut_in_an_error():
+    with pytest.raises(refs.RefError) as error:
+        refs.walk({"k" * 9_000: {"b": 1}}, "." + "k" * 9_000 + ".b.c")
+    assert len(str(error.value)) < 300 and "kkk...kkk" in str(error.value) and ".b is a number" in str(error.value)
 
 
 async def test_the_items_as_written_do_not_count_as_read():

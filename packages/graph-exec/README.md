@@ -71,7 +71,8 @@ to write instead.
   takes something from an output fails before its call is made. If the call was made
   and its filter could not run, the text says "done, output not read" (`unread` in
   `to_dict()`), so that nobody makes a change a second time, and `when: failed` does
-  not react to it. One output can have a million characters, and so can its
+  not react to it. For the same reason a node that cannot use the output of a change
+  says first that the change "is done: do not run it again". One output can have a million characters, and so can its
   structured content; all of a graph together eight times that. Past it a call keeps
   the start and the end of its output, and no other node gets it.
 - **Nothing is evaluated.** No expressions, no code. A pattern with special
@@ -128,6 +129,10 @@ What only the host can get right:
   starts: `left=Left(seconds=..., calls=...)`. That is read once. If your turn can
   get shorter while a graph runs, use `GraphRun` and call its `cancel()`: it ends
   the graph and keeps what there is. Cancelling `run_graph` loses it.
+- A node has 120 seconds from its first call on, and a graph 600 (`node_timeout_s`,
+  `graph_timeout_s`; a node can ask for up to `max_node_timeout_s`). Patterns that
+  take nearly their 5 seconds each can keep a thread and a core busy for all of that
+  time. Set less if your host cannot have that.
 - `Limits(output_chars=...)` above the default needs more memory for patterns
   too: raise `filters.GREP_MEMORY` with it. One call into C goes over at most one
   output, so this is also what the event loop can have to wait for: about a tenth of
