@@ -9,7 +9,8 @@ can run side by side, waits where something depends on something else, and
 returns one filtered text.
 
 The package has no dependencies and knows no particular agent. The host gives it
-a `Dispatcher` that runs one call. Why it is built this way:
+a `Dispatcher` that runs one call. An [MCP server](#mcp-server) is included for
+harnesses that cannot be a host. Why it is built this way:
 [docs/design/graph-exec.md](https://github.com/ieepirzy/miragen/blob/main/docs/design/graph-exec.md).
 
 ## A graph
@@ -19,7 +20,7 @@ a `Dispatcher` that runs one call. Why it is built this way:
   {"id": "files", "tool": "search", "args": {"pattern": "def main", "files": true}},
   {"id": "read", "tool": "read", "each": "files", "args": {"path": "{{item}}"},
    "filter": [{"head": 40}]},
-  {"id": "log", "tool": "git", "args": {"args": ["log", "--oneline", "-10"]}}
+  {"id": "notes", "tool": "read", "args": {"path": "README.md", "limit": 40}}
 ]}
 ```
 
@@ -157,10 +158,154 @@ What only the host can get right:
 schema for the tool the model sees. `GraphRun` has `cancel()`, for a host that
 wants to stop a graph and keep what there is.
 
+## MCP server
+
+For a harness that cannot run a graph itself (Claude Code, Codex, Grok Build, ...)
+there is an MCP server with one tool, `run_graph`. It cannot call the harness's
+own tools. It brings its own, and they only read: `read`, `list` and `search`
+(needs ripgrep). Commands are off until you allow them one by one.
+
+```bash
+pip install "graph-exec[mcp] @ git+https://github.com/ieepirzy/miragen#subdirectory=packages/graph-exec"
+```
+
+```json
+{"mcpServers": {"graph-exec": {"command": "graph-exec-mcp", "args": ["--root", "/path/to/project"]}}}
+```
+
+"In the folders" below always means those the server reads. If the agent can write
+elsewhere too, above `--root` for example, that is for you to know.
+
+Before you switch it on:
+
+- **Install it outside the folders**: an agent that can change the server's own files,
+  or its Python, decides what the next start does. It does not start from there. A
+  root that has the installation in it, such as `~`, does not work: `pipx`, `uv tool`
+  and `pip install --user` all install below it.
+- Start it as `graph-exec-mcp`, not with `python -m` in the project, and keep the
+  project out of `PYTHONPATH`. It refuses to start if Python looks for modules in the
+  folders, but do not count on that: a file that was put there under the name of one of
+  its modules runs before the check, at every start, and can switch it off.
+- **Copy your harness's read rules into `refuse`** (see below). Secrets are recognised
+  by the names of files and folders only.
+- Set `time_limit_s` below what your harness gives an MCP call. A graph may take 600
+  seconds otherwise, and a node 120, or up to 600 if the model asks for it
+  (`timeout_s`). If the harness gives up first, or its HTTP connection drops, nobody
+  gets the result, and the programs may run on until that limit. Patterns that take
+  nearly their 5 seconds each can keep a thread and a core busy for as long.
+- What was too long for a result is kept, of what commands print as well as of files:
+  for seven days or longer, or until there is too much of it. Every server with the
+  same folders and refused names can read it (see "What it writes").
+
+**The harness sees one call.** Its permission rules, its hooks and its log see
+`run_graph` and the graph as text, never the calls inside. A rule like "do not
+read `secrets/`" does not reach them. What is allowed is decided here:
+
+- Only files below the given folders, links followed first. Files and folders
+  that usually hold secrets (`.env`, `*.pem`, `id_rsa*`, `.aws`, `.git`, ...) are
+  refused by name; `REFUSED` in `graph_exec/local/paths.py` is the whole list. No
+  such list is complete, and what is in a file is not looked at. Upper and lower case
+  are the same, and so are the two ways to store an `ä`.
+- A command runs only if you put it in the configuration file. That file, the log
+  and the cache (see below) cannot be in the folders, nor lead through one by a
+  link: the server does not start then.
+- `log` gets a line when a call starts (the tool, its arguments) and one when it
+  ends (how, and how long it took). While it cannot be written, nothing is run.
+
+```toml
+# graph-exec-mcp --config ~/.config/graph-exec.toml
+roots = ["/path/to/project"]
+refuse = ["*.sqlite", "customers"]     # names, on top of the built-in ones; * and ?
+log = "/path/to/graph-exec.jsonl"
+time_limit_s = 50                      # below what your harness gives an MCP call
+result_chars = 8000
+
+[commands.tests]                       # now the tool may change things, and says so
+argv = ["pytest", "-q"]
+args = ["tests/[\\w/]+\\.py"]          # what may follow: each one has to match, whole
+flags = ["-x", "--maxfail=\\d+"]       # the same for what starts with "-"
+```
+
+Before you allow a command:
+
+- It runs what the repository says: `pytest` runs its `conftest.py`. So whoever can
+  write in the repository can then run code here, as the user the server runs as.
+  That code can read what this user can, refused files and the server's token
+  included.
+- Its program is looked up once, when the server starts. If the `PATH` does not find
+  it, or finds it in the folders, the server does not start: the agent could put its
+  own program there. A project's `.venv/bin/pytest` is such a program: write that
+  path out if you mean it. What a command starts by itself is still found on the
+  server's `PATH`.
+- The model gets the whole `argv` in the tool's description. Put no secrets there.
+- An argument with `..` as a folder, or longer than 200 characters, is always
+  refused. Anything else your patterns let through is passed on, absolute paths too.
+  `\d` and `\w` also take digits and letters of other scripts: `[0-9]` does not.
+- `read_only = true` lets a command run beside others, and keeps the tool marked as
+  one that only reads. That is your word, nothing checks it: say it only of a command
+  that changes nothing. The others run one at a time, whichever graph they come from.
+- A model can send a graph again after a failure. The result says first which changes
+  were made, but nothing stops a second one. Do not allow a command that must never
+  run twice.
+
+`--http 127.0.0.1:8765` serves streamable HTTP at `/mcp` instead of stdio, for one
+user. It needs a token of 24 characters or more in `GRAPH_EXEC_TOKEN`
+(`Authorization: Bearer ...`), and has no TLS.
+
+What it writes: the log, if you want one, and the outputs that were too long for a
+result, so that the model can read the rest. Those are in `~/.cache/graph-exec` (or
+`$XDG_CACHE_HOME`), a folder for each set of roots and refused names, for this user
+only. Every server with the same set can read them, what a command printed included.
+At most 256 MB and 500 files in each, the oldest go first; files older than seven days are deleted when a server starts
+or writes there, so they stay for longer if none does. With `--root ~` the cache has
+to be somewhere else: set `XDG_CACHE_HOME`.
+
+Known limits:
+
+- ripgrep opens files by itself. If a file is replaced by a link at the moment it
+  searches, the result can hold text from outside the folders. `read` and `list`
+  cannot be led out like that.
+- A second name for a refused file (a hard link) is not recognised.
+- `search` leaves out what `.gitignore` and `.ignore` name, binary files, and names with
+  a line break. `list` shows them. For `search`, a `?` in `refuse` is up to six
+  characters: `id?.txt` also hides `id123.txt` from it.
+- The Turkish `ı` is not the same letter as `I`: `kılıç*` in `refuse` does not hold back
+  `KILIÇ.csv`. Write both.
+- At most four graphs run at the same time, and eight searches and commands for all
+  of them together. The others wait, and their harness's time runs.
+- When the server is stopped or a call is cancelled, it ends what it started. It
+  does not find a program that left both its process group and its environment
+  behind (`env -i setsid ...`), nor, on a system without `/proc`, one that left its
+  group. If the server itself is killed (`kill -9`), a command can go on. A client
+  that only drops its HTTP connection does not cancel its graph; the time limit does.
+
+### What it costs and saves
+
+The definition of `run_graph` is 495 tokens (524 with title and annotations; one more
+line for each command). Counted with `o200k_base` on compact JSON; another
+provider's tokenizer gives other numbers.
+
+`benchmarks/orient.py` counts one scripted task, getting to know a repository:
+a listing, the start of two files, a search, and the start of the four files it
+found. Run on this repository:
+
+| | requests | definitions | written by the model | results | input sent, all requests |
+|---|---|---|---|---|---|
+| one call at a time | 9 | 216 | 150 | 2,233 | 12,327 |
+| side by side, then the reads | 3 | 216 | 150 | 2,233 | 4,086 |
+| one graph, nothing cut | 2 | 495 | 128 | 2,171 | 3,289 |
+| one graph, as shipped | 2 | 495 | 128 | 2,061 | 3,179 |
+
+No model took part. The numbers say what a graph saves **if** the model writes
+it, and correctly at the first attempt; how often models do was not measured.
+Input that a provider has cached costs less than these totals suggest. Compared
+with a model that already sends independent calls side by side, a graph saves
+one request here, not seven.
+
 ## Tests
 
 ```bash
-pip install -e ./packages/graph-exec pytest pytest-asyncio
+pip install -e "./packages/graph-exec[mcp]" pytest pytest-asyncio
 pytest packages/graph-exec/tests
 ```
 

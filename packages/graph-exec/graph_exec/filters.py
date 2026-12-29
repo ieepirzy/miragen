@@ -23,7 +23,7 @@ import json
 import re
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any, Literal, NamedTuple
 
 from graph_exec import refs
@@ -116,6 +116,23 @@ def wrong_patterns(patterns: Iterable[str]) -> dict[str, str]:
         return {}  # not known here; the filter itself will say what is wrong
     return {pattern: answer for pattern, answer in zip(asked, answers, strict=True)
             if isinstance(answer, str)}
+
+
+def whole(pattern: str) -> str:
+    return rf"\A(?:{pattern})\Z"
+
+
+def fit(patterns: Sequence[str], texts: Sequence[str]) -> list[str]:
+    """The texts that match one of `patterns` from start to end. TimeoutError
+    or FilterError if that could not be found out."""
+    plain = {pattern for pattern in patterns if _PLAIN.fullmatch(pattern)}
+    found = {i for i, text in enumerate(texts) if text in plain}
+    if len(found) < len(texts) and (asked := [whole(one) for one in patterns if one not in plain]):
+        for answer in _ask_child(asked, list(texts)):
+            if isinstance(answer, str):
+                raise FilterError(answer)
+            found.update(answer)
+    return [text for i, text in enumerate(texts) if i in found]
 
 
 def _dotted(path: str) -> str:
