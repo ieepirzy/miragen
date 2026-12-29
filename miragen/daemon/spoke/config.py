@@ -1,9 +1,11 @@
 """The spoke's own configuration: where its hub is, and what it will run.
 
 This file is mounted into the spoke by the cluster's GitOps. It is the
-local allowlist of ADR-045 §4: the hub can only ask a spoke for a namespace,
-a workload class and a tenant this file allows, and only with the images
-and templates this file names. Nothing here ever comes from the hub.
+local allowlist of ADR-045 §4: the hub can only have a spoke run something in
+a namespace, of a workload class and for a tenant this file allows, and only
+with the images and templates this file names. What runs already it can stop
+and delete in every namespace named here, also for a tenant that was taken
+off (docs/design/spoke-pull-mode.md §3). Nothing here ever comes from the hub.
 
     hub:
       url: https://hub.example            # the MiraRun hub, reached outbound
@@ -40,7 +42,7 @@ and templates this file names. Nothing here ever comes from the hub.
     namespaces:                           # what each namespace may run, and for whom
       agents-tenant-a:
         classes: [ephemeral]
-        organizations: [<tenant uuid>]
+        organizations: [<tenant uuid>]    # [] once it serves nobody any more
         runtime_class: gvisor             # every pod here must use this RuntimeClass
         edf:                              # what an EDF resolved here may name;
           presets: [mirarun-default]      # without this section, none resolves
@@ -241,25 +243,27 @@ class SpokeConfig:
         own = self.principal_class(workload_class, organization_id, principal)
         return self.network_label_keys | (own.network_label_keys if own else frozenset())
 
-    def allows_ending(self, namespace: str, workload_class: str,
-                      organization_id: UUID) -> str | None:
-        """None when a workload may be stopped or deleted. Only whose it is
-        counts: what this file no longer lets run must still be ended."""
-        policy = self.namespaces.get(namespace)
-        if policy is None:
+    def serves(self, namespace: str, organization_id: UUID) -> bool:
+        return organization_id in self.namespaces[namespace].organizations
+
+    def allows_ending(self, namespace: str, workload_class: str) -> str | None:
+        """None when a workload may be stopped or deleted, if it is the
+        intent's organization's own (`Spoke._not_theirs`): what this file no
+        longer lets run must still be ended."""
+        if namespace not in self.namespaces:
             return "namespace is not served by this spoke"
         if workload_class not in WORKLOAD_CLASSES:
             return f"class '{workload_class}' is not allowed in this namespace"
-        if organization_id not in policy.organizations:
-            return "this namespace does not serve the intent's organization"
         return None
 
     def allows(self, namespace: str, workload_class: str, organization_id: UUID,
                principal: str | None = None) -> str | None:
         """None when it may run; otherwise why not, for the `refused` report."""
-        reason = self.allows_ending(namespace, workload_class, organization_id)
+        reason = self.allows_ending(namespace, workload_class)
         if reason is not None:
             return reason
+        if not self.serves(namespace, organization_id):
+            return "this namespace does not serve the intent's organization"
         policy = self.namespaces[namespace]
         if workload_class not in policy.classes:
             return f"class '{workload_class}' is not allowed in this namespace"
@@ -369,12 +373,15 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         allowed = frozenset(body.get("classes") or ())
         if not allowed or not allowed <= set(WORKLOAD_CLASSES):
             raise SpokeConfigInvalid(f"namespaces.{name}.classes must name workload classes")
+        listed = body.get("organizations")
+        if not isinstance(listed, list):
+            # An empty list says so on purpose; a missing one may be a mistake.
+            raise SpokeConfigInvalid(
+                f"namespaces.{name}.organizations must be a list, [] for no organization any more")
         try:
-            organizations = frozenset(UUID(str(o)) for o in body.get("organizations") or ())
+            organizations = frozenset(UUID(str(o)) for o in listed)
         except ValueError as exc:
             raise SpokeConfigInvalid(f"namespaces.{name}.organizations: {exc}") from exc
-        if not organizations:
-            raise SpokeConfigInvalid(f"namespaces.{name}.organizations must not be empty")
         runtime_class = body.get("runtime_class")
         if runtime_class is not None and (
                 not isinstance(runtime_class, str) or not _DNS1123.fullmatch(runtime_class)):
@@ -436,6 +443,8 @@ def _label_keys(where: str, raw: Any) -> frozenset[str]:
     for key in keys:
         if not _LABEL_KEY.fullmatch(key):
             raise SpokeConfigInvalid(f"{where}: '{key}' is not a label key")
+        if key.startswith("miragen.io/"):
+            raise SpokeConfigInvalid(f"{where}: '{key}' is the spoke's own label")
     return keys
 
 
