@@ -50,9 +50,11 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
 import mcp.types as types
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.fastmcp.tools.base import Tool as FnTool
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -118,6 +120,7 @@ class _Listing:
     listed: bool = False
     fresh_until: float = 0.0
     failed_until: float = 0.0
+    refused: bool = False  # the server has said 401 or 403, and nothing better since
     asked_at: float = 0.0  # when list_again was last done
 
     @property
@@ -157,6 +160,19 @@ class _LocalTool:
     fn_tool: FnTool
     runtime: bool
 
+    async def run(self, arguments: dict, read: Any) -> Any:
+        if read is None:
+            # A copy: a tool that changes it in place would change the record.
+            return await self.fn_tool.run(copy.deepcopy(arguments))
+        given = read.model_dump_one_level()
+        if self.fn_tool.context_kwarg is not None:
+            given[self.fn_tool.context_kwarg] = None  # as `run` does without a request
+        try:
+            value = self.fn_tool.fn(**given)
+            return await value if self.fn_tool.is_async else value
+        except Exception as exc:
+            raise ToolError(f"Error executing tool {self.name}: {exc}") from exc
+
 
 @dataclass(eq=False)
 class _InFlight:
@@ -166,6 +182,7 @@ class _InFlight:
     name: str
     arguments: dict
     defaults: dict | None = None  # what they leave out, for the person who approves
+    read: Any = None  # see call_tool
     running: bool = False
     task: "asyncio.Task | None" = None
 
@@ -487,13 +504,14 @@ class ToolGateway:
             raise RuntimeError(f"{up.name} unreachable recently; backing off")
         try:
             listed = await self._ask_for_tools(up)
-        except Exception:
+        except Exception as exc:
             listing.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
+            listing.refused = _refused(exc)
             if up.auth is not None:
                 up.auth.invalidate()
             raise
         tools = [t for t in listed if up.allowed is None or t.name in up.allowed]
-        listing.tools, listing.listed = tools, True
+        listing.tools, listing.listed, listing.refused = tools, True, False
         listing.fresh_until = time.monotonic() + _UPSTREAM_TOOLS_TTL_S
         self._show(up, listing)
         return tools
@@ -517,6 +535,15 @@ class ToolGateway:
                 task.add_done_callback(lambda t: t.cancelled() or t.exception())  # nobody asks
                 task.cancel()
                 asyncio.get_running_loop().call_later(_GOODBYE_S, task.cancel)
+
+    def kept_tools(self, upstream: str, instance: str) -> list[types.Tool]:
+        """What this server listed the last time for the credential of the instance's
+        turn. Nothing once it has refused that credential."""
+        up = self._upstreams[upstream]
+        with self._listing_for(instance):
+            listing = self._listing(up)
+        return [] if listing.refused else [
+            t.model_copy(update={"name": f"{up.name}_{t.name}"}) for t in listing.tools]
 
     def _show(self, up: _Upstream, listing: _Listing) -> None:
         """Remember which tools the calling instance gets, for _resolve."""
@@ -672,7 +699,11 @@ class ToolGateway:
         return await self.call_tool(name, arguments, instance=self.instance_for(token))
 
     async def call_tool(self, name: str, arguments: dict, *, instance: str | None,
-                        defaults: dict | None = None) -> types.CallToolResult:
+                        defaults: dict | None = None, read: Any = None) -> types.CallToolResult:
+        """`read`: the arguments of a local tool as its own model, when the caller has
+        read them already. The tool then gets just those: read once more, a default or
+        a validator could give another value than a person was shown. `defaults`: what
+        that person is shown of what they leave out."""
         if instance is None:
             return _error("unknown gateway credential")
         log = self._active.get(instance)
@@ -683,7 +714,7 @@ class ToolGateway:
             return _error(f"this run was stopped; '{name}' was not run")
         # Its own task, so that stopping the run can end the call without
         # touching the MCP request (or codex reader) that carries it.
-        call = _InFlight(log, name, arguments, defaults)
+        call = _InFlight(log, name, arguments, defaults, read)
         call.task = asyncio.create_task(self._serve_call(log, call, instance))
         self._in_flight.add(call)
         try:
@@ -713,7 +744,9 @@ class ToolGateway:
             wait: dict = {"tool": name, "start": time.monotonic()}
             log.approval_waits.append(wait)
             try:
-                response = await decide_approval(self.profile, name, arguments, call.defaults)
+                # Copies: a handler may mask a value in them before it shows them.
+                response = await decide_approval(
+                    self.profile, name, *copy.deepcopy((arguments, call.defaults)))
             except ApprovalFailed as exc:
                 return self._record(log, name, arguments, ok=False, result=_error(str(exc)),
                                     gate_failure=exc.reason)
@@ -737,7 +770,7 @@ class ToolGateway:
             with tracked_threads() as threads:
                 try:
                     result = await self._execute(kind, target, raw, arguments, log.run_id,
-                                                 instance, timing=timing)
+                                                 instance, timing=timing, read=call.read)
                 except asyncio.CancelledError:
                     await threads.idle()  # a thread it started works on until it is done
                     raise
@@ -754,7 +787,7 @@ class ToolGateway:
 
     async def _execute(self, kind: str, target: Any, raw: str, arguments: dict,
                        run_id: str | None, instance: str | None, *,
-                       timing: dict | None = None) -> types.CallToolResult:
+                       timing: dict | None = None, read: Any = None) -> types.CallToolResult:
         token = _CURRENT.set((run_id, instance))
         timing = {} if timing is None else timing
 
@@ -770,8 +803,7 @@ class ToolGateway:
         try:
             with self._bind(run_id, instance):
                 if kind == "local":
-                    # A copy: a tool that changes it in place would change the record.
-                    return _text_result(await target.fn_tool.run(copy.deepcopy(arguments)))
+                    return _text_result(await target.run(arguments, read))
                 try:
                     return await call()
                 except Exception:
@@ -939,6 +971,14 @@ def with_local_time(result: types.CallToolResult, now: datetime) -> types.CallTo
 
 def _error(message: str) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=message)], isError=True)
+
+
+def _refused(exc: BaseException) -> bool:
+    """The server answered, and doesn't accept the credential. The client raises
+    that from inside its task groups."""
+    if isinstance(exc, BaseExceptionGroup):
+        return any(map(_refused, exc.exceptions))
+    return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403)
 
 
 def _text_result(value: Any) -> types.CallToolResult:

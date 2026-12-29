@@ -176,6 +176,27 @@ async def test_approval_strict_denies_by_namespaced_or_raw_name(seen, pattern):
     assert seen == []  # never reached the upstream
 
 
+async def test_a_handler_that_masks_a_value_does_not_change_what_the_tool_gets():
+    got = []
+
+    def send(to: str, headers: dict) -> str:
+        """Send."""
+        got.append(headers)
+        return "sent"
+
+    async def handler(request):
+        request.tool_args["headers"]["token"] = "***"
+        return ApprovalResponse(approved=True)
+    register_approval_handler(handler)
+    try:
+        gw = ToolGateway(profile(approval_required=["send"]), runtime_tools=[send])
+        with gw.turn("a", None) as log:
+            await gw.call_tool("send", {"to": "x", "headers": {"token": "t1"}}, instance="a")
+    finally:
+        register_approval_handler(None)
+    assert got == [{"token": "t1"}] and "t1" in log.calls[0].args
+
+
 async def test_approval_handler_approves_with_note(seen):
     requests = []
 

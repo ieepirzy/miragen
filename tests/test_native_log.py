@@ -327,7 +327,8 @@ async def test_mirarun_ids_stay_with_the_instance(agent):
     lambda data: data.replace(b'"go"', b'"no"'),
     lambda data: data + b'{"n":99,"at":1,"k":"entry","role":"user","text":"x"}\n',
     lambda data: data[:data.rfind(b"\n", 0, -1) + 1],
-    lambda data: b"nonsense\n" + data])
+    lambda data: b"nonsense\n" + data,
+    lambda data: b""])  # a guard that counts for the session would start at zero
 async def test_a_changed_log_stops_the_session_until_it_is_rotated(agent, change):
     await agent.run(reply("one"))
     path = agent.folder / "log-0001.jsonl"
@@ -378,7 +379,7 @@ async def test_a_full_disk_does_not_close_the_session(agent, monkeypatch, room, 
         with pytest.raises(TurnStopped, match="File too large|not open for writing") as stopped:
             await agent.run(reply("two" * 400))
     assert stopped.value.reason == "log_unwritable"
-    assert not (agent.folder / "changed").exists()
+    assert not [*agent.folder.glob("*.changed")]
     assert (await agent.run(reply("three"))).output == "three"
     agent.restart()
     assert (await agent.run(reply("four"))).output == "four"
@@ -601,6 +602,38 @@ async def test_a_rotation_waits_only_so_long_for_the_hooks(agent, monkeypatch):
     agent.harness
     async with asyncio.timeout(1.5):
         assert (await agent.harness.rotate("a"))["seq"] == 2
+
+
+async def test_a_message_during_a_rotation_waits_for_its_end(agent):
+    """It opens the new session. Refused, it would be a run that failed."""
+    asked = asyncio.Event()
+
+    async def slow(state, event):
+        asked.set()
+        await asyncio.sleep(0.2)
+    await agent.run(reply("", call("pay", amount=5)), reply("ok"))
+    cut_after(agent, lambda r: r["k"] == "started")
+    agent.hook("tool.finished", slow)
+    agent.restart()
+    rotation = asyncio.create_task(agent.harness.rotate("a"))
+    async with asyncio.timeout(5):
+        await asked.wait()
+        answer = await agent.run(reply("new"))
+    assert rotation.done() and answer.output == "new" and agent.sent() == ["go"]
+    assert agent.harness.session_info("a")["seq"] == 2
+
+
+async def test_a_text_saved_before_a_power_loss_does_not_stop_the_next_turn(agent):
+    """The file was on the disk, the lines that name it were not."""
+    agent.hook("tool.finished", lambda s, e: Answer(text="short", keep=True), kind="change",
+               name="cut")
+    await agent.run(reply("", call("pay", amount=5)), reply("ok"))
+    lost = [*(agent.folder / "files").iterdir()]
+    cut_after(agent, lambda r: r["k"] == "started")
+    agent.restart()
+    assert (await agent.run(reply("on"))).output == "on"  # the call ends in a line of that number
+    assert lost and len([*(agent.folder / "files").iterdir()]) == 2 * len(lost)
+    assert [line["reason"] for line in agent.lines("end")] == ["interrupted", "answer"]
 
 
 async def test_a_session_another_process_deleted_starts_again(agent):

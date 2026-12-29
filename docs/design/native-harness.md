@@ -286,7 +286,8 @@ When its time is over it is told to stop. A plain function cannot be told, and a
 async one can catch the cancellation and go on. So:
 
 - a tool has 5 seconds to end. Then it is **left behind**: the turn goes on to its own
-  end, the call's outcome is `unknown`, and the log says that it may still be running.
+  end, the call's outcome is `unknown`, and the log and the run record say that it may
+  still be running.
   These seconds are not cut short by a second stop, because in them the tool can
   still say how it ended. The model and the hooks read the same when it did not;
 - a hook, a view and the model part are left at once: nothing they could still say is
@@ -487,9 +488,11 @@ once more after each hook that has changed it, before the next one is asked. Wha
 does not fit is refused before anybody is asked. An argument the model left out is
 not in it, so a rule can tell "left out" from "given". What the tool will use for it
 is in the event's `defaults`, so a guard on `delete(path, recursive=True)` sees that
-`recursive` is on, and so does the person who approves. A default that is made anew
-for each call has no value yet, and is shown as that. For a tool of an MCP server the core cannot do this: only the
-server knows how it reads what it is sent.
+`recursive` is on, and so does the person who approves. **What was judged is what the
+tool gets**, the same object: a default such as a new id or the time is made once,
+when the call is read, and not again when a person approves it an hour later. For a
+tool of an MCP server the core cannot do any of this: only the server knows how it
+reads what it is sent.
 
 **Structured content goes the same way as text.** A tool can give both, and a hook
 that cleans only the text would leave a secret in the other. So the event
@@ -527,8 +530,8 @@ Nothing new in 6 steps. Try something else, or say what is missing and stop.
 ```
 
 The core writes the wrapper with the plugin's real name, and defuses the same
-mark in notes, in tool results and in the user's messages, so none of them can fake
-or close one. That is a
+mark in notes, in tool results, in the user's messages and in what a server says of
+its tools, so none of them can fake or close one. That is a
 label, not a wall: a model can still believe what a note says. A hook that puts
 the output of a test or a page into a note lifts it to a place the model trusts
 more, and should quote as little as it can.
@@ -729,8 +732,9 @@ looking at. A changed reply is sent without the provider's own form of it: that
 still says what the edit took out. Signed reasoning goes with it.
 
 The core checks an edit as a whole, whoever made it. It must use known entries,
-keep each call next to its results, and leave the user's words alone: they can
-be dropped, not rewritten, and the current task cannot be dropped. A summary is
+keep each call next to its results, and leave a person's words alone, the user's and
+an approver's: they can be dropped, not rewritten, and the current task cannot be
+dropped. A summary is
 sent [as a note](#notes), so it is labelled as one and not as the user's words.
 **An edit that fails is refused with the reason, and the previous view stays.**
 If the provider refuses the first request after an edit, the edit is undone and
@@ -747,7 +751,7 @@ broken many of them itself ([arXiv 2612.25352][frames]). So:
   and written to the log. At the start of the next turn they are compared: only
   if the profile, a plugin or a tool server's answer is different does the log
   say so, and the cache is rebuilt once. Tools are sorted by name. The tools of
-  a server that does not answer stay as they were.
+  a server that does not answer stay as they were, for the same credential.
 - What changes (notes, the memory packet) goes at the end, and once sent it
   stays as it was. For the memory packet this is an exception to its rule of
   being there for one run only: taking it out again would break the prefix at
@@ -794,7 +798,8 @@ is open. It runs nothing again:
 Then it tells the hooks what they have missed ([the promise](#reserving)). A rotation
 does the same before it starts the new log: a reservation in a conversation that
 nobody goes on with would never be given back. It takes 15 seconds at most, and a log
-that cannot be read is rotated without it.
+that cannot be read is rotated without it. A message that comes meanwhile waits, and
+is the first of the new session.
 
 **Once a call has started, nothing says that it did not run**, whatever goes wrong
 after it. If its result is lost on the way, its outcome is `unknown`, and a hook
@@ -908,11 +913,17 @@ of the harness are reserved: a hook that says `budget` has failed, so nobody
 reading the log takes its decision for the harness's.
 
 **A turn starts only when the agent has its tools.** A model without them answers all
-the same, and that would pass for a success. As under Claude Code, the tools have 30
-seconds to be listed. When there are none, the servers that failed are asked once
-more. When only some are missing, the turn runs, and a server that does not answer now
-keeps the tools it showed before: its calls fail and say why. An `optional` server
-has 5 seconds, and no turn depends on it. Which tools a turn had is in the session's log.
+the same, and that would pass for a success. The servers are asked at the same time,
+and each has 10 seconds to list its tools, an `optional` one 5. When there are none,
+the servers that failed are asked once more.
+
+**When only some are missing, the turn runs, and says so**: a note tells the model
+which servers it is without, so that it does not report "nothing new in your mail";
+and the run's `tools.listed` event names them, beside the tools the turn has. A server
+that does not answer keeps the tools it showed before, and its calls fail and say why.
+But only those that it showed the same credential: a turn with fewer rights is not
+shown what another one may do. They are kept in memory, so not over a restart, and not
+once the server has answered 401 or 403.
 
 **An answer stays an answer.** Once it is accepted, a cancellation comes too late:
 the turn ends as a success, and the hooks hear so.
@@ -929,7 +940,8 @@ message continues the conversation.
 
 A stopped turn hands its usage, tool calls and last text back with the error, and
 they are on the record of the failed run. So a run that was stopped for `budget`
-counts against `tokens_per_day` with what it spent.
+counts against `tokens_per_day` with what it spent. A request whose model the model
+part does not name is weighed as the profile's.
 
 Every call that has an `asked` line is on the run record exactly once, wherever the
 turn is cut off: the gateway records the calls it knows the end of, and the core

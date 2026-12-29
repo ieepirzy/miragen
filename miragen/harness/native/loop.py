@@ -57,11 +57,13 @@ class Turn:
     def __init__(self, *, profile: AgentProfile, parts: Parts, system: str, log: Log,
                  gateway: ToolGateway, served: TurnLog, limits: Limits, instance: str,
                  timer: TurnTimer, effort: str | None = None,
-                 on_answer: Callable[[], None] = lambda: None):
+                 on_answer: Callable[[], None] = lambda: None,
+                 on_tools: Callable[[list[str], list[str]], None] = lambda names, silent: None):
         self.profile, self.parts, self.system, self.log = profile, parts, system, log
         self.gateway, self.served, self.limits = gateway, served, limits
         self.instance, self.model, self.timer = instance, parts.facts.model, timer
         self.effort, self.on_answer = effort or parts.effort, on_answer
+        self.on_tools = on_tools
         self.states = States(log, (served.secret_env or {}).values())
         self.hooks = Hooks(parts.hooks, self.states)
         self.clock = Clock(limits, served.approval_waits, profile.approval_timeout_s)
@@ -137,15 +139,17 @@ class Turn:
                     mirarun: dict[str, str] | None) -> None:
         self._check_limits()
         await self.catch_up()
-        before = self.log.setup or {}
-        setup = {"system": self.system, "plugins": self.parts.described(),
-                 "tools": await calls.list_tools(self.gateway, self.instance,
-                                                 before.get("tools", []))}
-        if any(before.get(key) != value for key, value in setup.items()):
+        tools, silent = await calls.list_tools(self.gateway, self.instance)
+        self.on_tools([t["name"] for t in tools], silent)
+        setup = {"system": self.system, "plugins": self.parts.described(), "tools": tools}
+        if any((self.log.setup or {}).get(key) != value for key, value in setup.items()):
             self.log.append("setup", **setup)
-        self.tools = tuple(ToolSpec(**t) for t in setup["tools"])
+        self.tools = tuple(ToolSpec(**t) for t in tools)
         self.log.append("turn", run_id=self.served.run_id, text=prompt, mirarun=mirarun or None)
         self.begun = True
+        if silent:
+            self._note("harness", f"Not available in this turn: the tools of {', '.join(silent)}. "
+                       "What they would have shown is not known. Where the task needs them, say so.")
         out = await self.ask_hooks(InputReceived, text=prompt, context=context)
         self._notes(out.notes)
         self.task = self.log.entry("user", prompt)
@@ -164,7 +168,7 @@ class Turn:
                     reply = await call_plugin(self.parts.model, request, timeout_s=None)
                 if not isinstance(reply, ModelReply):
                     raise ModelError(f"the model part returned a {type(reply).__name__}")
-                reply = calls.sound(reply)
+                reply = calls.sound(reply, self.model)
                 break
             except Unavailable as exc:
                 if (wait := next(waits, None)) is None:
@@ -264,6 +268,8 @@ class Turn:
             # The gateway records the calls it knows the end of, and some of the others.
             if len(self.served.calls) == recorded:
                 self.record(call.name, args, "unknown" if serving.started else "not_run")
+            if serving.was_left:
+                self.served.calls[-1].reason = calls.STILL_THERE
         ok, seen, notes = await self._ended(call, args, outcome, text, self.served.calls[-1])
         return ok, seen, [*serving.notes, *notes]
 
@@ -286,7 +292,7 @@ class Turn:
                      record: ToolCallRecord | None = None, **how: Any) -> Done:
         """Tell the hooks how a call ended, and log its result as they leave it."""
         line = self.log.append("ended", id=call.id, tool=call.name, outcome=outcome)
-        name = f"{self.log.stem}-{line:05d}"
+        name = self.log.name_for(line)
         # A word of the result is on the run record, but not if a hook may have removed it.
         status = record and record.result_status
         if record is not None:

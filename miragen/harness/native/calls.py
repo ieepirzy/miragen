@@ -21,52 +21,57 @@ from mcp import types
 from pydantic import BaseModel, ValidationError
 
 from miragen.harness.gateway import ToolGateway
-from miragen.harness.native.api import MADE_ANEW, Call, ModelReply, Scope, ToolCall
+from miragen.harness.native.api import Call, ModelReply, Scope, ToolCall
 from miragen.harness.native.clock import STOP_S, not_stopped
 from miragen.harness.native.hooks import Notes, plugin_dir, state_name
 from miragen.harness.native.log import DEPTH_MAX, Stopped, dumps
 from miragen.harness.native.parts import PluginTool, exposed
 from miragen.harness.native.running import Escaped, call_plugin, fault
+from miragen.harness.native.view import defused
 
 if TYPE_CHECKING:
     from miragen.harness.native.loop import Turn
 
 logger = logging.getLogger("miragen.native")
 
-LISTING_S = 30.0  # for all servers together to say which tools they have
+LISTING_S = 30.0  # for all servers together; each has a shorter limit in the gateway
+STILL_THERE = "it did not stop when it was told to, and may still be running"
 
 # The call being served, for the gateway's "it starts" and for a plugin's tool:
 # the gateway runs a call in a task of its own, which inherits this.
 _serving: contextvars.ContextVar[ServedCall] = contextvars.ContextVar("miragen_native_call")
 
 
-def sound(reply: ModelReply) -> ModelReply:
+def sound(reply: ModelReply, model: str) -> ModelReply:
     """The reply, with each call's arguments a JSON object or None. NaN is no JSON,
-    and what is nested too deep could be neither copied for a hook nor read back."""
+    and what is nested too deep could be neither copied for a hook nor read back.
+    And its usage with a model, which the budgets weigh it by."""
     def check(call: ToolCall) -> ToolCall:
         try:
             dumps(call.args, DEPTH_MAX)
         except (TypeError, ValueError):
             return replace(call, args=None)
         return call
+    if reply.usage is not None and not reply.usage.model:
+        reply = replace(reply, usage=reply.usage.model_copy(update={"model": model}))
     fixed = tuple(map(check, reply.calls))
     # The provider's own form of the reply holds the same arguments.
     return reply if fixed == reply.calls else replace(reply, calls=fixed, raw=None, raw_kind="")
 
 
 def as_read(gateway: ToolGateway, name: str,
-            args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The arguments as the tool will read them, for the hooks, the gate and the
-    log to judge: a model may write a list as a string, and the tool gets the list.
-    And what they leave out, with the tool's defaults. Raises ValueError when they
-    do not fit. Those for a server's tool stay as they are: how it reads them is not
-    known here."""
+            args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], BaseModel | None]:
+    """The arguments as the tool gets them, for the hooks, the gate and the log to
+    judge: a model may write a list as a string, and the tool gets the list. What
+    they leave out, with the tool's defaults. And both as the object that is judged
+    here and handed to the tool. Raises ValueError when they do not fit. Those for a
+    server's tool stay as they are: how it reads them is not known here."""
     try:
         kind, target, _ = gateway._resolve(name)
     except KeyError:
-        return args, {}  # its server does not answer now; the gateway will say so
+        return args, {}, None  # its server does not answer now; the gateway will say so
     if kind != "local":
-        return args, {}
+        return args, {}, None
     reader = target.fn_tool.fn_metadata
 
     def read(given: dict[str, Any]) -> Any:
@@ -74,8 +79,8 @@ def as_read(gateway: ToolGateway, name: str,
     try:
         got = read(args)
         plain = json.loads(dumps(got.model_dump(mode="json", by_alias=True, exclude_unset=True)))
-        if _same(again := read(plain), got):
-            return plain, _left_out(_whole(got), _whole(again), plain) or {}
+        if _same(read(plain), got):
+            return plain, _left_out(_whole(got), plain) or {}, got
     except ValidationError as exc:  # without the values: a hook may have put in a secret
         raise ValueError("; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors(
             include_url=False, include_context=False, include_input=False))) from None
@@ -100,36 +105,47 @@ def _same(one: Any, other: Any) -> bool:
 
 def _whole(model: BaseModel) -> dict[str, Any]:
     """With the defaults, as JSON: what is none there is only named."""
-    return json.loads(json.dumps(model.model_dump(
-        mode="json", by_alias=True, warnings=False, fallback=lambda v: f"({type(v).__name__})")),
-        parse_constant=str)
+    def dump(**how: Any) -> Any:
+        return model.model_dump(mode="json", by_alias=True, warnings=False,
+                                fallback=lambda v: f"({type(v).__name__})", **how)
+    # The second has all fields of an object, also those that the type declared for
+    # it does not have. But an infinite number is null in it.
+    return json.loads(json.dumps(_both(dump(), dump(serialize_as_any=True))), parse_constant=str)
 
 
-def _left_out(whole: Any, again: Any, given: Any) -> Any:
-    """What `whole` has and `given` has not, in the same shape. `again` is `whole`
-    from another reading."""
+def _both(one: Any, more: Any) -> Any:
+    """`one`, with the keys that only `more` has."""
+    if isinstance(one, dict) and isinstance(more, dict):
+        return more | {key: _both(value, more.get(key)) for key, value in one.items()}
+    if isinstance(one, list) and isinstance(more, list):
+        return list(map(_both, one, more))
+    return one
+
+
+def _left_out(whole: Any, given: Any) -> Any:
+    """What `whole` has and `given` has not, in the same shape."""
     if isinstance(given, dict) and isinstance(whole, dict):
         out = {}
         for key, value in whole.items():
             if key not in given:
-                out[key] = value if value == again.get(key) else MADE_ANEW
-            elif inner := _left_out(value, again.get(key), given[key]):
+                out[key] = value
+            elif inner := _left_out(value, given[key]):
                 out[key] = inner
         return out
     if isinstance(given, list) and isinstance(whole, list):
-        inner = list(map(_left_out, whole, again, given))
+        inner = list(map(_left_out, whole, given))
         return inner if any(inner) else None
     return None
 
 
 async def through_gateway(serving: ServedCall) -> tuple[str, str]:
     """Approval, credentials, run record and the tool: (outcome, text)."""
-    turn = serving.turn
+    turn = serving._turn
     turn.served.on_start = _starts
     token = _serving.set(serving)
     try:
         answer = await turn.gateway.call_tool(serving.name, serving.args, instance=turn.instance,
-                                              defaults=serving.defaults)
+                                              defaults=serving.defaults, read=serving.model)
         text = _text(answer)
     except Stopped:
         raise
@@ -169,7 +185,8 @@ def _starts(approver_note: str | None) -> None:
     """The call this task serves has passed the gate and is about to run."""
     not_stopped()  # an approval handler may have caught the stop, and approved
     serving = _serving.get()
-    serving.turn.log.append("started", id=serving.id, tool=serving.name, args=serving.args)
+    serving._turn.log.append("started", id=serving.id, tool=serving.name, args=serving.args,
+                             defaults=serving.defaults or None)
     serving.started = True
     if approver_note:
         serving.notes.append(("approver", approver_note))
@@ -179,9 +196,10 @@ class ServedCall(Call):
     def __init__(self, turn: Turn, call_id: str, name: str, args: dict[str, Any]):
         self.id, self.name = call_id, name
         self.instance, self.run_id = turn.instance, turn.served.run_id
-        self.turn = turn
+        self._turn = turn
         self.started = False
         self.over = False
+        self.was_left = False
         self.notes: Notes = []  # for the model, after the result
         self.tool: PluginTool | None = None  # set while a plugin's tool runs
         self.read(args)
@@ -189,12 +207,12 @@ class ServedCall(Call):
     def read(self, args: dict[str, Any]) -> dict[str, Any]:
         """Take these arguments, and return them as an event has them. Raises
         ValueError when they do not fit the tool."""
-        self.args, self.defaults = as_read(self.turn.gateway, self.name, args)
+        self.args, self.defaults, self.model = as_read(self._turn.gateway, self.name, args)
         return {"args": self.args, "defaults": self.defaults}
 
     @property
     def dir(self) -> Path:  # type: ignore[override]
-        return plugin_dir(self.turn.log, self._plugin.name)
+        return plugin_dir(self._turn.log, self._plugin.name)
 
     @property
     def _plugin(self):
@@ -203,13 +221,14 @@ class ServedCall(Call):
 
     def left(self) -> None:
         """It was told to stop, and did not in time."""
+        self.was_left = True
         with contextlib.suppress(Stopped):  # then the turn ends for that
-            self.turn.log.append("left", id=self.id, tool=self.name)
+            self._turn.log.append("left", id=self.id, tool=self.name)
 
     async def update(self, scope: Scope, fn: Callable[[Any], Any], *, state: str = "") -> Any:
         if inspect.iscoroutinefunction(fn):
             raise TypeError("update takes a plain function: nothing can be waited for inside it")
-        states, name = self.turn.states, state_name(self._plugin, state)
+        states, name = self._turn.states, state_name(self._plugin, state)
         async with states.locks[name, scope]:
             if self.over:
                 raise RuntimeError("this call has ended, so it can change no state any more")
@@ -244,10 +263,11 @@ def serve(tool: PluginTool) -> Callable[..., Any]:
     return exposed(tool.fn, tool.name, tool.call_param, served)
 
 
-async def list_tools(gateway: ToolGateway, instance: str,
-                     before: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The tools the model gets, by name, as ToolSpec takes them. Those of a
-    server that does not answer stay as they were `before`.
+async def list_tools(gateway: ToolGateway,
+                     instance: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """The tools the model gets, by name, as ToolSpec takes them, and the servers that
+    do not answer, or refuse the turn. The tools of one that does not answer are those
+    that it showed the same credential before.
 
     An agent that should have tools and has none now gets no turn: the model
     would answer without them, and that would pass for a success."""
@@ -258,24 +278,29 @@ async def list_tools(gateway: ToolGateway, instance: str,
             if not tools and gateway.needs_tools and await gateway.list_again(instance):
                 tools = await _listed(gateway, instance)
     if not tools and gateway.needs_tools:
-        silent = ", ".join(gateway.upstreams_without_tools(instance))
+        without = ", ".join(gateway.upstreams_without_tools(instance))
         raise Stopped("no_tools", "the agent has none of its tools, so no turn was started"
-                                  + (f" (none from: {silent})" if silent else ""))
-    silent = {entry["upstream"] for entry in gateway.listings if entry["start"] >= asked
-              and entry["instance"] == instance and not entry["ok"]}
-    for tool in before:
-        if any(tool["name"].startswith(f"{server}_") for server in silent):
-            tools.setdefault(tool["name"], tool)
-    return [tools[name] for name in sorted(tools)]
+                                  + (f" (none from: {without})" if without else ""))
+    last = {entry["upstream"]: entry["ok"] for entry in gateway.listings
+            if entry["start"] >= asked and entry["instance"] == instance}
+    silent = sorted(name for name, ok in last.items() if not ok)
+    for name in silent:
+        tools = _specs(gateway.kept_tools(name, instance)) | tools
+    return [tools[name] for name in sorted(tools)], silent
 
 
 async def _listed(gateway: ToolGateway, instance: str) -> dict[str, dict[str, Any]]:
+    return _specs(await gateway.tools_for(instance))
+
+
+def _specs(listed: list[types.Tool]) -> dict[str, dict[str, Any]]:
     tools = {}
-    for t in await gateway.tools_for(instance):
+    for t in listed:
         try:  # a default can be infinite, which JSON has no number for
             spec = json.loads(json.dumps({"name": t.name, "description": t.description or "",
                                           "parameters": t.inputSchema}), parse_constant=str)
             dumps(spec, DEPTH_MAX)
+            spec = defused(spec)
         except (TypeError, ValueError, RecursionError):
             logger.warning("the tool '%s' is left out: its schema is not JSON, or nested too deep",
                            t.name)

@@ -118,7 +118,9 @@ async def test_a_tool_that_does_not_end_is_left_behind(agent, how, kind):
         took = await stop(agent, how, reply("", call(tool.__name__), call("note", "c2", text="b")))
         assert 0.25 < took < 1.5
         assert [line["id"] for line in agent.lines("left")] == ["c1"]
-        assert heard == ["unknown"] and [c.outcome for c in agent.result.tool_calls] == ["unknown"]
+        assert heard == ["unknown"] and [
+            (c.outcome, c.reason) for c in agent.result.tool_calls] == [
+                ("unknown", calls.STILL_THERE)]
         await agent.run(reply("ok"))
         assert "It did not stop when it was told to, and may still be running." in agent.sent()[2]
         assert agent.ran == []

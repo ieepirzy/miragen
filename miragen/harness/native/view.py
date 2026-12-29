@@ -30,12 +30,17 @@ _LOOKS_LIKE_IT = re.compile(
     r"[<＜](?=[\W_]{0,9}" + r"[\W_]{0,3}".join("miragennote") + ")", re.IGNORECASE)
 
 
-def _defused(text: str) -> str:
-    return _LOOKS_LIKE_IT.sub("<_", text)
+def defused(value: Any) -> Any:
+    """A JSON value from outside, with no text in it that looks like a note."""
+    if isinstance(value, dict):
+        return {defused(key): defused(of) for key, of in value.items()}
+    if isinstance(value, list):
+        return [*map(defused, value)]
+    return _LOOKS_LIKE_IT.sub("<_", value) if isinstance(value, str) else value
 
 
 def _as_note(entry: Entry) -> str:
-    return f'<{_MARK} from="{entry.source}">\n{_defused(entry.text)}\n</{_MARK}>'
+    return f'<{_MARK} from="{entry.source}">\n{defused(entry.text)}\n</{_MARK}>'
 
 
 class Conversation:
@@ -69,10 +74,10 @@ def _add(out: list[Message], log: Story, ids: Iterable[int]) -> None:
                 role="assistant", text=e.text, raw=raw, raw_kind=kind,
                 calls=tuple(replace(c, id=given.get(c.id, c.id)) for c in e.calls)))
         elif e.role == "tool":
-            out.append(Message(role="tool", text=_defused(e.text), tool=e.tool, ok=e.ok,
+            out.append(Message(role="tool", text=defused(e.text), tool=e.tool, ok=e.ok,
                                call_id=given.get(e.call_id, e.call_id)))
         else:
-            out.append(Message(role="user", text=_defused(e.text)))
+            out.append(Message(role="user", text=defused(e.text)))
 
 
 def apply_edit(log: Log, items: Any, *, task: int, by: str) -> bool:
@@ -120,8 +125,8 @@ def _checked(log: Log, items: Any, task: int) -> list[dict[str, Any]]:
             raise BadEdit(f"entry {entry.id} is in it twice")
         used.add(entry.id)
         changed = text is not None and text != entry.text
-        if changed and entry.role == "user":
-            raise BadEdit(f"entry {entry.id} is the user's: it can be dropped, not rewritten")
+        if changed and (entry.role == "user" or entry.source == "approver"):
+            raise BadEdit(f"entry {entry.id} is a person's: it can be dropped, not rewritten")
         plan.append({"id": entry.id, "text": text} if changed else {"id": entry.id})
         kept.append(entry)
     if task not in used:
