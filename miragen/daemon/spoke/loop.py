@@ -237,9 +237,8 @@ _ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopping", "stopped
 _UNOFFERED_SECONDS = 120.0
 # For so long after a Job has gone, a pod of it that nobody has seen may still
 # come: its controller works from what it knew before. This is an assumption
-# about the cluster, not a proof. In the simulation it was tried with, such pods
-# came up to 15 s late; this is twice that, and still less than a lease, so that
-# mostly the next offer of a generation finds the time over.
+# about the cluster, not a proof. It is less than a lease, so that mostly the
+# next offer of a generation finds the time over.
 _LATE_POD_SECONDS = 30.0
 
 
@@ -971,15 +970,16 @@ class Spoke:
                           if now - late.until < _UNOFFERED_SECONDS}
         self.late_pods[intent_id] = LatePod(now + _LATE_POD_SECONDS, uid)
 
-    def _may_come(self, intent_id: UUID, generation: int) -> bool:
-        """Whether a pod that nobody has seen may still come, of an earlier
-        generation, or of this one if its Job has gone. For as long after its
-        start the spoke says so of every generation above 1: it does not know
-        what the one before it has just deleted."""
+    def _may_come(self, intent_id: UUID, generation: int, looked_at: float) -> bool:
+        """Whether a pod that nobody has seen may have come since the cluster
+        was looked at, or may still come: of an earlier generation, or of this
+        one if its Job has gone. The time counts from before the look, which
+        may take long. For as long after its start the spoke says so of every
+        generation above 1: it does not know what the one before it has just
+        deleted."""
         late = self.late_pods.get(intent_id)
-        now = self.monotonic()
-        return late is not None and now < late.until or (
-            generation > 1 and now - self._up_since < _LATE_POD_SECONDS)
+        return late is not None and looked_at < late.until or (
+            generation > 1 and looked_at - self._up_since < _LATE_POD_SECONDS)
 
     def _wait(self, intent: ClaimedIntent, reason: str) -> None:
         """Leave a generation for its next offer, because an earlier one may
@@ -995,19 +995,22 @@ class Spoke:
             wait.told = True
 
     def _end(self, intent: ClaimedIntent, name: str, earlier: TrackedWorkload | None,
-             found: Found) -> None:
+             found: Found, looked_at: float) -> None:
         """Stop an ephemeral workload. Nothing of it stays."""
         if not self._drain_runs(intent.intent_id):
             return  # not acknowledged: the hub offers it again
         try:
             self.driver.delete(intent.namespace, name, intent.workload_class, found)
         except SpawnOperationFailed as exc:
+            # Its Job may have gone all the same. The time begins again when it
+            # is deleted later, so its uid is not kept.
+            self._pod_may_come(intent.intent_id, None)
             self._apply_failed(intent, str(exc))
             return
         self._job_gone(intent.intent_id, found.uid, earlier)
         self.workloads.pop(intent.intent_id, None)
         pods = self.driver.live_pods(intent.namespace, name)
-        if pods or self._may_come(intent.intent_id, intent.generation):
+        if pods or self._may_come(intent.intent_id, intent.generation, looked_at):
             self._wait(intent, f"waiting for pod {pods[0]} to end" if pods
                        else f"a pod of job {name} may still come")
             return
@@ -1016,12 +1019,13 @@ class Spoke:
                                           k8s_namespace=intent.namespace))
         self._ack(intent)
 
-    def _still_earlier(self, tracked: TrackedWorkload, status: WorkloadStatus) -> str | None:
+    def _still_earlier(self, tracked: TrackedWorkload, status: WorkloadStatus,
+                       looked_at: float) -> str | None:
         """What of an earlier generation this one waits for, or None."""
         if status.earlier_pods:
             return f"waiting for pod {status.earlier_pods[0]} of an earlier generation to end"
         if tracked.workload_class == "ephemeral" and self._may_come(
-                tracked.intent_id, tracked.generation):
+                tracked.intent_id, tracked.generation, looked_at):
             return "a pod of an earlier generation may still come"
         return None
 
@@ -1029,8 +1033,9 @@ class Spoke:
         """Acknowledge and report a running generation that was applied, now
         or when it was offered before."""
         if tracked.workload_class == "ephemeral":
+            looked_at = self.monotonic()
             reason = self._still_earlier(tracked, self.driver.status(
-                tracked.namespace, tracked.name, tracked.workload_class))
+                tracked.namespace, tracked.name, tracked.workload_class), looked_at)
             if reason is not None:
                 self._wait(intent, reason)
                 return
@@ -1050,6 +1055,7 @@ class Spoke:
             deletion.intent = intent  # offered again: under its new lease
             self._carry_on(deletion, offered=True)
             return
+        looked_at = self.monotonic()
         if reason is None:
             try:
                 # A start touches no pod, so it does not ask for them.
@@ -1085,7 +1091,7 @@ class Spoke:
             return
         self.deletions.pop(intent.intent_id, None)
         if ephemeral and not running:
-            self._end(intent, name, earlier, found)
+            self._end(intent, name, earlier, found, looked_at)
             return
         if earlier is not None and earlier.generation == intent.generation:
             # Offered again, because it was not acknowledged. It is started only
@@ -1210,13 +1216,14 @@ class Spoke:
     def _report_status(self, tracked: TrackedWorkload) -> bool:
         """Report the phase if it changed. True when the workload has ended
         and can go."""
+        looked_at = self.monotonic()
         status = self.driver.status(tracked.namespace, tracked.name, tracked.workload_class)
         if tracked.workload_class == "ephemeral" and status.unit_uid != tracked.job_uid:
             self._job_gone(tracked.intent_id, None, tracked)
             if status.phase != "absent":
                 return False  # another Job took its place
         tracked.pod_seen = tracked.pod_seen or status.pod_uid is not None
-        if self._still_earlier(tracked, status) is not None:
+        if self._still_earlier(tracked, status, looked_at) is not None:
             return False  # as in `_confirm`; reported on the tick after they went
         # A generation that may be offered again keeps its Job, and its place
         # here if the Job is gone: without either it would be started again.
