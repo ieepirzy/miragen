@@ -60,8 +60,8 @@ LAST_WORDS = ("tool.finished", "turn.finished")  # events a hook hears at least 
 REASONS = frozenset({
     "answer", "budget", "cancelled", "closed", "context_full", "cut_off", "error", "hook_failed",
     "in_use", "interrupted", "log_changed", "log_format", "log_full", "log_unwritable",
-    "max_steps", "model_error", "no_answer", "no_usage", "not_accepted", "plugin_failed", "refused", "taken_over",
-    "turn_timeout", "timeout", "usage_limit"})
+    "max_steps", "model_error", "no_answer", "no_tools", "no_usage", "not_accepted", "plugin_failed",
+    "refused", "taken_over", "turn_timeout", "timeout", "usage_limit"})
 
 
 class Stopped(Exception):
