@@ -287,8 +287,9 @@ def lines_of(text: str) -> list[Any]:
 
 def _grep(pattern: str, kept: list[str]) -> list[int]:
     """Which of `kept` match."""
-    spend(len(kept), sum(map(len, kept)))
+    spend(len(kept), chars := sum(map(len, kept)))
     if _PLAIN.fullmatch(pattern):
+        spend(0, chars * (len(pattern) // 25))  # lines can be nearly like a long one, everywhere
         return [i for i, line in enumerate(kept) if pattern in line]
     try:
         answer, = _ask_child([pattern], kept)

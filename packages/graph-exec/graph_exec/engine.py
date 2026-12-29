@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import itertools
 import json
 import logging
 import time
@@ -386,9 +387,6 @@ class GraphRun:
         except _Stop as stop:
             self._end(run, stop.status, stop.reason)
             return
-        except TooMuch:
-            self._end(run, "failed", f"{TOO_MUCH}: take less from the outputs before it")
-            return
         if node.exclusive:
             for call in run.calls:
                 if run.status is not None or asyncio.current_task() in self._stopping:
@@ -425,10 +423,24 @@ class GraphRun:
         self._end(run, first.status, first.reason if first.index is None else "")
 
     def _planned(self, node: Node) -> list[CallRun]:
-        items = self._items(node)
-        if items is None:
-            return [self._prepare(node, None, None)]
-        return [self._prepare(node, i, item) for i, item in enumerate(items)]
+        try:
+            items = self._items(node)
+            if items is None:
+                return [self._prepare(node, None, None)]
+            return [self._prepare(node, i, item) for i, item in enumerate(items)]
+        except TooMuch:
+            stop = _Stop("failed", "there is too much in its args: make them shorter" if node.id in self._as_written
+                         else f"{TOO_MUCH}: take less from the outputs before it")
+        except _Stop as exc:
+            stop = exc
+        if stop.status == "failed":
+            # Such a reason says how to write the graph better. Whoever sends all
+            # of it again would make the same change twice. First, because the
+            # end of a reason can be cut off.
+            sources = referred(node)
+            if done := already_done([self._by_id[name] for name in node.needs if name in sources], 3):
+                stop.reason = f"{done}. {stop.reason}"
+        raise stop
 
     def _items(self, node: Node) -> list[Any] | None:
         each = node.each
@@ -686,6 +698,26 @@ def _items_of(source: NodeRun) -> tuple[list[Any], bool]:
 
 def call_name(run: NodeRun, call: CallRun) -> str:
     return run.node.id if call.index is None else f"{run.node.id}[{call.index}]"
+
+
+def already_done(nodes: Iterable[NodeRun], most: int) -> str:
+    """The changes that were made, in at most `most` names. The words come
+    first: the end can be cut off. Of an `each` only those calls that were
+    made: the others are still to be done."""
+    names = []
+    for node in nodes:
+        made = [call.status == "ok" for call in node.calls] if node.node.exclusive else []
+        if any(made) and all(made):
+            names.append(node.node.id)
+            continue
+        at = 0
+        for ok, group in itertools.groupby(made):
+            first, at = at, at + len(list(group))
+            if ok:
+                ends = [call_name(node, node.calls[i]) for i in dict.fromkeys((first, at - 1))]
+                names.append(" to ".join(ends))
+    more = f", and {len(names) - most} more" if len(names) > most else ""
+    return f"do not run again, already done: {', '.join(names[:most])}{more}" if names else ""
 
 
 def both_ends(text: str, most: int) -> str:

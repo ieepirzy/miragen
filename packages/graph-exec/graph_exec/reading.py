@@ -107,8 +107,10 @@ def spend(units: int = STEP, chars: int = 0) -> None:
 
 def spend_json(text: str) -> None:
     """For a text that is read or was written as JSON: most of the work is in
-    its values, and most of all in numbers like 0.3333333333333333."""
-    spend(2 * (text.count(",") + text.count("[") + text.count("{")) + 3 * text.count("."), len(text))
+    its values, and most of all in numbers like 0.3333333333333333, or with
+    thousands of digits."""
+    long = sum(text[at:at + 250].isdigit() for at in range(0, len(text), 250)) if len(text) > 500 else 0
+    spend(2 * (text.count(",") + text.count("[") + text.count("{")) + 3 * text.count(".") + 150 * long, len(text))
 
 
 @contextlib.contextmanager
