@@ -128,6 +128,7 @@ The manifest holds:
 | `requirements` | harness, format of the conversation, and what the target must have (below) |
 | `environment` | the environment ids and hash that the last launched run recorded, copied. They say what was asked for. What the agent runs is in `requirements` |
 | `left_behind` | every kind of state that stays, and why |
+| `to_look_at` | what a person has to look at before the move (see Secrets), at most 1,000 names. Empty until the change that exports an instance fills it |
 | `parts` | name, sha256 and size of each part |
 
 A record or field that the target's version does not know is refused, at every
@@ -568,22 +569,27 @@ name says that they are secrets, are searched for in every part. "Searched" mean
 whole value and each secret in it: the entries of a list, strings in JSON, a password
 in an address, the lines of a private key. A variable that ends in `_FILE` counts with
 what the file holds. The rules are in `miragen/migration/secret_parts.py` (#316).
+**This check finds secrets by their names. A key under a name that does not say so is
+not found.**
 
 - **The whole value stops an export, and so does a part whose own name says secret**
-  (`client_secret`, `password`, `webhook_url`) or that has no name of its own. Nobody can
+  (`client_secret`, `password`, `client-key-data`) or that has no name of its own. Nobody can
   accept such a hit. **The way on is to change that credential**, and the answer says
   which variable it is. The old value is then no longer live. The conversation is not
   changed for it.
 - **A part with another name next to a secret does not stop it.** It can be anything: a
-  tenant's id, which nobody can change, or one more key. A hit is listed in the answer
-  and in the manifest, by variable and name (`X_KEYS: 'laptop'`), never the value. The
-  person looks whether it is a secret, and changes it if so.
+  tenant's id, which nobody can change, or one more key. A hit is listed in the answer,
+  by variable and name (`X_KEYS: 'laptop'`), never the value. It belongs in the manifest
+  as well (`to_look_at`). The person looks whether it is a secret, and changes it if so.
+- **The address of a webhook** stops an export when it has something long in it. A short
+  one is listed: it can have its key in a short piece or in the host, or be public. Only
+  one on this machine (`localhost`, `127.*`, `[::1]`) is left out.
 - Some values are not searched for: under 12 characters, plain words, a list written in
   a way that the search does not know. The answer names every such variable, with the
   name inside the value where it has one: `SITE_COOKIE: 'consent'`.
 - Some parts next to a secret are not worth a line and are neither searched for nor
   named: the project, the region, the user (a short list in the code, `_HARMLESS`), and
-  addresses with nothing in them that opens anything, like `http://localhost:3000/hook`.
+  an address without a user, a query or anything long, unless its name says webhook.
 - In an address the password is searched for. The part before it, the user, is only
   searched for when there is no password, or one of the known stand-ins (`x`,
   `x-oauth-basic`). A token there in front of another short password is not found; the
