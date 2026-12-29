@@ -623,7 +623,7 @@ class TestReservedTokensInFlight:
         reserved = reserved_tokens_in_flight(store, base, per_run_reserve=600, remaining_budget=50_000)
         assert reserved == 600 + 100
 
-    def test_matches_daily_budget_status_end_to_end_for_a_resumed_run(self, tmp_path):
+    def test_matches_the_daily_budget_end_to_end_for_a_resumed_run(self, tmp_path):
         """Full miragen#58 + Codex-review scenario together: a profile with
         tokens_per_day=1000 and tokens_per_run=600 has one resumed run that
         already used 500. used (tokens_used_since) must fold in the 100

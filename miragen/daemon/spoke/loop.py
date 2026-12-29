@@ -43,6 +43,12 @@ it is limited: per request, per workload, and for all of them together
 later tick; the others, the hub's leases and the model tokens do not wait
 for it.
 
+A turn result or status report the hub refuses as invalid or too large (422,
+413) goes up again at once, reduced to what the hub needs to know how it
+ended (miragen#275). If that is refused too, both are tried again, less and
+less often. Nothing is deleted on the strength of a refusal: such a workload's
+Job stays until the hub takes its ending, or its TTL ends.
+
 Claims long-poll. With nothing to relay, the delivery claim waits up to
 `poll.wait_seconds` for work, and the intent claim waits a fifth of that,
 so an idle spoke costs the hub one held request at a time. While runs are
@@ -81,6 +87,7 @@ import re
 import secrets
 import socket
 import time
+from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -178,6 +185,19 @@ _MAX_EVENT_BYTES = 256 * 1024
 # event alone always fits, because `_MAX_EVENT_BYTES` applies when it is read.
 _KEPT_PAGES_WEIGHT = 64 * 1024 * 1024
 _ENVELOPE_KEYS = ("seq", "schema", "type", "ts", "target", "run_id")
+# The hub's answers to a record it does not take as it is.
+_UNFIT = frozenset({413, 422})
+# What a refused turn record keeps. The rest (prompt, tool calls, timings) is
+# what makes a record too large for the hub.
+_RECORD_KEYS = (
+    "run_id", "agent_name", "trigger", "status", "started_at", "finished_at", "exit_reason",
+    "instance", "executor", "model", "resume_count", "duration_s", "active_s", "blocked_s",
+    "setup_s", "tool_call_count", "tool_call_failures",
+)
+# How much of the reply a reduced record keeps: the hub takes 256 KiB of JSON
+# per turn result.
+_MAX_REDUCED_OUTPUT_BYTES = 192 * 1024
+_MAX_REDUCED_ERROR_CHARS = 4_000
 # Hub refusals that concern one item (a delivery, a run, an intent), not the
 # spoke as a whole: that item is dropped or skipped, the loop goes on.
 _ITEM_REFUSALS = frozenset({404, 409, 413, 422})
@@ -1038,6 +1058,10 @@ class Spoke:
         ended = status.terminal and acked
         if status.phase == tracked.last_phase:
             return ended
+        # A refused report does not hold back the next phase's.
+        report = ("report", (tracked.intent_id, tracked.generation, status.phase))
+        if self._is_held(*report):
+            return False
         if status.terminal and tracked.workload_class == "ephemeral":
             # Before the report: on it the hub ends every run still open here
             # as `interrupted`, one that has finished included. A Job past its
@@ -1046,7 +1070,7 @@ class Spoke:
             # read any more, and `interrupted` is all that can be said.
             if not self._drain_runs(tracked.intent_id):
                 return False  # reported on a later tick, after its runs' end
-        self._observe(tracked, Observation(
+        full = Observation(
             generation=tracked.generation,
             attempt=tracked.attempt,
             phase=status.phase,
@@ -1057,7 +1081,16 @@ class Spoke:
             oom_killed=status.oom_killed,
             k8s_namespace=tracked.namespace,
             pod_uid=status.pod_uid,
-        ))
+        )
+        bare = Observation(tracked.generation, tracked.attempt, status.phase)
+        try:
+            _send_or_reduced(f"the status of {tracked.name}",
+                             functools.partial(self._observe, tracked), full, bare)
+        except HubRefused as exc:
+            if exc.status_code in _ITEM_REFUSALS:
+                self._hold(*report)
+            raise
+        self._went_well(*report)
         tracked.last_phase = status.phase
         return ended
 
@@ -1639,7 +1672,9 @@ class Spoke:
 
     def _post_result(self, pending: PendingTurnResult) -> None:
         """Post a finished turn's record. A turn still running stays; one the
-        agent or the hub no longer knows (404, 409) is dropped."""
+        agent or the hub no longer knows (404, 409) is dropped. A record the
+        hub refuses as invalid or too large goes up once more, reduced, so the
+        caller learns how the turn ended."""
         delivery_id = pending.delivery_id
         if self._is_held("result", delivery_id):
             return
@@ -1661,7 +1696,10 @@ class Spoke:
                 return
             if record.get("status") == "running":
                 return
-            self._by_hub(functools.partial(self.hub.post_turn_result, delivery_id, record))
+            self._by_hub(functools.partial(
+                _send_or_reduced, f"the result of turn {pending.turn_id}",
+                functools.partial(self.hub.post_turn_result, delivery_id),
+                record, _reduced(record)))
             self.pending_results.pop(delivery_id, None)
             self._went_well("result", delivery_id)
         except _NoTimeLeft:
@@ -1676,7 +1714,8 @@ class Spoke:
                 raise
             else:
                 self._hold("result", delivery_id)
-            logger.warning("turn result for %s: %s", delivery_id, exc)
+            logger.warning("the result of turn %s (delivery %s): %s",
+                           pending.turn_id, delivery_id, exc)
         except AgentAnswerTooLarge as exc:
             self._hold("result", delivery_id)
             logger.warning("reading turn %s failed: %s", pending.turn_id, exc)
@@ -1764,6 +1803,43 @@ def _iso(value: str | None) -> str | None:
     except ValueError:
         return None
     return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).isoformat()
+
+
+def _send_or_reduced(what: str, send: Callable[[Any], None], full: Any, reduced: Any) -> None:
+    """`send` a report in full, or `reduced` if the hub refuses that as invalid
+    or too large. None is a report that has nothing to leave out."""
+    try:
+        send(full)
+    except HubRefused as exc:
+        if exc.status_code not in _UNFIT or reduced is None:
+            raise
+        logger.warning("the hub refused %s; it goes up again reduced: %s", what, exc)
+        send(reduced)
+
+
+def _reduced(record: dict[str, Any]) -> dict[str, Any] | None:
+    """A turn's record cut down to how it ended, what it cost and as much of
+    the reply as fits. `truncated` marks it, as on an event, and `omitted`
+    names every field that was left out or cut. None when there is none."""
+    out = {key: record[key] for key in _RECORD_KEYS if key in record}
+    if isinstance(error := record.get("error"), str):
+        out["error"] = error[:_MAX_REDUCED_ERROR_CHARS]
+    if isinstance(output := record.get("output"), str):
+        out["output"] = _cut(output, _MAX_REDUCED_OUTPUT_BYTES)
+    omitted = [key for key, value in record.items()
+               if value and key != "usage" and out.get(key) != value]
+    if isinstance(usage := record.get("usage"), dict):
+        out["usage"] = {k: v for k, v in usage.items() if k != "calls"}
+        if usage.get("calls"):
+            omitted.append("usage.calls")
+    return {**out, "truncated": True, "omitted": sorted(omitted)} if omitted else None
+
+
+def _cut(text: str, limit: int) -> str:
+    """The longest start of `text` that is at most `limit` bytes the way the
+    hub counts them: as JSON, where one character can take twelve."""
+    return text[:bisect_right(range(1, len(text) + 1), limit,
+                              key=lambda n: len(json.dumps(text[:n])))]
 
 
 def _unread_event(run: TrackedRun) -> dict[str, Any]:
