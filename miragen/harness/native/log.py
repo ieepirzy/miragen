@@ -5,6 +5,7 @@ remember and which calls are still open are all read back from it, so a
 session survives a restart and is one folder to move. The folder:
 
     log-0001.jsonl   the log; a rotation starts log-0002 and keeps this one
+    log-0001.changed is there once something else was found to have changed it
     lock             locked while something works on the session
     files/           full texts of results that were cut or changed
     plugins/<name>/  what a plugin keeps in files
@@ -268,6 +269,9 @@ class Log(Story):
         self.folder, self._files_max = folder, files_max
         self._usable = True  # not after `close`, nor with a line that cannot be taken back
         self._known = True  # what is in the file
+        # Deleting a session, also by another process, removes the whole folder.
+        # A log that is empty or gone in a folder that is there was changed.
+        self._new = not folder.exists()
         for part in ("files", "plugins"):
             (folder / part).mkdir(parents=True, exist_ok=True, mode=0o700)
         self._held = contextlib.ExitStack()
@@ -277,11 +281,15 @@ class Log(Story):
         except Stopped as exc:
             self._held.close()
             if exc.reason == "log_changed":
-                (folder / "changed").touch()
+                self._mark.touch()
             raise
         except BaseException:
             self._held.close()
             raise
+
+    @property
+    def _mark(self) -> Path:
+        return self.path.with_suffix(".changed")
 
     def _read(self, start: int, digest: str | None) -> None:
         files = log_files(self.folder)
@@ -292,12 +300,11 @@ class Log(Story):
         for record in lines(data, self.path.name):
             _apply(self, record)
         _may_work(self, start)
-        if (self.folder / "changed").exists():
+        if self._mark.exists():
             raise _changed("found in an earlier turn")
         self.size = data.rfind(b"\n") + 1
         self._hash = hashlib.sha256(data[:self.size])
-        # An empty one is new: another process has deleted the session.
-        if digest is not None and self.size and self._hash.hexdigest() != digest:
+        if digest is not None and not self._new and self._hash.hexdigest() != digest:
             raise _changed("it is not as it was after the last turn")
         if self.size != len(data):
             os.ftruncate(self._fd, self.size)
@@ -317,7 +324,7 @@ class Log(Story):
         except OSError:
             there = None
         if there is None or (there.st_ino, there.st_size) != (here.st_ino, self.size):
-            (self.folder / "changed").touch()
+            self._mark.touch()
             raise _changed("while a turn was running")
         line = (dumps({"n": self.n + 1, "at": round(time.time(), 3), "k": kind, **{
             k: v for k, v in fields.items() if v is not None or k == "value"}}) + "\n").encode(
@@ -350,6 +357,14 @@ class Log(Story):
     @property
     def stem(self) -> str:
         return self.path.stem.removeprefix("log-")
+
+    def name_for(self, line: int) -> str:
+        """What the saved texts of this line are called. A power loss can take lines
+        and leave the files that they named, so not like one that is there."""
+        name = f"{self.stem}-{line:05d}"
+        while any((self.folder / "files").glob(f"{name}.*")):
+            name += "~"
+        return name
 
     def save(self, name: str, text: str) -> bool:
         """A text beside the log, in files/. False: only its start is there, because
@@ -471,5 +486,4 @@ def rotate(folder: Path, start: int) -> int:
             file.flush()
             os.fsync(file.fileno())
         half.rename(fresh)
-        (folder / "changed").unlink(missing_ok=True)
         return number(fresh)

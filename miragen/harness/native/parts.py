@@ -48,7 +48,7 @@ KINDS = ("change", "decide", "observe")
 HOOK_TIMEOUT_MAX_S = 30.0
 LONG_HOOK_TIMEOUT_MAX_S = 600.0  # turn.finishing: running tests, say
 # Names notes carry when no plugin but the harness, or a person, says something.
-RESERVED = frozenset({"harness", "approver"})
+RESERVED = frozenset({"harness", "approver", "undo", "user", "system"})
 
 
 @dataclass(frozen=True)

@@ -158,7 +158,7 @@ MCP_RECONNECT_TIMEOUT_S = 30.0
 _MCP_UNKNOWN = "unknown"
 # How long a turn waits for the gateway to be connected before it fails, and how
 # often it asks. As long as Claude Code's own limit for one connection
-# (MCP_TIMEOUT, 30 s): a slow tool listing that worked before still does.
+# (MCP_TIMEOUT, 30 s). The gateway gives each of its servers less.
 TOOL_SERVER_WAIT_S = 30.0
 TOOL_SERVER_POLL_S = 0.25
 # What the record of a turn's tools holds at most: names, and characters of one.

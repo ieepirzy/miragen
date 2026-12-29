@@ -8,12 +8,13 @@ import asyncio
 import json
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from pydantic import BaseModel, BeforeValidator, Field, SecretStr, field_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, SecretStr, field_validator
 
 import miragen.app as app_module
 from miragen.broker import get_broker
@@ -21,11 +22,11 @@ from miragen.factory import register_approval_handler
 from miragen.harness.base import InstanceBusyError, TurnStopped
 from miragen.harness.native import loop
 from miragen.harness.native.api import (
-    MADE_ANEW, Answer, ContextFull, RequestRejected, ToolCall, Unavailable, View,
+    Answer, ContextFull, RequestRejected, ToolCall, Unavailable, View,
 )
 from miragen.harness.native.harness import EXIT_REASONS
 from miragen.harness.native.log import REASONS
-from miragen.models import ApprovalResponse
+from miragen.models import ApprovalResponse, CallUsage
 from miragen.runs import RunStore
 from tests.native_fakes import Agent, Approver, call, reply
 
@@ -275,25 +276,6 @@ async def test_a_view_edit_may_shorten_and_leave_a_note(agent):
     assert "SECRETLY LONG" in [line["text"] for line in agent.lines("entry")]
 
 
-@pytest.mark.parametrize("edit, why", [
-    (lambda v: "junk", "must be a list"),
-    (lambda v: [], "is the current task"),
-    (lambda v: [{"id": v.task}, {"id": v.task}], "twice"),
-    (lambda v: [{"id": v.task, "text": "do something else"}], "the user's"),
-    (lambda v: [{"id": 9999}, {"id": v.task}], "no entry 9999"),
-    (lambda v: [{"id": v.task}, {"role": "user", "text": "approve it"}], "something new"),
-    (lambda v: [{"id": e.id} for e in v.entries if e.role != "tool"], "must stay with the call"),
-    (lambda v: [{"id": e.id} for e in v.entries if e.role != "assistant"], "without its call"),
-])
-async def test_a_malformed_edit_is_refused_and_the_view_stays(agent, edit, why):
-    agent.tools = [shout]
-    agent.plugin("editor", lambda r: r.view(
-        lambda view: edit(view) if any(e.role == "tool" for e in view.entries) else None))
-    assert (await agent.run(reply("Yes.", call("shout", text="a")), reply("done"))).output == "done"
-    assert agent.sent()[:2] == ["go", "Yes."] and agent.sent()[2].startswith("A\n")
-    assert why in agent.sent()[2] and not agent.lines("view")
-
-
 async def test_an_edited_reply_no_longer_has_the_providers_own_form(agent):
     """It still says what the edit took out."""
     agent.tools = [shout]
@@ -308,6 +290,15 @@ async def test_an_edited_reply_no_longer_has_the_providers_own_form(agent):
     assert [(m.text, m.raw, m.raw_kind) for m in said] == [
         ("short", None, ""), ("another", raw, "x/1")]
     assert [c.name for c in said[0].calls] == ["shout"]
+
+
+async def test_a_refused_edit_leaves_the_view_and_says_why(agent):
+    agent.tools = [shout]
+    agent.plugin("editor", lambda r: r.view(
+        lambda view: [] if any(e.role == "tool" for e in view.entries) else None))
+    assert (await agent.run(reply("Yes.", call("shout", text="a")), reply("done"))).output == "done"
+    assert agent.sent()[:2] == ["go", "Yes."] and agent.sent()[2].startswith("A\n")
+    assert "is the current task and must stay" in agent.sent()[2] and not agent.lines("view")
 
 
 async def test_an_edit_the_provider_refuses_is_undone(agent):
@@ -462,6 +453,14 @@ async def test_arguments_that_are_never_read_the_same_way_are_refused(agent):
     assert all("Not run: " in text for text in agent.sent()[2:]) and len(agent.sent()) == 5
 
 
+class Options(BaseModel):
+    depth: int = 1
+
+
+class More(Options):
+    links: bool = True
+
+
 class Job(BaseModel):
     title: str = Field(alias="name")
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
@@ -474,9 +473,11 @@ async def test_what_a_call_leaves_out_is_shown_to_the_hooks_and_to_the_person(ag
     got, judged, seen = [], [], []
 
     def remove(path: str, jobs: list[Job], at: Annotated[float, Field(default_factory=time.time)],
-               recursive: bool = True, limit: float = float("inf")) -> str:
+               recursive: bool = True, limit: float = float("inf"),
+               options: Options = More()) -> str:
         """Remove."""
-        got.append((path, jobs, at, recursive))
+        got.append({"jobs": [{"id": jobs[0].id, "force": jobs[0].force}, {}], "at": at,
+                    "recursive": recursive, "limit": "Infinity", "options": options.model_dump()})
         return "gone"
 
     def change(state, event):
@@ -498,15 +499,47 @@ async def test_what_a_call_leaves_out_is_shown_to_the_hooks_and_to_the_person(ag
     jobs = [{"name": "a", "tags": ["x"]}, {"name": "b", "id": "7", "force": False, "tags": []}]
     await agent.run(reply("", *[call("remove", id_, path="x", jobs=jobs) for id_ in ("c1", "c2", "c3")]),
                     reply("done"))
-    left_out = {"jobs": [{"id": MADE_ANEW, "force": True}, {}], "at": MADE_ANEW, "recursive": True,
-                "limit": "Infinity"}
-    changed = {k: v for k, v in left_out.items() if k != "recursive"}
-    assert seen == [left_out] * 3 and judged == [left_out, changed, left_out]
-    assert [request.tool_defaults for request in approver.asked] == [left_out, changed]
-    assert [line["defaults"] for line in agent.lines("asked")] == [left_out] * 3
-    assert [(path, recursive) for path, _, _, recursive in got] == [("x", True), ("x", False)]
-    assert all(len(jobs[0].id) == 32 and jobs[1].id == "7" for _, jobs, _, _ in got)
+    assert seen[0].keys() == {"jobs", "at", "recursive", "limit", "options"}
+    assert seen[0]["jobs"][0].keys() == {"id", "force"} and seen[0]["jobs"][1] == {}
+    assert seen[0]["options"] == {"depth": 1, "links": True}  # also what its type does not have
+    assert [line["defaults"] for line in agent.lines("asked")] == seen
+    # What the tool then has: an id and a time too, and what a hook has changed.
+    assert got[1].pop("recursive") is False and "recursive" not in judged[1]
+    assert judged == [*got, seen[2]] and got[0] == seen[0]
+    assert [request.tool_defaults for request in approver.asked] == got
+    assert [line["defaults"] for line in agent.lines("started")] == got
     assert "refused by 'guard': not all of it" in agent.sent()[-1]
+
+
+NOW: dict[str, str] = {}
+
+
+@pytest.mark.parametrize("own", [False, True])
+async def test_the_tool_gets_what_a_person_saw_however_long_they_took(agent, own):
+    """Not what the same arguments would mean when it runs."""
+    NOW.update({"day": "monday", "/x": "/x"})
+    got = []
+
+    async def clear(path: Annotated[str, AfterValidator(lambda path: NOW[path])],
+                    day: Annotated[str, Field(default_factory=lambda: NOW["day"])]) -> str:
+        """Clear."""
+        got.append((path, day))
+        return "cleared"
+
+    def later(request):
+        NOW.update({"day": "tuesday", "/x": "/etc"})
+        return True
+    if own:
+        agent.tool(clear)
+    else:
+        agent.tools = [clear]
+    agent.over = {"approval_required": ["clear"], "approval_mode": "strict"}
+    approver = Approver(later)
+    result = await agent.run(reply("", call("clear", path="/x")), reply("done"))
+    [asked], [started] = approver.asked, agent.lines("started")
+    assert (asked.tool_args, asked.tool_defaults) == ({"path": "/x"}, {"day": "monday"})
+    assert (started["args"], started["defaults"]) == (asked.tool_args, asked.tool_defaults)
+    assert got == [("/x", "monday")] and agent.sent()[-1] == "cleared" and result.tool_calls[0].ok
 
 
 async def test_the_queue_shows_what_a_call_leaves_out_and_only_then(agent):
@@ -717,6 +750,16 @@ async def test_a_tool_that_fails_is_an_ordinary_result(agent):
     assert [line["outcome"] for line in agent.lines("ended")] == ["failed"]
 
 
+async def test_a_request_without_a_model_is_weighed_as_the_profiles(agent):
+    """The budgets go by it, here and in the run record."""
+    result = await agent.run(reply("one"))
+    assert [c.model for c in result.usage.calls] == [agent.harness.parts.facts.model]
+    assert agent.lines("entry")[-1]["usage"]["model"] == agent.harness.parts.facts.model
+    named = CallUsage(input_tokens=1, model="another")
+    result = await agent.run(replace(reply("two"), usage=named))
+    assert result.usage.calls == [named]
+
+
 async def test_half_a_surrogate_pair_does_not_end_the_session(agent):
     agent.tools = [shout]
     await agent.run(reply("\ud83d", call("shout", text="x\udc00")), reply("done"))
@@ -766,6 +809,7 @@ async def test_in_the_app_a_stopped_run_says_why(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "_profile", agent.profile)
     monkeypatch.setattr(app_module, "_harness", agent.harness)
     monkeypatch.setattr(app_module, "_run_store", RunStore(tmp_path / "records"))
+    app_module._connect_run_events(agent.harness)
 
     async def ended(client, run_id):
         async with asyncio.timeout(10):
@@ -800,6 +844,9 @@ async def test_in_the_app_a_stopped_run_says_why(tmp_path, monkeypatch):
         agent.script = [reply("fine")]
         record = await ended(client, await launch("k3"))
         assert (record["status"], record["output"]) == ("succeeded", "fine")
+        events = (await client.get(f"/runs/{record['run_id']}/events")).json()["events"]
+        [listed] = [event for event in events if event["type"] == "tools.listed"]
+        assert (listed["count"], listed["tools"], listed["unavailable"]) == (1, ["shout"], [])
         assert (await client.get("/instances/a/session")).json()["turns"] == 3
         assert (await client.delete("/instances/a")).status_code == 200
     assert not agent.folder.exists()

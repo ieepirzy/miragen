@@ -16,6 +16,7 @@ sdk = pytest.importorskip("claude_agent_sdk")
 import uvicorn  # noqa: E402
 
 from miragen.harness import claude_code  # noqa: E402
+from miragen.harness import gateway as gateway_module  # noqa: E402
 from miragen.harness.claude_code import (  # noqa: E402
     ClaudeCodeHarness, ClaudeCodeHarnessError, ClaudeCodeSettings, bundled_cli,
 )
@@ -466,4 +467,40 @@ async def test_what_the_real_cli_reports(tmp_path, monkeypatch, case, error):
         # The names as the CLI reports them.
         listed = [t.name for t in await gateway._list_tools()] if error is None else []
         assert noted == [("r1", len(listed), listed)] * {"connected": 2, "back again": 1}.get(case, 0)
+        await h.aclose()
+
+
+@pytest.mark.parametrize("names", [("silent", "docs"), ("docs", "silent")])
+async def test_the_real_cli_gets_the_others_tools_when_a_server_is_silent(
+        tmp_path, monkeypatch, names):
+    """It accepts the connection and never answers, on every turn."""
+    monkeypatch.setattr(gateway_module, "_LISTING_S", 1.0)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    up = memory_client_factory(upstream_server(), [])
+
+    @contextlib.asynccontextmanager
+    async def upstream(url, headers=None):
+        if "silent" in url:
+            await asyncio.Event().wait()
+        async with up(url, headers) as streams:
+            yield streams
+
+    prof = profile([{"MCP": {"name": n, "url": f"http://{n}.invalid/mcp"}} for n in names])
+    gateway = ToolGateway(prof, upstream_client=upstream)
+    async with gateway.running(), served(gateway.asgi) as url:
+        h = ClaudeCodeHarness(prof, gateway, ClaudeCodeSettings(
+            claude_home=tmp_path / "home", workdirs=tmp_path / "work", gateway_url=url))
+        noted = []
+        h.on_run_event = lambda run_id, event: noted.extend(event["tools"])
+        agent = await h._agent_for("chat", ephemeral=False)
+        try:
+            with gateway.turn("chat", "r1"):
+                await h._require_tools(agent, "r1")
+        finally:
+            agent.reserved -= 1
+            await h._drop("chat")
+        assert noted == ["docs_lookup", "docs_delete_everything"]
         await h.aclose()

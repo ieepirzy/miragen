@@ -39,6 +39,7 @@ from miragen.voice import with_voice_guidance
 logger = logging.getLogger("miragen.native")
 
 CLOSE_TIMEOUT_S = 10.0
+TOOLS_LISTED_MAX, TOOL_NAME_MAX = 200, 80  # of one event, as in Claude Code's harness
 # The run record has a few words that all harnesses share; the session's log and
 # the message say it more exactly.
 EXIT_REASONS = {"budget": EXIT_USAGE_LIMIT, "max_steps": EXIT_USAGE_LIMIT,
@@ -107,8 +108,10 @@ class NativeHarness:
         # a file could be changed by a tool that has a shell.
         self._known: dict[str, tuple[str, int, dict[str, Any]]] = {}
         self._busy: set[str] = set()
+        self._rotating: dict[str, asyncio.Event] = {}  # set when it is over
         self._logs: dict[str, Log] = {}  # of the sessions with a turn, once they are open
         self.on_lifecycle: Callable[..., Any] | None = None
+        self.on_run_event: Callable[[str, dict[str, Any]], None] | None = None  # set by the app
 
     # ── turns ────────────────────────────────────────────────────────────
     async def run(self, turn: HarnessTurn) -> HarnessResult:
@@ -130,8 +133,9 @@ class NativeHarness:
         kept = turn.instance if turn.use_history and turn.instance else None
         key = kept or f"run-{turn.run_id or uuid.uuid4().hex}"
         folder = self.settings.session(kept) if kept else self.settings.one_off(key)
-        if key in self._busy:
-            raise InstanceBusyError(f"instance '{key}' has a running turn")
+        while key in self._rotating:  # its hooks may need a while, and it is soon over
+            await self._rotating[key].wait()
+        self._not_busy(key)
         timer = TurnTimer(NAME)
         timer.instance, timer.model = key, self.parts.facts.model
         timer.effort = turn.effort or self.parts.effort
@@ -171,9 +175,17 @@ class NativeHarness:
 
         def settled() -> None:
             turn.partial.settled = True  # a cancellation comes too late now
+
+        def listed(names: list[str], silent: list[str]) -> None:
+            if turn.run_id is not None and self.on_run_event is not None:
+                self.on_run_event(turn.run_id, {
+                    "type": "tools.listed", "count": len(names),
+                    "tools": [name[:TOOL_NAME_MAX] for name in names[:TOOLS_LISTED_MAX]],
+                    "omitted": max(0, len(names) - TOOLS_LISTED_MAX), "unavailable": silent})
         try:
             async with self._session(key, folder, keep=folder == self.settings.session(key)) as log:
-                work = self._work(key, log, served, timer, effort=turn.effort, on_answer=settled)
+                work = self._work(key, log, served, timer, effort=turn.effort, on_answer=settled,
+                                  on_tools=listed)
                 output = await work.run(turn.prompt, turn.extra_instructions, turn.mirarun)
             return output
         finally:
@@ -274,6 +286,7 @@ class NativeHarness:
             raise KeyError(instance)
         self._not_busy(instance)
         self._busy.add(instance)
+        self._rotating[instance] = over = asyncio.Event()
         try:
             with contextlib.suppress(Stopped):  # what cannot be read or worked on is left as it is
                 async with self._session(instance, folder, keep=False) as log:
@@ -285,6 +298,8 @@ class NativeHarness:
             raise InstanceBusyError(str(exc)) from exc
         finally:
             self._busy.discard(instance)
+            del self._rotating[instance]
+            over.set()
         self._digests.pop(instance, None)
         self._known.pop(instance, None)
         if self.on_lifecycle is not None:

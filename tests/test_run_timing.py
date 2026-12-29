@@ -487,3 +487,11 @@ def test_the_field_is_additive_both_ways():
     dumped = run_timing([_t("a", tool_ms=0)], wall_ms=3).model_dump(mode="json")
     assert dumped["tool_ms"] == 0 and dumped["model_request_ms"] is None
     assert RunTiming.model_validate({**dumped, "from_a_later_version": 1}).wall_ms == 3
+
+
+def test_tool_lists_fetched_at_the_same_time_count_once():
+    timer = TurnTimer()
+    for start, end in ((0.0, 0.25), (0.0, 10.0), (11.0, 11.5)):
+        timer.add("list_tools", timer.t0 + start, timer.t0 + end)
+    assert timer.as_dict()["summary"]["list_tools_ms"] == pytest.approx(10_500)
+    assert "list_tools_ms" not in TurnTimer().as_dict()["summary"]

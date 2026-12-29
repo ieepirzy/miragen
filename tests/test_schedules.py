@@ -361,7 +361,7 @@ async def test_stale_job_never_fires_an_externally_fired_binding(fire_env):
 
 async def test_managed_fire_respects_daily_budget(fire_env, monkeypatch):
     fire_env.upsert("nightly", schedule=ScheduleSpec(cron="0 3 * * *"), prompt="p")
-    monkeypatch.setattr(app_module, "_daily_budget_status", lambda: (500, 100))
+    monkeypatch.setattr(app_module, "_daily_budget", lambda: (500, 0, 100))
     app_module._profile.limits = MagicMock(on_exceeded="skip")
     await app_module._run_managed_schedule("nightly")
     assert app_module._run_store.list() == []  # skipped, no run started

@@ -61,8 +61,9 @@ class ToolCallRecord(BaseModel):
     # `not_run` with a `reason`, on any run: asking for the call's approval
     # failed, so it was refused without anybody's decision.
     outcome: Literal["unknown", "not_run"] | None = None
-    # What kind of failure stopped the call, in miragen's own words: never the
-    # failure's own text, which can hold a secret.
+    # What kind of failure stopped the call, or that it goes on although it was
+    # told to stop, in miragen's own words: never the failure's own text, which
+    # can hold a secret.
     reason: str | None = None
 
 

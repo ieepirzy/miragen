@@ -52,7 +52,7 @@ from miragen.plugins import API, Plugin, PluginError
 
 __all__ = [
     "API", "Answer", "BaseModel", "Call", "CallUsage", "ContextFull", "Entry", "Event",
-    "Facts", "InputReceived", "Kind", "MADE_ANEW", "Message", "ModelError", "ModelReply",
+    "Facts", "InputReceived", "Kind", "Message", "ModelError", "ModelReply",
     "ModelRequest", "Outcome", "Plugin", "PluginError", "Registrar", "RequestRejected", "Scope",
     "StepCall", "StepFinished", "ToolCall", "ToolFinished", "ToolSpec", "ToolStarting",
     "TurnFinished", "TurnFinishing", "UNCHANGED", "Unavailable", "View", "api_key", "cut_middle",
@@ -143,13 +143,11 @@ class ToolStarting(Event):
     call_id: str
     tool: str
     args: dict[str, Any]
-    # What was left out and what the tool will take for it: MADE_ANEW for what was
-    # another value when it was read twice, such as an id or the time.
+    # What was left out, and what the tool gets for it: also an id or the time, which
+    # would be another one if it was made again.
     defaults: dict[str, Any] = field(default_factory=dict)
     parent_id: str | None = None  # the call that made this one. Reserved: always None now
 
-
-MADE_ANEW = "(made anew for each call)"
 
 Outcome = Literal["ok", "failed", "denied", "cancelled", "unknown"]
 

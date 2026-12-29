@@ -24,15 +24,18 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import BaseModel, ValidationError
+from pydantic_core import core_schema
 
 # The plugin API this build speaks. Raised only when a working plugin would
 # break; new optional fields do not change it.
 API = 1
 # How long importing a plugin and calling its `register` may take.
 LOAD_TIMEOUT_S = 10.0
+# The kinds of finding that pydantic words itself, without the value.
+_PYDANTIC_SAYS = {*get_args(core_schema.ErrorType)} - {"value_error", "assertion_error"}
 
 
 class PluginError(ValueError):
@@ -165,6 +168,18 @@ def settings_of(plugin: Plugin, given: Mapping[str, Any]) -> BaseModel | None:
     try:
         return plugin.settings.model_validate(dict(given))
     except ValidationError as exc:
-        problems = "; ".join(f"{'.'.join(map(str, e['loc'])) or 'settings'}: {e['msg']}"
+        problems = "; ".join(f"{'.'.join(map(str, e['loc'])) or 'settings'}: {_said(e)}"
                              for e in exc.errors())
         raise PluginError(f"plugin '{plugin.name}': {problems}") from None
+
+
+def _said(error: Any) -> str:
+    """What pydantic says of a setting. What the plugin's own check says can quote
+    the value, which may be a secret from the environment: only its PluginError is
+    passed on."""
+    raised = error.get("ctx", {}).get("error")
+    if isinstance(raised, PluginError):
+        return str(raised)
+    if error["type"] in _PYDANTIC_SAYS:
+        return error["msg"]
+    return f"the plugin's own check refused it ({type(raised).__name__ if raised else error['type']})"

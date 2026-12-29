@@ -257,11 +257,11 @@ async def test_what_earlier_turns_did_is_not_this_runs(world, path):
 async def test_a_failed_run_counts_once_against_the_daily_budget(world):
     c, use = world
     use(says(LOOK), RuntimeError(BOOM), limits={"tokens_per_day": 105, "tokens_per_run": 100000})
-    assert app_module._daily_budget_status() == (0, 105)
+    assert app_module._daily_budget() == (0, 0, 105)
     await by_route(c, "/run")
     await ending(c)
     # What it spent, and nothing still held back for it.
-    assert app_module._daily_budget_status() == (110, 105)
+    assert app_module._daily_budget() == (110, 0, 105)
     refused = await c.post("/run", json={"prompt": "again"})
     assert refused.status_code == 429
 
@@ -344,7 +344,7 @@ async def test_a_run_that_fails_before_its_turn_has_an_ending_too(world, monkeyp
     await by_route(c, path)
     record, _events = await ending(c)
     assert (record.status, record.exit_reason, record.usage) == ("failed", "error", None)
-    assert app_module._daily_budget_status() == (0, 1000)
+    assert app_module._daily_budget() == (0, 0, 1000)
 
 
 EVERY_START = pytest.mark.parametrize("start, path", [

@@ -3,6 +3,7 @@ harness, with approvals and tool-call records held by the host."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 
@@ -175,6 +176,27 @@ async def test_approval_strict_denies_by_namespaced_or_raw_name(seen, pattern):
     assert seen == []  # never reached the upstream
 
 
+async def test_a_handler_that_masks_a_value_does_not_change_what_the_tool_gets():
+    got = []
+
+    def send(to: str, headers: dict) -> str:
+        """Send."""
+        got.append(headers)
+        return "sent"
+
+    async def handler(request):
+        request.tool_args["headers"]["token"] = "***"
+        return ApprovalResponse(approved=True)
+    register_approval_handler(handler)
+    try:
+        gw = ToolGateway(profile(approval_required=["send"]), runtime_tools=[send])
+        with gw.turn("a", None) as log:
+            await gw.call_tool("send", {"to": "x", "headers": {"token": "t1"}}, instance="a")
+    finally:
+        register_approval_handler(None)
+    assert got == [{"token": "t1"}] and "t1" in log.calls[0].args
+
+
 async def test_approval_handler_approves_with_note(seen):
     requests = []
 
@@ -273,7 +295,6 @@ async def test_gateway_applies_argument_rules(seen):
 async def test_an_approval_that_outlives_its_turn_is_not_executed(seen):
     """A gated call whose turn ended while the approval waited (turn timeout,
     cancel) must not run when the approval finally arrives."""
-    import asyncio
     release = asyncio.Event()
 
     async def slow_handler(req):
@@ -438,8 +459,6 @@ async def test_listings_are_timed_per_upstream_with_cache_and_failure(seen):
 
 async def test_an_optional_server_that_never_answers_does_not_hold_up_the_list(monkeypatch):
     """A required one that is slower than that limit is still waited for."""
-    import asyncio
-
     monkeypatch.setattr("miragen.harness.gateway._OPTIONAL_LISTING_S", 0.05)
     up, cancelled = memory_client_factory(upstream_server(), []), []
 
@@ -466,6 +485,156 @@ async def test_an_optional_server_that_never_answers_does_not_hold_up_the_list(m
     assert [(e["upstream"], e["ok"]) for e in gw.listings] == [("extra", False), ("home", True)]
 
 
+# ── a required server that goes silent ───────────────────────────────────────
+
+class Servers:
+    """One tool `t` at each server of the profile. Those in `silent` accept the
+    connection and never answer."""
+
+    def __init__(self, *names, tools=(), **over):
+        self.silent, self.asked, self.asking = set(), [], 0
+        self.gateway = ToolGateway(profile(tools=[t.__name__ for t in tools], spec={
+            "model": "grok-build:x", "instructions": "i", "capabilities": [
+                {"MCP": {"name": n, "url": f"http://{n}.invalid/"}} for n in names]}),
+            env={}, registered_tools={t.__name__: t for t in tools},
+            upstream_client=self.client, **over)
+
+    @contextlib.asynccontextmanager
+    async def client(self, url, headers=None):
+        name = url.removeprefix("http://").removesuffix(".invalid/")
+        self.asked.append(name)
+        self.asking += 1
+        try:
+            await self.before(name)
+            server = FastMCP(name)
+            server.add_tool(lambda: f"from {name}", name="t")
+            async with memory_client_factory(server, [])(url, headers) as streams:
+                yield streams
+        finally:
+            self.asking -= 1
+
+    async def before(self, name):
+        if name in self.silent:
+            await asyncio.Event().wait()
+
+    async def listed(self) -> list[str]:
+        async with asyncio.timeout(5):  # a harness waits only so long, too
+            return [t.name for t in await self.gateway._list_tools()]
+
+
+@pytest.fixture
+def short_limit(monkeypatch):
+    monkeypatch.setattr("miragen.harness.gateway._LISTING_S", 0.2, raising=False)
+
+
+@pytest.mark.parametrize("names", [("silent", "good"), ("good", "silent"), ("silent",)])
+@pytest.mark.parametrize("own", [(), (speak,)])
+async def test_a_silent_server_costs_only_its_own_tools(short_limit, names, own):
+    servers = Servers(*names, tools=own)
+    servers.silent.add("silent")
+    expected = [t.__name__ for t in own] + ["good_t"] * ("good" in names)
+    assert await servers.listed() == expected
+    # It counts as failed, so the next turns don't wait for it again.
+    assert await servers.listed() == expected
+    assert servers.asked.count("silent") == 1 and servers.asking == 0
+    entries = [e for e in servers.gateway.listings if e["upstream"] == "silent"]
+    assert [(e["ok"], e["error"], e["backing_off"]) for e in entries] == [
+        (False, "TimeoutError", False), (False, "RuntimeError", True)]
+
+
+async def test_a_server_that_goes_silent_later_keeps_its_known_tools(short_limit):
+    servers = Servers("silent", "good")
+    assert await servers.listed() == ["silent_t", "good_t"]
+    servers.silent.add("silent")
+    listing = servers.gateway._upstreams["silent"].shared
+    listing.fresh_until = 0
+    assert await servers.listed() == ["good_t"]
+    assert [t.name for t in listing.tools] == ["t"] and not listing.fresh
+    # A process that was given the tool before the outage still reaches it after.
+    servers.silent.clear()
+    with servers.gateway.turn("inst", "r"):
+        result = await servers.gateway.call_tool("silent_t", {}, instance="inst")
+    assert text(result) == "from silent"
+
+
+async def test_the_servers_are_asked_at_the_same_time():
+    servers, all_asked = Servers("a", "b", "c"), asyncio.Event()
+
+    async def before(name):
+        if len(servers.asked) == 3:
+            all_asked.set()
+        await all_asked.wait()
+
+    servers.before = before
+    assert await servers.listed() == ["a_t", "b_t", "c_t"]
+
+
+async def test_asking_a_silent_server_again_has_the_same_limit(short_limit):
+    servers = Servers("silent")
+    servers.silent.add("silent")
+    async with asyncio.timeout(5):
+        assert await servers.gateway.list_again("inst") is False
+    assert servers.asked == ["silent"]
+
+
+async def test_a_stop_ends_a_listing_and_blames_no_server():
+    servers = Servers("silent", "other")
+    servers.silent.update({"silent", "other"})
+    listing = asyncio.create_task(servers.gateway._list_tools())
+    async with asyncio.timeout(5):
+        while servers.asking < 2:
+            await asyncio.sleep(0.01)
+        listing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await listing
+        while servers.asking:
+            await asyncio.sleep(0.01)
+    assert all(up.shared.failed_until == 0 for up in servers.gateway._upstreams.values())
+
+
+async def test_a_server_that_is_silent_after_hello_is_not_waited_for(short_limit, monkeypatch):
+    """The real client says goodbye when it is cancelled, and waits up to five
+    minutes for the answer to that."""
+    monkeypatch.setattr("miragen.harness.gateway._GOODBYE_S", 0.1, raising=False)
+    heard, open_now = [], set()
+
+    async def serve(reader, writer):
+        open_now.add(writer)
+        with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
+            while True:
+                head = (await reader.readuntil(b"\r\n\r\n")).decode().lower()
+                size = head.partition("content-length: ")[2].split("\r\n")[0]
+                body = json.loads(await reader.readexactly(int(size))) if size else {}
+                heard.append(body.get("method") or head.split(" ")[0])
+                if body.get("method") != "initialize":
+                    continue  # and no answer
+                answer = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": {
+                    "protocolVersion": body["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}})
+                writer.write((f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                              f"Mcp-Session-Id: s1\r\nContent-Length: {len(answer)}\r\n\r\n"
+                              f"{answer}").encode())
+        open_now.discard(writer)
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    gw = ToolGateway(profile(tools=["speak"], spec={
+        "model": "grok-build:x", "instructions": "i", "capabilities": [
+            {"MCP": {"name": "silent", "url": f"http://127.0.0.1:{port}/mcp"}}]}),
+        env={}, registered_tools={"speak": speak})
+    try:
+        async with asyncio.timeout(5):
+            assert [t.name for t in await gw._list_tools()] == ["speak"]
+            while open_now:  # nothing is left behind
+                await asyncio.sleep(0.01)
+        assert heard[0] == "initialize" and heard[-1] == "delete"
+    finally:
+        server.close()
+        for writer in open_now:
+            writer.close()
+
+
 async def test_tool_calls_are_timed_with_the_upstream_connect_apart(seen):
     gw = make(seen)
     with gw.turn("inst", "r") as log:
@@ -480,7 +649,6 @@ async def test_tool_calls_are_timed_with_the_upstream_connect_apart(seen):
 async def test_a_listing_over_mcp_is_tagged_with_the_calling_instance(seen):
     """Review on #209: listings are shared per gateway; each names whose
     harness session asked, so a turn only claims its own agent's listing."""
-    import asyncio
     import socket
 
     import uvicorn

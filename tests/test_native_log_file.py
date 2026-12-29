@@ -9,6 +9,7 @@ import contextlib
 import json
 import os
 import resource
+import shutil
 import signal
 import subprocess
 import sys
@@ -310,7 +311,7 @@ def test_the_process_that_started_last_has_it(folder):
         Log(folder, 7)
     with stops("taken_over"):
         logs.rotate(folder, 7)
-    assert log.path.read_bytes() == before and not (folder / "changed").exists()
+    assert log.path.read_bytes() == before and not [*folder.glob("*.changed")]
 
 
 def test_a_session_that_moved_away_takes_nothing(folder):
@@ -343,7 +344,8 @@ def test_each_process_starts_with_a_higher_number_even_if_the_counter_is_lost(tm
     lambda data: data + b'{"n":99,"at":1,"k":"entry","role":"user","text":"x"}\n',
     lambda data: data[:data.rfind(b"\n", 0, -1) + 1],
     lambda data: b"nonsense\n" + data,
-    lambda data: data + b'{"n":7,"at":1,"k":"view"}\n'])
+    lambda data: data + b'{"n":7,"at":1,"k":"view"}\n',
+    lambda data: b""])
 def test_a_changed_log_is_refused_until_it_is_rotated(folder, change):
     log = Log(folder, 7)
     write_a_turn(log)
@@ -362,6 +364,40 @@ def test_a_changed_log_is_refused_until_it_is_rotated(folder, change):
     assert (folder / "log-0001.jsonl").read_bytes() == changed
 
 
+def test_only_a_session_whose_folder_is_gone_starts_again(folder):
+    """That is what deleting it does. A log that is only gone would let a guard
+    that counts for the session start at zero."""
+    log = Log(folder, 7)
+    write_a_turn(log)
+    digest = log.close()
+    log.path.unlink()
+    for known in (digest, None):  # said in the folder, so also after a restart
+        with stops("log_changed", "Rotate the session"):
+            Log(folder, 7, digest=known)
+    assert logs.rotate(folder, 7) == 2
+    digest = Log(folder, 7).close()
+    shutil.rmtree(folder)
+    log = Log(folder, 7, digest=digest)
+    assert log.turns == 0 and log.path.name == "log-0001.jsonl"
+    log.close()
+
+
+def test_a_crash_in_a_rotation_leaves_the_old_log_or_a_new_one_that_works(folder, monkeypatch):
+    log = Log(folder, 7)
+    write_a_turn(log)
+    log.path.write_bytes(b"nonsense\n")
+    log.close()
+    with stops("log_changed"):
+        Log(folder, 7)
+    monkeypatch.setattr(logs, "number", lambda path, was=logs.number: (
+        fail(KeyboardInterrupt()) if (folder / "log-0002.jsonl").exists() else was(path)))
+    with pytest.raises(KeyboardInterrupt):
+        logs.rotate(folder, 7)  # right after the new log has its name
+    log = Log(folder, 7)
+    assert log.path.name == "log-0002.jsonl" and log.turns == 0
+    log.close()
+
+
 @pytest.mark.parametrize("change", [
     lambda path: path.write_bytes(path.read_bytes() + b"{}\n"),
     lambda path: path.unlink(),
@@ -373,17 +409,7 @@ def test_a_change_while_it_is_open_is_found_with_the_next_line(folder, change):
     with stops("log_changed", "while a turn was running"):
         log.append("turn")
     log.close()
-    assert (folder / "changed").exists()
-
-
-def test_a_session_somebody_deleted_starts_again(folder):
-    log = Log(folder, 7)
-    write_a_turn(log)
-    digest = log.close()
-    log.path.unlink()
-    log = Log(folder, 7, digest=digest)
-    assert log.turns == 0
-    log.close()
+    assert (folder / "log-0001.changed").exists()
 
 
 def test_a_log_of_another_format_is_left_alone(folder, monkeypatch):
@@ -392,7 +418,7 @@ def test_a_log_of_another_format_is_left_alone(folder, monkeypatch):
         Log(folder, 7).close()
     with stops("log_format", "has format 2; this miragen reads 1"):
         Log(folder, 7)
-    assert not (folder / "changed").exists()
+    assert not [*folder.glob("*.changed")]
 
 
 @pytest.mark.parametrize("name", ["log-0001.jsonl", "lock"])
@@ -448,6 +474,17 @@ def test_a_text_is_saved_beside_the_log_up_to_a_limit(folder):
     log.close()
     log = Log(folder, 7, files_max=100)  # which counts what is there
     assert log.saved == 40 + len(kept) and log.save("0001-c.txt", "x") is False
+    log.close()
+
+
+def test_a_saved_text_that_outlived_its_line_does_not_stop_the_next_one(folder):
+    """After a power loss: the file was written, the lines that name it were not."""
+    log = Log(folder, 7)
+    assert log.name_for(5) == "0001-00005"
+    log.save("0001-00005.original.txt", "lost")
+    assert log.name_for(5) == "0001-00005~" and log.name_for(50) == "0001-00050"
+    log.save("0001-00005~.txt", "lost too")
+    assert log.name_for(5) == "0001-00005~~"
     log.close()
 
 
