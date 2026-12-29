@@ -573,6 +573,10 @@ def mount_bridge_mcp(
             RunTokenVerifier(run_tokens) if isinstance(run_tokens, RunTokenSettings) else run_tokens
         )
         settings = guard.run_tokens.settings
+        if settings.read_only_agents and oauth is None and not token:
+            raise BridgeOAuthConfigError(
+                "MCP_RUN_TOKEN_READ_ONLY_AGENTS needs a daemon token or OAuth: without either, "
+                "/mcp is open to every caller and nobody is held to reading")
         logger.info(
             "bridge MCP: run tokens accepted on /mcp (issuer %r, audience %r, tenant %r, "
             "%d agent principal(s), %d read-only)",

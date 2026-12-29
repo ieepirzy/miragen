@@ -34,7 +34,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
-from miragen.daemon.sessions.store import StoreAPIError, StoreUnavailable
+from miragen.daemon.sessions.store import StoreAPIError, StoreInvalidId, StoreUnavailable
 from miragen.memory.response_budget import (
     RESPONSE_BUDGET_CHARS,
     cursor_at,
@@ -226,7 +226,8 @@ def build_bridge_mcp(get_plane: Callable[[], Any]) -> FastMCP:
         try:
             result = await coro
         except StoreAPIError as exc:
-            plane.stats.note_store(True)
+            if not isinstance(exc, StoreInvalidId):  # that one asked the store nothing
+                plane.stats.note_store(True)
             return {"status": "rejected", "detail": str(exc), "http_status": exc.status_code}
         except StoreUnavailable as exc:
             plane.stats.note_store(False, str(exc))

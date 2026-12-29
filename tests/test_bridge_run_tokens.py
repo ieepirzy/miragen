@@ -374,6 +374,47 @@ def test_a_read_only_agent_reads_the_store_and_reaches_no_other_tool(tmp_path):
         assert {t["name"] for t in _rpc(client, writer, "tools/list")["tools"]} == every
 
 
+@pytest.mark.parametrize("bad", ["", "..", "x", "../../x/y", "{id}/../../x", "{id}?a=b", "{id}#a",
+                                 "{id}/tree", "{id}\n", "%2e%2e", " {id}"])
+def test_an_id_that_is_no_uuid_never_reaches_the_store(tmp_path, bad):
+    h = Harness(tmp_path)
+    settings = _settings(read_only_agents=frozenset({READER}))
+    app = create_app(None, token="secret", sessions=h.plane, bridge_oauth=None,
+                     bridge_run_tokens=_verifier(settings=settings))
+    good = "00000000-0000-4000-8000-000000000001"
+    calls = [("store_get_artifact", "artifact_id"), ("store_lineage", "artifact_id"),
+             ("store_run_tree", "run_id")]
+    with TestClient(app) as client:
+        for token in (_token(sub=READER, act={"sub": READER}), _token()):
+            for tool, name in calls:
+                h.fake_store.requests.clear()
+                result = _rpc(client, token, "tools/call", name=tool,
+                              arguments={name: bad.replace("{id}", good)})
+                assert json.loads(result["content"][0]["text"])["status"] == "rejected", tool
+                assert h.fake_store.requests == [], tool
+                _rpc(client, token, "tools/call", name=tool, arguments={name: good})
+                [(method, path)] = h.fake_store.requests
+                assert method == "GET" and path.startswith("/v0/") and good in path, tool
+
+
+async def test_every_store_path_checks_what_goes_into_it(tmp_path):
+    from miragen.daemon.sessions.store import StoreInvalidId
+
+    store = Harness(tmp_path).plane.store
+    for call in (store.close_run("../x", "failed"), store.get_run("../x"), store.run_tree("../x"),
+                 store.supersede_artifact("../x"), store.get_artifact("../x"),
+                 store.lineage("../x"), store.namespace_artifacts("../x")):
+        with pytest.raises(StoreInvalidId):
+            await call
+
+
+def test_a_read_only_list_needs_a_guarded_mount(tmp_path):
+    verifier = _verifier(settings=_settings(read_only_agents=frozenset({READER})))
+    with pytest.raises(BridgeOAuthConfigError, match="READ_ONLY"):
+        create_app(None, token="", sessions=Harness(tmp_path).plane, bridge_oauth=None,
+                   bridge_run_tokens=verifier)
+
+
 def test_a_token_cannot_say_that_it_may_write(tmp_path):
     verifier = _verifier(settings=_settings(read_only_agents=frozenset({READER})))
     caller = verifier.caller(_token(sub=READER, act={"sub": READER}, read_only=False))

@@ -15,6 +15,7 @@ callers decide what a failed write means for the session.
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 import httpx
@@ -24,6 +25,8 @@ from miragen.daemon.sessions.models import ProjectIdentity
 from miragen.daemon.sessions.projects import normalize_remote
 
 _TIMEOUT_S = 15.0
+_ID_RE = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_NAMESPACE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 class StoreUnavailable(Exception):
@@ -36,6 +39,28 @@ class StoreAPIError(Exception):
         self.body = body
         detail = body.get("detail") if isinstance(body, dict) else body
         super().__init__(f"store answered {status_code}: {detail}")
+
+
+class StoreInvalidId(StoreAPIError):
+    """An id or namespace that cannot name anything in the store. Refused
+    here: no request is sent."""
+
+    def __init__(self, what: str) -> None:
+        super().__init__(422, {"detail": what, "code": "invalid_id"})
+        self.args = (what,)
+
+
+def _id(value: str) -> str:
+    """A run's or artifact's id for a URL path. The store gives out UUIDs."""
+    if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+        raise StoreInvalidId("a run or artifact id is a UUID")
+    return value
+
+
+def _namespace(value: str) -> str:
+    if not isinstance(value, str) or not _NAMESPACE_RE.fullmatch(value):
+        raise StoreInvalidId("not a namespace name")
+    return value
 
 
 class StoreClient:
@@ -150,14 +175,14 @@ class StoreClient:
         return await self._request("POST", "/runs", json=body)
 
     async def close_run(self, run_id: str, status: str) -> dict:
-        return await self._request("PATCH", f"/runs/{run_id}", json={"status": status})
+        return await self._request("PATCH", f"/runs/{_id(run_id)}", json={"status": status})
 
     async def get_run(self, run_id: str) -> dict:
-        return await self._request("GET", f"/runs/{run_id}")
+        return await self._request("GET", f"/runs/{_id(run_id)}")
 
     async def run_tree(self, run_id: str, *, include_artifacts: bool = True) -> dict:
         return await self._request(
-            "GET", f"/runs/{run_id}/tree",
+            "GET", f"/runs/{_id(run_id)}/tree",
             params={"include_artifacts": str(include_artifacts).lower()},
         )
 
@@ -189,16 +214,16 @@ class StoreClient:
 
     async def supersede_artifact(self, artifact_id: str, **body: Any) -> dict:
         return await self._request(
-            "POST", f"/artifacts/{artifact_id}/supersede",
+            "POST", f"/artifacts/{_id(artifact_id)}/supersede",
             json={k: v for k, v in body.items() if v is not None},
         )
 
     async def get_artifact(self, artifact_id: str) -> dict:
-        return await self._request("GET", f"/artifacts/{artifact_id}")
+        return await self._request("GET", f"/artifacts/{_id(artifact_id)}")
 
     async def lineage(self, artifact_id: str, *, direction: str = "up", max_depth: int = 10) -> dict:
         return await self._request(
-            "GET", f"/artifacts/{artifact_id}/lineage",
+            "GET", f"/artifacts/{_id(artifact_id)}/lineage",
             params={"direction": direction, "max_depth": max_depth},
         )
 
@@ -216,6 +241,6 @@ class StoreClient:
 
     async def namespace_artifacts(self, namespace: str, **params: Any) -> dict:
         return await self._request(
-            "GET", f"/namespaces/{namespace}/artifacts",
+            "GET", f"/namespaces/{_namespace(namespace)}/artifacts",
             params={k: v for k, v in params.items() if v is not None},
         )
