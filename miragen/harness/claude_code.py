@@ -1315,7 +1315,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                         agent.dead = True
 
                         async def interrupt() -> None:
-                            nonlocal result
+                            nonlocal result, chunks
                             # Bounded: the SDK waits a minute for a wedged CLI.
                             async with asyncio.timeout(INTERRUPT_S):
                                 await agent.client.interrupt()

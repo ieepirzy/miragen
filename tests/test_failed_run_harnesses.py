@@ -109,6 +109,38 @@ async def test_claude_that_runs_out_of_time_keeps_what_it_did(claude_env, report
     assert result.usage.input_tokens == (107 if reports else ANSWERED)
 
 
+@pytest.mark.parametrize("cut", ["it runs out of time", "a person stops it"])
+async def test_claude_that_is_cut_keeps_what_it_says_after_the_interrupt(claude_env, cut):
+    """The text still under way, and the result behind it, which has the real usage."""
+    asked = []
+
+    async def script(c, _prompt):
+        asked.append(1)
+        if len(asked) == 1:
+            yield claude._block("Working on it.", "msg_1", claude._CALL_1)
+            await asyncio.sleep(600)
+        yield claude._block(" Looked at", "msg_2", claude._CALL_2)
+        yield claude._block("a helper's words", "msg_3", claude._CALL_2, parent="toolu_1")
+        yield claude._block(" two files.", "msg_2", claude._CALL_2)
+        yield claude._final(c.session_id, claude._TOTAL)
+
+    claude_env.script = script
+    turn = claude.turn("hi")
+    if cut == "it runs out of time":
+        await fails(claude_env.harness(turn_timeout_s=0.3), turn, ClaudeCodeHarnessError, "exceeded")
+    else:
+        run = asyncio.create_task(claude_env.harness().run(turn))
+        async with asyncio.timeout(10):
+            while not asked:
+                await asyncio.sleep(0.01)
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+    result = turn.partial.result
+    assert result.output == "Working on it. Looked at two files."
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (4 + 18053 + 39394, 123)
+
+
 # ── Codex ────────────────────────────────────────────────────────────────
 async def test_codex_failed_turn_keeps_its_usage(codex_env):
     result, reason = await fails(codex_env.harness(), codex.turn("FAIL"),
