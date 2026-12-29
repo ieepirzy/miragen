@@ -76,10 +76,12 @@ to write instead.
   structured content; all of a graph together eight times that. Past it a call keeps
   the start and the end of its output, and no other node gets it.
 - **A change that was made is named when something failed**, because a model may send
-  the whole graph again: the result starts with "do not run again, already done: ...".
+  the whole graph again: the result starts with "do not run again, already done: ...",
+  and with "may have been done: ..." for one that was cut off while it ran.
   A node that could not use the output of such a change says so as well, before it
   says what to write instead. Of an `each` that was only partly made, the calls that
-  were are named (`s[0]`), not the node: the others are still to be done.
+  were are named (`s[0]`), not the node: the others are still to be done. What a change
+  said is shown if the node that was to use it made no call, whatever `show` says.
 - **Nothing is evaluated.** No expressions, no code. A pattern with special
   characters is compiled and matched in a child process with an empty
   environment, 5 seconds and 256 MB. Where the system cannot limit a process's
