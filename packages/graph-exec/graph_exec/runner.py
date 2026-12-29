@@ -24,13 +24,13 @@ async def run_graph(spec: Any, dispatcher: Dispatcher, limits: Limits = DEFAULT,
     to stop a graph and keep what there is uses GraphRun and its `cancel()`."""
     graph = parse(spec, dispatcher.traits, limits)
     run = GraphRun(graph, dispatcher, limits, graph_id=graph_id, left=left)
-    await _check_patterns(graph)
-    return render(await run.run(), spill)
+    await run.reader.read(lambda: _check_patterns(graph))
+    return await render(await run.run(), spill)
 
 
-async def _check_patterns(graph: Graph) -> None:
+def _check_patterns(graph: Graph) -> None:
     used = [(node.id, one["grep"]) for node in graph.nodes for one in node.filters if "grep" in one]
-    wrong = await filters.wrong_patterns(pattern for _, pattern in used)
+    wrong = filters.wrong_patterns(pattern for _, pattern in used)
     if wrong:
         raise GraphError([f"node '{name}': \"grep\": {pattern!r} is not a valid regular expression "
                           f"({wrong[pattern]})" for name, pattern in used if pattern in wrong])

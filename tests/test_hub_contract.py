@@ -34,6 +34,7 @@ spoke_api = pytest.importorskip("mirarun.api.spoke")
 wd = pytest.importorskip("mirarun.domain.workloads")
 aw = pytest.importorskip("mirarun.application.workloads")
 wt = pytest.importorskip("mirarun.domain.workload_tokens")
+conversations = pytest.importorskip("mirarun.adapters.miragen.conversations")
 fastapi = pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
@@ -44,6 +45,8 @@ from miragen.daemon.spoke.hub import (
     HubRefused,
     Observation,
 )
+from miragen.daemon.spoke.loop import _reduced
+from miragen.models import RunUsage, ToolCallRecord
 from miragen.runs import RunStore
 
 pytestmark = pytest.mark.hub_contract
@@ -105,6 +108,9 @@ class StubService:
 
     def open_runs(self, spoke):
         return list(self.open)
+
+    def heartbeat(self, spoke, **kwargs):
+        self.calls.append(("heartbeat", kwargs))
 
     def ingest_events(self, spoke, *, run_intent_id, backend_run, page):
         self.calls.append(("events", {"run": backend_run, "page": page}))
@@ -230,6 +236,26 @@ def test_a_finished_turn_record_is_accepted_by_the_hubs_checks(world, tmp_path):
     assert recorded["result"]["output"] == "the reply"
 
 
+def test_a_record_too_large_for_the_hub_is_accepted_reduced(world, tmp_path):
+    """miragen#275: the hub refuses the full record of a turn with many tool
+    calls, takes the reduced one, and its own parsers read both kinds."""
+    service, hub = world
+    store = RunStore(root=tmp_path / "runs")
+    record = store.start(agent_name="analyst", trigger="launch", prompt="hi",
+                         instance="main", use_history=True)
+    finished = store.finish(
+        record, status="succeeded", output="the reply", usage=RunUsage(requests=3, input_tokens=7),
+        tool_calls=[ToolCallRecord(tool_name="read", args="x" * 2000, ok=True)] * 150)
+    full = finished.model_dump(mode="json")
+    with pytest.raises(HubRefused) as refused:
+        hub.post_turn_result(uuid4(), full)
+    assert refused.value.status_code == 422
+    hub.post_turn_result(uuid4(), _reduced(full))
+    recorded = next(kw for kind, kw in service.calls if kind == "result")["result"]
+    turn = conversations.parse_turn_record(recorded)
+    assert (turn.status, turn.output, turn.input_tokens) == ("succeeded", "the reply", 7)
+
+
 def test_open_runs_are_read_with_their_cursors(world):
     service, hub = world
     intent = service.offer_intent()
@@ -290,3 +316,92 @@ def test_the_claimed_model_token_is_minted_by_the_hub_and_verified_by_luotsi(wor
         "tenants: [{id: acme}]\n"
         "principals: [{id: agent.acme.profile.analyst, kind: workload, tenants: [acme]}]\n")
     assert policy.workload_principal(claims.principal) is not None
+
+
+def test_the_spokes_heartbeat_is_what_the_hub_parses(world):
+    # MiraRun ADR-050 Decision 3; skipped (by the route's 404) against a hub
+    # from before it.
+    from miragen.daemon.spoke.config import parse_config
+
+    service, hub = world
+    config = parse_config({
+        "hub": {"url": "https://hub.invalid", "token_file": "/nonexistent"},
+        "images": ["registry.invalid/miragen@sha256:" + "a" * 64],
+        "classes": {"ephemeral": {"image": "registry.invalid/miragen@sha256:" + "a" * 64,
+                                  "service_account_name": "agent"}},
+        "namespaces": {"agents-sandbox": {"classes": ["ephemeral"],
+                                          "organizations": [str(service.tenant)]}},
+    })
+    try:
+        answer = hub.heartbeat({
+            "version": "miragen 0.2.0 (abc123def456)",
+            "address": "spoke-pod-1:8080",
+            "namespaces": config.served_namespaces(),
+            "capabilities": ["resolve"],
+            "started_at": NOW.isoformat(),
+            "something_newer": {"ignored": True},
+        })
+    except HubRefused as refused:
+        if refused.status_code == 404:
+            pytest.skip("this hub predates the heartbeat route")
+        raise
+    assert answer["heartbeat_seconds"] == 30
+    (kind, sent), = [c for c in service.calls if c[0] == "heartbeat"]
+    assert sent["address"] == "spoke-pod-1:8080"
+    assert sent["capabilities"] == ("resolve",)
+    assert [n.namespace for n in sent["namespaces"]] == ["agents-sandbox"]
+
+
+def test_the_spokes_resolve_outcome_is_what_the_hub_reads():
+    # MiraRun ADR-050 Decision 4: the hub's own reading of a resolve's
+    # settle result, fed miragen's resolver output as the spoke sends it.
+    reader = getattr(aw, "_resolution", None)
+    if reader is None:
+        pytest.skip("this hub predates spoke-resolved EDFs")
+    from miragen.daemon.spoke.config import EdfPolicy
+    from miragen.daemon.spoke.resolve import (
+        MAX_JSON_BYTES,
+        EdfRefused,
+        resolution_result,
+        resolve_allowed,
+        source_sha256,
+    )
+
+    environments = pytest.importorskip("mirarun.application.environments")
+    revisions = pytest.importorskip("mirarun.domain.environments")
+    assert MAX_JSON_BYTES == wd.MAX_PAYLOAD_BYTES
+
+    edf = {"apiVersion": "mirarun.io/v1alpha1", "kind": "Environment",
+           "metadata": {"name": "analyst"},
+           "spec": {"executor": {"kind": "model", "model": "claude-code:sonnet"},
+                    "workspace": {"repositories": []}}}
+    # The hub's own hash of the document it stores, which the spoke checks.
+    source = environments.source_document_sha256(edf)
+    assert source_sha256(edf) == source
+    resolved = resolve_allowed(edf, EdfPolicy())
+    result = resolution_result(resolved, source)
+    revision_id = uuid4()
+    delivery = wd.Delivery(
+        organization_id=uuid4(), id=uuid4(), intent_id=uuid4(), spoke_organization_id=uuid4(),
+        spoke_id=uuid4(), kind="resolve", idempotency_key="resolve:x", created_at=NOW,
+        payload={"revision_id": str(revision_id), "source_sha256": source})
+    update = reader(delivery, "accepted", result, None)
+    assert update.status == "resolved" and update.revision_id == revision_id
+    assert update.resolved_sha256 == resolved.sha256
+    invalid = reader(delivery, "accepted",
+                     {"resolution": "invalid", "errors": [{"loc": "", "message": "no"}]}, None)
+    assert invalid.status == "invalid"
+    # An allowlist refusal may be resolved again once the allowlist is wider;
+    # the resolver's own verdict is final.
+    for policy, document, again in ((None, edf, True),
+                                    (EdfPolicy(), {**edf, "apiVersion": "v0"}, False)):
+        with pytest.raises(EdfRefused) as refused:
+            resolve_allowed(document, policy)
+        update = reader(delivery, "accepted",
+                        {"resolution": "invalid", "errors": refused.value.errors}, None)
+        revision = revisions.EnvironmentRevision(
+            id=revision_id, environment_id=uuid4(), revision=1, edf_api_version="v",
+            edf_document=document, source_sha256=source, resolution_status=update.status,
+            resolved_sha256=None, resolution_result=None, created_by=uuid4(), created_at=NOW,
+            validation_errors=update.validation_errors)
+        assert revision.refused_unjudged is again

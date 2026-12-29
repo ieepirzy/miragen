@@ -9,16 +9,18 @@ Everything that varies is in `to_dict()`.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, replace
 from typing import Any
 
 from graph_exec import refs
-from graph_exec.engine import CallRun, GraphRun, NodeRun, call_name
+from graph_exec.engine import CallRun, GraphRun, NodeRun, both_ends, call_name
 from graph_exec.protocol import Spill
+from graph_exec.reading import Reader, TooMuch, spend
 
 # The order the statuses are listed in: what needs attention first.
-_LISTED = ("failed", "timeout", "unknown", "denied", "cancelled", "skipped", "ok")
-_NAMES = {"unknown": "cut off while it ran"}
+_LISTED = ("failed", "timeout", "unknown", "denied", "unread", "cancelled", "skipped", "ok")
+_NAMES = {"unknown": "cut off while it ran", "unread": "done, output not read"}
 MIN_SHARE = 400  # characters: a smaller piece of an output is not worth its header
 # A line of an output that starts like one of ours, after anything that may
 # read as the end of a line.
@@ -68,12 +70,24 @@ class _Section:
     whole: bool  # nothing is missing from `text`
 
 
-def render(run: GraphRun, spill: Spill | None = None) -> GraphResult:
+async def render(run: GraphRun, spill: Spill | None = None) -> GraphResult:
+    """There is always a result: if the outputs are too much to go through,
+    one of what they start and end with."""
+    try:
+        return await Reader(run.limits.reading).read(lambda: _render(run, run.nodes, spill))
+    except TooMuch:
+        most = run.limits.result_chars
+        nodes = [replace(node, calls=[call if len(call.text) <= most else replace(
+            call, text=both_ends(call.text, most), cut=True) for call in node.calls]) for node in run.nodes]
+        return await Reader(sys.maxsize).read(lambda: _render(run, nodes, spill))
+
+
+def _render(run: GraphRun, nodes: list[NodeRun], spill: Spill | None) -> GraphResult:
     most = run.limits.result_chars
-    head, sections = _summary(run.nodes, most)
+    head, sections = _summary(nodes, most)
     spilled: dict[str, str] = {}
     body = _sections(sections, most - len(head), spill, spilled)
-    ok = all(node.status == "ok" or node.by_condition for node in run.nodes)
+    ok = all(node.status == "ok" or node.by_condition for node in nodes)
     # Half a surrogate pair (JSON can hold one) could not be sent as UTF-8.
     text = (head + body).encode("utf-8", "replace").decode("utf-8")
     return GraphResult(ok=ok, text=text, run=run, spilled=spilled)
@@ -90,6 +104,7 @@ def _section(node: NodeRun, call: CallRun, body: str) -> _Section:
 def _said(call: CallRun, reason: int) -> str:
     """What there is to show of a call beside its status, which has `reason`
     characters of the reason."""
+    spend(0, len(call.text))
     if call.status == "denied" and call.label:
         # The model has not seen what the references became, and it may have
         # to make this call by itself.
@@ -153,15 +168,17 @@ def _notes(node: NodeRun) -> list[str]:
         notes.append(cut)
     if any(call.misfit for call in node.calls):
         notes.append("the filter did not fit")
-    elif node.text and not node.node.show:
-        notes.append(f"{node.text.count(chr(10)) + 1} lines hidden")
-    if node.calls and not node.text:
+    elif not node.node.show and (hidden := sum(
+            call.text.count("\n") + 1 for call in node.calls if call.text)):
+        notes.append(f"{hidden} lines hidden")
+    if node.calls and not any(call.text for call in node.calls):
         notes.append("no output")
     return notes
 
 
 def _safe(text: str) -> str:
     """An output cannot look like one of our own lines."""
+    spend(len(text))  # odd ones cost ten times as much as others
     return _LIKE_OURS.sub(r"\1 ", text)
 
 

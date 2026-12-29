@@ -30,7 +30,7 @@ harnesses that cannot be a host. Why it is built this way:
 | `needs` | nodes that must be over first. Nodes referred to are needed anyway |
 | `each` | a list, or a node id (`files`, `files.items`): one call for each item or line, with `{{item}}` in `args`. At most 16: a longer list is refused, and nothing of it is run |
 | `when` | `ok` (default): every needed node succeeded. `failed`: one of them failed, timed out or was cut off; a denial is none of these. `always` |
-| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`. The first three take lines, or after `json` the items of its list. The lines of a JSON output can be looked at, but are not passed on: put `json` first |
+| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`. The first three take lines, or after `json` the items of its list. The lines of a JSON output can be looked at, but are not passed on: put `json` first. A path with several `[*]` gives one list |
 | `show` | whether the output is in the result. Default: yes, unless another node uses it. What a call that went wrong said is always shown |
 | `timeout_s` | for the whole node, from its first call, up to the host's limit |
 
@@ -62,11 +62,24 @@ to write instead.
   holds nothing (empty, `null`, `[]`, `{}`) is not put into an argument.
 - **An output is read as lines or as a list, not first one and then the other.** A
   list on one line passes a line filter whole, so `each` would go over all of it.
-  It is refused, and the result says what to write.
+  It is refused, and the result says what to write. Where JSON is one line among
+  others, a path (`files[*]`) or a `json` after the filter reads all of that line,
+  whatever a `grep` before it was looking for: put the `grep` after the `json`.
+- **An output cannot hold up the host.** What goes through an output (filters,
+  `each`, references, the result text) does so in a thread, one at a time for each
+  graph, and on a budget that is counted: about 5 seconds of work, twice what
+  three filters over 48 logs of a megabyte need. When it is used up, a node that
+  takes something from an output fails before its call is made. If the call was made
+  and its filter could not run, the text says "done, output not read" (`unread` in
+  `to_dict()`), so that nobody makes a change a second time, and `when: failed` does
+  not react to it. One output can have a million characters, and so can its
+  structured content; all of a graph together eight times that. Past it a call keeps
+  the start and the end of its output, and no other node gets it.
 - **Nothing is evaluated.** No expressions, no code. A pattern with special
   characters is compiled and matched in a child process with an empty
   environment, 5 seconds and 256 MB. Where the system cannot limit a process's
-  memory (macOS), only the time counts.
+  memory (macOS), only the time counts. Four children can run at once in the whole
+  process: when four graphs wait for slow patterns, other graphs wait with them.
 - **Nothing is left out in silence.** The text has 8,000 characters for all
   outputs, about 2,000 tokens. What does not fit is kept in a file, and the text
   says where, and whether the file has all of it. If the model cannot open files,
@@ -76,9 +89,11 @@ to write instead.
   `[... ` gets a space in front. A file with one output has it unchanged; a file
   with several has the same lines and the same spaces.
 - **Same results, same bytes.** The text holds no times or run ids, so it does
-  not disturb a prompt cache. `to_dict()` has the times, the digest of each call's
-  arguments and what became of it: `ok`, `failed`, `denied`, `cancelled` (it never
-  ran) or `unknown` (cut off while it ran). Nothing in it comes from an output.
+  not disturb a prompt cache. One exception: when the outputs of a graph are over
+  eight million characters together, the order they end in decides which are cut.
+  `to_dict()` has the times, the digest of each call's arguments and what became of
+  it: `ok`, `failed`, `denied`, `cancelled` (it never ran) or `unknown` (cut off
+  while it ran). Nothing in it comes from an output.
 
 ## Use
 
@@ -115,7 +130,12 @@ What only the host can get right:
   get shorter while a graph runs, use `GraphRun` and call its `cancel()`: it ends
   the graph and keeps what there is. Cancelling `run_graph` loses it.
 - `Limits(output_chars=...)` above the default needs more memory for patterns
-  too: raise `filters.GREP_MEMORY` with it.
+  too: raise `filters.GREP_MEMORY` with it. One call into C goes over at most one
+  output, so this is also what the event loop can have to wait for: about a tenth of
+  a second for a million characters. Below the default, more outputs are cut. The
+  first lines of a cut one that starts with `[` or `{` (`[INFO] ...` does) can be
+  shown, but not passed on, because it may be the start of a long JSON text.
+- `spill` is called from a thread. With `GraphRun`, end with `await render(run)`.
 - `ToolTraits(structured=True)` for a tool that gives structured content. If it is
   missing once (a hook changed the output), the text is not parsed in its place:
   a node that needs a value from it does not run.

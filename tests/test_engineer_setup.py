@@ -386,3 +386,46 @@ def test_a_configured_plugin_failure_is_fatal_by_default():
                "miragen-memory": {"installed": False, "error": "MIRAGEN_MEMORY_URL unset"}}
     assert es.fatal_failures(plugins, {}) == ["miradesign"]
     assert es.fatal_failures(plugins, {"ENGINEER_SETUP_STRICT": "0"}) == []
+
+
+# ── the plugin on the first turn (an engineer on a spoke) ───────────────────
+
+def test_a_deferred_plugin_is_not_fetched_at_start_and_is_not_a_failure(tmp_path):
+    def opener(request, timeout):
+        raise AssertionError("nothing is fetched without a credential")
+
+    env = {"MIRADESIGN_URL": "https://design.example", "ENGINEER_PLUGIN_ON_FIRST_TURN": "1"}
+    cli = es.ClaudeCLI("claude", tmp_path / "home", run=FakeRun())
+    status = es.setup_plugins(env, {}, cli, marketplace_dir=tmp_path, opener=opener)
+    assert status["miradesign"] == {"installed": False, "deferred": "to the first turn"}
+    assert es.fatal_failures(status, env) == []
+
+
+def _first_turn(tmp_path, monkeypatch, run, opener=None):
+    monkeypatch.setattr(es, "RUN_DIR", tmp_path / "run")
+    es.first_turn_main(
+        {"MIRADESIGN_URL": "https://design.example/", "MIRAGEN_CLAUDE_HOME": str(tmp_path / "home")},
+        "run-token-1", run=run, opener=opener or (lambda r, timeout: Response(_bundle(_marketplace()))))
+
+
+def test_the_first_turns_token_fetches_the_plugin_and_is_never_stored(tmp_path, monkeypatch):
+    auth = []
+
+    def opener(request, timeout):
+        auth.append(request.get_header("Authorization"))
+        return Response(_bundle(_marketplace()))
+
+    run = FakeRun()
+    _first_turn(tmp_path, monkeypatch, run, opener)
+    assert auth == ["Bearer run-token-1"]
+    assert [c["argv"][2] for c in run.calls] == ["marketplace", "install", "configure"]
+    assert json.loads(run.calls[-1]["stdin"]) == {
+        "daemon_url": "https://design.example", "wake_idle_sessions": "false"}
+    assert "run-token-1" not in repr(run.calls)
+    assert es.plugin_version(tmp_path / "run" / "marketplaces" / "miradesign", "miradesign") == "0.8.1"
+
+
+def test_a_failed_first_turn_setup_exits_without_the_token(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit) as exc:
+        _first_turn(tmp_path, monkeypatch, FakeRun(returncode=1, stderr="bad run-token-1"))
+    assert "not set up" in str(exc.value) and "run-token-1" not in str(exc.value)

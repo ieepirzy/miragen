@@ -13,7 +13,10 @@ import json
 import re
 import sys
 from collections.abc import Callable, Iterator
+from itertools import islice
 from typing import Any
+
+from graph_exec.reading import STEP, spend, spend_json
 
 ID = r"[A-Za-z][A-Za-z0-9_-]{0,31}"
 _PATH = r"(?:\.[A-Za-z0-9_$-]+|\[(?:-?\d{1,6}|\*)\])*"
@@ -39,12 +42,19 @@ class TooLong(RefError):
     """The references bring in more text than there is room for."""
 
 
+_encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+
 def dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    text = _encode(value)
+    spend(20)
+    spend_json(text)
+    return text
 
 
 def walk(value: Any, path: str) -> Any:
-    """The value at `path`. `[*]` maps the rest of the path over a list."""
+    """The value at `path`. `[*]` maps the rest of the path over a list, and
+    a path with several of them gives one list, not lists in a list."""
     steps = [(m.group(1), m.group(2)) for m in _STEP.finditer(path)]
     try:
         return _walk(value, steps, "")
@@ -54,19 +64,23 @@ def walk(value: Any, path: str) -> Any:
 
 def _walk(value: Any, steps: list[tuple[str | None, str | None]], done: str) -> Any:
     for at, (name, index) in enumerate(steps):
+        spend()
         here = done or "the output"
         if name is not None:
             if not isinstance(value, dict):
                 raise RefError(f"{here} is {_kind(value)}, not an object: no '.{name}'")
             if name not in value:
-                known = ", ".join(list(map(str, value))[:8]) or "nothing"
+                known = ", ".join(str(key)[:80] for key in islice(value, 8)) or "nothing"
                 raise RefError(f"{here} has no '{name}' (it has: {known})")
             value, done = value[name], f"{done}.{name}"
             continue
         if not isinstance(value, list):
             raise RefError(f"{here} is {_kind(value)}, not a list: no '[{index}]'")
         if index == "*":
-            return [_walk(item, steps[at + 1:], f"{done}[{i}]") for i, item in enumerate(value)]
+            rest = steps[at + 1:]
+            spend(STEP * (len(value) + len(rest)))
+            found = [_walk(item, rest, f"{done}[{i}]") for i, item in enumerate(value)]
+            return [one for part in found for one in part] if (None, "*") in rest else found
         position = int(index or 0)
         if not -len(value) <= position < len(value):
             raise RefError(f"{here} has {len(value)} items: no '[{index}]'")
