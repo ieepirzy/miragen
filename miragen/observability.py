@@ -51,7 +51,7 @@ _SENSITIVE_KEY = re.compile(
 
 # Well-known credential shapes, redacted wherever they appear in text
 # (exception messages, log lines, URLs).
-_TOKEN_SHAPES: tuple[tuple[str, re.Pattern[str], int | str], ...] = (
+TOKEN_SHAPES: tuple[tuple[str, re.Pattern[str], int | str], ...] = (
     (
         "private_key_block",
         re.compile(
@@ -96,7 +96,7 @@ _TOKEN_SHAPES: tuple[tuple[str, re.Pattern[str], int | str], ...] = (
 
 def redact_text(text: str) -> str:
     """``text`` with every credential shape replaced by ``[redacted:<kind>]``."""
-    for name, pattern, group in _TOKEN_SHAPES:
+    for name, pattern, group in TOKEN_SHAPES:
         marker = f"[redacted:{name}]"
 
         def replace(match: re.Match[str], marker: str = marker, group: int | str = group) -> str:

@@ -573,10 +573,15 @@ def mount_bridge_mcp(
             RunTokenVerifier(run_tokens) if isinstance(run_tokens, RunTokenSettings) else run_tokens
         )
         settings = guard.run_tokens.settings
+        if settings.read_only_agents and oauth is None and not token:
+            raise BridgeOAuthConfigError(
+                "MCP_RUN_TOKEN_READ_ONLY_AGENTS needs a daemon token or OAuth: without either, "
+                "/mcp is open to every caller and nobody is held to reading")
         logger.info(
             "bridge MCP: run tokens accepted on /mcp (issuer %r, audience %r, tenant %r, "
-            "%d agent principal(s))",
+            "%d agent principal(s), %d read-only)",
             settings.issuer, settings.audience, settings.tenant, len(settings.agents),
+            len(settings.read_only_agents),
         )
 
     if oauth is not None:
@@ -774,6 +779,7 @@ BRIDGE_RUN_TOKEN_ENV = (
     "MCP_RUN_TOKEN_AUDIENCE",
     "MCP_RUN_TOKEN_TENANT",
     "MCP_RUN_TOKEN_AGENTS",
+    "MCP_RUN_TOKEN_READ_ONLY_AGENTS",
 )
 
 
@@ -789,6 +795,9 @@ def bridge_run_tokens_from_env(env: Mapping[str, str] | None = None):
     - MCP_RUN_TOKEN_AGENTS: comma-separated agent principals of that tenant
       (`agent.<tenant>.<class>.<name>[.<slot>]`) admitted; written out, never
       defaulted, so turning run tokens on names exactly who gets in.
+    - MCP_RUN_TOKEN_READ_ONLY_AGENTS: principals admitted to the tools that
+      read the artifact store and to nothing else. An agent is in one of the
+      two lists, never both. One of them must name somebody.
 
     No name ends in _FILE: none of these is a secret, and the startup loader
     would read such a variable as a file path."""
@@ -816,18 +825,28 @@ def bridge_run_tokens_from_env(env: Mapping[str, str] | None = None):
     if not TENANT_RE.fullmatch(tenant):
         raise BridgeOAuthConfigError(f"MCP_RUN_TOKEN_TENANT {tenant!r} is not a tenant id")
     agents = _env_csv(env, "MCP_RUN_TOKEN_AGENTS")
-    if not agents:
+    read_only = _env_csv(env, "MCP_RUN_TOKEN_READ_ONLY_AGENTS")
+    if not agents and not read_only:
         raise BridgeOAuthConfigError(
-            "MCP_RUN_TOKEN_* needs MCP_RUN_TOKEN_AGENTS: the agent principals admitted, "
-            f"comma-separated (agent.{tenant}.<class>.<name>)")
+            "MCP_RUN_TOKEN_* needs MCP_RUN_TOKEN_AGENTS or MCP_RUN_TOKEN_READ_ONLY_AGENTS: the "
+            f"agent principals admitted, comma-separated (agent.{tenant}.<class>.<name>)")
     pattern = principal_re(tenant)
-    for agent in agents:
-        if not pattern.fullmatch(agent):
-            raise BridgeOAuthConfigError(
-                f"MCP_RUN_TOKEN_AGENTS: {agent!r} is not an agent principal of {tenant!r} "
-                f"(agent.{tenant}.<class>.<name>)")
+    for name, listed in (("MCP_RUN_TOKEN_AGENTS", agents),
+                         ("MCP_RUN_TOKEN_READ_ONLY_AGENTS", read_only)):
+        for agent in listed:
+            if not pattern.fullmatch(agent):
+                raise BridgeOAuthConfigError(
+                    f"{name}: {agent!r} is not an agent principal of {tenant!r} "
+                    f"(agent.{tenant}.<class>.<name>)")
+    both = sorted(set(agents) & set(read_only))
+    if both:
+        # Not settled quietly: a version that does not know the second list
+        # would give an agent named in both every tool.
+        raise BridgeOAuthConfigError(
+            f"{', '.join(both)} is in both MCP_RUN_TOKEN_AGENTS and "
+            "MCP_RUN_TOKEN_READ_ONLY_AGENTS: name it in one")
     return RunTokenSettings(jwks_url=url, issuer=issuer, audience=audience, tenant=tenant,
-                            agents=frozenset(agents))
+                            agents=frozenset(agents), read_only_agents=frozenset(read_only))
 
 
 def bridge_oauth_from_env(state_dir: Path, env: Mapping[str, str] | None = None) -> dict | None:

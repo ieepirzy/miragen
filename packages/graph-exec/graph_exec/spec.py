@@ -15,12 +15,13 @@ from typing import Any
 from graph_exec import filters, refs, schema
 from graph_exec.limits import DEFAULT, Limits
 from graph_exec.protocol import ToolTraits
+from graph_exec.reading import size
 
 NODE_KEYS = ("id", "tool", "args", "needs", "each", "when", "filter", "show", "timeout_s")
 GRAPH_KEYS = ("nodes",)
 WHEN = ("ok", "failed", "always")
 ITEM = "item"  # the reserved id: `{{item}}` in an `each` node
-MAX_PROBLEMS = 10
+MAX_PROBLEMS = 10  # in the text; after twice as many the graph is not looked at any further
 MAX_NESTED = 64  # lists and objects inside each other
 
 # What a front end puts in its tool description, after its list of tools.
@@ -43,12 +44,18 @@ class GraphError(ValueError):
     """The graph cannot be run as written. Nothing has run."""
 
     def __init__(self, problems: list[str]) -> None:
-        self.problems = problems
-        shown = problems[:MAX_PROBLEMS]
+        self.problems = [_shorter(problem) for problem in problems]
+        shown = self.problems[:MAX_PROBLEMS]
         if len(problems) > len(shown):
-            shown.append(f"... and {len(problems) - len(shown)} more")
+            least = "at least " if len(problems) > 2 * MAX_PROBLEMS else ""
+            shown.append(f"... and {least}{len(problems) - len(shown)} more")
         super().__init__("Nothing was run. Fix the graph and send it again:\n"
                          + "\n".join(f"- {p}" for p in shown))
+
+
+def _shorter(problem: str) -> str:
+    """Long names, as the model wrote them, cut short."""
+    return re.sub(r"(\S{80})\S{20,}", r"\1…", problem[:10_000])[:2_000]
 
 
 @dataclass(frozen=True)
@@ -109,11 +116,15 @@ def parse(spec: Any, traits: Callable[[str], ToolTraits | None],
     looked at from the outside; `run_graph` also has them compiled."""
     if not isinstance(spec, dict) or not isinstance(spec.get("nodes"), list) or not spec["nodes"]:
         raise GraphError(['send {"nodes": [{"id": "a", "tool": "...", "args": {...}}, ...]}'])
+    if size(spec, limits.graph_chars) > limits.graph_chars:
+        raise GraphError([f"it is over {limits.graph_chars} characters: send two graphs, or less text"])
     if refs.too_deep(spec, MAX_NESTED):
         raise GraphError([f"it has lists and objects over {MAX_NESTED} levels deep: make it flatter"])
     raw = spec["nodes"]
-    problems = [f'unknown field "{key}"{_meant(key, GRAPH_KEYS)}'
-                for key in spec if key not in GRAPH_KEYS]
+    problems: list[str] = []
+    for key in spec:
+        if key not in GRAPH_KEYS:
+            _add(problems, f'unknown field "{key}"{_meant(key, GRAPH_KEYS)}')
     if len(raw) > limits.max_nodes:
         problems.append(f"{len(raw)} nodes; the limit is {limits.max_nodes}: send two graphs, "
                         'or use "each" for calls that differ in one value')
@@ -132,13 +143,20 @@ def parse(spec: Any, traits: Callable[[str], ToolTraits | None],
         order = _order(nodes, limits, problems)
     if problems:
         raise GraphError(problems)
-    used = {name for node in nodes for name in _referred(node)}
+    used = {name for node in nodes for name in referred(node)}
     shown = tuple(node if isinstance(raw[at].get("show"), bool)
                   else replace(node, show=node.id not in used) for at, node in enumerate(nodes))
     return Graph(nodes=shown, order=order)
 
 
-def _referred(node: Node) -> set[str]:
+def _add(problems: list[str], text: str) -> None:
+    problems.append(text)
+    if len(problems) > 2 * MAX_PROBLEMS:
+        raise GraphError(problems)
+
+
+def referred(node: Node) -> set[str]:
+    """The nodes whose outputs it takes something from."""
     names = {name for name, _ in refs.find(node.args)} - {ITEM}
     if isinstance(node.each, tuple):
         names.add(node.each[0])
@@ -155,7 +173,7 @@ def _node(at: int, raw: Any, ids: list[str], traits: Callable[[str], ToolTraits 
     where = f"node '{name}'" if isinstance(name, str) and name else f"nodes[{at}]"
 
     def bad(text: str) -> None:
-        problems.append(f"{where}: {text}")
+        _add(problems, f"{where}: {text}")
 
     for key in raw:
         if key not in NODE_KEYS:
