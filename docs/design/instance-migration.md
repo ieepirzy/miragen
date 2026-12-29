@@ -75,10 +75,9 @@ that signed or encrypted reasoning survives a change of account, or that
 miragen's own bookkeeping around the session works. So these harnesses answer
 `unsupported` with their reason, and never fall back to a new session.
 
-The native harness (`docs/design/native-harness.md`, in a pull request of its
-own) keeps a session in one directory with relative paths, locks it while it is
-open, and can close it for good. That is what a move needs; see "What a harness
-has to offer".
+The native harness (`docs/design/native-harness.md`) keeps a session in one
+directory with relative paths, locks it while it is open, and can close it for
+good. That is what a move needs; see "What a harness has to offer".
 
 ## The bundle
 
