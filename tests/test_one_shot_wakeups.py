@@ -101,11 +101,18 @@ class World:
         job = self.scheduler.get_job(JOB)
         return job.next_run_time if job is not None else None
 
+    def earlier(self, what: str, days: int) -> None:
+        put_off = self.scheduler.get_job(JOB).kwargs
+        moved = put_off[what] - timedelta(days=days)
+        self.scheduler.modify_job(JOB, kwargs={**put_off, what: moved})
+
     def waited(self, days: int) -> None:
         """It was first tried that much earlier."""
-        put_off = self.scheduler.get_job(JOB).kwargs
-        first_try = put_off["first_try"] - timedelta(days=days)
-        self.scheduler.modify_job(JOB, kwargs={**put_off, "first_try": first_try})
+        self.earlier("first_try", days)
+
+    def told_earlier(self, days: int) -> None:
+        """Its owner was told of the hold that much earlier."""
+        self.earlier("told_on", days)
 
     async def fired(self, *, bring_forward: bool = True) -> None:
         """The scheduler fires the wake-up, and that fire has ended."""
@@ -269,7 +276,7 @@ async def test_a_day_gives_one_report_whatever_else_is_in_the_way(world):
 
 
 HELD = ("[a] scheduled run skipped: the daily token budget is held for running runs "
-        "(15 spent and 85 held, of 100); a later try can start once one has ended.")
+        "(15 spent and 85 held, of 100); a later try can start once they have ended.")
 SPENT = "[a] scheduled run skipped: daily token budget exceeded (115/100)."
 
 
@@ -288,6 +295,22 @@ async def test_a_skip_says_whether_the_budget_is_spent_or_held(world, caplog):
     assert "daily token budget exceeded (115/100)" in caplog.text
 
 
+async def test_a_budget_spent_to_the_last_token_is_spent(world):
+    world.spend(100)
+    await world.book(in_minutes=0)
+    await world.fired()
+    assert world.told == ["[a] scheduled run skipped: daily token budget exceeded (100/100)."]
+    assert world.next_fire() >= next_reset()
+
+
+async def test_midnight_cannot_fall_between_the_two_numbers(world, monkeypatch):
+    """Summed twice, a spent budget became "0 spent and 120 held"."""
+    sums = iter([120, 0])
+    monkeypatch.setattr(app_module, "tokens_used_since", lambda *_args: next(sums))
+    await app_module.run_agent_scheduled("tick")
+    assert world.told == ["[a] scheduled run skipped: daily token budget exceeded (120/100)."]
+
+
 async def test_a_wakeup_that_was_held_still_reports_that_the_budget_is_spent(world):
     """The hold is reported once; that it now waits for a new day is news."""
     world.spend(15)
@@ -303,12 +326,19 @@ async def test_a_wakeup_that_was_held_still_reports_that_the_budget_is_spent(wor
 
 
 async def test_a_hold_is_reported_again_on_the_next_day(world, monkeypatch):
+    """The day of the fire counts, not the one the next try is planned for:
+    a few minutes before midnight that is tomorrow already."""
     monkeypatch.setattr(app_module, "_next_try", lambda _skipped, now: now + timedelta(days=1))
     world.spend(15)
     world.runs.start(agent_name="a", trigger="http", prompt="long")
     await world.book(in_minutes=0)
-    await world.fired()
-    await world.fired()
+    for _ in range(3):
+        await world.fired()
+    assert world.told == [HELD]
+
+    world.told_earlier(days=1)
+    for _ in range(3):
+        await world.fired()
     assert world.told == [HELD, HELD]
 
 
