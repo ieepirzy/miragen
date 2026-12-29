@@ -25,7 +25,7 @@ from pydantic_ai.exceptions import ContentFilterError, ModelAPIError, ModelHTTPE
 from pydantic_ai.models import Model, ModelRequestParameters, infer_model
 from pydantic_ai.tools import ToolDefinition
 
-from miragen.credentials import PROVIDER_CREDENTIAL_ENV
+from miragen.credentials import provider_credentials
 from miragen.harness.native.api import (
     API, BaseModel, CallUsage, ContextFull, Facts, Message, ModelError, ModelReply, ModelRequest,
     Plugin, PluginError, Registrar, RequestRejected, ToolCall, Unavailable, api_key,
@@ -37,7 +37,8 @@ from miragen.runs import _pai_token_fields
 
 RAW_KIND = "pydantic-ai/1"
 # Keys that no profile can be granted under these names, so credentials.py leaves them out.
-_OTHER_KEYS = {"huggingface": ("HF_TOKEN",), "heroku": ("HEROKU_INFERENCE_KEY",)}
+_OTHER_KEYS = {"huggingface": ("HF_TOKEN",), "heroku": ("HEROKU_INFERENCE_KEY",),
+               "bedrock": ("AWS_BEARER_TOKEN_BEDROCK",), "vercel": ("VERCEL_OIDC_TOKEN",)}
 # Parts carry a time that no provider is sent. A fixed one, so that the same
 # conversation is the same request.
 _NO_TIME = datetime(1970, 1, 1, tzinfo=UTC)
@@ -51,13 +52,12 @@ class Settings(BaseModel, extra="forbid"):
     api_key_env: str | None = None  # the name of the variable with its key
 
     @model_validator(mode="after")
-    def _key_needs_an_endpoint(self) -> Settings:
-        validate_selector_config(None, self.base_url, self.api_key_env)
+    def _no_key_in_the_address(self) -> Settings:
         address = urlsplit(self.base_url or "")
         if address.username or address.password or address.query:
             # Settings are written into the session's log.
-            raise ValueError("base_url may not hold a user, a password or a query: name the "
-                             "variable that has the key in api_key_env")
+            raise PluginError("base_url may not hold a user, a password or a query: name the "
+                              "variable that has the key in api_key_env")
         return self
 
 
@@ -112,8 +112,7 @@ def _keys(settings: Settings, name: str) -> list[str]:
     """What the provider may be given as a key."""
     if settings.base_url is not None:
         return [api_key(settings.api_key_env)]
-    provider = name.partition(":")[0]
-    known = PROVIDER_CREDENTIAL_ENV.get(provider) or _OTHER_KEYS.get(provider, ())
+    known = provider_credentials(name) + _OTHER_KEYS.get(name.partition(":")[0], ())
     return [os.environ[variable] for variable in known if os.environ.get(variable)]
 
 

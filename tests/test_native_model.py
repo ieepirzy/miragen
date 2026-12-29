@@ -239,7 +239,9 @@ async def test_no_other_error_of_a_provider_has_the_key_in_it(agent, server, mon
 
 @pytest.mark.parametrize("model, variables", [
     ("google:m", ("GOOGLE_API_KEY", "GEMINI_API_KEY")), ("huggingface:m", ("HF_TOKEN",)),
-    ("heroku:m", ("HEROKU_INFERENCE_KEY",))])
+    ("heroku:m", ("HEROKU_INFERENCE_KEY",)), ("bedrock:m", ("AWS_BEARER_TOKEN_BEDROCK",)),
+    ("vercel:m", ("VERCEL_AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN")),
+    ("gateway/openai:m", ("PYDANTIC_AI_GATEWAY_API_KEY", "PAIG_API_KEY"))])
 def test_every_key_a_provider_may_be_given_is_taken_out(monkeypatch, model, variables):
     for at, variable in enumerate(variables):
         monkeypatch.setenv(variable, OWN_KEY + "-more" * at)
