@@ -1,7 +1,7 @@
 """Keeps an agent's own credentials out of a bundle.
 
-A credential that the agent has now, in its environment, stops an export: whoever gets
-the bundle could use it. What was next to one and may be anything, and what only looks
+A credential that the agent has now, in its environment and under a name that says so,
+stops an export: whoever gets the bundle could use it. What was next to one and may be anything, and what only looks
 like a key, is listed in the answer, and the export goes on: it is encrypted for one
 known target, and an account's number or test data looks the same.
 

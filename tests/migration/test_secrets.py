@@ -255,13 +255,19 @@ def test_the_address_of_a_webhook_is_listed_without_its_last_slash_and_inside_an
 
 @pytest.mark.parametrize("hook", [
     "http://localhost", "http://localhost:3000/hook?source=dev", "HTTP://LocalHost/a#b", "http://[::1]:80/hook",
-    "http://127.0.0.1:3000/webhooks/github-events-v2", "https://127.1.2.3/hook/",
+    "http://127.0.0.1:3000/webhooks/github-events-v2", "https://127.1.2.3/hook/", "https://[::1]",
 ])
 def test_the_address_of_a_webhook_on_this_machine_is_not_worth_a_look(hook):
-    for environ in ({"HOOK_SECRETS": json.dumps({"signing_secret": LIVE, "webhook_url": hook, "callback": hook})},
+    for environ in ({"HOOK_SECRETS": json.dumps({"signing_secret": LIVE, "webhook_url": hook})},
                     {"HOOK_SECRETS": f"signing_secret={LIVE}\nwebhook_url={hook}"},
                     {"SETTINGS": json.dumps({"webhook_url": hook})}):
         assert listed(environ, f"see {hook} there") == [] and live_values(environ).skipped == ()
+
+
+@pytest.mark.parametrize("hook", [*SHORT_HOOKS, "http://localhost/hook?source=dev", "http://localhost/github-events-v2"])
+def test_the_address_of_a_webhook_that_stops_nothing_does_not_speak_for_the_others(hook):
+    # Only next to something whose name says secret, another part may be anything.
+    assert is_found({"HOOK_SECRETS": json.dumps({"webhook_url": hook, "a": KEYS[0]})}, KEYS[0])
 
 
 @pytest.mark.parametrize("hook", [
@@ -274,6 +280,15 @@ def test_what_only_begins_like_an_address_on_this_machine_stops(hook):
     for environ in ({"HOOK_SECRETS": json.dumps({"signing_secret": LIVE, "webhook_url": hook})},
                     {"SETTINGS": json.dumps({"webhook_url": hook})}):
         assert is_found(environ, hook)
+
+
+@pytest.mark.parametrize("rest", ["api?session={}", "api/{}", "api#{}", "{}/api", "?a=b&c={}"])
+def test_a_key_in_an_address_on_this_machine_is_listed_when_its_name_is_no_webhooks(rest):
+    address_ = "http://localhost:8080/" + rest.format(KEYS[0])
+    environ = {"SVC_KEYS": json.dumps({"token": LIVE, "endpoint": address_, "home": "http://localhost:8080/api"})}
+    assert listed(environ, f"see {address_} there") == ["SVC_KEYS: 'endpoint'"]
+    assert listed(environ, KEYS[0]) == ["SVC_KEYS: 'endpoint'"]
+    assert listed(environ, "see http://localhost:8080/api there") == []
 
 
 def test_a_token_in_an_address_on_this_machine_still_counts():
@@ -376,6 +391,26 @@ def test_the_key_in_a_kubeconfig_stops_an_export_and_nothing_else_in_it_does(nam
     lines = dict(line.strip(" -").split(": ", 1) for line in KUBECONFIG.splitlines() if ": " in line)
     assert is_found(environ, lines.pop("client-key-data"))
     listed(environ, "\n".join(lines.values()))  # would raise
+
+
+@pytest.mark.parametrize("netrc", [
+    f"machine git.example.com login someone password {KEYS[0]}\n", f"default login someone password {KEYS[0]}",
+    f"# mine\n\n  machine git.example.com\n\tlogin someone\n\n\tpassword {KEYS[0]}\n",
+])
+def test_the_password_in_a_netrc_stops_an_export(netrc):
+    assert is_found({"NETRC": netrc}, KEYS[0]) and is_found({"NETRC_SECRET": netrc}, KEYS[0])
+
+
+def test_prose_is_no_netrc():
+    prose = "Rules:\nmachine build-server-01 is ours. The password policy-2026-v3 says so.\nmachine\n\nlogin first"
+    assert live_values({"PROMPT": prose}) == live_values({})
+
+
+def test_many_blank_lines_take_no_time():
+    environ = {"PROMPT": "a" + "\n" * 125_000 + "machine" + "\n" * 125_000 + "b"}
+    began = time.process_time()
+    live_values(environ)
+    assert time.process_time() - began < 10  # it was 44 s for one of the two
 
 
 def test_what_a_netrc_and_a_file_of_profiles_have_besides_their_keys_is_listed():
