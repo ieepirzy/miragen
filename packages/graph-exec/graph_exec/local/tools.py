@@ -8,12 +8,13 @@ written here and in the operator's file, and nothing else.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,7 +32,8 @@ _ABOUT = {
     "read": "read {path, offset?, limit?}: a text file; offset and limit in lines",
     "list": "list {path?, glob?, depth?}: files and folders/",
     "search": "search {pattern, path?, glob?, files?, ignore_case?, context?}: ripgrep, "
-              "path:line:text; files: true gives only paths",
+              "path:line:text; files: true gives only paths. Without binary files and what "
+              ".gitignore names",
 }
 
 
@@ -40,16 +42,24 @@ class LocalTools:
         self.paths = Paths(config.roots, refuse=config.refuse, also_read=spill)
         self.limits = limits
         self.commands: Mapping[str, Command] = {one.name: one for one in config.commands}
-        for file in (config.source, config.log):
+        for file, move in ((config.source, "move it"), (config.log, "move it"),
+                           (spill, "set XDG_CACHE_HOME to a folder")):
             if file and self.paths.holds(file):
-                raise ConfigError(f"{file} is in a folder the agent works in, or leads through one, "
-                                  "so the agent could change it: move it out of there")
-        self._rg = shutil.which("rg")
-        if self._rg and self.paths.holds(Path(self._rg)):
-            self._rg = None  # a project's own .venv/bin can be on the PATH
+                raise ConfigError(f"{file} is in a folder this server reads, or leads through one, "
+                                  f"so the agent could change it: {move} outside")
+        self._rg, self.no_search = "", "rg (ripgrep) is not installed"
+        if found := shutil.which("rg"):
+            # A project's own .venv/bin can be on the PATH.
+            if self.paths.holds(at := Path(found).absolute()):
+                self.no_search = f"{at} is in a folder this server reads, so the agent could change it"
+            else:
+                self._rg, self.no_search = str(at), ""
+        # Looked up once: later the agent could have put another one in its place.
+        self._starts = {one.name: self._program(one) for one in config.commands}
         self._log = config.log
         # For all graphs together; each one has a limit of its own, too.
         self._programs = asyncio.Semaphore(limits.max_parallel)
+        self._changing = asyncio.Lock()  # what may change something runs alone
         self._env = {key: value for key, value in os.environ.items() if key != TOKEN_ENV}
         self._traits = {"read": ToolTraits(read_only=True, parameters=files.READ),
                         "list": ToolTraits(read_only=True, parameters=files.LIST)}
@@ -58,6 +68,18 @@ class LocalTools:
         for one in self.commands.values():
             self._traits[one.name] = ToolTraits(
                 read_only=one.read_only, parameters=_COMMAND if one.args or one.flags else _NO_ARGS)
+
+    def _program(self, command: Command) -> str:
+        """Where a command's program is."""
+        name = command.argv[0]
+        if "/" in name:
+            return str(self.paths.home / name)  # that one was meant, wherever it is
+        if (found := shutil.which(name)) is None:
+            raise ConfigError(f"commands.{command.name}: there is no program '{name}' on the PATH")
+        if self.paths.holds(at := Path(found).absolute()):
+            raise ConfigError(f"commands.{command.name}: '{name}' is {at}, in a folder this server reads, so "
+                              "the agent could change it. If you mean that one, write its path out")
+        return str(at)
 
     @property
     def names(self) -> list[str]:
@@ -79,6 +101,28 @@ class LocalTools:
         return self._traits.get(tool)
 
     async def call(self, call: ToolCall) -> ToolResult:
+        began = False
+        try:
+            async with self._turn(call.tool):
+                began = True
+                return await self._recorded(call)
+        except asyncio.CancelledError:
+            if began:
+                raise
+            return ToolResult("cancelled", reason="it was stopped while it waited for its turn, and never ran")
+
+    @contextlib.asynccontextmanager
+    async def _turn(self, tool: str) -> AsyncIterator[None]:
+        """Until there is room for one more program, if this is to be one."""
+        command = self.commands.get(tool)
+        async with contextlib.AsyncExitStack() as held:
+            if command is not None and not command.read_only:
+                await held.enter_async_context(self._changing)
+            if command is not None or tool == "search":
+                await held.enter_async_context(self._programs)
+            yield
+
+    async def _recorded(self, call: ToolCall) -> ToolResult:
         try:
             self._write(call, "started")
         except OSError as exc:
@@ -93,6 +137,8 @@ class LocalTools:
                 result = ToolResult("denied", reason=str(exc))
             except Wrong as exc:
                 result = ToolResult("failed", reason=str(exc))
+            except UnicodeEncodeError:
+                result = ToolResult("failed", reason="there is half a character in its arguments")
             except FileNotFoundError:
                 result = ToolResult("failed", reason=f"there is no {call.args.get('path', 'such file')}")
             except OSError as exc:
@@ -114,18 +160,17 @@ class LocalTools:
             return await files.read(self.paths, args, keep)
         if tool == "list":
             return await files.list_(self.paths, args)
-        async with self._programs:
-            if tool == "search" and self._rg:
-                return await files.search(self.paths, self._rg, self._env, args, keep)
-            if (command := self.commands.get(tool)) is not None:
-                return await self._command(command, _strings(args.get("args")), keep)
+        if tool == "search" and self._rg:
+            return await files.search(self.paths, self._rg, self._env, args, keep)
+        if (command := self.commands.get(tool)) is not None:
+            return await self._command(command, _strings(args.get("args")), keep)
         raise Refused(f"there is no tool '{tool}' here")
 
     async def _command(self, command: Command, more: list[str], keep: int) -> ToolResult:
         if why := await command.refuses(more):
             raise Refused(why)
-        done = await procs.run([*command.argv, *more], cwd=self.paths.home, env=self._env, keep=keep,
-                               merge=True, stop_when_full=False)
+        done = await procs.run([self._starts[command.name], *command.argv[1:], *more], cwd=self.paths.home,
+                               env=self._env, keep=keep, merge=True, stop_when_full=False)
         return ToolResult("ok" if done.code == 0 else "failed", done.out, cut=done.cut,
                           reason="" if done.code == 0 else f"exit {done.code}")
 
@@ -146,7 +191,8 @@ class LocalTools:
 def _strings(value: Any) -> list[str]:
     if value is None:
         return []
-    if not isinstance(value, list) or not all(isinstance(one, str) and "\0" not in one
-                                              for one in value):
+    if not isinstance(value, list) or not all(isinstance(one, str) for one in value):
         raise Wrong('"args" is a list of texts, e.g. ["-k", "name"]')
+    if any("\0" in one for one in value):
+        raise Wrong("an argument cannot have a NUL character in it")
     return value

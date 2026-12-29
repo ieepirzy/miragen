@@ -13,6 +13,7 @@ import fnmatch
 import os
 import re
 import stat
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +28,7 @@ REFUSED = (
     "*.kubeconfig", ".docker", ".dockercfg", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".htpasswd",
     "credentials", "credentials.json", ".credentials.json", "application_default_credentials.json",
     "service-account*.json", "auth.json", "secrets.json", "secrets.toml", "secrets.y*ml", "*.tfstate",
-    "*.tfstate.*", "*.tfvars", "*.tfvars.json",
+    "*.tfstate.*", "*.tfvars", "*.tfvars.json", ".vault-token",
 )
 
 
@@ -49,6 +50,24 @@ class Place:
         return self.root.joinpath(*self.parts)
 
 
+def _folded(name: str) -> str:
+    """The one form in which names are compared: upper and lower case are the
+    same, and so are the two ways to write an "ä" (a Mac keeps it as an "a" and
+    two dots)."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name).casefold())
+
+
+def _any_form(char: str) -> str:
+    """A letter as ripgrep's globs need it: they know the case of ASCII only,
+    and take a `?` for one byte."""
+    if char == "?":
+        return "{?,??,???,????,?????,??????}"
+    if char.isascii():
+        return char
+    return "{" + ",".join(sorted({unicodedata.normalize(form, one) for form in ("NFC", "NFD")
+                                  for one in (char, char.lower(), char.upper(), char.casefold())})) + "}"
+
+
 class Paths:
     def __init__(self, roots: Iterable[str | os.PathLike[str]], *, refuse: Iterable[str] = (),
                  also_read: Path | None = None) -> None:
@@ -58,12 +77,14 @@ class Paths:
         if not self.roots or not all(root.is_dir() for root in self.roots):
             raise ValueError("every root must be a folder that exists")
         self.also_read = Path(os.path.realpath(also_read)) if also_read else None
-        self.refused = tuple(pattern.casefold() for pattern in (*REFUSED, *refuse))
+        self.refused = tuple(map(_folded, (*REFUSED, *refuse)))
         # ripgrep gets them too, and reads brackets and braces in its own way.
         if any(not pattern.strip() or set(pattern) & set("/\\[]{}\0") for pattern in self.refused):
             raise ValueError('a refused name is one name, such as "*.sqlite", without "/", '
                              "brackets or braces")
         self._refused = re.compile("|".join(map(fnmatch.translate, self.refused)))
+        self.refused_globs = tuple("".join(map(_any_form, unicodedata.normalize("NFC", pattern)))
+                                   for pattern in (*REFUSED, *refuse))
 
     @property
     def home(self) -> Path:
@@ -71,7 +92,7 @@ class Paths:
 
     def refused_name(self, parts: Iterable[str]) -> str | None:
         for part in parts:
-            if self._refused.match(part.casefold()):
+            if self._refused.match(_folded(part)):
                 return part
         return None
 

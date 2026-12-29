@@ -286,7 +286,7 @@ async def test_the_operators_time_limit(project):
 
 
 def test_the_definition_stays_the_same(project):
-    config = Config(roots=(project,), commands=(Command("tests", ("pytest",)),))
+    config = Config(roots=(project,), commands=(Command("tests", (sys.executable, "-V")),))
     first, second = build(config), build(config)
     assert first.tool == second.tool
     schema = first.tool.inputSchema["properties"]["nodes"]["items"]["properties"]["tool"]
@@ -321,5 +321,46 @@ def test_what_is_kept_has_an_end(project, monkeypatch):
     old = service.spill.root / "old.txt"
     old.write_text("")
     os.utime(old, (1, 1))
-    build(Config(roots=(project.parent,)))  # any server cleans up after all of them
-    assert not old.exists() and paths[-1].exists()
+    # Any server cleans up after all of them, and only after them.
+    away = project.parent / "documents"
+    others = [away / "thesis.txt", service.spill.root.parent / "notes/x.txt"]
+    for other in others:
+        other.parent.mkdir()
+        other.write_text("mine")
+        os.utime(other, (1, 1))
+    (service.spill.root.parent / ("0" * 16)).symlink_to(away)
+    (project.parent / "other").mkdir()
+    build(Config(roots=(project.parent / "other",)))
+    assert not old.exists() and paths[-1].exists() and all(other.exists() for other in others)
+
+
+@pytest.mark.parametrize("cache", ["project/cache", "in", "cache"])
+def test_the_folder_for_kept_outputs_is_out_of_reach(project, monkeypatch, cache):
+    """What lies there is deleted one day, and can be read."""
+    (project.parent / "in").symlink_to(project)
+    folder = Path(build(Config(roots=(project,))).spill.root)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(project.parent / cache))
+    if cache == "cache":
+        folder.parent.mkdir(parents=True)
+        folder.symlink_to(project.parent)
+    with pytest.raises(ConfigError, match="is a link" if cache == "cache" else "set XDG_CACHE_HOME"):
+        build(Config(roots=(project,)))
+
+
+def test_it_says_why_there_is_no_search(project, monkeypatch, capsys):
+    async def serve(service):
+        assert "search" not in service.tools.names
+
+    monkeypatch.setattr(mcp_server, "serve_stdio", serve)
+    monkeypatch.setenv("PATH", str(project))
+    main(["--root", str(project)])
+    assert "without search: rg (ripgrep) is not installed" in capsys.readouterr().err
+    (project / "rg").write_text("#!/bin/sh\n")
+    (project / "rg").chmod(0o755)
+    main(["--root", str(project)])
+    assert f"without search: {project}/rg is in a folder this server reads" in capsys.readouterr().err
+
+
+def test_a_server_does_not_run_from_a_folder_it_reads(project):
+    with pytest.raises(SystemExit, match="install it outside"):
+        main(["--root", str(Path(mcp_server.__file__).parents[1])])

@@ -7,11 +7,13 @@ import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from graph_exec import filters
 from graph_exec.limits import DEFAULT
+from graph_exec.reading import Reader
 
 BUILT_IN = ("read", "list", "search")
 MAX_ARG = 200
@@ -46,7 +48,7 @@ class Command:
         others = [arg for arg in given if not arg.startswith("-")]
         for allowed, asked in ((self.flags, flags), (self.args, others)):
             try:
-                fit = await filters.fit(allowed, asked)
+                fit = await Reader(DEFAULT.reading).read(partial(filters.fit, allowed, asked))
             except (TimeoutError, filters.FilterError) as exc:
                 return f"the arguments of {self.name} could not be checked ({exc or 'it took too long'})"
             if wrong := [arg for arg in asked if arg not in fit]:

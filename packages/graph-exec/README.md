@@ -162,8 +162,10 @@ pip install "graph-exec[mcp] @ git+https://github.com/ieepirzy/miragen#subdirect
 {"mcpServers": {"graph-exec": {"command": "graph-exec-mcp", "args": ["--root", "/path/to/project"]}}}
 ```
 
-Install it outside the folders it reads. An agent that can change the server's own
-files, or its Python, decides what the next start does.
+Install it outside the folders it reads: an agent that can change the server's own
+files, or its Python, decides what the next start does. It does not start from
+there. "In the folders" below always means those the server reads. If the agent can
+write elsewhere too, above `--root` for example, that is for you to know.
 
 **The harness sees one call.** Its permission rules, its hooks and its log see
 `run_graph` and the graph as text, never the calls inside. A rule like "do not
@@ -173,9 +175,11 @@ read `secrets/`" does not reach them. What is allowed is decided here:
   that usually hold secrets (`.env`, `*.pem`, `id_rsa*`, `.aws`, `.git`, ...) are
   refused by name; `REFUSED` in `graph_exec/local/paths.py` is the whole list. No
   such list is complete, and what is in a file is not looked at. Copy your
-  harness's own read rules into `refuse`.
-- A command runs only if you put it in the configuration file. That file, and the
-  log, cannot be in a folder the agent works in, nor lead through one by a link.
+  harness's own read rules into `refuse`. Upper and lower case are the same, and so
+  are the two ways to store an `ä`.
+- A command runs only if you put it in the configuration file. That file, the log
+  and the cache (see below) cannot be in the folders, nor lead through one by a
+  link: the server does not start then.
 - `log` gets a line when a call starts (the tool, its arguments) and one when it
   ends (how, and how long it took). While it cannot be written, nothing is run.
 
@@ -199,10 +203,18 @@ Before you allow a command:
   write in the repository can then run code here, as the user the server runs as.
   That code can read what this user can, refused files and the server's token
   included.
+- Its program is looked up once, when the server starts. If the `PATH` does not find
+  it, or finds it in the folders, the server does not start: the agent could put its
+  own program there. A project's `.venv/bin/pytest` is such a program: write that
+  path out if you mean it. What a command starts by itself is still found on the
+  server's `PATH`.
+- The model gets the whole `argv` in the tool's description. Put no secrets there.
 - An argument with `..` as a folder, or longer than 200 characters, is always
   refused. Anything else your patterns let through is passed on, absolute paths too.
+  `\d` and `\w` also take digits and letters of other scripts: `[0-9]` does not.
 - `read_only = true` lets a command run beside others, and keeps the tool marked as
-  one that only reads. Say it only of a command that changes nothing.
+  one that only reads. Say it only of a command that changes nothing. The others run
+  one at a time, whichever graph they come from.
 
 `--http 127.0.0.1:8765` serves streamable HTTP at `/mcp` instead of stdio, for one
 user. It needs a token of 24 characters or more in `GRAPH_EXEC_TOKEN`
@@ -211,8 +223,10 @@ user. It needs a token of 24 characters or more in `GRAPH_EXEC_TOKEN`
 What it writes: the log, if you want one, and the outputs that were too long for a
 result, so that the model can read the rest. Those are in `~/.cache/graph-exec` (or
 `$XDG_CACHE_HOME`), a folder for each set of roots and refused names, for this user
-only. At most 256 MB in each; files older than seven days are deleted when a server
-starts or writes there, so they stay for longer if none does.
+only. Every server with the same set can read them, what a command printed included.
+At most 256 MB in each; files older than seven days are deleted when a server starts
+or writes there, so they stay for longer if none does. With `--root ~` the cache has
+to be somewhere else: set `XDG_CACHE_HOME`.
 
 Known limits:
 
@@ -220,6 +234,8 @@ Known limits:
   searches, the result can hold text from outside the folders. `read` and `list`
   cannot be led out like that.
 - A second name for a refused file (a hard link) is not recognised.
+- `search` leaves out what `.gitignore` and `.ignore` name, and binary files. `list`
+  shows them.
 - At most four graphs run at the same time, and eight searches and commands for all
   of them together. The others wait, and their harness's time runs.
 - When the server is stopped or a call is cancelled, it ends what it started. It
@@ -230,7 +246,7 @@ Known limits:
 
 ### What it costs and saves
 
-The definition of `run_graph` is 485 tokens (514 with title and annotations; one more
+The definition of `run_graph` is 495 tokens (524 with title and annotations; one more
 line for each command). Counted with `o200k_base` on compact JSON; another
 provider's tokenizer gives other numbers.
 
@@ -240,10 +256,10 @@ found. Run on this repository:
 
 | | requests | definitions | written by the model | results | input sent, all requests |
 |---|---|---|---|---|---|
-| one call at a time | 9 | 206 | 150 | 2,228 | 12,224 |
-| side by side, then the reads | 3 | 206 | 150 | 2,228 | 4,046 |
-| one graph, nothing cut | 2 | 485 | 128 | 2,175 | 3,273 |
-| one graph, as shipped | 2 | 485 | 128 | 2,064 | 3,162 |
+| one call at a time | 9 | 216 | 150 | 2,233 | 12,327 |
+| side by side, then the reads | 3 | 216 | 150 | 2,233 | 4,086 |
+| one graph, nothing cut | 2 | 495 | 128 | 2,171 | 3,289 |
+| one graph, as shipped | 2 | 495 | 128 | 2,061 | 3,179 |
 
 No model took part. The numbers say what a graph saves **if** the model writes
 it, and correctly at the first attempt; how often models do was not measured.

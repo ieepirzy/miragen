@@ -228,6 +228,85 @@ def test_a_file_that_it_could_not_change(places, name, monkeypatch):
         LocalTools(Config(roots=(places,), source=Path("in")))
 
 
+def script(path: Path, says: str) -> None:
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"#!/bin/sh\necho {says}\n")
+    path.chmod(0o755)
+
+
+async def test_a_program_is_the_one_that_was_there_at_the_start(tmp_path, monkeypatch):
+    """Else a harmless `wc` could become a program of the agent's."""
+    root = tmp_path / "project"
+    (root / ".venv/bin").mkdir(parents=True)
+    script(tmp_path / "bin/count", "the real one")
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("PATH", f"{root}/.venv/bin:.venv/bin:{tmp_path}/bin:{os.environ['PATH']}")
+
+    async def run(name):
+        tools = LocalTools(Config(roots=(root,), commands=(Command("count", (name, "x")),)))
+        script(root / ".venv/bin/count", "from the project")
+        return (await tools.call(ToolCall("count", {}, "g", "n", None, ""))).text.strip()
+
+    assert await run("count") == "the real one"
+    with pytest.raises(ConfigError, match="'count' is .*/project/.venv/bin/count, in a folder this server reads"):
+        await run("count")
+    monkeypatch.setenv("PATH", ".venv/bin")
+    with pytest.raises(ConfigError, match="'count' is .*/project/.venv/bin/count, in a folder this server reads"):
+        await run("count")
+    with pytest.raises(ConfigError, match="commands.count: there is no program 'cuont' on the PATH"):
+        await run("cuont")
+    # Whoever writes the path out means that one.
+    assert await run(".venv/bin/count") == await run(f"{root}/.venv/bin/count") == "from the project"
+
+
+async def test_changes_of_two_graphs_do_not_overlap(tmp_path, monkeypatch):
+    at_work, seen = [], []
+
+    async def run(argv, **_):
+        at_work.append(argv[1])
+        seen.append(sorted(at_work))
+        await asyncio.sleep(0.02)
+        at_work.remove(argv[1])
+        return procs.Done(0, "", "", False)
+
+    monkeypatch.setattr(procs, "run", run)
+    commands = (Command("change", ("true", "change")), Command("look", ("true", "look"), read_only=True))
+    tools = LocalTools(Config(roots=(tmp_path,), commands=commands))
+    results = await asyncio.gather(*(run_graph({"nodes": [
+        {"id": f"{name}{i}", "tool": name} for i in range(3)]}, tools) for name in ("change", "look") * 3))
+    assert all(result.ok for result in results) and ["change", "look"] in [sorted(set(one)) for one in seen]
+    assert max(one.count("change") for one in seen) == 1 and max(one.count("look") for one in seen) > 1
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+async def test_a_command_that_only_waited_did_not_run(tmp_path, monkeypatch, read_only):
+    async def run(argv, **_):
+        await asyncio.sleep(50)
+
+    monkeypatch.setattr(procs, "run", run)
+    (tmp_path / "project").mkdir()
+    log = tmp_path / "calls.jsonl"
+    tools = LocalTools(Config(roots=(tmp_path / "project",), log=log, commands=(
+        Command("change", ("true",), read_only=read_only),)), limits=Limits(max_parallel=1))
+    first = asyncio.create_task(run_graph({"nodes": [{"id": "a", "tool": "change"}]}, tools, graph_id="first"))
+    while not log.exists():
+        await asyncio.sleep(0.01)
+    result = await run_graph({"nodes": [{"id": "b", "tool": "change", "timeout_s": 0.05}]}, tools, graph_id="second")
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert "it was stopped while it waited for its turn, and never ran" in result.text
+    assert "may have" not in result.text and "second" not in log.read_text() and "first" in log.read_text()
+
+
+@pytest.mark.parametrize("arg, says", [("a\0b", "cannot have a NUL"), ("a\ud800b", "half a character")])
+async def test_an_argument_that_no_program_can_get(tmp_path, arg, says):
+    tools = LocalTools(Config(roots=(tmp_path,), commands=(Command("look", ("true",), args=("(?s:.*)",)),)))
+    for tool, args in (("look", {"args": [arg]}), *([("read", {"path": arg})] if says[0] == "h" else [])):
+        result = await tools.call(ToolCall(tool, args, "g", "n", None, ""))
+        assert result.status == "failed" and says in result.reason
+
+
 async def test_one_call_is_one_line_in_the_record(tmp_path):
     (tmp_path / "project").mkdir()
     log = tmp_path / "calls.jsonl"

@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import signal
 import sys
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -202,12 +203,16 @@ def build(config: Config) -> Service:
     roots = sorted(os.path.realpath(root) for root in config.roots)
     names = json.dumps([roots, sorted({*REFUSED, *config.refuse})])
     folder = cache / hashlib.sha256(names.encode()).hexdigest()[:16]
-    for old in cache.glob("*/"):
-        DirSpill(old, most_bytes=KEPT_BYTES).prune()
     try:
         tools = LocalTools(config, limits=limits, spill=folder)
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
+    # Files are deleted here: only in folders that a server like this one made.
+    if folder.is_symlink():
+        raise ConfigError(f"{folder} is a link; this server keeps outputs there and deletes old ones")
+    for old in cache.iterdir() if cache.is_dir() else ():
+        if re.fullmatch("[0-9a-f]{16}", old.name) and not old.is_symlink():
+            DirSpill(old, most_bytes=KEPT_BYTES).prune()
     return Service(tools, limits, DirSpill(folder, most_bytes=KEPT_BYTES))
 
 
@@ -226,9 +231,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         if asked.root:
             config = Config(**{**vars(config), "roots": tuple(asked.root)})
         service = build(config)
-        if "search" not in service.tools.names:
-            print("graph-exec-mcp: without search: rg (ripgrep) is not installed, or the one found "
-                  "first is in a folder the agent works in", file=sys.stderr)
+        for ours in (__file__, sys.executable):
+            if service.tools.paths.holds(Path(ours)):
+                raise ConfigError(f"this server runs from {ours}, in a folder it reads, so the agent could "
+                                  "change it: install it outside")
+        if service.tools.no_search:
+            print(f"graph-exec-mcp: without search: {service.tools.no_search}", file=sys.stderr)
         if asked.http:
             serve_http(service, asked.http)
         else:

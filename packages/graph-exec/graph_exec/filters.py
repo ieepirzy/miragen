@@ -122,13 +122,13 @@ def whole(pattern: str) -> str:
     return rf"\A(?:{pattern})\Z"
 
 
-async def fit(patterns: Sequence[str], texts: Sequence[str]) -> list[str]:
+def fit(patterns: Sequence[str], texts: Sequence[str]) -> list[str]:
     """The texts that match one of `patterns` from start to end. TimeoutError
     or FilterError if that could not be found out."""
     plain = {pattern for pattern in patterns if _PLAIN.fullmatch(pattern)}
     found = {i for i, text in enumerate(texts) if text in plain}
     if len(found) < len(texts) and (asked := [whole(one) for one in patterns if one not in plain]):
-        for answer in await _ask_child(asked, list(texts)):
+        for answer in _ask_child(asked, list(texts)):
             if isinstance(answer, str):
                 raise FilterError(answer)
             found.update(answer)

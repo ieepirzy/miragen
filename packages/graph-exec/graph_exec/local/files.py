@@ -7,6 +7,7 @@ import os
 import re
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
@@ -33,16 +34,24 @@ SEARCH = {"type": "object", "required": ["pattern"], "properties": {
     "context": {"type": "integer"}}}
 
 
-async def in_thread[T](work: Callable[[threading.Event], T]) -> T:
+_threads = ThreadPoolExecutor(8, "graph-exec-read")
+_for_lists = ThreadPoolExecutor(4, "graph-exec-list")  # a long one holds up no `read`
+
+
+async def in_thread[T](work: Callable[[threading.Event], T], threads: ThreadPoolExecutor = _threads) -> T:
     """`work(stop)` beside the event loop. If we are cancelled, `stop` is set
     and `work` has ended before the cancellation goes on."""
     stop = threading.Event()
-    task = asyncio.ensure_future(asyncio.to_thread(work, stop))
+    running = threads.submit(work, stop)
+    waiting = asyncio.wrap_future(running)
     try:
-        return await asyncio.shield(task)
+        return await asyncio.shield(waiting)
     except asyncio.CancelledError:
         stop.set()
-        await asyncio.wait({task})
+        running.cancel()  # if it has no thread yet
+        await asyncio.wait({waiting})
+        if not waiting.cancelled():
+            waiting.exception()  # looked at, so asyncio does not log it
         raise
 
 
@@ -111,7 +120,7 @@ async def list_(paths: Paths, args: Mapping[str, Any]) -> ToolResult:
                 return ToolResult("ok", "\n".join(found), cut=True)
         return ToolResult("ok", "\n".join(found))
 
-    return await in_thread(work)
+    return await in_thread(work, _for_lists)
 
 
 def _walk(paths: Paths, place: Place, depth: int, stop: threading.Event) -> Iterator[tuple[Path, bool]]:
@@ -182,7 +191,11 @@ async def search(paths: Paths, rg: str, env: Mapping[str, str], args: Mapping[st
     pattern = str(args["pattern"])
     if not pattern or "\0" in pattern or "\n" in pattern:
         raise Wrong("the pattern is one line of text")
+    if "\0" in str(args.get("glob")):
+        raise Wrong("a glob cannot have a NUL character in it")
     place = paths.find(str(args.get("path") or "."), kept_outputs=True)
+    # ripgrep would wait for whoever writes into a named pipe.
+    os.close(open_place(place, folder=place.path.is_dir()))
     names_only = args.get("files") in (True, "true")
     argv = [rg, "--no-config", "--color", "never", "--null", "--sort", "path", "--hidden"]
     if names_only:
@@ -195,7 +208,7 @@ async def search(paths: Paths, rg: str, env: Mapping[str, str], args: Mapping[st
     if glob := args.get("glob"):
         argv.append(f"--glob={glob}")
     # These count more than the glob above, wherever they stand.
-    argv += [f"--iglob=!{name}" for name in paths.refused]
+    argv += [f"--iglob=!{name}" for name in paths.refused_globs]
     argv += ["--regexp", pattern, "--", os.path.join(".", *place.parts)]
     done = await procs.run(argv, cwd=place.root, env=env, keep=keep)
     text = _matches(paths, place.root, done.out, names_only)
