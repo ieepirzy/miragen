@@ -101,11 +101,18 @@ class World:
         job = self.scheduler.get_job(JOB)
         return job.next_run_time if job is not None else None
 
+    def earlier(self, what: str, days: int) -> None:
+        put_off = self.scheduler.get_job(JOB).kwargs
+        moved = put_off[what] - timedelta(days=days)
+        self.scheduler.modify_job(JOB, kwargs={**put_off, what: moved})
+
     def waited(self, days: int) -> None:
         """It was first tried that much earlier."""
-        put_off = self.scheduler.get_job(JOB).kwargs
-        first_try = put_off["first_try"] - timedelta(days=days)
-        self.scheduler.modify_job(JOB, kwargs={**put_off, "first_try": first_try})
+        self.earlier("first_try", days)
+
+    def told_earlier(self, days: int) -> None:
+        """Its owner was told of the hold that much earlier."""
+        self.earlier("told_on", days)
 
     async def fired(self, *, bring_forward: bool = True) -> None:
         """The scheduler fires the wake-up, and that fire has ended."""
@@ -319,12 +326,19 @@ async def test_a_wakeup_that_was_held_still_reports_that_the_budget_is_spent(wor
 
 
 async def test_a_hold_is_reported_again_on_the_next_day(world, monkeypatch):
+    """The day of the fire counts, not the one the next try is planned for:
+    a few minutes before midnight that is tomorrow already."""
     monkeypatch.setattr(app_module, "_next_try", lambda _skipped, now: now + timedelta(days=1))
     world.spend(15)
     world.runs.start(agent_name="a", trigger="http", prompt="long")
     await world.book(in_minutes=0)
-    await world.fired()
-    await world.fired()
+    for _ in range(3):
+        await world.fired()
+    assert world.told == [HELD]
+
+    world.told_earlier(days=1)
+    for _ in range(3):
+        await world.fired()
     assert world.told == [HELD, HELD]
 
 

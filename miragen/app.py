@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator
 from contextlib import (
     AbstractContextManager, asynccontextmanager, contextmanager, nullcontext, suppress,
 )
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
@@ -1153,13 +1153,13 @@ def _apscheduler_trigger(spec: ScheduleSpec):
 
 
 async def _run_managed_schedule(
-    name: str, first_try: datetime | None = None, told: bool = False,
+    name: str, first_try: datetime | None = None, told_on: date | None = None,
 ) -> None:
     """One fire of a managed binding. Reads the binding fresh so a
     just-disabled or just-deleted binding never fires stale.
 
-    For a one-shot that was put off: when it was first tried, and whether
-    its owner was told today that running runs hold the budget."""
+    For a one-shot that was put off: when it was first tried, and the day
+    its owner was last told that running runs hold the budget."""
     if _schedule_store is None:
         return
     binding = _schedule_store.get(name)
@@ -1180,6 +1180,7 @@ async def _run_managed_schedule(
         if wakeup in _firing:
             return
         _firing.add(wakeup)
+    today = datetime.now(timezone.utc).date()
     try:
         skipped = await run_agent_scheduled(
             binding.prompt,
@@ -1187,7 +1188,7 @@ async def _run_managed_schedule(
             provenance=RunProvenance.model_validate(prov),
             stamp=False,  # completed prompt, dispatched verbatim
             instance=binding.instance,
-            notify_held=not told,
+            notify_held=told_on != today,
         )
     finally:
         if binding.schedule.one_shot:
@@ -1205,7 +1206,9 @@ async def _run_managed_schedule(
         return
     if isinstance(skipped, SkippedRun):
         if current.fires_here:
-            _put_off_one_shot(current, skipped, first_try, told)
+            if skipped is SkippedRun.BUDGET_HELD:
+                told_on = today
+            _put_off_one_shot(current, skipped, first_try, told_on)
     else:
         # Fired once: the binding removes itself, mirroring the tool
         # contract ("fires once, then deletes"). Best-effort — a crash
@@ -1232,7 +1235,8 @@ def _next_try(skipped: SkippedRun, now: datetime) -> datetime:
 
 
 def _put_off_one_shot(
-    binding: ScheduleBinding, skipped: SkippedRun, first_try: datetime | None, told: bool,
+    binding: ScheduleBinding, skipped: SkippedRun, first_try: datetime | None,
+    told_on: date | None,
 ) -> None:
     """Try a skipped one-shot again later. Only its job moves: the file keeps
     the time it was booked for, so after a restart it is tried at once."""
@@ -1255,8 +1259,7 @@ def _put_off_one_shot(
     logger.warning(
         f"wake-up '{binding.name}' put off to {again.isoformat()} ({skipped.value})"
     )
-    told = (told or skipped is SkippedRun.BUDGET_HELD) and again.date() == now.date()
-    _add_managed_job(binding, DateTrigger(run_date=again), first_try=first_try, told=told)
+    _add_managed_job(binding, DateTrigger(run_date=again), first_try=first_try, told_on=told_on)
 
 
 def _add_managed_job(binding: ScheduleBinding, trigger, **put_off) -> None:
