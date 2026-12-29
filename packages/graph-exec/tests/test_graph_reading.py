@@ -33,10 +33,6 @@ def node(name, tool="look", **more):
     return {"id": name, "tool": tool, **more}
 
 
-def call(index, status):
-    return engine.CallRun(index, {}, "", status=status)
-
-
 def world_with_a_change(name, said):
     world = World()
     world.add(name, fixed(said))
@@ -253,13 +249,52 @@ async def test_of_a_change_that_was_partly_made_only_the_calls_that_were_are_nam
 
     assert await lines("good", "bad", "good") == ("do not run again, already done: s[0]", "do not run again, already done: s[0]. "
                                                   "the output of s is not whole: 1 of its items were not run")
-    assert (await lines("good", "slow", timeout_s=1))[0] == "do not run again, already done: s[0]"
+    assert (await lines("good", "slow", timeout_s=1))[0] == "do not run again, already done: s[0]; may have been done: s[1]"
     assert (await lines(*["good"] * 8, "bad"))[0] == "do not run again, already done: s[0] to s[7]"
     assert (await lines("bad", "good"))[0].startswith("failed: s ")
-    made = [call(i, "ok" if i not in (0, 4, 6) else "failed") for i in range(16)]
-    run = NodeRun(parse({"nodes": [node("s", "some", each=[1] * 16, args={"q": "{{item}}"})]}, world.traits).nodes[0], calls=made)
-    assert engine.already_done([run], 3) == "do not run again, already done: s[1] to s[3], s[5], s[7] to s[15]"
-    assert engine.already_done([run, run], 3) == "do not run again, already done: s[1] to s[3], s[5], s[7] to s[15], and 3 more"
+
+
+async def test_a_change_that_was_cut_off_is_named_where_nothing_is_left_out():
+    async def slow(call):
+        await asyncio.sleep(30)
+
+    async def vague(call):
+        return ToolResult("unknown", "", reason="the connection was lost")
+
+    async def wrong(call):
+        return ToolResult("failed", "x " * 400, reason=f"{call.node_id} " + "reason " * 600)
+    world = World()
+    world.add("slow", slow)
+    world.add("vague", vague)
+    world.add("slow_read", slow, read_only=True)
+    world.add("wrong", wrong, read_only=True)
+    cut = [node("migrate", "slow", timeout_s=1), node("read", "slow_read", timeout_s=1)]
+    others = [node(f"p{i}", "wrong") for i in range(20)]
+    result = await run_graph({"nodes": [node("deploy", "change"), *cut, *others]}, world, Limits(result_chars=2_000))
+    assert "may have taken effect" not in result.text  # there is no room for reasons
+    assert result.text.startswith("do not run again, already done: deploy; may have been done: migrate\n")
+    result = await run_graph({"nodes": [*cut, node("other", "vague"), node("late", "change", needs=["migrate"])]}, world)
+    assert result.text.startswith("may have been done: migrate, other\n")
+    many = [node(f"v{i}", "vague") for i in range(12)]
+    line = (await run_graph({"nodes": many}, world)).text.splitlines()[0]
+    assert line == "may have been done: " + ", ".join(f"v{i}" for i in range(10)) + ", and 2 more"
+
+
+async def test_what_a_change_said_is_shown_if_nobody_could_use_it():
+    """It cannot be run again to see it. A tool that only reads can."""
+    world = World()
+    rows = json.dumps([f"x{i}" for i in range(40)])
+    world.add("rows", fixed(rows))
+    world.add("read_rows", fixed(rows), read_only=True)
+    for tool, shown in (("rows", True), ("read_rows", False)):
+        for user in (node("t", each="s", args={"q": "{{item}}"}), node("t", args={"q": "{{s[0]}}"}, needs=["bad"])):
+            result = await run_graph({"nodes": [node("s", tool), node("bad", "miss"), user]}, world)
+            assert not result.run.nodes[2].calls and (f"\n== s\n{rows}" in result.text) is shown, result.text
+            assert ("lines hidden" in result.text) is not shown
+    # Not if it was used, nor if what was to use it is not needed.
+    result = await run_graph({"nodes": [node("s", "rows"), node("bad", "miss"), node("t", args={"q": "{{s[0]}}"}),
+                                        node("undo", "change", args={"q": "{{s}}"}, when="failed")]}, world)
+    assert "ok: s (1 lines hidden)" in result.text and rows not in result.text
 
 
 async def test_the_words_stay_when_the_names_have_no_room():
