@@ -43,7 +43,7 @@ import json
 import logging
 import secrets
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -484,15 +484,9 @@ class ToolGateway:
                 self._upstreams[name].optional for name in lacked):
             return False
         with self._listing_for(instance):
-            await self._list_tools_for(instance)
-            now = self._failed()
+            _, now = await self._list_tools_for(instance)
         self._lacked[instance] = lacked, time.monotonic() + _UPSTREAM_BACKOFF_S
         return now < lacked  # a part of them, so none that the process has is missing
-
-    def _failed(self) -> frozenset[str]:
-        """The servers whose last listing failed, for the calling turn's credential."""
-        return frozenset(up.name for up in self._upstreams.values()
-                         if not self._listing(up).fresh)
 
     async def _upstream_tools(self, up: _Upstream, *, again: bool = False) -> list[types.Tool]:
         # Read together: a turn may open or end while the server is asked, and
@@ -504,7 +498,8 @@ class ToolGateway:
         if not again and time.monotonic() < listing.failed_until:
             raise RuntimeError(f"{up.name} unreachable recently; backing off")
         try:
-            listed = await self._ask_for_tools(up, turn_token)
+            listed = (await self._ask(up, turn_token, lambda session: session.list_tools(),
+                                      _OPTIONAL_LISTING_S if up.optional else _LISTING_S)).tools
         except Exception as exc:
             listing.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
             # That the server is slow says nothing about the sign-in.
@@ -517,26 +512,40 @@ class ToolGateway:
         self._show(up, listing)
         return tools
 
-    async def _ask_for_tools(self, up: _Upstream, turn_token: str | None) -> list[types.Tool]:
-        """What the server lists. Raises TimeoutError at the limit, whatever the
-        client still waits for: it says goodbye when it is cancelled, and a
-        server that went silent doesn't answer that either."""
-        async def ask() -> list[types.Tool]:
-            async with self._session(up, turn_token) as session:
-                return (await session.list_tools()).tools
+    async def _ask(self, up: _Upstream, turn_token: str | None,
+                   ask: Callable[[ClientSession], Awaitable[Any]],
+                   limit_s: float | None = None) -> Any:
+        """What ``ask`` gets from the server. Raises TimeoutError at the limit.
 
-        task = asyncio.create_task(ask())
-        # By the time it fails, perhaps nobody waits for it any more.
-        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        Whoever waits here waits for the answer only. The client says goodbye
+        after it, and also when it is cancelled, and a server that went silent
+        doesn't answer that: it gets _GOODBYE_S for it, behind our back."""
+        loop = asyncio.get_running_loop()
+        answer = loop.create_future()
+
+        async def talk() -> None:
+            async with self._session(up, turn_token) as session:
+                try:
+                    answer.set_result(await ask(session))
+                except Exception as exc:
+                    answer.set_exception(exc)
+
+        task = asyncio.create_task(talk())
+        for future in (task, answer):  # by the time one fails, perhaps nobody waits for it
+            future.add_done_callback(lambda f: f.cancelled() or f.exception())
         try:
-            await asyncio.wait({task}, timeout=_OPTIONAL_LISTING_S if up.optional else _LISTING_S)
+            await asyncio.wait({task, answer}, timeout=limit_s,
+                               return_when=asyncio.FIRST_COMPLETED)
+            if answer.done():
+                return answer.result()
             if not task.done():
                 raise TimeoutError
             return task.result()
         finally:
             if not task.done():
-                task.cancel()
-                asyncio.get_running_loop().call_later(_GOODBYE_S, task.cancel)
+                if not answer.done():
+                    task.cancel()
+                loop.call_later(_GOODBYE_S, task.cancel)
 
     def _show(self, up: _Upstream, listing: _Listing) -> None:
         """Remember which tools the calling instance gets, for _resolve."""
@@ -600,14 +609,15 @@ class ToolGateway:
     async def _list_tools(self) -> list[types.Tool]:
         caller = self._caller_instance()
         with self._listing_for(caller):
-            tools = await self._list_tools_for(caller)
+            tools, failed = await self._list_tools_for(caller)
             if caller is not None:
                 _remember(self._lacked, caller,
-                          (self._failed(), time.monotonic() + _UPSTREAM_BACKOFF_S))
+                          (failed, time.monotonic() + _UPSTREAM_BACKOFF_S))
             return tools
 
-    async def _list_tools_for(self, caller: str | None) -> list[types.Tool]:
+    async def _list_tools_for(self, caller: str | None) -> tuple[list[types.Tool], frozenset[str]]:
         out: list[types.Tool] = []
+        failed: set[str] = set()
         for local in self._local.values():
             t = local.fn_tool
             out.append(types.Tool(name=t.name, description=t.description or "",
@@ -625,6 +635,7 @@ class ToolGateway:
                 tools = await self._upstream_tools(up)
                 entry["ok"] = True
             except Exception as exc:  # one dead upstream must not hide the rest
+                failed.add(up.name)
                 entry.update(ok=False, error=type(exc).__name__)
                 logger.warning("gateway: listing %s failed: %s", up.name, type(exc).__name__)
             entry["end"] = time.monotonic()
@@ -646,7 +657,7 @@ class ToolGateway:
                                        up.name, t.name, name)
                     continue
                 out.append(t.model_copy(update={"name": name}))
-        return out
+        return out, frozenset(failed)
 
     def _resolve(self, name: str, instance: str | None = None) -> tuple[str, Any, str]:
         """(kind, target, raw_name) for a gateway tool name, going by the
@@ -777,13 +788,16 @@ class ToolGateway:
 
         async def call() -> types.CallToolResult:
             opened = time.monotonic()
-            async with self._session(target, self._turn_token(target)) as session:
+
+            async def ask(session: ClientSession) -> types.CallToolResult:
                 ready = time.monotonic()
                 timing["connect_ms"] = round(timing.get("connect_ms", 0) + (ready - opened) * 1000, 1)
                 try:
                     return await session.call_tool(raw, arguments)
                 finally:
                     timing["call_ms"] = round((time.monotonic() - ready) * 1000, 1)
+
+            return await self._ask(target, self._turn_token(target), ask)
         try:
             with self._bind(run_id, instance):
                 if kind == "local":
@@ -867,17 +881,19 @@ class ToolGateway:
         hints = getattr(tool, "annotations", None)
         if not getattr(hints, "readOnlyHint", False):
             raise PermissionError(f"'{name}' is not annotated read-only by its server")
+
+        async def ask(session: ClientSession) -> types.CallToolResult:
+            return await session.call_tool(raw, arguments)
+
         token = _CURRENT.set((None, None))
         try:
             try:
-                async with self._session(target, None) as session:
-                    return await session.call_tool(raw, arguments)
+                return await self._ask(target, None, ask)
             except Exception:
                 if target.auth is None:
                     raise
                 target.auth.invalidate()
-                async with self._session(target, None) as session:
-                    return await session.call_tool(raw, arguments)
+                return await self._ask(target, None, ask)
         finally:
             _CURRENT.reset(token)
 
