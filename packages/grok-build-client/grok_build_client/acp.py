@@ -400,9 +400,11 @@ class AcpSession:
             if get_update in done:
                 item = get_update.result()
                 if item is None:
-                    break
-                yield item
-            if req_task in done:
+                    # The agent went away: the request is about to say why.
+                    await asyncio.wait({req_task})
+                else:
+                    yield item
+            if req_task.done():
                 # Flush remaining updates briefly
                 while True:
                     try:
@@ -435,6 +437,9 @@ class AcpSession:
     async def request(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 3600) -> Any:
         if self._writer is None:
             raise RuntimeError("AcpSession not started")
+        if self._reader_task is not None and self._reader_task.done():
+            # Nobody is left to read an answer.
+            raise ConnectionError(self.close_reason or "ACP agent closed")
         req_id = self._next_id
         self._next_id += 1
         loop = asyncio.get_running_loop()

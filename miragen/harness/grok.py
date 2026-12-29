@@ -874,8 +874,10 @@ class GrokHarness(MiraRunEnv):
                                   session_id=agent.session_id,
                                   message=str(update.get("message"))[:200],
                                   stderr=[line[:300] for line in new[-5:]])
-        detail = new[-5:] if new else agent.acp.stderr_tail()[-5:]
-        message = f"grok: {update.get('message')}; stderr: {' | '.join(detail)}"
+        message = f"grok: {update.get('message')}"
+        if update.get("message") != agent.acp.close_reason:  # that one has it already
+            detail = new[-5:] if new else agent.acp.stderr_tail()[-5:]
+            message += f"; stderr: {' | '.join(detail)}"
         if overflow is not None:
             error = GrokContextOverflowError(message, session_id=agent.session_id,
                                              progressed=progressed, **overflow)

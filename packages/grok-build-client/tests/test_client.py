@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 
 import pytest
@@ -161,19 +162,30 @@ def _fake_grok(tmp_path, body: str):
     return str(fake)
 
 
-@pytest.mark.parametrize("known", [False, True], ids=["while it is found out", "already known"])
-async def test_acp_request_to_an_agent_that_is_gone_says_why(tmp_path, known):
-    """An agent can be gone before the request is written. The pipe then says
-    "Connection lost", which must not take the place of the reason."""
-    grok = _fake_grok(tmp_path, (
-        "sys.stderr.write('no threads left\\n'); sys.stderr.flush()\n"
-        "if os.fork() == 0:\n"  # holds stderr open, so finding out takes a second
+# Dies with status 3. Its child holds stderr open, so finding out why takes a second.
+_DIE = ("sys.stderr.write('no threads left\\n'); sys.stderr.flush()\n"
+        "if os.fork() == 0:\n"
         "    os.close(0); os.close(1); time.sleep(5); os._exit(0)\n"
-        "os._exit(3)\n"))
-    acp = AcpSession(grok_bin=grok, env={"PATH": os.environ.get("PATH", "")}, cwd=str(tmp_path))
-    handshake = acp._handshake
+        "os._exit(3)\n")
+_WHY = "ACP agent closed (exit 3); stderr: no threads left"
 
-    async def late():
+
+async def _started(tmp_path, body: str) -> AcpSession:
+    """The session of a scripted agent, without the handshake."""
+    acp = AcpSession(grok_bin=_fake_grok(tmp_path, body), cwd=str(tmp_path),
+                     env={"PATH": os.environ.get("PATH", "")})
+
+    async def no_handshake():
+        pass
+
+    acp._handshake = no_handshake
+    await acp.start()
+    return acp
+
+
+async def _gone(acp: AcpSession, *, known: bool) -> None:
+    """Wait until the agent has gone, and until it is `known` why."""
+    async with asyncio.timeout(10):
         while not acp._writer.transport.is_closing():
             await asyncio.sleep(0.01)
         if known:
@@ -181,31 +193,51 @@ async def test_acp_request_to_an_agent_that_is_gone_says_why(tmp_path, known):
         else:
             await asyncio.sleep(0.05)
             assert not acp._reader_task.done()
-        await handshake()
 
-    acp._handshake = late
+
+@pytest.mark.parametrize("known", [False, True], ids=["while it is found out", "already known"])
+async def test_acp_request_to_an_agent_that_is_gone_says_why(tmp_path, known):
+    """An agent can be gone before the request is written. The pipe then says
+    "Connection lost", which must not take the place of the reason."""
+    acp = await _started(tmp_path, _DIE)
+    await _gone(acp, known=known)
     with pytest.raises(ConnectionError) as err:
-        await asyncio.wait_for(acp.start(), timeout=10)
-    assert str(err.value) == "ACP agent closed (exit 3); stderr: no threads left"
+        await asyncio.wait_for(acp.request("initialize"), timeout=10)
+    assert str(err.value) == _WHY
     assert acp._pending == {}
     await acp.close()
 
 
-async def test_acp_request_to_an_agent_that_no_longer_reads_does_not_wait_long(tmp_path):
-    """It closed its input but lives on, so there is no reason to find."""
-    grok = _fake_grok(tmp_path, "os.close(0)\ntime.sleep(30)\n")
-    acp = AcpSession(grok_bin=grok, env={"PATH": os.environ.get("PATH", "")}, cwd=str(tmp_path))
-    handshake = acp._handshake
+@pytest.mark.parametrize("when", ["while it is found out", "already known", "in the middle"])
+async def test_acp_prompt_to_an_agent_that_goes_away_ends_with_the_reason(tmp_path, when):
+    """Never just the end of the stream: that reads as an answer that is complete."""
+    says = {"method": "session/update", "params": {"sessionId": "s", "update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Looking."}}}}
+    middle = f"sys.stdin.readline()\nprint({json.dumps(says)!r}, flush=True)\n"
+    acp = await _started(tmp_path, (middle if when == "in the middle" else "") + _DIE)
+    if when != "in the middle":
+        await _gone(acp, known=when == "already known")
+    async with asyncio.timeout(10):
+        updates = [u async for u in acp.prompt("s", "hi")]
+    assert updates[-1] == {"type": "error", "message": _WHY, "code": None}
+    assert [u.get("data") for u in updates[:-1]] == (["Looking."] if when == "in the middle" else [])
+    await acp.close()
 
-    async def late():
-        while not acp._writer.transport.is_closing():
-            await asyncio.sleep(0.01)
-        await handshake()
 
-    acp._handshake = late
+@pytest.mark.parametrize("body", ["os.close(0)\ntime.sleep(30)\n",
+                                  "os.close(1)\nsys.stdin.read()\n"],
+                         ids=["it no longer reads", "it no longer answers"])
+async def test_acp_request_to_an_agent_that_lives_on_does_not_wait_long(tmp_path, body):
+    """It closed one of its pipes, so no answer can come, and no reason either."""
+    acp = await _started(tmp_path, body)
+    if body.startswith("os.close(0)"):
+        await _gone(acp, known=False)
+    else:
+        await asyncio.wait({acp._reader_task}, timeout=10)
     with pytest.raises(ConnectionError) as err:
-        await asyncio.wait_for(acp.start(), timeout=10)
+        await asyncio.wait_for(acp.request("initialize"), timeout=10)
     assert str(err.value) == "ACP agent closed"
+    assert acp._pending == {}
     await acp.close()
 
 
