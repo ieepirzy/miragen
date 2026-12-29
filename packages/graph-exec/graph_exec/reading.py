@@ -22,8 +22,17 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-TOO_MUCH = "too much to read for one graph: narrow the calls"
-CHARS = 32  # characters that count as much as one item
+TOO_MUCH = "too much to read for one graph"
+
+# What it costs, in units of about 0.1 µs of work. Odd outputs decided the
+# prices (a million characters of `[],`, or of `a` for a pattern that is nearly
+# that); others take less.
+STEP = 4  # an item of a list, or a step of a path
+SCAN = 20  # so many characters that are searched, split, or written another way
+
+# A budget of its own for a node that takes nothing from an output: it can still
+# run when the graph has read too much. Far more than it needs.
+AS_WRITTEN = 2_000_000
 
 # For all graphs of the process together, and not the threads of the host. It is
 # also how many children can match patterns at the same time.
@@ -52,15 +61,18 @@ class Reader:
         self.kill: Callable[[], None] | None = None  # ends what the thread waits for
         self._turn = asyncio.Lock()
 
-    async def read[T](self, work: Callable[[], T]) -> T:
-        """`work()`, in a thread. If we are cancelled, it is over before this
-        raises: some hundredths of a second."""
+    async def read[T](self, work: Callable[[], T], own: int = 0) -> T:
+        """`work()`, in a thread, on the graph's budget or on one of its `own`.
+        If we are cancelled, it is over before this raises: some hundredths of a
+        second."""
 
         def there() -> T:
-            _here.reader = self
+            _here.reader, left = self, self.left
+            self.left = own or left
             try:
                 return work()
             finally:
+                self.left = left if own else self.left
                 _here.reader = None
 
         async with self._turn:
@@ -82,15 +94,21 @@ class Reader:
                 raise
 
 
-def spend(units: int = 1, chars: int = 0) -> None:
-    """Say what comes next: so many items or steps, so many characters."""
+def spend(units: int = STEP, chars: int = 0) -> None:
+    """Say what comes next: what its items cost, and so many characters."""
     if (reader := _here.reader) is None:
         return
     if reader.stopped:
         raise Stopped
-    reader.left -= units + chars // CHARS
+    reader.left -= units + chars // SCAN
     if reader.left < 0:
         raise TooMuch(TOO_MUCH)
+
+
+def spend_json(text: str) -> None:
+    """For a text that is read or was written as JSON: most of the work is in
+    its values, and most of all in numbers like 0.3333333333333333."""
+    spend(2 * (text.count(",") + text.count("[") + text.count("{")) + 3 * text.count("."), len(text))
 
 
 @contextlib.contextmanager
@@ -112,12 +130,12 @@ def size(value: Any, most: int) -> int:
     they are over `most`."""
     found, left = 0, [value]
     while left and found <= most:
-        spend()
         one = left.pop()
         if isinstance(one, str):
             found += len(one) + 3
         elif isinstance(one, (dict, list)):
             found += len(one) + 2
+            spend(STEP * (len(one) + 1))
             left += one
             left += one.values() if isinstance(one, dict) else ()
         else:

@@ -27,14 +27,17 @@ from collections.abc import Iterable
 from typing import Any, Literal, NamedTuple
 
 from graph_exec import refs
-from graph_exec.reading import ended_by, spend
+from graph_exec.reading import STEP, ended_by, spend, spend_json
 
 NAMES = ("grep", "head", "tail", "json")
 MAX_FILTERS = 6
 MAX_PATTERN = 300
 MAX_LINES = 100_000
 GREP_TIMEOUT_S = 5.0
-GREP_TIMEOUT_COSTS = 2_000_000  # of what the graph may read: as much as the same time spent here
+# Of what the graph may read. A child is about 20 ms of work before it has a line,
+# and one that takes all its time holds a thread that others wait for.
+GREP_COSTS = 200_000
+GREP_TIMEOUT_COSTS = 6_500_000
 GREP_MEMORY = 256 * 1024 * 1024  # bytes; the longest output takes about 100 MB
 
 # What is missing of an output: nothing, its end, or some part of it.
@@ -150,8 +153,8 @@ def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None, *,
                 first = "the path of what you need" if counted == "object" and value[0] == "[" else refs.dumps(spec)
                 raise FilterError("the output is JSON, and the filters before this one counted its "
                                   f"lines, not its items: put {first} first")
-            data, picked = refs.walk(parsed(text, data), _dotted(value)), True
-            text, counted = _written(data), ""
+            data = refs.walk(parsed("" if picked else text, data), _dotted(value))
+            picked, counted = True, ""
             cut = "" if cut == "end" else cut  # the value was whole beside the cut text
             continue
         if picked and isinstance(data, list):
@@ -160,8 +163,9 @@ def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None, *,
                     item if isinstance(item, str) else refs.dumps(item) for item in data])]
             else:
                 data = data[:value] if name == "head" else data[-value:]
-            text = _written(data)
             continue
+        if picked:
+            text = _written(data)
         counted = counted or _kind(text, cut) or "lines"
         kept = lines(text)
         if name == "head":
@@ -176,7 +180,7 @@ def apply(filters: tuple[dict[str, Any], ...], text: str, data: Any = None, *,
         else:
             kept = [kept[i] for i in _grep(value, kept)]
         text, data, picked = "\n".join(kept), None, False
-    return Output(text, data, cut, counted)
+    return Output(_written(data) if picked else text, data, cut, counted)
 
 
 def _kind(text: str, cut: Cut) -> Counted:
@@ -195,7 +199,7 @@ def _kind(text: str, cut: Cut) -> Counted:
 
 
 def _loads(text: str) -> Any:
-    spend(chars=len(text))
+    spend_json(text)
     return json.loads(text)
 
 
@@ -210,7 +214,7 @@ def _written(value: Any) -> str:
 def lines(text: str) -> list[str]:
     """Split at newlines only (not at form feeds and the like, as
     str.splitlines does), without an empty last line."""
-    spend(chars=len(text))
+    spend(0, len(text))
     kept = text.split("\n")
     if kept[-1] == "":
         kept.pop()
@@ -239,7 +243,7 @@ def nothing(text: str) -> bool:
     as a name."""
     # Not `\s*` at both ends of the pattern: a million blank lines would take
     # an hour.
-    spend(chars=len(text))
+    spend(0, len(text))
     return _NOTHING.fullmatch(text.strip()) is not None
 
 
@@ -283,6 +287,7 @@ def _grep(pattern: str, kept: list[str]) -> list[int]:
 def _ask_child(patterns: list[str], among: list[str]) -> list[str | list[int]]:
     """For each pattern, which lines match, or what is wrong with it."""
     asked = json.dumps({"patterns": patterns, "lines": among}).encode()
+    spend(GREP_COSTS + STEP * len(among), len(asked))
     with subprocess.Popen(
             [sys.executable, "-I", "-S", "-c", _CHILD, str(GREP_TIMEOUT_S + 1), str(GREP_MEMORY)], env={},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child, \

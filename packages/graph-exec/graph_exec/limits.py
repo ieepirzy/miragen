@@ -22,11 +22,12 @@ class Limits:
     # the end of its output, and no node gets it. Which ones depends on the order
     # they ended in.
     kept_outputs: int = 8
-    # What a graph may read in its outputs, for filters, `each` and references:
-    # it counts one for every item, line or step of a path, and one for every 32
-    # characters, each time it goes over them. All of it is about 20 s of work.
-    # The result text has the same once more.
-    reading: int = 15_000_000
+    # What a graph may read in its outputs, for filters, `each` and references,
+    # in units of about 0.1 µs of work: what a line, an item or a character costs
+    # is in `reading`, and it is counted each time. All of it is about 5 s, and
+    # the children that match patterns come on top. The result text has the same
+    # once more.
+    reading: int = 50_000_000
     # The whole result text: about 2,000 tokens at 4 characters a token. For a
     # model that cannot open the files with the rest, set it higher. At least
     # 2,000 characters, so that every node's status always fits.

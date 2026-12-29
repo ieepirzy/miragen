@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterator
 from itertools import islice
 from typing import Any
 
-from graph_exec.reading import spend
+from graph_exec.reading import STEP, spend, spend_json
 
 ID = r"[A-Za-z][A-Za-z0-9_-]{0,31}"
 _PATH = r"(?:\.[A-Za-z0-9_$-]+|\[(?:-?\d{1,6}|\*)\])*"
@@ -42,9 +42,13 @@ class TooLong(RefError):
     """The references bring in more text than there is room for."""
 
 
+_encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+
 def dumps(value: Any) -> str:
-    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    spend(1, len(text))
+    text = _encode(value)
+    spend(20)
+    spend_json(text)
     return text
 
 
@@ -74,7 +78,7 @@ def _walk(value: Any, steps: list[tuple[str | None, str | None]], done: str) -> 
             raise RefError(f"{here} is {_kind(value)}, not a list: no '[{index}]'")
         if index == "*":
             rest = steps[at + 1:]
-            spend(len(value) + len(rest))
+            spend(STEP * (len(value) + len(rest)))
             found = [_walk(item, rest, f"{done}[{i}]") for i, item in enumerate(value)]
             return [one for part in found for one in part] if (None, "*") in rest else found
         position = int(index or 0)

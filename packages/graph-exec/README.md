@@ -66,16 +66,19 @@ to write instead.
   whatever a `grep` before it was looking for: put the `grep` after the `json`.
 - **An output cannot hold up the host.** What goes through an output (filters,
   `each`, references, the result text) does so in a thread, one at a time for each
-  graph, and on a budget that is counted: about 20 seconds of work, far more than
-  sixteen logs of a megabyte need. A node for which nothing is left ends as `failed`
-  with "too much to read", and the calls it made stay successful: `when: failed`
-  does not react to that. One output can have a million characters, and so can its
+  graph, and on a budget that is counted: about 5 seconds of work, twice what
+  three filters over 48 logs of a megabyte need. When it is used up, a node that
+  takes something from an output fails before its call is made. If the call was made
+  and its filter could not run, the text says "done, output not read" (`unread` in
+  `to_dict()`), so that nobody makes a change a second time, and `when: failed` does
+  not react to it. One output can have a million characters, and so can its
   structured content; all of a graph together eight times that. Past it a call keeps
   the start and the end of its output, and no other node gets it.
 - **Nothing is evaluated.** No expressions, no code. A pattern with special
   characters is compiled and matched in a child process with an empty
   environment, 5 seconds and 256 MB. Where the system cannot limit a process's
-  memory (macOS), only the time counts.
+  memory (macOS), only the time counts. Four children can run at once in the whole
+  process: when four graphs wait for slow patterns, other graphs wait with them.
 - **Nothing is left out in silence.** The text has 8,000 characters for all
   outputs, about 2,000 tokens. What does not fit is kept in a file, and the text
   says where, and whether the file has all of it. If the model cannot open files,
@@ -85,9 +88,11 @@ to write instead.
   `[... ` gets a space in front. A file with one output has it unchanged; a file
   with several has the same lines and the same spaces.
 - **Same results, same bytes.** The text holds no times or run ids, so it does
-  not disturb a prompt cache. `to_dict()` has the times, the digest of each call's
-  arguments and what became of it: `ok`, `failed`, `denied`, `cancelled` (it never
-  ran) or `unknown` (cut off while it ran). Nothing in it comes from an output.
+  not disturb a prompt cache. One exception: when the outputs of a graph are over
+  eight million characters together, the order they end in decides which are cut.
+  `to_dict()` has the times, the digest of each call's arguments and what became of
+  it: `ok`, `failed`, `denied`, `cancelled` (it never ran) or `unknown` (cut off
+  while it ran). Nothing in it comes from an output.
 
 ## Use
 

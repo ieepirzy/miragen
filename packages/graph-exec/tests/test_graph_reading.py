@@ -5,6 +5,7 @@ output to hold up the whole process, so these are about the rule."""
 from __future__ import annotations
 
 import asyncio
+import copy
 import gc
 import json
 import sys
@@ -15,14 +16,16 @@ from pathlib import Path
 import pytest
 from graph_fakes import World, fixed
 
-from graph_exec import DirSpill, GraphError, GraphRun, Limits, filters, parse, reading, refs, render, run_graph
+from graph_exec import DirSpill, GraphError, GraphRun, Limits, engine, filters, parse, reading, refs, render, run_graph
 from graph_exec import render as render_function
+from graph_exec import spec as spec_module
 from graph_exec.engine import NodeRun
 from graph_exec.reading import TOO_MUCH, Reader, size, spend
 
 M = 1_000_000
 RECORDS = json.dumps([{"id": i, "name": f"file_{i}.py"} for i in range(3_000)])
 OURS = {str(Path(module.__file__)) for module in (filters, refs, sys.modules[render_function.__module__])}
+THEIRS = {str(Path(module.__file__)) for module in (copy, json)}  # if one of ours calls it
 
 
 def node(name, tool="look", **more):
@@ -55,6 +58,9 @@ async def test_nothing_goes_through_an_output_on_the_loop(tmp_path):
     def watch(frame, event, arg):
         where = frame.f_code
         if event == "call" and where.co_filename in OURS and where is not render_function.__code__:
+            found.add(where.co_name)
+        if event == "call" and where.co_filename in THEIRS \
+                and Path(frame.f_back.f_code.co_filename).parent == Path(filters.__file__).parent:
             found.add(where.co_name)
         if event == "c_call" and isinstance(on := getattr(arg, "__self__", None), (str, bytes, list, dict)) \
                 and len(on) > 6_000:
@@ -94,15 +100,16 @@ async def test_one_at_a_time_for_each_graph(monkeypatch):
     ("[ " * (M // 2), [{"head": 1}]), ("\U0001f600\n" * (M // 2), [{"grep": "."}])],
     ids=["blank lines", "like our lines", "numbers", "short lines", "small records", "brackets", "wide"])
 async def test_the_loop_goes_on_meanwhile(said, chain):
-    """About 0.2 s at most on a busy machine. The limit is wide, so that only a
-    stop of another kind is over it."""
+    """How much this process works between two turns of the loop: in seconds of
+    its own, so that a machine with too much to do makes no difference. About
+    0.1 s at most, and the limit is wide."""
     stops = [0.0]
 
     async def tick():
-        last = time.monotonic()
+        last = time.process_time()
         while True:
             await asyncio.sleep(0.005)
-            stops.append((now := time.monotonic()) - last)
+            stops.append((now := time.process_time()) - last)
             last = now
 
     nodes = [node("a", "page", each=list(range(8)), args={"q": "{{item}}"}, filter=chain, show=True),
@@ -112,40 +119,85 @@ async def test_the_loop_goes_on_meanwhile(said, chain):
     ticking = asyncio.create_task(tick())
     result = await run_graph({"nodes": nodes}, world_of(page=said), Limits(reading=M))
     ticking.cancel()
-    assert max(stops) < 1, result.text[:500]
+    assert max(stops) < 1, (max(stops), result.text[:300])
 
 
 # ── how much ─────────────────────────────────────────────────────────────
 LINES = "a line\n" * 5_000
 
 
-@pytest.mark.parametrize("nodes, calls", [
-    ([node("a", "page", filter=[{"grep": "line"}])], 1),
-    ([node("p", "page"), node("a", each="p", args={"q": "{{item}}"})], 0),
-    ([node("p", "page"), node("a", args={"q": "{{p.x}}"})], 0),
-    ([node("p", "list"), node("a", args={"q": "{{p[*].x}}"})], 0),
+@pytest.mark.parametrize("nodes, status, why", [
+    ([node("a", "page", filter=[{"grep": "line"}])], "unread", ": narrow the call"),
+    ([node("p", "page"), node("a", each="p", args={"q": "{{item}}"})], "failed", ": take less from the outputs before it"),
+    ([node("p", "page"), node("a", args={"q": "{{p.x}}"})], "failed", ": take less from the outputs before it"),
+    ([node("p", "list"), node("a", args={"q": "{{p[*].x}}"})], "failed", ": take less from the outputs before it"),
 ], ids=["filter", "each", "json", "path"])
-async def test_the_budget_ends_every_kind_of_reading(nodes, calls):
+async def test_the_budget_ends_every_kind_of_reading(nodes, status, why):
     world = world_of(page=LINES, list=json.dumps([{"x": 1}] * 3_000))
     more = [node("retry", "change", needs=["a"], when="failed"), node("next", "change", needs=["a"]), node("other")]
     result = await run_graph({"nodes": nodes + more}, world, Limits(reading=1_000, resolved_args_chars=M))
     ran = {run.node.id: run for run in result.run.nodes}
-    assert (ran["a"].status, ran["a"].reason) == ("failed", TOO_MUCH) and TOO_MUCH in result.text
-    assert [call.status for call in ran["a"].calls] == ["ok"] * calls
+    assert (ran["a"].status, ran["a"].reason) == (status, TOO_MUCH + why) and TOO_MUCH in result.text
+    assert [call.status for call in ran["a"].calls] == ["ok"] * (status == "unread")
     # A call that was made is not made again because nobody could read it.
-    assert ran["retry"].status == ("skipped" if calls else "ok")
+    assert ran["retry"].status == ("skipped" if status == "unread" else "ok")
     assert ran["next"].status == "skipped" and ran["other"].status == "ok" and not result.ok
+
+
+async def test_a_change_that_was_made_is_never_called_failed():
+    """The model could take it for a reason to make the change again."""
+    world = world_of(page=LINES)
+    world.add("ship", fixed("release 7\nurl: x", structured={"release": 7}))
+    result = await run_graph({"nodes": [
+        node("p", "page", show=False), node("burn", args={"q": "{{p.x}}"}),
+        node("ship", "ship", needs=["burn"], when="always"), node("filtered", "ship", needs=["burn"], when="always", filter=[{"grep": "url"}]),
+        node("each", "ship", each=[{"v": 1}, {"v": 2}], args={"v": "{{item.v}}"}, filter=[{"head": 1}], needs=["burn"], when="always"),
+        node("undo", "change", needs=["filtered"], when="failed"), node("tell", "change", needs=["filtered"]),
+        node("after", "change", needs=["ship"]), node("again", "change", needs=["ship"], when="failed"),
+    ]}, world, Limits(reading=1_000))
+    lines, rest = result.text.split("\n\n", 1)
+    assert lines.splitlines() == [
+        f"failed: burn ({TOO_MUCH}: take less from the outputs before it)",
+        f"done, output not read: filtered ({TOO_MUCH})", f"done, output not read: each (2 done; {TOO_MUCH})",
+        "skipped: undo (the calls it needs succeeded)", "skipped: tell (filtered is done, and its output was not read)",
+        "skipped: again (nothing it needs failed)", "ok: p (5001 lines hidden), ship (output cut), after"]
+    assert "narrow" not in result.text and rest.count("release 7\nurl: x") == 4 and not result.ok
+    ship = result.run.nodes[2].calls[0]
+    assert (ship.text, ship.data, ship.cut, ship.misfit) == ("release 7\nurl: x", None, True, "")
+    assert [n["status"] for n in result.to_dict()["nodes"]][2:5] == ["ok", "unread", "unread"]
 
 
 @pytest.mark.parametrize("work, least", [
     (lambda: filters.lines("\n" * 9_000), 9_000), (lambda: filters.apply(({"grep": "a"},), "b\n" * 9_000), 18_000),
-    (lambda: refs.walk([{"x": 1}] * 9_000, "[*].x"), 18_000), (lambda: refs.dumps("x" * 288_000), 9_000),
-    (lambda: filters.nothing("x" * 288_000), 9_000), (lambda: filters.parsed(json.dumps("x" * 288_000)), 9_000),
-    (lambda: size([1] * 9_000, M), 9_000)], ids=["lines", "grep", "path", "dumps", "nothing", "json", "size"])
+    (lambda: refs.walk([{"x": 1}] * 9_000, "[*].x"), 72_000), (lambda: refs.dumps("x" * 288_000), 14_400),
+    (lambda: filters.nothing("x" * 288_000), 14_400), (lambda: filters.parsed(json.dumps("x" * 288_000)), 14_400),
+    (lambda: size([1] * 9_000, M), 36_000), (lambda: filters._grep("a.", ["b"]), 200_000)],
+    ids=["lines", "grep", "path", "dumps", "nothing", "json", "size", "child"])
 async def test_all_that_goes_through_an_output_is_counted(work, least):
     reader = Reader(M)
     await reader.read(work)
     assert M - reader.left >= least
+
+
+@pytest.mark.parametrize("work", [
+    lambda: [refs.dumps(one) for one in [{}] * 5_000], lambda: refs.dumps([1 / 3] * 5_000), lambda: refs.dumps("\"ä" * 100_000),
+    lambda: filters.parsed("[" + "[]," * 30_000 + "[]]"), lambda: filters.parsed(json.dumps([1 / 3] * 5_000)),
+    lambda: filters.lines_of("a\n" * 50_000), lambda: filters.nothing("[" + " " * 200_000 + "x"),
+    lambda: filters._grep("a" * 150 + "b" + "a" * 149, ["a" * 200_000]), lambda: filters._grep("x", ["a"] * 50_000),
+    lambda: refs.walk([{"x": [1]}] * 10_000, "[*].x[*]"), lambda: size([[]] * 30_000, M),
+], ids=["small dumps", "dumps numbers", "dumps text", "json lists", "json numbers", "lines", "nothing", "long pattern", "grep", "path", "size"])
+async def test_all_of_the_budget_is_some_seconds_of_work_whatever_it_is(work):
+    """About 5 here. Wide, for a slower machine: the prices were up to eight
+    times apart once."""
+    def seconds():
+        began = time.thread_time()
+        work()
+        return time.thread_time() - began
+
+    reader = Reader(Limits().reading)
+    took = min([await reader.read(seconds) for _ in range(5)])
+    used = (Limits().reading - reader.left) / 5
+    assert took / used * Limits().reading < 20
 
 
 async def test_a_result_that_is_too_much_shows_how_the_outputs_begin_and_end(tmp_path):
@@ -158,15 +210,23 @@ async def test_a_result_that_is_too_much_shows_how_the_outputs_begin_and_end(tmp
     assert "all of it: " in (await run_graph(spec, world, spill=DirSpill(tmp_path))).text
 
 
-async def test_the_usual_work_is_far_from_the_budget():
-    log = ("x" * 70 + " error 12\n") * (M // 80)
-    records = json.dumps([{"id": i, "name": f"file_{i}.py", "size": 1234} for i in range(20_000)])
-    for said, chain in ((log, [{"grep": "error"}, {"head": 3}]),
-                        (records, [{"json": "[*]"}, {"grep": "file_7"}, {"head": 1}])):
-        spec = {"nodes": [node("a", "page", each=list(range(16)), args={"q": "{{item}}"}, filter=chain)]}
-        world = world_of(page=said)
-        run = await GraphRun(parse(spec, world.traits), world).run()
-        assert run.nodes[0].status == "ok" and run.reader.left > Limits().reading * 3 / 4
+LOG = "".join(f"2026-12-28T10:{i % 60:02}:00Z INFO request {i} took {i % 97} ms\n" for i in range(18_500))
+FILES = "".join(f"src/app/{i:05}.py\n" for i in range(55_000))
+OBJECTS = json.dumps([{"id": i, "name": f"file_{i}.py", "size": 1234} for i in range(18_000)])
+
+
+@pytest.mark.parametrize("said, times, chain", [
+    (LOG, 3, [{"grep": "INFO"}, {"grep": "2026"}, {"grep": " ms"}, {"tail": 9}]), (LOG, 2, [{"grep": "took 9[0-9]"}, {"head": 9}]),
+    (FILES, 1, [{"grep": "src"}, {"grep": ".py"}, {"grep": "1"}, {"head": 9}]),
+    (OBJECTS, 1, [{"json": "[*]"}, {"grep": "file_7"}, {"grep": "9"}, {"head": 3}]),
+], ids=["48 logs", "32 logs, a pattern", "16 lists of files", "16 lists of objects"])
+async def test_the_usual_work_takes_less_than_half_of_the_budget(said, times, chain):
+    assert M * 0.9 < len(said) < M  # as long as an output may be
+    spec = {"nodes": [node(f"a{i}", "page", each=list(range(16)), args={"q": "{{item}}"}, filter=chain) for i in range(times)]}
+    world = world_of(page=said)
+    run = await GraphRun(parse(spec, world.traits), world).run()
+    assert all(n.status == "ok" and not any(call.misfit for call in n.calls) for n in run.nodes)
+    assert run.reader.left > Limits().reading / 2
 
 
 # ── until when ───────────────────────────────────────────────────────────
@@ -195,7 +255,7 @@ async def test_a_child_ends_when_nobody_waits_for_it(monkeypatch):
     children, real = [], filters.subprocess.Popen
     monkeypatch.setattr(filters.subprocess, "Popen", lambda *args, **more: children.append(real(*args, **more)) or children[-1])
     monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 50.0)
-    reader = Reader(1_000)
+    reader = Reader(M)
     task = asyncio.create_task(reader.read(lambda: filters.apply(({"grep": "(a+)+$"},), "a" * 40 + "!")))
     while not children:
         await asyncio.sleep(0.001)
@@ -212,7 +272,7 @@ async def test_a_pattern_that_takes_all_its_time_costs_as_much(monkeypatch):
     spec = {"nodes": [node("a", "page", each=list(range(16)), args={"q": "{{item}}"}, filter=[{"grep": "(a+)+$"}])]}
     run, = (await run_graph(spec, world)).run.nodes
     slow = [call for call in run.calls if "use a simpler pattern" in call.misfit]
-    assert len(slow) == Limits().reading // filters.GREP_TIMEOUT_COSTS and run.reason == TOO_MUCH
+    assert len(slow) == Limits().reading // filters.GREP_TIMEOUT_COSTS == 7 and run.status == "unread"
 
 
 # ── taken in ─────────────────────────────────────────────────────────────
@@ -242,6 +302,22 @@ async def test_structured_content_has_the_same_limit_as_text():
     assert c.status == "failed" and "too long" in c.reason and e.calls[0].args == {"q": 2} and not d.calls[0].cut
 
 
+@pytest.mark.parametrize("chain", [[], [{"head": 1}]], ids=["no filter", "a filter"])
+async def test_a_value_there_was_no_time_for_is_missing(monkeypatch, chain):
+    def slow(value, most):
+        while True:
+            time.sleep(0.01)
+            spend(0)
+
+    monkeypatch.setattr(engine, "size", slow)
+    spec = {"nodes": [node("a", "rows", filter=chain, timeout_s=0.3), node("b", args={"q": "{{a[0]}}"})]}
+    result = await run_graph(spec, world_of(rows=fixed("some rows\nmore", structured=[1])))
+    (a, b), call = result.run.nodes, result.run.nodes[0].calls[0]
+    assert (a.status, call.text, call.data, call.cut) == ("ok", "some rows\nmore", None, not chain)
+    assert call.misfit == ("there was no time for it" if chain else "") and b.status == "failed"
+    assert ("filter did not fit" in result.text) == bool(chain)
+
+
 async def test_all_outputs_together_have_a_limit():
     said = "start\n" + "a line\n" * 1_300 + "end\n"  # 9,110 characters
     limits = Limits(output_chars=10_000, kept_outputs=2, result_chars=2_000)
@@ -260,6 +336,16 @@ async def test_all_outputs_together_have_a_limit():
     for kept, cut in ((1, [True, True]), (2, [False, True]), (3, [False, False])):
         run = (await run_graph(spec, world, Limits(output_chars=10_000, kept_outputs=kept))).run
         assert [n.calls[0].cut for n in run.nodes] == cut
+
+
+async def test_a_short_output_is_whole_when_the_others_have_used_up_the_room():
+    limits = Limits(output_chars=10_000, kept_outputs=1, result_chars=2_000)
+    world = world_of(page="a line\n" * 1_400, id="id-5", value=fixed("a value", structured={"v": "x" * 1_990}))
+    run = (await run_graph({"nodes": [
+        node("full", "page"), node("cut", "page", needs=["full"]), node("new", "id", needs=["cut"]), node("long", "value", needs=["cut"]),
+        node("use", args={"q": "{{new}}"}), node("no", args={"q": "{{long.v}}"})]}, world, limits)).run
+    assert [n.calls[0].cut for n in run.nodes[:4]] == [False, True, False, True]
+    assert run.nodes[4].calls[0].args == {"q": "id-5"} and "too long" in run.nodes[5].reason
 
 
 async def test_outputs_are_not_joined_to_find_out_that_they_are_too_long(monkeypatch):
@@ -293,6 +379,29 @@ def test_an_error_does_not_repeat_long_names(long):
         with pytest.raises(GraphError) as error:
             parse({"nodes": [one]}, World().traits)
         assert len(str(error.value)) < 5_000 and "n" * 81 not in str(error.value)
+
+
+def test_after_enough_problems_the_graph_is_not_looked_at_any_further(monkeypatch):
+    """To find what each of ten thousand wrong names was meant to be took
+    seconds."""
+    looked, real = [], spec_module.difflib.get_close_matches
+    monkeypatch.setattr(spec_module.difflib, "get_close_matches", lambda *args, **more: looked.append(1) or real(*args, **more))
+    names, world = {f"wrong{i}": 1 for i in range(1_500)}, World()
+    world.add("strict", fixed("x"), parameters={"type": "object", "properties": {"q": {}}})
+    for spec in ({"nodes": [node("a", "strict", args=names)]}, {"nodes": [{**node("a"), **names}]}, {"nodes": [node("a")], **names},
+                 {"nodes": [node("a", needs=list(names))]}):
+        looked.clear()
+        with pytest.raises(GraphError, match="and at least 11 more"):
+            parse(spec, world.traits)
+        assert 0 < len(looked) < 25
+
+
+async def test_the_items_as_written_do_not_count_as_read():
+    items = [{"v": "x" * 900}] * 3
+    nodes = [node("p", "page"), node("burn", args={"q": "{{p.x}}"}),
+             node("a", each=items, args={"q": "{{item.v}}"}, needs=["burn"], when="always")]
+    result = await run_graph({"nodes": nodes}, world_of(page=LINES), Limits(reading=1_000))
+    assert [n.status for n in result.run.nodes] == ["ok", "failed", "ok"]
 
 
 async def test_outside_of_a_reader_nothing_is_counted():

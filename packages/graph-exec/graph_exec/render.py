@@ -19,8 +19,8 @@ from graph_exec.protocol import Spill
 from graph_exec.reading import Reader, TooMuch, spend
 
 # The order the statuses are listed in: what needs attention first.
-_LISTED = ("failed", "timeout", "unknown", "denied", "cancelled", "skipped", "ok")
-_NAMES = {"unknown": "cut off while it ran"}
+_LISTED = ("failed", "timeout", "unknown", "denied", "unread", "cancelled", "skipped", "ok")
+_NAMES = {"unknown": "cut off while it ran", "unread": "done, output not read"}
 MIN_SHARE = 400  # characters: a smaller piece of an output is not worth its header
 # A line of an output that starts like one of ours, after anything that may
 # read as the end of a line.
@@ -104,7 +104,7 @@ def _section(node: NodeRun, call: CallRun, body: str) -> _Section:
 def _said(call: CallRun, reason: int) -> str:
     """What there is to show of a call beside its status, which has `reason`
     characters of the reason."""
-    spend(1, len(call.text))
+    spend(0, len(call.text))
     if call.status == "denied" and call.label:
         # The model has not seen what the references became, and it may have
         # to make this call by itself.
@@ -178,7 +178,7 @@ def _notes(node: NodeRun) -> list[str]:
 
 def _safe(text: str) -> str:
     """An output cannot look like one of our own lines."""
-    spend(1, len(text))
+    spend(len(text))  # odd ones cost ten times as much as others
     return _LIKE_OURS.sub(r"\1 ", text)
 
 

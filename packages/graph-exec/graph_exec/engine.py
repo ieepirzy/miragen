@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import hashlib
 import json
 import logging
@@ -32,10 +31,12 @@ from typing import Any, Literal, get_args
 from graph_exec import filters, refs
 from graph_exec.limits import DEFAULT, Limits
 from graph_exec.protocol import Dispatcher, Left, ResultStatus, ToolCall, ToolResult
-from graph_exec.reading import TOO_MUCH, Reader, TooMuch, size, spend
-from graph_exec.spec import ITEM, MAX_NESTED, Graph, Node
+from graph_exec.reading import AS_WRITTEN, TOO_MUCH, Reader, TooMuch, size, spend
+from graph_exec.spec import ITEM, MAX_NESTED, Graph, Node, referred
 
-Status = Literal["ok", "failed", "denied", "timeout", "unknown", "cancelled", "skipped"]
+# "unread" is only for a node: its calls succeeded, and there was too much for
+# the graph to read in what they returned.
+Status = Literal["ok", "unread", "failed", "denied", "timeout", "unknown", "cancelled", "skipped"]
 # Statuses `when: failed` reacts to. A denial is not among them: "no" is an
 # answer, not a fault to work around.
 _WENT_WRONG = ("failed", "timeout", "unknown")
@@ -50,6 +51,8 @@ class CallRun:
     index: int | None
     args: dict[str, Any]
     args_digest: str
+    # The host's own copy, for when the call is made. Made with the rest, in the thread.
+    for_host: dict[str, Any] = field(default_factory=dict, repr=False)
     label: str = ""  # which item, or which arguments the references became
     status: Status = "skipped"
     reason: str = "not run"
@@ -82,13 +85,6 @@ class NodeRun:
     @property
     def text(self) -> str:
         return "\n".join(call.text for call in self.calls if call.text)
-
-    @property
-    def went_wrong(self) -> bool:
-        """For `when: failed`. Calls that all succeeded did not go wrong, also
-        if there was too much in them to read."""
-        return self.status in _WENT_WRONG and not (
-            self.calls and all(call.status == "ok" for call in self.calls))
 
     @property
     def not_run(self) -> int:
@@ -178,6 +174,7 @@ class GraphRun:
         self.began = self.over = 0.0
         self._dispatcher = dispatcher
         self._by_id = {run.node.id: run for run in self.nodes}
+        self._as_written = {node.id for node in graph.nodes if not referred(node)}
         self._slots = asyncio.Semaphore(limits.max_parallel)
         self._running: dict[asyncio.Task[None], NodeRun] = {}
         self._stopping: dict[asyncio.Task[None], _Stopping] = {}
@@ -264,8 +261,9 @@ class GraphRun:
         """Why this node is not to run, or None."""
         needs = [self._by_id[n] for n in node.needs]
         if node.when == "failed":
-            if not any(n.went_wrong for n in needs):
-                return "nothing it needs failed"
+            if not any(need.status in _WENT_WRONG for need in needs):
+                return "the calls it needs succeeded" if any(need.status == "unread" for need in needs) \
+                    else "nothing it needs failed"
         elif node.when == "ok":
             for need in needs:
                 if need.status != "ok":
@@ -382,13 +380,14 @@ class GraphRun:
         try:
             # Nodes that refer to nothing as well: so the last calls that are
             # left go to the first nodes, as written.
-            run.calls = await self.reader.read(lambda: self._planned(node))
+            own = AS_WRITTEN if node.id in self._as_written else 0
+            run.calls = await self.reader.read(lambda: self._planned(node), own)
             self._claim(run)
         except _Stop as stop:
             self._end(run, stop.status, stop.reason)
             return
         except TooMuch:
-            self._end(run, "failed", TOO_MUCH)
+            self._end(run, "failed", f"{TOO_MUCH}: take less from the outputs before it")
             return
         if node.exclusive:
             for call in run.calls:
@@ -416,8 +415,11 @@ class GraphRun:
         """The node's status from its calls'."""
         bad = [call for call in run.calls if call.status != "ok"]
         if not bad:
+            # No advice for a call that may have changed something: it could be
+            # taken as advice to make it again.
             unread = any(call.misfit == TOO_MUCH for call in run.calls)
-            self._end(run, "failed" if unread else "ok", TOO_MUCH if unread else "")
+            advice = "" if run.node.exclusive else ": narrow the call"
+            self._end(run, "unread" if unread else "ok", TOO_MUCH + advice if unread else "")
             return
         first = next((c for c in bad if c.status == "denied"), bad[0])
         self._end(run, first.status, first.reason if first.index is None else "")
@@ -465,14 +467,13 @@ class GraphRun:
         most = self.limits.resolved_args_chars
         too_long = f"its args are over {most} characters once the references are filled in"
         try:
-            args = refs.fill(copy.deepcopy(node.args), lookup, most)
+            args = refs.fill(node.args, lookup, most)
             if refs.too_deep(args, MAX_NESTED):
                 raise refs.RefError(f"its args are over {MAX_NESTED} levels deep once the "
                                     "references are filled in")
-            # Not counted as read: a call that takes nothing from an output can
-            # still be made when the budget is used up.
-            if len(said := json.dumps(args, ensure_ascii=False, separators=(",", ":"))) > most:
+            if len(said := refs.dumps(args)) > most:
                 raise refs.TooLong
+            for_host = json.loads(said)
         except refs.EmptyRef as exc:
             raise _Stop("skipped", f"{exc} is empty" + ("" if index is None else f" in [{index}]")
                         ) from None
@@ -487,7 +488,8 @@ class GraphRun:
             label = one_line(item if isinstance(item, str) else refs.dumps(item), 100)
         elif refs.find(node.args):
             label = one_line(said, 100)
-        return CallRun(index=index, args=args, args_digest=args_digest(node.tool, args), label=label)
+        return CallRun(index=index, args=args, args_digest=args_digest(node.tool, args),
+                       for_host=for_host, label=label)
 
     def _source(self, name: str) -> NodeRun:
         """The node, if there is all of its output, as the filters were to
@@ -549,7 +551,8 @@ class GraphRun:
         if run.started is None:
             run.started = call.started
             self._wake()  # its limit counts from here
-        request = ToolCall(tool=run.node.tool, args=copy.deepcopy(call.args),
+        args, call.for_host = call.for_host, {}
+        request = ToolCall(tool=run.node.tool, args=args,
                            graph_id=self.graph_id, node_id=run.node.id, index=call.index,
                            args_digest=call.args_digest)
         try:
@@ -579,11 +582,14 @@ class GraphRun:
         chain = node.filters if call.status == "ok" else ()
         try:
             if chain or result.structured is not None:
-                call.misfit = "there was no time for it"
+                # What holds if this does not come to its end. Without a filter
+                # the text is all there, and only the value is missing.
+                call.misfit = "there was no time for it" if chain else ""
+                call.cut = call.cut or not chain
                 await self.reader.read(lambda: self._look(call, chain, text[:most], result.structured, cut))
                 call.misfit = ""
         except TooMuch:
-            call.misfit = TOO_MUCH
+            call.misfit = TOO_MUCH if chain else ""
         except (filters.FilterError, refs.RefError) as exc:
             call.misfit = one_line(str(exc))
         except Exception as exc:  # noqa: BLE001 — the call succeeded, whatever this is
@@ -596,17 +602,16 @@ class GraphRun:
         most = self.limits.output_chars
         if data is not None:
             if (chars := size(data, most)) > most:
-                data, cut, call.cut = None, "part", True
-            else:
-                call.data, call.data_chars = data, chars
+                data, chars, cut = None, 0, "part"
+            call.data, call.data_chars, call.cut = data, chars, bool(cut)
         if chain:
             call.text, call.data, cut, call.counted = filters.apply(
                 chain, text, data, missing=call.missing, cut=cut)
             call.cut, call.data_chars = bool(cut), 0 if call.data is None else len(call.text)
 
     def _make_room(self, call: CallRun) -> None:
-        if len(call.text) + call.data_chars > self._room:
-            least = max(self._room, self.limits.result_chars)
+        least = max(self._room, self.limits.result_chars)
+        if len(call.text) + call.data_chars > least:
             call.text = call.text if len(call.text) <= least else both_ends(call.text, least)
             call.data, call.data_chars, call.cut = None, 0, True
         self._room = max(0, self._room - len(call.text) - call.data_chars)
@@ -690,6 +695,7 @@ def both_ends(text: str, most: int) -> str:
 
 
 def _did(run: NodeRun | CallRun) -> str:
-    return {"ok": "succeeded", "failed": "failed", "denied": "was denied",
-            "timeout": "timed out", "unknown": "was cut off",
-            "cancelled": "was cancelled", "skipped": "was skipped"}.get(run.status or "", "is not over")
+    return {"ok": "succeeded", "unread": "is done, and its output was not read",
+            "failed": "failed", "denied": "was denied", "timeout": "timed out",
+            "unknown": "was cut off", "cancelled": "was cancelled",
+            "skipped": "was skipped"}.get(run.status or "", "is not over")

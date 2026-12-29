@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from graph_fakes import World, fixed
 
-from graph_exec import DirSpill, GraphError, Limits, ToolResult, run_graph
+from graph_exec import DirSpill, GraphError, Limits, ToolResult, filters, run_graph
 
 
 def node(id, tool="look", **more):
@@ -445,8 +445,8 @@ async def test_arguments_that_grow_too_long_are_never_built_or_sent():
 
 async def test_an_output_is_read_as_json_once(monkeypatch):
     world, read = World(), []
-    loads = json.loads
-    monkeypatch.setattr(json, "loads", lambda text, **more: read.append(1) or loads(text, **more))
+    loads = filters._loads
+    monkeypatch.setattr(filters, "_loads", lambda text: read.append(1) or loads(text))
     world.add("rows", fixed('{"a": 1, "b": 2}'), read_only=True)
     result = await go(world, node("r", "rows"), node("u", args={"v": "{{r.a}}{{r.b}}" * 50}))
     assert result.ok and len(read) == 1
