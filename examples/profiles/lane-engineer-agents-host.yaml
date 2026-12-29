@@ -34,6 +34,8 @@ spec:
     agent/mirarun-housekeeping/<item>-<slug>, and open pull requests through
     the broker. Never merge or deploy. Read the repository's CLAUDE.md or
     AGENTS.md before you change anything.
+  # No `capabilities`, so this agent has no WebFetch or WebSearch. To give it
+  # both: `capabilities: [WebFetch, WebSearch]`.
   harness:
     posture: engineer
     subagent_depth: 1

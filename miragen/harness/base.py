@@ -49,8 +49,9 @@ def parse_harness_model(model: str) -> tuple[str, str]:
 
 @dataclass
 class TurnPartial:
-    """What a cancelled turn had done by the time it was cut. A harness whose
-    turn task is cancelled fills it, ends its child process, and re-raises."""
+    """What a turn that ends without a result had done by then: it failed, ran
+    out of time or was cancelled. A harness fills it before it raises, as far
+    as it knows; a cancelled one ends its child process first."""
 
     result: "HarnessResult | None" = None
     # The turn has its ending; only tidying up is left. A cancellation from
@@ -98,6 +99,20 @@ class HarnessResult:
     # "context_overflow"), or None; lands on RunRecord.session_rotated. A
     # failed turn's exception carries it as an attribute of the same name.
     session_rotated: str | None = None
+
+
+# Why a run failed (RunRecord.exit_reason), where the harness can say; it puts
+# it on the error as `exit_reason`. Anything else is EXIT_ERROR.
+EXIT_ERROR = "error"
+EXIT_TIMEOUT = "timeout"
+EXIT_USAGE_LIMIT = "usage_limit"
+
+
+def turn_timed_out(error: type[Exception], limit_s: float) -> Exception:
+    """A harness's own error for a turn it stopped for taking too long."""
+    exc = error(f"turn exceeded {limit_s:.0f}s; cancelled")
+    exc.exit_reason = EXIT_TIMEOUT  # type: ignore[attr-defined]
+    return exc
 
 
 def usage_so_far(responses: list[dict], **extra) -> RunUsage | None:
@@ -195,7 +210,7 @@ class Harness(Protocol):
 # History persistence hooks for harnesses whose conversation state the app
 # tier stores (pydantic-ai). A harness that owns its conversation natively
 # (Grok Build sessions) doesn't use them.
-LoadHistory = Callable[[str], list]
+LoadHistory = Callable[[str, "str | None"], list]
 SaveHistory = Callable[[str, list, "str | None"], None]
 
 

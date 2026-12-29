@@ -70,7 +70,17 @@ TOKEN_SHAPES: tuple[tuple[str, re.Pattern[str], int | str], ...] = (
         0,
     ),
     ("slack_token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"), 0),
-    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), 0),
+    (
+        "jwt",
+        # The first line looks once, from the start of a word, if there are three
+        # parts at all. Without it a long word is read again from every "eyJ" in it.
+        re.compile(
+            r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10})"
+            r"[A-Za-z0-9_-]*?"
+            r"(?P<secret>\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
+        ),
+        "secret",
+    ),
     (
         "url_credentials",
         re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://(?P<secret>[^\s/:@\[\]]+:[^\s/@\[\]]+)@"),

@@ -19,6 +19,8 @@ spec:
   instructions: |
     You are an unattended engineer working on ieepirzy/tyyni. Open pull
     requests for review; never merge or deploy.
+  # No `capabilities`, so this agent has no WebFetch or WebSearch. To give it
+  # both: `capabilities: [WebFetch, WebSearch]`.
   harness:
     posture: engineer
     subagent_depth: 1

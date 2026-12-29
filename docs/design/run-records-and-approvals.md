@@ -79,6 +79,17 @@ class RunSummary(BaseModel):
 `tool_calls` is extracted by walking `result.all_messages()` for
 `ToolCallPart`s and pairing them with their return/retry parts.
 
+Added since: every run records which profile it started with. `model` is the
+profile's model as written there, not the one a provider reports back (that is in
+`timing` and `usage.calls`). `profile_canonical_sha256` is the hash of the profile's
+canonical JSON, as its author wrote it: comments and the order of keys make no
+difference, `${VAR}` is not filled in, so it says nothing about a secret and does not
+change with one. `spec.instructions_file` and `voice.instructions_file` count by their
+text; the same text written inline is another profile, because `${VAR}` is filled in
+there. The hash covers the profile only, not skill files or the version of a tool. It is
+not the hash of the file. A profile that cannot be hashed still loads: the log says so,
+and its runs have null.
+
 ### Storage: `RunStore` (new module `miragen/runs.py`)
 
 - Directory: `/agent/runs/` (workspace-relative, so it survives container
@@ -136,8 +147,25 @@ without touching the `history.json` format now: every time history is saved
 `/agent/history.runs.jsonl`:
 
 ```json
-{"run_id": "...", "saved_at": "...", "message_count": N}
+{"run_id": "...", "saved_at": "...", "message_count": N, "messages_run_id": "..."}
 ```
+
+`messages_run_id` is the `run_id` that PydanticAI gave to the messages of this
+turn, an id of its own. It says which stored messages the run produced, also after
+`history_max_messages` has dropped older ones. Lines written before this field
+existed do not have it. The line is written before the history, so a crash can leave
+a line whose messages were never saved, but no messages without their line.
+
+One kind of message has no `run_id`. A streamed turn can end with a request of its
+own ("Tool not executed"), and when PydanticAI loads the history it joins that with
+the next turn's input. In a joined request the tool results belong to the run before
+it, and the prompt to the run whose answer is the message directly after it. Do not
+look further ahead than that one message.
+
+A turn that failed, was stopped or is still running saves no history. The run record
+says what such a run had before it: `loaded_history` holds the `messages_run_id` of
+the turn it continued from (null for an empty history) and how many messages it was
+given.
 
 Append-only JSONL, written in the same code path that writes `history.json`,
 subject to the same best-effort error handling (a failed sidecar write logs a

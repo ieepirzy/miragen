@@ -37,6 +37,7 @@ import collections
 import contextlib
 import contextvars
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -56,7 +57,13 @@ from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
-from miragen.approval import ApprovalDenied, approval_gated, decide_approval, with_approver_note
+from miragen.approval import (
+    ApprovalDenied,
+    ApprovalFailed,
+    approval_gated,
+    decide_approval,
+    with_approver_note,
+)
 from miragen.harness.threads import tracked_threads
 from miragen.models import AgentProfile, ToolCallRecord
 
@@ -68,6 +75,13 @@ _UPSTREAM_TOOLS_TTL_S = 300.0
 # A server that failed to list its tools isn't asked again for this long, so
 # an unreachable (e.g. not yet deployed) server doesn't slow every turn.
 _UPSTREAM_BACKOFF_S = 120.0
+# Per server: listings kept for turn credentials, and instances whose tool
+# names are remembered.
+_LISTINGS_MAX = 64
+# How long an `optional` server may take to list its tools. The servers are
+# listed in turn, and a harness waits only so long for the whole list: an
+# optional one that never answers must not cost it the others.
+_OPTIONAL_LISTING_S = 5.0
 # Capabilities a gateway harness can carry. Others (WebSearch, Thinking, Peer,
 # custom PydanticAI capabilities) configure PydanticAI itself and mean
 # nothing to a foreign harness; a profile naming them fails loudly.
@@ -92,6 +106,21 @@ class GatewayConfigError(ValueError):
 
 
 @dataclass
+class _Listing:
+    """What an upstream last listed for one credential."""
+
+    tools: list[types.Tool] = field(default_factory=list)  # kept when a later listing fails
+    listed: bool = False
+    fresh_until: float = 0.0
+    failed_until: float = 0.0
+    asked_at: float = 0.0  # when list_again was last done
+
+    @property
+    def fresh(self) -> bool:
+        return time.monotonic() < self.fresh_until
+
+
+@dataclass
 class _Upstream:
     name: str
     url: str
@@ -104,9 +133,17 @@ class _Upstream:
     # Send X-Harness-Session for the calling instance (miragen's memory
     # bridge binds its memory_*/store_* tools to a session this way).
     bridge_session: bool = False
-    tools: list[types.Tool] = field(default_factory=list)
-    fetched_at: float = 0.0
-    failed_until: float = 0.0
+    optional: bool = False
+    # An upstream may show each credential other tools, or refuse one: a
+    # listing holds only for the credential it was made with. `shared` is for
+    # turns without one of their own, `own` for the others, by digest, until
+    # the turn ends.
+    shared: _Listing = field(default_factory=_Listing)
+    own: dict[str, _Listing] = field(default_factory=dict)
+    # instance -> the tool names it was last given from `own`. They outlive
+    # the turn: its process still goes by them in the next one.
+    shown: dict[str, frozenset[str]] = field(default_factory=dict)
+    asking: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)  # list_again
 
 
 @dataclass
@@ -125,6 +162,12 @@ class _InFlight:
     arguments: dict
     running: bool = False
     task: "asyncio.Task | None" = None
+
+
+def _unfinished(call: _InFlight) -> ToolCallRecord:
+    """The record of a call that has no result and will get none."""
+    return ToolCallRecord(tool_name=call.name, args=_args_json(call.arguments), ok=False,
+                          outcome="unknown" if call.running else "not_run")
 
 
 @dataclass
@@ -268,7 +311,8 @@ class ToolGateway:
                                               allowed=set(allowed) if allowed else None,
                                               auth=auth,
                                               token_env=cfg.get("bearer_token_env"),
-                                              bridge_session=bool(cfg.get("bridge_session")))
+                                              bridge_session=bool(cfg.get("bridge_session")),
+                                              optional=optional)
         for fn in runtime_tools or ():
             self._add_local(fn.__name__, fn, runtime=True)
         for tool_name in profile.tools or ():
@@ -318,6 +362,9 @@ class ToolGateway:
             yield log
         finally:
             self._active.pop(instance, None)
+            for up in self._upstreams.values():
+                if token := (log.secret_env or {}).get(up.token_env or ""):
+                    up.own.pop(_digest(token), None)
             if log.secret_env:
                 log.secret_env.clear()
             log.secret_env = None
@@ -331,17 +378,24 @@ class ToolGateway:
         running took effect, and undoes nothing."""
         calls = [call for call in self._in_flight if call.log.run_id == run_id]
         for call in calls:
-            if call.log.stopped or call.task is None:
+            if call.log.stopped or call.task is None or (
+                    call.task.done() and not call.task.cancelled()):  # recorded already
                 continue
-            call.log.calls.append(ToolCallRecord(
-                tool_name=call.name, args=_args_json(call.arguments), ok=False,
-                outcome="unknown" if call.running else "not_run"))
+            call.log.calls.append(_unfinished(call))
             call.task.cancel()
             self._cut.setdefault(run_id, set()).add(call.task)
             call.task.add_done_callback(functools.partial(self._cut_ended, run_id))
         for log in [*self._active.values(), *(call.log for call in calls)]:
             if log.run_id == run_id:
                 log.stopped = True
+
+    def calls_so_far(self, log: TurnLog) -> list[ToolCallRecord]:
+        """The turn's tool calls for a turn that ends without a result: the
+        served ones, and those still in progress as calls without one."""
+        if log.stopped:
+            return list(log.calls)  # cut_run has recorded the rest
+        return log.calls + [_unfinished(call) for call in self._in_flight
+                            if call.log is log and call.task is not None and not call.task.done()]
 
     async def drained(self, run_id: str) -> None:
         """Return once every call cut_run() cancelled has really ended."""
@@ -367,22 +421,102 @@ class ToolGateway:
         self._local[name] = _LocalTool(name=name, fn_tool=FnTool.from_function(fn, name=name),
                                        runtime=runtime)
 
-    async def _upstream_tools(self, up: _Upstream) -> list[types.Tool]:
-        if up.tools and time.monotonic() - up.fetched_at < _UPSTREAM_TOOLS_TTL_S:
-            return up.tools
-        if time.monotonic() < up.failed_until:
+    @property
+    def needs_tools(self) -> bool:
+        """Whether an agent of this profile must get tools from here: it has a
+        local tool or an MCP server that isn't `optional`."""
+        return bool(self._local) or any(not up.optional for up in self._upstreams.values())
+
+    def upstreams_without_tools(self, instance: str) -> list[str]:
+        """The MCP servers with no tools for this instance's turn now."""
+        with self._listing_for(instance):
+            listings = {up.name: self._listing(up) for up in self._upstreams.values()}
+        return [name for name, listing in listings.items()
+                if not (listing.fresh and listing.tools)]
+
+    def _listing(self, up: _Upstream) -> _Listing:
+        """The listing that goes with the calling turn's credential."""
+        token = self._turn_token(up)
+        if token is None:
+            return up.shared
+        digest = _digest(token)
+        return _remember(up.own, digest, up.own.get(digest) or _Listing())
+
+    async def list_again(self, instance: str) -> bool:
+        """Ask the required upstreams whose listing failed once more, without
+        waiting for the backoff to pass: the turn of ``instance`` is about to
+        fail for want of tools. True if there are tools now. An upstream gets
+        one attempt at a time, and turns with the same credential that ask
+        meanwhile share its outcome."""
+        began = time.monotonic()
+
+        async def ask(up: _Upstream) -> None:
+            listing = self._listing(up)
+            async with up.asking:
+                # Fresh, not merely there: old tools stay after a failure.
+                if listing.fresh or listing.asked_at >= began:
+                    return
+                try:
+                    await self._upstream_tools(up, again=True)
+                except Exception as exc:  # the caller says what is missing
+                    logger.warning("gateway: listing %s again failed: %s",
+                                   up.name, type(exc).__name__)
+                listing.asked_at = time.monotonic()
+
+        with self._listing_for(instance):
+            await asyncio.gather(*(ask(up) for up in self._upstreams.values() if not up.optional))
+        return len(self.upstreams_without_tools(instance)) < len(self._upstreams)
+
+    async def _upstream_tools(self, up: _Upstream, *, again: bool = False) -> list[types.Tool]:
+        listing = self._listing(up)
+        if listing.tools and listing.fresh:
+            self._show(up, listing)
+            return listing.tools
+        if not again and time.monotonic() < listing.failed_until:
             raise RuntimeError(f"{up.name} unreachable recently; backing off")
         try:
-            async with self._session(up) as session:
-                listed = await session.list_tools()
+            async with asyncio.timeout(_OPTIONAL_LISTING_S if up.optional else None):
+                async with self._session(up) as session:
+                    listed = await session.list_tools()
         except Exception:
-            up.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
+            listing.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
             if up.auth is not None:
                 up.auth.invalidate()
             raise
         tools = [t for t in listed.tools if up.allowed is None or t.name in up.allowed]
-        up.tools, up.fetched_at = tools, time.monotonic()
+        listing.tools, listing.listed = tools, True
+        listing.fresh_until = time.monotonic() + _UPSTREAM_TOOLS_TTL_S
+        self._show(up, listing)
         return tools
+
+    def _show(self, up: _Upstream, listing: _Listing) -> None:
+        """Remember which tools the calling instance gets, for _resolve."""
+        instance = _CURRENT.get()[1]
+        if instance is None:
+            return
+        if listing is up.shared:
+            up.shown.pop(instance, None)
+        else:
+            _remember(up.shown, instance, frozenset(t.name for t in listing.tools))
+
+    def _turn_token(self, up: _Upstream) -> str | None:
+        """The calling turn's own credential for this upstream, if it has one."""
+        instance = _CURRENT.get()[1]
+        active = self._active.get(instance) if instance else None
+        if active is None or not active.secret_env or not up.token_env:
+            return None
+        return active.secret_env.get(up.token_env)
+
+    @contextlib.contextmanager
+    def _listing_for(self, instance: str | None) -> Iterator[None]:
+        """List upstream tools as this instance's turn, so with its
+        credential: an upstream may accept no other."""
+        active = self._active.get(instance) if instance else None
+        token = _CURRENT.set((active.run_id if active else None, instance))
+        try:
+            yield
+        finally:
+            _CURRENT.reset(token)
 
     @contextlib.asynccontextmanager
     async def _session(self, up: _Upstream) -> AsyncIterator[ClientSession]:
@@ -394,9 +528,7 @@ class ToolGateway:
         run_id, instance = _CURRENT.get()
         # The calling turn's run-scoped credential for this upstream, if it
         # carries one, wins over the deployment-level value.
-        active = self._active.get(instance) if instance else None
-        if active is not None and active.secret_env and up.token_env:
-            token = active.secret_env.get(up.token_env) or token
+        token = self._turn_token(up) or token
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         # Which agent/run/instance is calling, for upstream attribution (a
         # harness session binds its MCP credentials once, so identity can't
@@ -417,6 +549,11 @@ class ToolGateway:
                 yield session
 
     async def _list_tools(self) -> list[types.Tool]:
+        caller = self._caller_instance()
+        with self._listing_for(caller):
+            return await self._list_tools_for(caller)
+
+    async def _list_tools_for(self, caller: str | None) -> list[types.Tool]:
         out: list[types.Tool] = []
         for local in self._local.values():
             t = local.fn_tool
@@ -425,11 +562,11 @@ class ToolGateway:
         # Fetch every upstream first: whether a name is shadowed depends on
         # what the other upstreams actually serve (see _resolve).
         listed: list[tuple[_Upstream, list[types.Tool]]] = []
-        caller = self._caller_instance()
         for up in self._upstreams.values():
             start = time.monotonic()
-            cached = bool(up.tools) and start - up.fetched_at < _UPSTREAM_TOOLS_TTL_S
-            backing_off = not cached and start < up.failed_until
+            listing = self._listing(up)
+            cached = bool(listing.tools) and listing.fresh
+            backing_off = not cached and start < listing.failed_until
             entry = {"upstream": up.name, "instance": caller, "start": start, "cached": cached,
                      "backing_off": backing_off}
             try:
@@ -443,7 +580,7 @@ class ToolGateway:
         for up, tools in listed:
             for t in tools:
                 name = f"{up.name}_{t.name}"
-                if self._resolve(name)[1] is not up:
+                if self._resolve(name, caller)[1] is not up:
                     # Shadowed: a local tool or a longer upstream prefix that
                     # serves this name owns it; a call would never get here.
                     if (up.name, t.name) not in self._shadow_warned:
@@ -454,8 +591,9 @@ class ToolGateway:
                 out.append(t.model_copy(update={"name": name}))
         return out
 
-    def _resolve(self, name: str) -> tuple[str, Any, str]:
-        """(kind, target, raw_name) for a gateway tool name."""
+    def _resolve(self, name: str, instance: str | None = None) -> tuple[str, Any, str]:
+        """(kind, target, raw_name) for a gateway tool name, going by the
+        tools that ``instance`` was given."""
         if name in self._local:
             return "local", self._local[name], name
         # Longest prefix first: with upstreams 'github' and 'github_issues',
@@ -469,7 +607,10 @@ class ToolGateway:
                 raw = name[len(prefix):]
                 if up.allowed is not None and raw not in up.allowed:
                     continue
-                if up.fetched_at and raw not in {t.name for t in up.tools}:
+                names = up.shown.get(instance) if instance else None
+                if names is None and up.shared.listed:
+                    names = {t.name for t in up.shared.tools}
+                if names is not None and raw not in names:
                     continue
                 return "upstream", up, raw
         raise KeyError(name)
@@ -513,6 +654,9 @@ class ToolGateway:
             current = asyncio.current_task()
             if log.stopped and not (current is not None and current.cancelling()):
                 return _error(f"this run was stopped while '{name}' was in progress")
+            if call.task.cancelled() and not log.stopped:
+                # Whoever carried the call is gone (the agent's process ended, say).
+                log.calls.append(_unfinished(call))
             raise
         finally:
             self._in_flight.discard(call)
@@ -520,7 +664,7 @@ class ToolGateway:
     async def _serve_call(self, log: TurnLog, call: _InFlight, instance: str) -> types.CallToolResult:
         name, arguments = call.name, call.arguments
         try:
-            kind, target, raw = self._resolve(name)
+            kind, target, raw = self._resolve(name, instance)
         except KeyError:
             return self._record(log, name, arguments, ok=False,
                                 result=_error(f"unknown tool '{name}'"))
@@ -532,6 +676,9 @@ class ToolGateway:
             log.approval_waits.append(wait)
             try:
                 response = await decide_approval(self.profile, name, arguments)
+            except ApprovalFailed as exc:
+                return self._record(log, name, arguments, ok=False, result=_error(str(exc)),
+                                    gate_failure=exc.reason)
             except ApprovalDenied as exc:
                 return self._record(log, name, arguments, ok=False, result=_error(str(exc)))
             finally:
@@ -593,6 +740,12 @@ class ToolGateway:
                     target.auth.invalidate()
                     timing["reauthorized"] = True
                     return await call()
+        except asyncio.CancelledError as exc:
+            if asyncio.current_task().cancelling():
+                raise  # the run was stopped, or whoever wants the result is gone
+            # Only what the tool waited for was cancelled. Passed on as it is,
+            # the call would never be answered.
+            raise RuntimeError("something the tool was waiting for was cancelled") from exc
         finally:
             _CURRENT.reset(token)
 
@@ -672,11 +825,13 @@ class ToolGateway:
             _CURRENT.reset(token)
 
     def _record(self, log: TurnLog, name: str, arguments: dict, *, ok: bool,
-                result: types.CallToolResult) -> types.CallToolResult:
+                result: types.CallToolResult,
+                gate_failure: str | None = None) -> types.CallToolResult:
         if not log.stopped:  # else cut_run has recorded it
             log.calls.append(ToolCallRecord(
                 tool_name=name, args=_args_json(arguments), ok=ok,
-                result_status=_result_status(result)))
+                result_status=_result_status(result),
+                outcome="not_run" if gate_failure else None, reason=gate_failure))
         if self._tz is not None:
             result = with_local_time(result, datetime.now(self._tz))
         return result
@@ -702,8 +857,24 @@ class ToolGateway:
         await self._manager.handle_request(scope, receive, send)
 
 
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _remember(entries: dict, key: str, value: Any) -> Any:
+    """Store it as the newest entry, and drop the oldest beyond the limit."""
+    entries.pop(key, None)
+    entries[key] = value
+    while len(entries) > _LISTINGS_MAX:
+        del entries[next(iter(entries))]
+    return value
+
+
 def _args_json(arguments: dict) -> str:
-    return json.dumps(arguments, default=str)[:_ARGS_MAX]
+    try:
+        return json.dumps(arguments, default=str)[:_ARGS_MAX]
+    except Exception as exc:  # the call belongs on the record all the same
+        return json.dumps(f"could not be written down ({type(exc).__name__})")
 
 
 def approval_code(request_id: str) -> str:
@@ -746,7 +917,7 @@ def _result_status(result: types.CallToolResult) -> str | None:
     text = "".join(c.text for c in result.content if isinstance(c, types.TextContent))
     try:
         value = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested too deep to read
         return None
     status = value.get("status") if isinstance(value, dict) else None
     return status[:40] if isinstance(status, str) else None

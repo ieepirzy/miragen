@@ -4,6 +4,7 @@ import json
 import os
 import uuid
 from collections.abc import Sequence
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from pydantic_core import PydanticSerializationError
 
 from miragen.events import well_formed
 from miragen.models import (
+    DEFAULT_INSTANCE,
     CallUsage,
     RunProvenance,
     RunRecord,
@@ -25,12 +27,18 @@ from miragen.models import (
     run_timing,
 )
 
-_PROMPT_MAX = 20_000
+PROMPT_MAX = 20_000
 _OUTPUT_MAX = 100_000
 _ARGS_MAX = 2_000
 # How long a finished run's caller has to read its end before a prune may
 # take the record. MiraRun reads within seconds; an hour covers an outage.
 _READ_WITHIN = timedelta(hours=1)
+
+
+# Calls of the turn whose approval failed: tool_call_id -> why. PydanticAI's
+# messages say only that such a call was refused, as for a person's no.
+approval_failures: ContextVar[dict[str, str] | None] = ContextVar(
+    "miragen_approval_failures", default=None)
 
 
 class AmbiguousRunIdError(Exception):
@@ -39,6 +47,11 @@ class AmbiguousRunIdError(Exception):
     def __init__(self, candidates: list[str]):
         self.candidates = candidates
         super().__init__(f"ambiguous run_id prefix, {len(candidates)} candidates: {candidates}")
+
+
+def as_utc(moment: datetime) -> datetime:
+    """A time without a zone is read as UTC."""
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 class RunStore:
@@ -63,6 +76,7 @@ class RunStore:
         use_history: bool = False,
         instance: str | None = None,
         model: str | None = None,
+        profile_canonical_sha256: str | None = None,
         snapshot_sha256: str | None = None,
         provenance: RunProvenance | None = None,
     ) -> RunRecord:
@@ -71,11 +85,12 @@ class RunStore:
             agent_name=agent_name,
             trigger=trigger,
             status="running",
-            prompt=prompt[:_PROMPT_MAX],
+            prompt=prompt[:PROMPT_MAX],
             started_at=datetime.now(timezone.utc),
             use_history=use_history,
             instance=instance,
             model=model,
+            profile_canonical_sha256=profile_canonical_sha256,
             snapshot_sha256=snapshot_sha256,
             provenance=provenance,
         )
@@ -202,6 +217,13 @@ class RunStore:
             if len(summaries) >= limit:
                 break
         return summaries
+
+    def of_instance(self, instance: str) -> list[RunRecord]:
+        """The runs that took part in the instance's conversation, oldest first."""
+        # File names only order to the second.
+        return sorted((record for record in self._iter_records() if record.use_history
+                       and (record.instance or DEFAULT_INSTANCE) == instance),
+                      key=lambda record: as_utc(record.started_at))
 
     def sweep_interrupted(self) -> int:
         """Rewrite any record still `running` (from a killed process) as `interrupted`."""
@@ -490,11 +512,14 @@ def extract_run_details(result: Any) -> tuple[RunUsage, list[ToolCallRecord]]:
             elif kind == "retry-prompt" and part.tool_call_id in calls:
                 outcomes[part.tool_call_id] = False
 
+    unapproved = approval_failures.get() or {}
     tool_calls = [
         ToolCallRecord(
             tool_name=call["tool_name"],
             args=call["args"][:_ARGS_MAX],
-            ok=outcomes.get(call_id, True),
+            ok=outcomes.get(call_id, True) and call_id not in unapproved,
+            outcome="not_run" if call_id in unapproved else None,
+            reason=unapproved.get(call_id),
         )
         for call_id, call in calls.items()
     ]
@@ -503,12 +528,12 @@ def extract_run_details(result: Any) -> tuple[RunUsage, list[ToolCallRecord]]:
 
 
 def extract_partial_details(
-    messages: Sequence[Any], not_run: set[str],
+    messages: Sequence[Any], not_run: set[str], usage: Any = None,
 ) -> tuple[str, RunUsage | None, list[ToolCallRecord]]:
-    """(text, usage, tool calls) of a PydanticAI run that was stopped, from
-    the messages it had exchanged. Usage covers the model requests that were
-    answered: one cut mid-answer reports nothing. `not_run` holds the ids of
-    calls that were still waiting for approval."""
+    """(text, usage, tool calls) of a PydanticAI run that failed or was
+    stopped, from the messages it had exchanged. `usage` is the run's own
+    counter; without it, usage covers the model requests that were answered.
+    `not_run` holds the ids of calls that were still waiting for approval."""
     from pydantic_ai.usage import RunUsage as PaiUsage
 
     total = PaiUsage()
@@ -526,13 +551,14 @@ def extract_partial_details(
                 called.append(part.tool_call_id)
             elif part.part_kind in ("tool-return", "retry-prompt"):
                 returned.add(part.tool_call_id)
-    usage, calls = extract_run_details(SimpleNamespace(
-        usage=total, all_messages=lambda: messages, new_messages=lambda: messages))
+    counted = total if usage is None else usage
+    spent, calls = extract_run_details(SimpleNamespace(
+        usage=counted, all_messages=lambda: messages, new_messages=lambda: messages))
     for call_id, call in zip(called, calls, strict=True):  # both in first-seen order
         if call_id not in returned:
             call.ok = False
             call.outcome = "not_run" if call_id in not_run else "unknown"
-    return "\n\n".join(texts), usage if total.requests else None, calls
+    return "\n\n".join(texts), spent if counted.requests else None, calls
 
 
 def run_retention_from_env() -> int:

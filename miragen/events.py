@@ -221,9 +221,12 @@ def write_model_turn_events(
 ) -> None:
     """Write one model-tier turn into the run's event stream. `error` set
     means the turn failed (turn.failed instead of turn.completed);
-    `cancelled`, that it was stopped on request (turn.cancelled), and
+    `cancelled`, that it was stopped on request (turn.cancelled). For both,
     tool_calls, usage and output are what it had by then."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    # The RunUsage fields (inclusive input_tokens, cache reads and writes,
+    # per-request calls) minus `requests`.
+    spent = usage.model_dump(mode="json", exclude={"requests"}) if usage else None
     with EventWriter(path) as sink:
         for call in tool_calls:
             sink.write({
@@ -233,27 +236,21 @@ def write_model_turn_events(
                     "name": call.tool_name,
                     "args": call.args,
                     "status": "completed" if call.ok else "failed",
-                    # A call a stop left without a result (ToolCallRecord.outcome).
+                    # A call without a result, or whose approval failed
+                    # (ToolCallRecord.outcome).
                     **({"outcome": call.outcome} if call.outcome else {}),
+                    **({"reason": call.reason} if call.reason else {}),
                 },
             })
         if output is not None:
             sink.write({
                 "type": "item.completed",
                 "item": {"type": "agent_message", "text": output,
-                         **({"partial": True} if cancelled else {})},
+                         **({"partial": True} if cancelled or error is not None else {})},
             })
         if cancelled:
-            sink.write({
-                "type": "turn.cancelled",
-                "usage": usage.model_dump(mode="json", exclude={"requests"}) if usage else None,
-            })
+            sink.write({"type": "turn.cancelled", "usage": spent})
         elif error is not None:
-            sink.write({"type": "turn.failed", "error": {"message": error}})
+            sink.write({"type": "turn.failed", "error": {"message": error}, "usage": spent})
         else:
-            sink.write({
-                "type": "turn.completed",
-                # The RunUsage fields (inclusive input_tokens, cache reads and
-                # writes, per-request calls) minus `requests`.
-                "usage": usage.model_dump(mode="json", exclude={"requests"}) if usage else None,
-            })
+            sink.write({"type": "turn.completed", "usage": spent})

@@ -86,7 +86,7 @@ async def test_model_tier_failed_run_still_writes_events(model_client):
 
 async def test_model_tier_failed_stream_still_writes_events(model_client):
     class _FailingStreamAgent:
-        def run_stream(self, prompt, usage_limits=None, message_history=None):
+        def run_stream(self, prompt, usage_limits=None, message_history=None, usage=None):
             class _Ctx:
                 async def __aenter__(self):
                     raise RuntimeError("stream exploded")
