@@ -199,6 +199,18 @@ the image, and the profile **names** it. A profile cannot download, install or
 point at a package, and an installed plugin that no profile names is not
 imported.
 
+**What naming one allows.** You trust the package, and everything it depends on, as
+much as MiraGen itself. Its code can read the provider's key and every other secret
+in the agent's environment, the sessions of all instances and the credentials of a
+turn. It can act without asking anyone, and it can change what a person is shown.
+The rules in this note keep a plugin that makes mistakes in its place, not one that
+means harm.
+
+**What installing one allows.** MiraGen does not import it unless a profile names
+it, but installing alone can already run code: a build script, or a `.pth` file,
+which Python reads at every start. It can also replace files of other packages. So
+the image should have no plugin that no profile needs.
+
 Everything is checked when the profile loads, and any problem refuses the
 profile with the plugin's name in the message:
 
@@ -838,7 +850,7 @@ takes the place of this rule.
 
 ## How a turn ends
 
-The run record has a few words that all harnesses share (#306). The session's log
+The run record has a few words that all harnesses share. The session's log
 has the exact one, and the error message on the run record starts with it.
 
 | Reason in the log | When | Run record |
@@ -873,11 +885,9 @@ a 429 or a 5xx twice, within seconds. If the model part then raises
 inside the turn's time. After that the turn ends as `model_error`, and the next
 message continues the conversation.
 
-A stopped turn hands its usage, tool calls and last text back with the error.
-Putting those on the record of a failed run is a change to all harnesses and
-comes separately (#306). **Until it is merged, a run that was stopped for
-`budget` counts as 0 against `tokens_per_day`.** `exit_reason` is
-recorded already.
+A stopped turn hands its usage, tool calls and last text back with the error, and
+they are on the record of the failed run. So a run that was stopped for `budget`
+counts against `tokens_per_day` with what it spent.
 
 Every call that has an `asked` line is on the run record exactly once, wherever the
 turn is cut off: the gateway records the calls it knows the end of, and the core
