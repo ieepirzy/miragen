@@ -30,7 +30,7 @@ harnesses that cannot be a host. Why it is built this way:
 | `needs` | nodes that must be over first. Nodes referred to are needed anyway |
 | `each` | a list, or a node id (`files`, `files.items`): one call for each item or line, with `{{item}}` in `args`. At most 16: a longer list is refused, and nothing of it is run |
 | `when` | `ok` (default): every needed node succeeded. `failed`: one of them failed, timed out or was cut off; a denial is none of these. `always` |
-| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`. The first three take lines, or after `json` the items of its list. The lines of a JSON output can be looked at, but are not passed on: put `json` first |
+| `filter` | in order, on the output of each call that succeeded: `{"grep": "regex"}`, `{"head": n}`, `{"tail": n}`, `{"json": "a[*].b"}`. The first three take lines, or after `json` the items of its list. The lines of a JSON output can be looked at, but are not passed on: put `json` first. A path with several `[*]` gives one list |
 | `show` | whether the output is in the result. Default: yes, unless another node uses it. What a call that went wrong said is always shown |
 | `timeout_s` | for the whole node, from its first call, up to the host's limit |
 
@@ -62,11 +62,31 @@ to write instead.
   holds nothing (empty, `null`, `[]`, `{}`) is not put into an argument.
 - **An output is read as lines or as a list, not first one and then the other.** A
   list on one line passes a line filter whole, so `each` would go over all of it.
-  It is refused, and the result says what to write.
+  It is refused, and the result says what to write. Where JSON is one line among
+  others, a path (`files[*]`) or a `json` after the filter reads all of that line,
+  whatever a `grep` before it was looking for: put the `grep` after the `json`.
+- **An output cannot hold up the host.** What goes through an output (filters,
+  `each`, references, the result text) does so in a thread, one at a time for each
+  graph, and on a budget that is counted: about 5 seconds of work, twice what
+  three filters over 48 logs of a megabyte need. When it is used up, a node that
+  takes something from an output fails before its call is made. If the call was made
+  and its filter could not run, the text says "done, output not read" (`unread` in
+  `to_dict()`), so that nobody makes a change a second time, and `when: failed` does
+  not react to it. One output can have a million characters, and so can its
+  structured content; all of a graph together eight times that. Past it a call keeps
+  the start and the end of its output, and no other node gets it.
+- **A change that was made is named when something failed**, because a model may send
+  the whole graph again: the result starts with "do not run again, already done: ...",
+  and with "may have been done: ..." for one that was cut off while it ran.
+  A node that could not use the output of such a change says so as well, before it
+  says what to write instead. Of an `each` that was only partly made, the calls that
+  were are named (`s[0]`), not the node: the others are still to be done. What a change
+  said is shown if the node that was to use it made no call, whatever `show` says.
 - **Nothing is evaluated.** No expressions, no code. A pattern with special
   characters is compiled and matched in a child process with an empty
   environment, 5 seconds and 256 MB. Where the system cannot limit a process's
-  memory (macOS), only the time counts.
+  memory (macOS), only the time counts. Four children can run at once in the whole
+  process: when four graphs wait for slow patterns, other graphs wait with them.
 - **Nothing is left out in silence.** The text has 8,000 characters for all
   outputs, about 2,000 tokens. What does not fit is kept in a file, and the text
   says where, and whether the file has all of it. If the model cannot open files,
@@ -76,9 +96,11 @@ to write instead.
   `[... ` gets a space in front. A file with one output has it unchanged; a file
   with several has the same lines and the same spaces.
 - **Same results, same bytes.** The text holds no times or run ids, so it does
-  not disturb a prompt cache. `to_dict()` has the times, the digest of each call's
-  arguments and what became of it: `ok`, `failed`, `denied`, `cancelled` (it never
-  ran) or `unknown` (cut off while it ran). Nothing in it comes from an output.
+  not disturb a prompt cache. One exception: when the outputs of a graph are over
+  eight million characters together, the order they end in decides which are cut.
+  `to_dict()` has the times, the digest of each call's arguments and what became of
+  it: `ok`, `failed`, `denied`, `cancelled` (it never ran) or `unknown` (cut off
+  while it ran). Nothing in it comes from an output.
 
 ## Use
 
@@ -114,8 +136,17 @@ What only the host can get right:
   starts: `left=Left(seconds=..., calls=...)`. That is read once. If your turn can
   get shorter while a graph runs, use `GraphRun` and call its `cancel()`: it ends
   the graph and keeps what there is. Cancelling `run_graph` loses it.
+- A node has 120 seconds from its first call on, and a graph 600 (`node_timeout_s`,
+  `graph_timeout_s`; a node can ask for up to `max_node_timeout_s`). Patterns that
+  take nearly their 5 seconds each can keep a thread and a core busy for all of that
+  time. Set less if your host cannot have that.
 - `Limits(output_chars=...)` above the default needs more memory for patterns
-  too: raise `filters.GREP_MEMORY` with it.
+  too: raise `filters.GREP_MEMORY` with it. One call into C goes over at most one
+  output, so this is also what the event loop can have to wait for: about a tenth of
+  a second for a million characters. Below the default, more outputs are cut. The
+  first lines of a cut one that starts with `[` or `{` (`[INFO] ...` does) can be
+  shown, but not passed on, because it may be the start of a long JSON text.
+- `spill` is called from a thread. With `GraphRun`, end with `await render(run)`.
 - `ToolTraits(structured=True)` for a tool that gives structured content. If it is
   missing once (a hook changed the output), the text is not parsed in its place:
   a node that needs a value from it does not run.
@@ -131,10 +162,8 @@ wants to stop a graph and keep what there is.
 
 For a harness that cannot run a graph itself (Claude Code, Codex, Grok Build, ...)
 there is an MCP server with one tool, `run_graph`. It cannot call the harness's
-own tools. It brings its own, and they only read: `read`, `list`, `search` (needs
-ripgrep) and `git` (`log`, `show`, `diff`, `blame`, `status`, `ls-files` and
-`branch`, with a fixed list of flags). Commands are off until you allow them one by
-one.
+own tools. It brings its own, and they only read: `read`, `list` and `search`
+(needs ripgrep). Commands are off until you allow them one by one.
 
 ```bash
 pip install "graph-exec[mcp] @ git+https://github.com/ieepirzy/miragen#subdirectory=packages/graph-exec"
@@ -144,8 +173,29 @@ pip install "graph-exec[mcp] @ git+https://github.com/ieepirzy/miragen#subdirect
 {"mcpServers": {"graph-exec": {"command": "graph-exec-mcp", "args": ["--root", "/path/to/project"]}}}
 ```
 
-Install it outside the folders it reads. An agent that can change the server's own
-files, or its Python, decides what the next start does.
+"In the folders" below always means those the server reads. If the agent can write
+elsewhere too, above `--root` for example, that is for you to know.
+
+Before you switch it on:
+
+- **Install it outside the folders**: an agent that can change the server's own files,
+  or its Python, decides what the next start does. It does not start from there. A
+  root that has the installation in it, such as `~`, does not work: `pipx`, `uv tool`
+  and `pip install --user` all install below it.
+- Start it as `graph-exec-mcp`, not with `python -m` in the project, and keep the
+  project out of `PYTHONPATH`. It refuses to start if Python looks for modules in the
+  folders, but do not count on that: a file that was put there under the name of one of
+  its modules runs before the check, at every start, and can switch it off.
+- **Copy your harness's read rules into `refuse`** (see below). Secrets are recognised
+  by the names of files and folders only.
+- Set `time_limit_s` below what your harness gives an MCP call. A graph may take 600
+  seconds otherwise, and a node 120, or up to 600 if the model asks for it
+  (`timeout_s`). If the harness gives up first, or its HTTP connection drops, nobody
+  gets the result, and the programs may run on until that limit. Patterns that take
+  nearly their 5 seconds each can keep a thread and a core busy for as long.
+- What was too long for a result is kept, of what commands print as well as of files:
+  for seven days or longer, or until there is too much of it. Every server with the
+  same folders and refused names can read it (see "What it writes").
 
 **The harness sees one call.** Its permission rules, its hooks and its log see
 `run_graph` and the graph as text, never the calls inside. A rule like "do not
@@ -154,17 +204,11 @@ read `secrets/`" does not reach them. What is allowed is decided here:
 - Only files below the given folders, links followed first. Files and folders
   that usually hold secrets (`.env`, `*.pem`, `id_rsa*`, `.aws`, `.git`, ...) are
   refused by name; `REFUSED` in `graph_exec/local/paths.py` is the whole list. No
-  such list is complete, and what is in a file is not looked at. Copy your
-  harness's own read rules into `refuse`. `git show` and `git diff` leave these
-  files out too, and say which.
-- git never sees the repository's own settings, nor yours: they can name programs
-  that it then starts (filters, gpg, a file-system monitor, hooks). It works in a
-  private folder with settings of ours and copies of what says where the branches
-  are, so nothing is written or locked in the repository. A `.git`, or objects, that
-  lead out of the given folders are refused. The one exception is a linked worktree,
-  whose main repository names it.
-- A command runs only if you put it in the configuration file. That file, and the
-  log, cannot be in a folder the agent works in, nor lead through one by a link.
+  such list is complete, and what is in a file is not looked at. Upper and lower case
+  are the same, and so are the two ways to store an `ä`.
+- A command runs only if you put it in the configuration file. That file, the log
+  and the cache (see below) cannot be in the folders, nor lead through one by a
+  link: the server does not start then.
 - `log` gets a line when a call starts (the tool, its arguments) and one when it
   ends (how, and how long it took). While it cannot be written, nothing is run.
 
@@ -188,10 +232,21 @@ Before you allow a command:
   write in the repository can then run code here, as the user the server runs as.
   That code can read what this user can, refused files and the server's token
   included.
+- Its program is looked up once, when the server starts. If the `PATH` does not find
+  it, or finds it in the folders, the server does not start: the agent could put its
+  own program there. A project's `.venv/bin/pytest` is such a program: write that
+  path out if you mean it. What a command starts by itself is still found on the
+  server's `PATH`.
+- The model gets the whole `argv` in the tool's description. Put no secrets there.
 - An argument with `..` as a folder, or longer than 200 characters, is always
   refused. Anything else your patterns let through is passed on, absolute paths too.
+  `\d` and `\w` also take digits and letters of other scripts: `[0-9]` does not.
 - `read_only = true` lets a command run beside others, and keeps the tool marked as
-  one that only reads. Say it only of a command that changes nothing.
+  one that only reads. That is your word, nothing checks it: say it only of a command
+  that changes nothing. The others run one at a time, whichever graph they come from.
+- A model can send a graph again after a failure. The result says first which changes
+  were made, but nothing stops a second one. Do not allow a command that must never
+  run twice.
 
 `--http 127.0.0.1:8765` serves streamable HTTP at `/mcp` instead of stdio, for one
 user. It needs a token of 24 characters or more in `GRAPH_EXEC_TOKEN`
@@ -200,23 +255,22 @@ user. It needs a token of 24 characters or more in `GRAPH_EXEC_TOKEN`
 What it writes: the log, if you want one, and the outputs that were too long for a
 result, so that the model can read the rest. Those are in `~/.cache/graph-exec` (or
 `$XDG_CACHE_HOME`), a folder for each set of roots and refused names, for this user
-only. At most 256 MB in each; files older than seven days are deleted when a server
-starts or writes there, so they stay for longer if none does. While git runs there is
-its private folder, `graph-exec-git-...` in the temporary folder; it is gone after
-the call, unless the server itself was killed.
+only. Every server with the same set can read them, what a command printed included.
+At most 256 MB and 500 files in each, the oldest go first; files older than seven days are deleted when a server starts
+or writes there, so they stay for longer if none does. With `--root ~` the cache has
+to be somewhere else: set `XDG_CACHE_HOME`.
 
 Known limits:
 
 - ripgrep opens files by itself. If a file is replaced by a link at the moment it
   searches, the result can hold text from outside the folders. `read` and `list`
   cannot be led out like that.
-  git looks for links before it starts, and then opens files by itself as well.
 - A second name for a refused file (a hard link) is not recognised.
-- Because git does not run filters here, a file that Git LFS or another filter keeps
-  in another form can appear as changed. Your own list of ignored files
-  (`core.excludesFile`) does not count either.
-- git's own error messages are not passed on, because they can quote any file. The
-  model gets a short reason, sometimes only the exit code.
+- `search` leaves out what `.gitignore` and `.ignore` name, binary files, and names with
+  a line break. `list` shows them. For `search`, a `?` in `refuse` is up to six
+  characters: `id?.txt` also hides `id123.txt` from it.
+- The Turkish `ı` is not the same letter as `I`: `kılıç*` in `refuse` does not hold back
+  `KILIÇ.csv`. Write both.
 - At most four graphs run at the same time, and eight searches and commands for all
   of them together. The others wait, and their harness's time runs.
 - When the server is stopped or a call is cancelled, it ends what it started. It
@@ -227,26 +281,26 @@ Known limits:
 
 ### What it costs and saves
 
-The definition of `run_graph` is 532 tokens (561 with title and annotations; one more
+The definition of `run_graph` is 495 tokens (524 with title and annotations; one more
 line for each command). Counted with `o200k_base` on compact JSON; another
 provider's tokenizer gives other numbers.
 
 `benchmarks/orient.py` counts one scripted task, getting to know a repository:
-a listing, the start of two files, the log, the status, a search, and the start of
-the four files it found. Run on this repository:
+a listing, the start of two files, a search, and the start of the four files it
+found. Run on this repository:
 
 | | requests | definitions | written by the model | results | input sent, all requests |
 |---|---|---|---|---|---|
-| one call at a time | 11 | 290 | 184 | 2,447 | 17,082 |
-| side by side, then the reads | 3 | 290 | 184 | 2,447 | 4,804 |
-| one graph, nothing cut | 2 | 532 | 170 | 2,404 | 3,638 |
-| one graph, as shipped | 2 | 532 | 170 | 2,079 | 3,313 |
+| one call at a time | 9 | 216 | 150 | 2,233 | 12,327 |
+| side by side, then the reads | 3 | 216 | 150 | 2,233 | 4,086 |
+| one graph, nothing cut | 2 | 495 | 128 | 2,171 | 3,289 |
+| one graph, as shipped | 2 | 495 | 128 | 2,061 | 3,179 |
 
 No model took part. The numbers say what a graph saves **if** the model writes
 it, and correctly at the first attempt; how often models do was not measured.
 Input that a provider has cached costs less than these totals suggest. Compared
 with a model that already sends independent calls side by side, a graph saves
-one request here, not nine.
+one request here, not seven.
 
 ## Tests
 

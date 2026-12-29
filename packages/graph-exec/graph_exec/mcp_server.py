@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import signal
 import sys
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -36,7 +37,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from graph_exec import DirSpill, GraphError, GraphResult, Limits, __version__, help_text, input_schema
 from graph_exec.local.config import Config, ConfigError, load
-from graph_exec.local.paths import REFUSED
+from graph_exec.local.paths import REFUSED, Paths
 from graph_exec.local.tools import TOKEN_ENV, LocalTools
 from graph_exec.runner import run_graph
 
@@ -202,13 +203,30 @@ def build(config: Config) -> Service:
     roots = sorted(os.path.realpath(root) for root in config.roots)
     names = json.dumps([roots, sorted({*REFUSED, *config.refuse})])
     folder = cache / hashlib.sha256(names.encode()).hexdigest()[:16]
-    for old in cache.glob("*/"):
-        DirSpill(old, most_bytes=KEPT_BYTES).prune()
     try:
         tools = LocalTools(config, limits=limits, spill=folder)
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
+    # Files are deleted here: only in folders that a server like this one made.
+    if folder.is_symlink():
+        raise ConfigError(f"{folder} is a link; this server keeps outputs there and deletes old ones")
+    for old in cache.iterdir() if cache.is_dir() else ():
+        if re.fullmatch("[0-9a-f]{16}", old.name) and not old.is_symlink():
+            DirSpill(old, most_bytes=KEPT_BYTES).prune()
     return Service(tools, limits, DirSpill(folder, most_bytes=KEPT_BYTES))
+
+
+def _in_reach(paths: Paths) -> str:
+    """Why the agent could decide what the next start of this server does."""
+    for ours in (__file__, sys.executable, sys.argv[0]):
+        if os.path.lexists(ours) and paths.holds(Path(ours)):
+            return (f"this server runs from {ours}, in a folder it reads, so the agent could "
+                    "change it: install it outside")
+    for folder in sys.path:
+        if paths.holds(Path(folder).absolute() / "x"):
+            return (f"Python looks for modules in {Path(folder).absolute()}, a folder this server reads, so the agent "
+                    "could put its own there: take it out of PYTHONPATH, and start graph-exec-mcp, not python -m")
+    return ""
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -226,10 +244,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         if asked.root:
             config = Config(**{**vars(config), "roots": tuple(asked.root)})
         service = build(config)
-        if missing := [name for name in ("search", "git") if name not in service.tools.names]:
-            print(f"graph-exec-mcp: without {' and '.join(missing)}: rg (ripgrep) or git is not "
-                  "installed, or it is in a folder the agent works in, or the temporary folder is",
-                  file=sys.stderr)
+        if why := _in_reach(service.tools.paths):
+            raise ConfigError(why)
+        tools = service.tools
+        for what, why in (("without search", tools.no_search), ("without git", tools.no_git)):
+            if why:
+                print(f"graph-exec-mcp: {what}: {why}", file=sys.stderr)
         if asked.http:
             serve_http(service, asked.http)
         else:

@@ -48,7 +48,7 @@ def make(seed: int):
 
 async def run(graph, seed: int, **limits):
     world = World(seed)
-    result = render(await GraphRun(graph, world, Limits(**limits), graph_id="g").run())
+    result = await render(await GraphRun(graph, world, Limits(**limits), graph_id="g").run())
     return world, result
 
 
@@ -177,8 +177,7 @@ async def test_a_cancel_at_any_moment_leaves_nothing_running(seed):
     world = World(seed)
     run = GraphRun(graph, world)
     task = asyncio.create_task(run.run())
-    for _ in range(rng.randrange(40)):
-        await asyncio.sleep(0)
+    await asyncio.sleep(rng.randrange(40) / 4_000)
     if rng.random() < 0.5:
         run.cancel()
         await task
@@ -191,7 +190,7 @@ async def test_a_cancel_at_any_moment_leaves_nothing_running(seed):
     await asyncio.sleep(0)
     assert asyncio.all_tasks() == {asyncio.current_task()}
     assert len(world.calls) == calls
-    render(run)
+    await render(run)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -213,4 +212,4 @@ async def test_the_text_never_passes_its_limit(seed, tmp_path):
     assert len(result.text) <= most
     head = result.text.split("\n\n")[0]
     assert all(n.node.id in head for n in result.run.nodes)
-    assert result.text == render(result.run, spill).text
+    assert result.text == (await render(result.run, spill)).text

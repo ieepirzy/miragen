@@ -247,12 +247,12 @@ def build_envelope(
 
 def post_envelope(
     envelope: dict, *, daemon_url: str, token: str | None, timeout: float,
-    opener=None,
+    opener=None, failure: list[str] | None = None,
 ) -> dict | None:
     """POST one envelope; the daemon's JSON answer, or None when it could
     not be reached / refused (logged to stderr, never raised)."""
     return _post_json(EVENTS_PATH, envelope, daemon_url=daemon_url, token=token,
-                      timeout=timeout, opener=opener)
+                      timeout=timeout, opener=opener, failure=failure)
 
 
 def claim_recall(
@@ -268,7 +268,10 @@ def claim_recall(
 
 def _post_json(
     path: str, body: dict, *, daemon_url: str, token: str | None, timeout: float, opener=None,
+    failure: list[str] | None = None,
 ) -> dict | None:
+    """`failure` gets the kind of a failed call a person should hear about:
+    "refused" (the credential) or "unreachable"."""
     data = json.dumps(body).encode()
     headers = {"Content-Type": "application/json", "User-Agent": ADAPTER_VERSION}
     if token:
@@ -283,9 +286,13 @@ def _post_json(
     except urllib.error.HTTPError as exc:
         detail = exc.read()[:300].decode("utf-8", "replace") if exc.fp else ""
         print(f"miragen-hook: daemon answered {exc.code}: {detail}", file=sys.stderr)
+        if failure is not None and (exc.code in (401, 403) or exc.code >= 500):
+            failure.append("refused" if exc.code in (401, 403) else "unreachable")
         return None
     except Exception as exc:  # URLError, socket.timeout, ConnectionRefused…
         print(f"miragen-hook: daemon unreachable ({exc})", file=sys.stderr)
+        if failure is not None:
+            failure.append("unreachable")
         return None
     try:
         return json.loads(body) if body else {}
@@ -536,6 +543,46 @@ def clear_recall_marker(session_id: str, environ: dict | None = None) -> None:
     recall_marker_path(session_id, environ).unlink(missing_ok=True)
 
 
+# ── telling the person that saving fails ──────────────────────────────────────
+
+# stderr of a hook that exits 0 is not shown to anyone, so a session could go
+# unsaved for weeks. Shown by the harness to the person, not to the model.
+UNSAVED_NOTICE = {
+    "refused": (
+        "This session is not being saved to memory: the memory service refused the "
+        "sign-in. Check the token option of the miragen-memory plugin (or "
+        "MIRAGEND_TOKEN), then start a new session."
+    ),
+    "unreachable": (
+        "The memory service did not answer, so parts of this session may not be saved "
+        "to memory. Saving is tried again at every step."
+    ),
+}
+_NOTICE_EVENTS = ("SessionStart", "UserPromptSubmit")
+
+
+def _unsaved_marker(session_id: str, kind: str, environ: dict | None = None) -> Path:
+    name = hashlib.sha256(session_id.encode()).hexdigest()[:32]
+    return pending_dir(environ) / f"unsaved-{kind}-{name}"
+
+
+def unsaved_notice(
+    harness: str, event_name: str, session_id: str, kind: str, environ: dict | None = None,
+) -> dict | None:
+    """The harness output that tells the person, once per session and kind."""
+    if harness != "claude-code" or event_name not in _NOTICE_EVENTS:
+        return None
+    path = _unsaved_marker(session_id, kind, environ)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        return None
+    except OSError as exc:  # better told twice than never
+        print(f"miragen-hook: could not keep the notice marker ({exc})", file=sys.stderr)
+    return {"systemMessage": UNSAVED_NOTICE[kind]}
+
+
 def _claim_output(event_name: str, answer: dict | None) -> tuple[str | None, bool]:
     """(context to deliver, keep the marker?) for one claim answer."""
     if answer is None:
@@ -697,14 +744,20 @@ def _forward(
     if pid is None:
         pid = harness_pid(harness)
     envelope = build_envelope(harness, payload, event, environ=environ, pid=pid)
+    failure: list[str] = []
     answer = post_envelope(
         envelope, daemon_url=daemon_url, token=token,
-        timeout=timeout_for(event), opener=opener,
+        timeout=timeout_for(event), opener=opener, failure=failure,
     )
+    if event.original_event == "SessionEnd":
+        for kind in UNSAVED_NOTICE:
+            _unsaved_marker(event.session_id, kind, environ).unlink(missing_ok=True)
     if not answer and event.name == "input.received" and harness in ASYNC_RECALL_HARNESSES:
         # A new prompt supersedes any pending recall even when the daemon
         # cannot be reached: an old result must never land in this turn.
         clear_recall_marker(event.session_id, environ)
+    if failure:
+        return unsaved_notice(harness, event.original_event, event.session_id, failure[0], environ)
     if not answer:
         return None
     if answer_out is not None:

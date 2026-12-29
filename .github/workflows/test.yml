@@ -28,8 +28,15 @@ jobs:
 
       - name: Install
         run: |
-          pip install -e ./packages/grok-build-client
+          pip install -e ./packages/grok-build-client -e ./packages/graph-exec
           pip install -e ".[dev,claude-code]"
+
+      # The graph server's file search is ripgrep. Without it, the tests of what
+      # that search may show are skipped, and nobody notices.
+      - name: Install ripgrep
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ripgrep
 
       # Coverage is measured on every leg so the command stays identical
       # across the matrix; only 3.12's reports are published, because the
@@ -37,9 +44,9 @@ jobs:
       # differs between interpreters.
       - name: Test
         run: |
-          pytest packages/grok-build-client/tests tests \
+          pytest packages/grok-build-client/tests packages/graph-exec/tests tests \
             --junitxml=reports/junit.xml \
-            --cov=miragen --cov=grok_build_client \
+            --cov=miragen --cov=grok_build_client --cov=graph_exec \
             --cov-report=xml:reports/coverage.xml
 
       - name: Publish the reports the code-health lane consumes
@@ -92,10 +99,10 @@ jobs:
     # measured, so pinning changes no number here.
     uses: ieepirzy/mira-vitals/.github/workflows/measure.yml@97fe42fc57884a80689e856b84d68ea791013230
     with:
-      # Both packages, installed so pyright resolves their imports. Without
+      # All three packages, installed so pyright resolves their imports. Without
       # the project's own dependencies the error count is dominated by
       # unresolved imports and is not comparable with a run that has them.
-      project-install: "-e ./packages/grok-build-client -e .[dev]"
+      project-install: "-e ./packages/grok-build-client -e ./packages/graph-exec -e .[dev]"
       reports-artifact: test-reports-py312
       tests-python-version: "3.12"
       # Telemetry only for now: `miragen/` carries 6 ruff findings and the

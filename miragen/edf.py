@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Iterable
 from itertools import combinations
 from typing import Any, Literal, Optional
 
@@ -66,6 +67,12 @@ _TOOL_PRESETS: dict[str, dict[str, Any]] = {
         "flags": {"git": True, "github": True, "shell": True, "web_search": True, "runtime_discovery": True},
     },
 }
+
+
+def preset_flags(names: Iterable[str]) -> frozenset[str]:
+    """The tool flags (attribute names) that any of these presets turns on."""
+    return frozenset(flag for name in names if name in _TOOL_PRESETS
+                     for flag, on in _TOOL_PRESETS[name]["flags"].items() if on)
 
 
 # ── Errors ───────────────────────────────────────────────────────────────────
@@ -393,7 +400,7 @@ def validate_edf(document: Any) -> EnvironmentDefinition:
     except ValidationError as e:
         raise EDFValidationError([
             {"loc": ".".join(str(part) for part in err["loc"]), "message": err["msg"]}
-            for err in e.errors()
+            for err in e.errors(include_url=False, include_context=False, include_input=False)
         ]) from e
 
 

@@ -24,6 +24,10 @@ project stays a tool argument, since no claim names one. The run id
 (``orig``) and root principal (``obo``) are kept for audit and shown by
 ``bridge_status``; none of them widens anything.
 
+An agent may be admitted read-only instead: it then gets the tools that read
+the artifact store and no other (bridge_mcp.READ_ONLY_TOOLS). Which of the two
+it is comes from the bridge's settings, never from the token.
+
 Keys: fetched on first use, refetched every 5 minutes, and at most once a
 minute for an unknown ``kid``. A failed fetch keeps the last good set for at
 most an hour; after that every token is refused. Nothing here logs a token.
@@ -66,6 +70,7 @@ class RunTokenSettings:
     audience: str
     tenant: str
     agents: frozenset[str]  # agent principals admitted
+    read_only_agents: frozenset[str] = frozenset()  # admitted to the read-only tools only
 
 
 @dataclass(frozen=True)
@@ -76,10 +81,11 @@ class RunCaller:
     run_id: str | None  # run_intent_id
     originator: str | None  # orig, when the issuer sets it
     root: str | None  # obo, when the issuer sets it
+    read_only: bool = True  # from the settings; the verifier always states it
 
     def describe(self) -> dict[str, Any]:
         return {"kind": "run_token", "principal": self.principal, "run_id": self.run_id,
-                "originator": self.originator, "root": self.root}
+                "originator": self.originator, "root": self.root, "read_only": self.read_only}
 
 
 def _short(value: Any) -> str | None:
@@ -216,11 +222,13 @@ class RunTokenVerifier:
             return None
         if claims.get("tenant") != s.tenant or not self._principal.fullmatch(principal):
             return None
-        if principal not in s.agents:
+        if principal not in s.agents and principal not in s.read_only_agents:
             return None
         return RunCaller(
             principal=principal,
             run_id=_short(claims.get("run_intent_id")),
             originator=_short(claims.get("orig")),
             root=_short(claims.get("obo")),
+            # In both lists (the settings refuse it): the narrower one holds.
+            read_only=principal in s.read_only_agents,
         )

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import random
 import shutil
 import threading
 import time
+import unicodedata
 
 import pytest
 
@@ -75,7 +77,7 @@ async def test_what_is_not_read(tools, path, why):
 
 
 @pytest.mark.parametrize("name", [
-    ".env~", ".env.local", ".envrc", "prod.env", "x.pem", "x.pem.old", "x.pem~", "server.key", "server.key.bak",
+    ".env~", ".env.local", ".vault-token", ".envrc", "prod.env", "x.pem", "x.pem.old", "x.pem~", "server.key", "server.key.bak",
     "AuthKey.p8", "store.jks", "terraform.tfvars", "prod.auto.tfvars.json", "x.tfstate.backup",
     ".credentials.json", "auth.json", "application_default_credentials.json", "kubeconfig", "kubeconfig.yaml",
     "dev.kubeconfig", ".gitconfig", ".dockercfg", "mirror.git", "ID_RSA", ".\u017f\u017fh",
@@ -104,6 +106,47 @@ async def test_more_names_can_be_refused(world):
     for wrong in ("config/*.yaml", "[a]", "{a,b}", "a\\b", " ", ""):
         with pytest.raises(ValueError, match="one name"):
             Paths([world], refuse=[wrong])
+
+
+@needs_rg
+@pytest.mark.parametrize("form", ["NFC", "NFD"])
+async def test_a_refused_name_counts_in_every_way_it_can_be_written(world, form):
+    """A Mac keeps "ä" as an "a" and two dots."""
+    (world / "tyo\u0308ntekija\u0308t").mkdir()
+    names = ["tyo\u0308ntekija\u0308t/lista.csv", "TYÖNTEKIJÄT.csv", "Työntekijät", "maße.csv", "MASSE.csv", "MAẞE2.csv", "Клиенты",
+             "mäki", "ma\u0308ki", "m\u1ebfki", "ΛΌΓΟΣ", "λόγος", "λόγοσ"]
+    for name in names:
+        (world / name).write_text("salary 4711\n" * 100)
+    (world / "types.py").write_text("4711\n")
+    refuse = [unicodedata.normalize(form, name) for name in ("työ*", "maße*", "клиенты", "m?ki", "λόγοσ")]
+    tools = LocalTools(Config(roots=(world,), refuse=tuple(refuse)), limits=Limits(output_chars=60))
+    assert [(await call(tools, "read", path=name)).status for name in names] == ["denied"] * len(names)
+    assert not set(names) & set((await call(tools, "list", depth=5)).text.replace("/", "\n").split("\n"))
+    # As much for a right guess as for a wrong one, and other names are found.
+    for guess, found in (("salary 4711", ""), ("salary 4712", ""), ("^4711", "types.py:1:4711")):
+        result = await call(tools, "search", pattern=guess)
+        assert (result.status, result.text, result.cut) == ("ok", found, False)
+
+
+@needs_rg
+async def test_what_ripgrep_still_finds_in_a_refused_file_is_dropped(world):
+    (world / ".\u017f\u017fh").mkdir()  # the same as ".ssh" to us, and not to ripgrep
+    (world / ".\u017f\u017fh/key").write_text("hunter2\n")
+    for more in ({}, {"files": True}):
+        assert (await call(LocalTools(Config(roots=(world,))), "search", pattern="hunter2", **more)).text == ""
+
+
+@needs_rg
+async def test_a_line_break_in_a_name_does_not_hide_the_refused_folder_before_it(world):
+    folder = world / "\u212aeys"  # the Kelvin sign is a "k" to us, and not to ripgrep
+    folder.mkdir()
+    for file in (folder / "a\nb.csv", world / "c\nd.csv", world / "found.csv"):
+        file.write_text("PIN=4711\n")
+    tools = LocalTools(Config(roots=(world,), refuse=("keys",)))
+    assert (await call(tools, "read", path="\u212aeys/a\nb.csv")).status == "failed"
+    assert (await call(tools, "search", pattern="4711")).text == "found.csv:1:PIN=4711"
+    for more in ({"files": True}, {"files": True, "glob": "*.csv"}):
+        assert (await call(tools, "search", pattern="4711", **more)).text == "found.csv"
 
 
 async def test_a_file_that_becomes_a_link_after_the_check_is_not_followed(world):
@@ -234,20 +277,23 @@ def test_globs_fit_as_if_every_way_was_tried():
     assert seen == {True, False}
 
 
-async def test_work_in_a_thread_has_ended_before_a_cancellation_goes_on():
+async def test_work_in_a_thread_has_ended_before_a_cancellation_goes_on(caplog):
     began, ended = threading.Event(), []
 
     def work(stop):
         began.set()
         stop.wait(10)
         ended.append(True)
+        raise OSError("gone")
 
     task = asyncio.create_task(files.in_thread(work))
     await asyncio.to_thread(began.wait)
     task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert ended == [True]
+    await asyncio.wait({task})
+    assert task.cancelled()
+    del task
+    gc.collect()  # asyncio logs an error that nobody looked at when it is gone
+    assert ended == [True] and not caplog.records
 
 
 @needs_rg
@@ -290,10 +336,14 @@ async def test_a_ripgrep_from_the_project_is_not_run(world, tmp_path, monkeypatc
     (world / "bin").mkdir()
     (world / "bin/rg").write_text(f"#!/bin/sh\ntouch {tmp_path}/ran\n")
     (world / "bin/rg").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{world}/bin:{os.environ['PATH']}")
-    tools = LocalTools(Config(roots=(world,)))
-    assert "search" not in tools.names
-    assert (await call(tools, "search", pattern="x")).status == "denied" and not (tmp_path / "ran").exists()
+    monkeypatch.chdir(world)
+    for folder in (f"{world}/bin", "bin", "", "src/../bin"):
+        monkeypatch.setenv("PATH", f"{folder}:{os.environ['PATH']}")
+        if not folder:
+            (world / "rg").symlink_to("bin/rg")
+        tools = LocalTools(Config(roots=(world,)))
+        assert "search" not in tools.names and str(world) in tools.no_search
+        assert (await call(tools, "search", pattern="x")).status == "denied" and not (tmp_path / "ran").exists()
     assert "search" in LocalTools(Config(roots=(world / "src",))).names  # not its folder
 
 
@@ -309,7 +359,7 @@ async def test_all_graphs_together_run_only_so_many_programs(world, monkeypatch)
         return procs.Done(0, "", "", False)
 
     monkeypatch.setattr(procs, "run", run)
-    commands = (Command("look", ("x",), read_only=True),)
+    commands = (Command("look", ("true",), read_only=True),)
     tools = LocalTools(Config(roots=(world,), commands=commands), limits=Limits(max_parallel=3))
     graph = {"nodes": [{"id": f"n{i}", "tool": "look"} for i in range(5)]}
     results = await asyncio.gather(*(run_graph(graph, tools, Limits(max_parallel=3)) for _ in range(4)))
@@ -332,9 +382,35 @@ async def test_nothing_the_model_writes_is_a_flag_for_ripgrep(tools, world, tmp_
 
 
 @needs_rg
+async def test_search_does_not_wait_at_a_pipe(tools, world):
+    os.mkfifo(world / "pipe")
+    result = await asyncio.wait_for(call(tools, "search", pattern="x", path="pipe"), 10)
+    assert (result.status, result.reason) == ("failed", "pipe is not a regular file")
+    assert (await asyncio.wait_for(call(tools, "search", pattern="notes"), 10)).text == "notes.md:1:notes"
+
+
+async def test_long_lists_do_not_hold_up_a_read(tools, monkeypatch):
+    def walk(paths, place, depth, stop):
+        stop.wait(50)
+        yield from ()
+
+    monkeypatch.setattr(files, "_walk", walk)
+    lists = [asyncio.create_task(call(tools, "list")) for _ in range(20)]
+    await asyncio.sleep(0.05)
+    assert (await asyncio.wait_for(call(tools, "read", path="notes.md"), 10)).status == "ok"
+    began = time.monotonic()
+    for some in (lists[4:], lists[:4]):  # those that have no thread yet do not wait for one
+        for task in some:
+            task.cancel()
+        await asyncio.wait(some)
+    assert time.monotonic() - began < 10
+
+
+@needs_rg
 async def test_search_says_what_is_wrong_with_a_pattern(tools):
     result = await call(tools, "search", pattern="(")
     assert result.status == "failed" and "unclosed group" in result.reason
+    assert "cannot have a NUL" in (await call(tools, "search", pattern="x", glob="a\0b")).reason
 
 
 async def test_kept_outputs_can_be_read_again(tools, tmp_path):

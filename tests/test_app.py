@@ -1,4 +1,7 @@
 import asyncio
+import contextlib
+import dataclasses
+import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -6,10 +9,17 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from httpx import AsyncClient, ASGITransport
+from pydantic_ai import Agent
+from pydantic_ai.messages import (
+    ModelMessagesTypeAdapter, ModelResponse, TextPart, UserPromptPart,
+)
+from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 app_module = sys.modules["miragen.app"]
 from miragen.app import app, _handle_on_complete, _load_file_secrets
-from miragen.models import AgentProfile, OnComplete
+from miragen.load import load_profile
+from miragen.models import AgentProfile, LoadedHistory, OnComplete, RunUsage
+from miragen.runs import RunStore
 
 
 def _make_profile(**kw):
@@ -252,6 +262,70 @@ class TestRunStreamRunRecords:
         assert "X-Miragen-Run-Id" not in resp.headers
 
 
+def _last_prompt(messages):
+    """Without the time the app puts before it."""
+    return [part.content for message in messages for part in message.parts
+            if isinstance(part, UserPromptPart)][-1].splitlines()[-1]
+
+
+async def _text_then_a_tool_call(messages, info):
+    """A stream PydanticAI ends at the text, answering the call with a
+    request of its own ("Tool not executed")."""
+    yield _last_prompt(messages)
+    yield {1: DeltaToolCall(name="look", json_args="{}", tool_call_id="c1")}
+
+
+def look() -> str:
+    return "seen"
+
+
+class TestTheProfileOfARun:
+    @pytest.fixture
+    async def started(self, tmp_path, monkeypatch):
+        """Loads a profile and starts a run in one of the five ways."""
+        monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
+        app_module._run_store = RunStore(root=tmp_path / "runs")
+        app_module._agent = Agent(FunctionModel(
+            lambda messages, info: ModelResponse(parts=[TextPart("ok")]),
+            stream_function=_text_then_a_tool_call))
+        app_module._agent.tool_plain(look)
+
+        def use(model):
+            path = tmp_path / "agent.yaml"
+            path.write_text(f"name: a\nmode: interactive\ntriggers: [{{type: http}}]\n"
+                            f"spec: {{model: '{model}', instructions: hi}}\n")
+            app_module._profile = load_profile(path)
+            return app_module._profile
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            async def start(way):
+                before = {r.run_id for r in app_module._run_store._iter_records()}
+                if way == "scheduled":
+                    await app_module.run_agent_cron("hi")
+                else:
+                    body = {"prompt": "hi"} | (
+                        {"idempotency_key": str(len(before))} if way == "/runs" else {})
+                    assert (await c.post(way, json=body)).is_success
+                while True:
+                    [run] = [r for r in app_module._run_store._iter_records()
+                             if r.run_id not in before]
+                    if run.status != "running":
+                        return run
+                    await asyncio.sleep(0.01)
+            yield use, start
+
+    @pytest.mark.parametrize("way", ["/run", "/run/async", "/run/stream", "/runs", "scheduled"])
+    async def test_is_recorded_however_it_starts(self, started, way):
+        use, start = started
+        first = use("test:one")
+        before = await start(way)
+        second = use("test:two")
+        after = await start(way)
+        assert [(r.model, r.profile_canonical_sha256) for r in (before, after)] == [
+            ("test:one", first.canonical_sha256), ("test:two", second.canonical_sha256)]
+        assert first.canonical_sha256 != second.canonical_sha256
+
+
 class TestHistorySidecar:
     async def test_run_with_history_appends_sidecar_line(
         self, profile, mock_agent_with_usage, tmp_path, monkeypatch
@@ -299,6 +373,117 @@ class TestHistorySidecar:
         entry = _json.loads(sidecar.read_text().strip().splitlines()[0])
         assert entry["run_id"] == resp.headers["X-Miragen-Run-Id"]
 
+    # Two messages a turn, or three: each cap drops some, and the second still
+    # leaves a joined request.
+    @pytest.mark.parametrize(("route", "cap"), [("/run", 3), ("/run/stream", 4)])
+    async def test_every_stored_message_leads_to_its_run(
+        self, profile, tmp_path, monkeypatch, route, cap
+    ):
+        """Also after old messages were dropped, and after PydanticAI joined
+        the end of one turn with the input of the next."""
+        monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
+        app_module._profile = profile.model_copy(update={"history_max_messages": cap})
+        app_module._run_store = RunStore(root=tmp_path / "runs")
+        app_module._agent = Agent(FunctionModel(
+            lambda messages, info: ModelResponse(parts=[TextPart(_last_prompt(messages))]),
+            stream_function=_text_then_a_tool_call))
+        app_module._agent.tool_plain(look)
+
+        run_of = {}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            for prompt in ("one", "two", "three", "four"):
+                resp = await c.post(route, json={"prompt": prompt, "use_history": True})
+                run_of[prompt] = resp.headers.get("X-Miragen-Run-Id") or resp.json()["run_id"]
+
+        lines = (tmp_path / "default.runs.jsonl").read_text().splitlines()
+        links = {e["messages_run_id"]: e["run_id"] for e in map(json.loads, lines)}
+        assert list(links.values()) == list(run_of.values())
+        messages = ModelMessagesTypeAdapter.validate_json((tmp_path / "default.json").read_bytes())
+        answers = {m.parts[0].content: links[m.run_id] for m in messages
+                   if isinstance(m, ModelResponse)}
+        assert answers == {p: run_of[p] for p in answers} and "four" in answers
+        assert not any(part.content.endswith("\none") for m in messages for part in m.parts
+                       if isinstance(part, UserPromptPart))
+        joined = [i for i, m in enumerate(messages) if m.run_id is None]
+        assert bool(joined) == (route == "/run/stream")
+        for i in joined:
+            assert _last_prompt(messages[:i + 1]) == messages[i + 1].parts[0].content
+
+    async def test_the_line_is_written_before_the_history(self, tmp_path, monkeypatch):
+        """A crash in between leaves a line too many, not messages of no known run."""
+        monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
+        (tmp_path / "default.json").mkdir()  # the history cannot be written
+        with pytest.raises(OSError):
+            app_module._save_history_messages("default", [], "r1")
+        assert json.loads((tmp_path / "default.runs.jsonl").read_text())["run_id"] == "r1"
+
+    @pytest.mark.parametrize("before", ["", '{"run_id": "a"}\n', '{"run_id": "b", "sav'])
+    def test_a_line_cut_short_does_not_swallow_the_next(self, tmp_path, monkeypatch, before):
+        monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
+        sidecar = tmp_path / "default.runs.jsonl"
+        sidecar.write_text(before)
+        app_module._append_history_sidecar("default", "r1", [])
+        app_module._append_history_sidecar("default", "r2", [])
+        lines = sidecar.read_text().splitlines()
+        assert lines[:-2] == before.splitlines()
+        assert [json.loads(line)["run_id"] for line in lines[-2:]] == ["r1", "r2"]
+
+    @pytest.mark.parametrize("route", ["/run", "/run/stream"])
+    async def test_a_run_notes_which_turn_it_continued_from(
+        self, profile, tmp_path, monkeypatch, route
+    ):
+        """Also one that fails, which saves no history."""
+        monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
+        app_module._profile = profile.model_copy(update={"history_max_messages": 3})
+        store = app_module._run_store = RunStore(root=tmp_path / "runs")
+
+        noted = []  # on disk, while the run is going on
+
+        def answer(messages, info):
+            noted.extend(r.loaded_history is not None for r in store._iter_records()
+                         if r.status == "running")
+            if _last_prompt(messages) == "fails":
+                raise RuntimeError("boom")
+            return ModelResponse(parts=[TextPart("ok")])
+
+        async def stream(messages, info):
+            yield answer(messages, info).parts[0].content
+
+        app_module._agent = Agent(FunctionModel(answer, stream_function=stream))
+        transport = ASGITransport(app=app, raise_app_exceptions=False)
+        async with AsyncClient(transport=transport, base_url="http://test") as c:
+            for prompt in ("one", "two", "alone", "fails"):
+                with contextlib.suppress(RuntimeError):
+                    await c.post(route, json={"prompt": prompt, "use_history": prompt != "alone"})
+        assert noted == [True, True, False, True]
+        records = {r.prompt.splitlines()[-1]: r for r in store._iter_records()}
+        one, two = (json.loads(line)["messages_run_id"] for line in
+                    (tmp_path / "default.runs.jsonl").read_text().splitlines())
+        assert records["one"].loaded_history == LoadedHistory(messages_run_id=None, message_count=0)
+        assert records["two"].loaded_history == LoadedHistory(messages_run_id=one, message_count=2)
+        assert records["fails"].status == "failed"
+        assert records["fails"].loaded_history == LoadedHistory(
+            messages_run_id=two, message_count=3)
+        assert records["alone"].loaded_history is None
+
+    async def test_a_note_that_fails_never_costs_the_history(self, profile, tmp_path, monkeypatch):
+        monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
+        app_module._profile = profile
+        store = app_module._run_store = RunStore(root=tmp_path / "runs")
+        given = []
+
+        def answer(messages, info):
+            given.append(len(messages))
+            return ModelResponse(parts=[TextPart("ok")])
+
+        app_module._agent = Agent(FunctionModel(answer))
+        monkeypatch.setattr(store, "save", MagicMock(side_effect=ValueError("no")))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            for prompt in ("one", "two"):
+                await c.post("/run", json={"prompt": prompt, "use_history": True})
+        assert store.save.call_count == 2
+        assert given == [1, 3]
+
     async def test_sidecar_failure_never_fails_the_run(
         self, profile, mock_agent_with_usage, tmp_path, monkeypatch
     ):
@@ -338,7 +523,8 @@ class TestHistoryEndpoint:
         resp = await client.get("/history")
 
         assert resp.status_code == 200
-        assert resp.json() == {"message_count": 0, "messages": [], "run_id": None}
+        assert resp.json() == {
+            "message_count": 0, "messages": [], "run_id": None, "from_start": None}
 
     async def test_returns_newest_limit_messages(self, client, tmp_path, monkeypatch):
         history_path = tmp_path / "default.json"
@@ -391,6 +577,25 @@ class TestHistoryEndpoint:
         assert data["message_count"] == 4
         assert data["run_id"] == "run-b"
         assert [m["role"] for m in data["messages"]] == ["user", "assistant", "user", "assistant"]
+
+    async def test_a_run_whose_messages_are_not_there_returns_404(
+        self, client, tmp_path, monkeypatch
+    ):
+        """Its line was written and its messages were not, or they are gone since."""
+        monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
+        saved = self._messages(2)
+        for message, run in zip(saved, "aabb", strict=True):
+            message.run_id = f"messages-{run}"
+        app_module._save_history_messages("default", saved[:2], "run-a")
+        app_module._save_history_messages("default", saved, "run-b")
+        app_module._append_history_sidecar("default", "run-c", saved + [
+            dataclasses.replace(message, run_id="messages-c") for message in self._messages(1)])
+
+        status = {}
+        for run_id in ("run-a", "run-b", "run-c"):
+            resp = await client.get("/history", params={"run_id": run_id})
+            status[run_id] = (resp.status_code, resp.json().get("message_count"))
+        assert status == {"run-a": (200, 2), "run-b": (200, 4), "run-c": (404, None)}
 
     async def test_unknown_run_id_returns_404(self, client, tmp_path, monkeypatch):
         monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path)
@@ -1051,6 +1256,28 @@ class TestBudgetGuardrails:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
             resp = await c.post("/run", json={"prompt": "hi"})
         assert resp.status_code == 200  # 50 uncached + 950 x 0.02 = 69 < 100
+
+    async def test_a_new_model_does_not_weigh_the_earlier_runs_of_the_day_again(self, tmp_path):
+        from miragen import model_rates
+        from miragen.model_rates import StaticRatesSource, parse_rates_document
+
+        model_rates.configure(StaticRatesSource(parse_rates_document({"models": {
+            "anthropic:cheap": {"input": "1", "cached_input": "0.02", "output": "5"},
+            "anthropic:dear": {"input": "1", "cached_input": "0.5", "output": "5"}}})))
+        app_module._run_store = self._seed_cache_heavy(tmp_path)  # from before it was recorded
+        app_module._agent = MagicMock(run=AsyncMock(return_value=_mock_run_result()))
+        used = {}
+        for model in ("cheap", "dear"):
+            app_module._profile = _make_profile(
+                limits={"tokens_per_day": 10_000},
+                spec={"model": f"anthropic:{model}", "instructions": "Test."})
+            run = app_module._start_run(agent_name="a", trigger="http", prompt="p")
+            app_module._finish_run(run, status="succeeded", usage=RunUsage(
+                requests=1, input_tokens=1000, cached_input_tokens=950, output_tokens=0))
+            used[model] = app_module._daily_budget()[0]
+        cheap, dear = 50 + 19, 50 + 475
+        # Only the run that names no model goes along with the profile.
+        assert used == {"cheap": cheap + cheap, "dear": dear + cheap + dear}
 
     async def test_run_succeeds_when_under_budget(self, profile_with_daily_limit, tmp_path):
         store = self._seed_usage(tmp_path, started_at=self._midnight_utc(), input_tokens=10, output_tokens=5)
