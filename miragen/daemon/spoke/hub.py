@@ -199,6 +199,7 @@ class Observation:
 class OpenRun:
     """A run the hub expects this spoke to relay, and how far it has it."""
 
+    organization_id: UUID
     run_intent_id: UUID
     intent_id: UUID
     agent_run_id: str
@@ -371,6 +372,7 @@ class HubClient:
         for item in body.get("runs") or []:
             try:
                 runs.append(OpenRun(
+                    organization_id=UUID(item["organization_id"]),
                     run_intent_id=UUID(item["run_intent_id"]),
                     intent_id=UUID(item["intent_id"]),
                     agent_run_id=str(item["run_id"]),

@@ -721,11 +721,18 @@ class KubernetesWorkloadDriver:
             pods, _ = _by_job(pods, self._get(namespace, "jobs", name))
         return pods
 
-    def internal_token(self, namespace: str, name: str, workload_class: str) -> str | None:
+    def internal_token(self, namespace: str, name: str, workload_class: str, *,
+                       label: tuple[str, str] | None = None) -> str | None:
         """The agent API guard the spoke set, read back from the unit's own
-        spec, so a restarted spoke can still reach agents it started."""
+        spec, so a restarted spoke can still reach agents it started. None if
+        the unit has another value for the `label` (key, value)."""
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
-        return self.token_of(self._get(namespace, kind, name))
+        unit = self._get(namespace, kind, name)
+        if unit is not None and label is not None:
+            key, value = label
+            if (unit["metadata"].get("labels") or {}).get(key, value) != value:
+                return None
+        return self.token_of(unit)
 
     @staticmethod
     def token_of(unit: dict | None) -> str | None:

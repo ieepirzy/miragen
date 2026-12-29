@@ -751,7 +751,7 @@ def test_a_kept_page_is_dropped_when_the_hub_names_another_position():
     world, _, _ = _fleet(1)
     (run,) = world.spoke.runs.values()
     run.page, run.after = {"events": [{"seq": 8}]}, 7
-    world.spoke._adopt_run(OpenRun(run.run_intent_id, run.intent_id, run.agent_run_id, 3))
+    world.spoke._adopt_run(OpenRun(TENANT, run.run_intent_id, run.intent_id, run.agent_run_id, 3))
     assert (run.after, run.page) == (3, None)
 
 

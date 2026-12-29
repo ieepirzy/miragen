@@ -90,7 +90,7 @@ import socket
 import time
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -292,6 +292,7 @@ class TrackedWorkload:
 
 @dataclass
 class TrackedRun:
+    organization_id: UUID
     run_intent_id: UUID
     intent_id: UUID
     agent_run_id: str
@@ -327,6 +328,7 @@ class PendingTurnResult:
     """A dispatched `turn` or `answer` whose record goes to the hub once the
     turn has finished."""
 
+    organization_id: UUID
     delivery_id: UUID
     intent_id: UUID
     instance: str
@@ -347,14 +349,24 @@ class Deletion:
     reason: str | None = None    # and why it takes long, as last reported
     ended: bool = False          # nothing is left; the next offer reports it
 
+    @property
+    def organization_id(self) -> UUID:
+        return self.intent.organization_id
+
 
 @dataclass
 class PodWait:
     """A generation left for its next offer, because an earlier one may still
     run, and whether the hub was told why."""
 
+    organization_id: UUID
     generation: int
     told: bool = False
+
+
+# What the spoke keeps by intent. An intent is one organization's, so what is
+# another's is not what an item of the hub is about, whatever its intent says.
+_Kept = TypeVar("_Kept", TrackedWorkload, Deletion, PodWait)
 
 
 @dataclass(frozen=True)
@@ -413,7 +425,8 @@ class Spoke:
     runs: dict[str, TrackedRun] = field(default_factory=dict)
     pending_settles: dict[UUID, PendingSettle] = field(default_factory=dict)
     pending_results: dict[UUID, PendingTurnResult] = field(default_factory=dict)
-    pending_acks: dict[UUID, ClaimedIntent] = field(default_factory=dict)
+    # By organization and intent.
+    pending_acks: dict[tuple[UUID, UUID], ClaimedIntent] = field(default_factory=dict)
     deletions: dict[UUID, Deletion] = field(default_factory=dict)
     monotonic: Callable[[], float] = time.monotonic
     _next_resync: float = 0.0
@@ -560,10 +573,11 @@ class Spoke:
                            exc, self.config.heartbeat_seconds)
 
     def _adopt_run(self, open_run: OpenRun) -> None:
-        key = f"{open_run.intent_id}/{open_run.agent_run_id}"
+        key = _run_key(open_run, open_run.agent_run_id)
         run = self.runs.get(key)
         if run is None:
             self.runs[key] = TrackedRun(
+                organization_id=open_run.organization_id,
                 run_intent_id=open_run.run_intent_id,
                 intent_id=open_run.intent_id,
                 agent_run_id=open_run.agent_run_id,
@@ -572,6 +586,24 @@ class Spoke:
         elif run.after != open_run.last_event_sequence:
             run.after = open_run.last_event_sequence
             run.page, run.caught_up, run.stopped = None, False, None
+
+    @staticmethod
+    def _own(kept: Mapping[UUID, _Kept],
+             item: ClaimedIntent | ClaimedDelivery | TrackedRun | PendingTurnResult,
+             ) -> _Kept | None:
+        """What the spoke keeps for the item's intent, if it is the item's
+        organization's."""
+        found = kept.get(item.intent_id)
+        return found if found is not None and found.organization_id == item.organization_id \
+            else None
+
+    def _token(self, tracked: TrackedWorkload) -> str | None:
+        """What the workload's agent asks for before it answers. None when
+        there is no such unit, or when it carries another organization's
+        label: nothing is sent there."""
+        return self.driver.internal_token(
+            tracked.namespace, tracked.name, tracked.workload_class,
+            label=(ORGANIZATION_LABEL, tracked.organization_id.hex))
 
     # -- agents' time -----------------------------------------------------------
 
@@ -824,37 +856,40 @@ class Spoke:
     def _ack(self, intent: ClaimedIntent) -> bool:
         """Acknowledge, or keep it to retry: the hub's ack is idempotent, and
         a lost 204 must not strand a workload that is already applied."""
+        key = (intent.organization_id, intent.intent_id)
         try:
             self.hub.acknowledge(intent)
-            self.pending_acks.pop(intent.intent_id, None)
-            self.deletions.pop(intent.intent_id, None)
-            self.pod_waits.pop(intent.intent_id, None)
-            tracked = self.workloads.get(intent.intent_id)
+            self.pending_acks.pop(key, None)
+            if self._own(self.deletions, intent) is not None:
+                del self.deletions[intent.intent_id]
+            if self._own(self.pod_waits, intent) is not None:
+                del self.pod_waits[intent.intent_id]
+            tracked = self._own(self.workloads, intent)
             if tracked is not None and tracked.generation == intent.generation:
                 tracked.acked = True
             return True
         except LeaseLost:
             # A newer generation took the lease; the hub offers that one next.
-            self.pending_acks.pop(intent.intent_id, None)
+            self.pending_acks.pop(key, None)
             logger.info("lease lost on intent %s generation %s", intent.intent_id,
                         intent.generation)
             return False
         except HubUnavailable:
-            self.pending_acks[intent.intent_id] = intent
+            self.pending_acks[key] = intent
             raise
 
     def retry_acks(self) -> None:
-        for intent in list(self.pending_acks.values()):
+        for key, intent in list(self.pending_acks.items()):
             try:
                 self._ack(intent)
             except HubRefused as exc:
                 if exc.status_code not in _ITEM_REFUSALS:
                     raise
-                self.pending_acks.pop(intent.intent_id, None)
+                self.pending_acks.pop(key, None)
             except HubUnavailable:
                 raise
             except Exception:  # noqa: BLE001 - one item's, whatever it is
-                self.pending_acks.pop(intent.intent_id, None)
+                self.pending_acks.pop(key, None)
                 self._unforeseen("ack", intent.intent_id)
 
     def _labels(self, intent: ClaimedIntent, *, running: bool) -> dict[str, str] | str:
@@ -882,10 +917,10 @@ class Spoke:
     def _not_theirs(self, intent: ClaimedIntent, found: Found) -> str | None:
         """Why the intent's organization may not touch what was found, None
         when it may: a mistake of the hub must not reach what is another
-        organization's. One that is served may have whatever does not carry
-        another's label. Of one that is not, everything must carry its own.
-        When nothing is left, what was found before counts: an end takes
-        several looks."""
+        organization's, in the cluster or in what the spoke keeps. One that is
+        served may have whatever does not carry another's label. Of one that is
+        not, everything must carry its own. When nothing is left, what was
+        found before counts: an end takes several looks."""
         own, labels = intent.organization_id.hex, found.label(ORGANIZATION_LABEL)
         served = self.config.serves(intent.namespace, intent.organization_id)
         wrong = {what: label for what, label in labels.items()
@@ -894,17 +929,23 @@ class Spoke:
             logger.warning("intent %s is for organization %s, but the cluster has %s",
                            intent.intent_id, own, ", ".join(
                                f"{what} ({label or 'no label'})" for what, label in wrong.items()))
-        if served:
             return ("what is there under the workload's name carries another"
-                    " organization's label") if wrong else None
+                    " organization's label") if served else (
+                    "this namespace does not serve the intent's organization, and what is there"
+                    " under the workload's name lacks its label")
+        if any(intent.intent_id in kept and self._own(kept, intent) is None
+               for kept in (self.workloads, self.deletions)):
+            logger.warning("intent %s is for organization %s, but this spoke runs or deletes its"
+                           " workload for another one", intent.intent_id, own)
+            return "this spoke runs or deletes the workload for another organization"
+        if served:
+            return None
         workload = (intent.namespace, intent.organization_id, intent.intent_id)
-        if labels and not wrong:
+        if labels:
             self._theirs.add(workload)
-        if wrong or workload not in self._theirs:
-            return "this namespace does not serve the intent's organization, and " + (
-                "what is there under the workload's name lacks its label" if wrong
-                else "nothing is there under the workload's name to show whose it is")
-        return None
+        return None if workload in self._theirs else (
+            "this namespace does not serve the intent's organization, and nothing is there"
+            " under the workload's name to show whose it is")
 
     def _apply_failed(self, intent: ClaimedIntent, reason: str) -> None:
         """Not acknowledged: the hub offers this generation again when the
@@ -946,9 +987,9 @@ class Spoke:
         as proof that none does, so this one is neither. By the next offer
         nearly every pod is gone. One that is not may stay for good, as on a
         lost node: the hub is told why nothing happens, once."""
-        wait = self.pod_waits.get(intent.intent_id)
+        wait = self._own(self.pod_waits, intent)
         if wait is None or wait.generation != intent.generation:
-            self.pod_waits[intent.intent_id] = PodWait(intent.generation)
+            self.pod_waits[intent.intent_id] = PodWait(intent.organization_id, intent.generation)
         elif not wait.told:
             self._apply_failed(intent, reason)
             wait.told = True
@@ -1004,9 +1045,8 @@ class Spoke:
         else:
             reason = self.config.allows_ending(intent.namespace, intent.workload_class)
         name = workload_name(intent.intent_id)
-        deletion = self.deletions.get(intent.intent_id)
-        if reason is None and deletion is not None and intent.desired_state == "deleted" and (
-                deletion.intent.organization_id == intent.organization_id):
+        deletion = self._own(self.deletions, intent)
+        if reason is None and deletion is not None and intent.desired_state == "deleted":
             deletion.intent = intent  # offered again: under its new lease
             self._carry_on(deletion, offered=True)
             return
@@ -1338,8 +1378,11 @@ class Spoke:
             self._settle(delivery, "rejected",
                          "refused: a launch is never forwarded without its credentials")
             return
-        tracked = self.workloads.get(delivery.intent_id)
+        tracked = self._own(self.workloads, delivery)
         if tracked is None:
+            if delivery.intent_id in self.workloads:
+                logger.warning("delivery %s is for organization %s, but the workload of its intent"
+                               " is another one's", delivery.delivery_id, delivery.organization_id)
             self._settle(delivery, "rejected", "no workload for this intent on this spoke")
             return
         works = delivery.kind in (*_TURN_KINDS, "resume")
@@ -1350,8 +1393,7 @@ class Spoke:
                                                  tracked.workload_class, delivery.generation)
         else:
             endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
-        token = self.driver.internal_token(tracked.namespace, tracked.name,
-                                           tracked.workload_class)
+        token = self._token(tracked)
         if endpoint is None or token is None:
             if delivery.at_most_once:
                 self._settle(delivery, "rejected", "the agent is not running; not forwarded")
@@ -1404,6 +1446,7 @@ class Spoke:
             # Dispatched now; its record goes up when the turn has finished.
             instance, turn_id = forwarded.turn
             self.pending_results[delivery.delivery_id] = PendingTurnResult(
+                organization_id=delivery.organization_id,
                 delivery_id=delivery.delivery_id, intent_id=delivery.intent_id,
                 instance=instance, turn_id=turn_id)
         if delivery.at_most_once:
@@ -1417,7 +1460,7 @@ class Spoke:
         resolver. Settled `accepted` with the outcome either way; `rejected`
         only when the delivery itself is unusable."""
         payload = delivery.payload
-        tracked = self.workloads.get(delivery.intent_id)
+        tracked = self._own(self.workloads, delivery)
         # The tracked workload's namespace when there is one; otherwise the
         # one the hub names, only if this spoke serves it for that tenant.
         namespace = tracked.namespace if tracked is not None else payload.get("namespace")
@@ -1560,8 +1603,8 @@ class Spoke:
     def _track_run(self, delivery: ClaimedDelivery, agent_run_id: str) -> None:
         if delivery.run_intent_id is None or not agent_run_id:
             return
-        key = f"{delivery.intent_id}/{agent_run_id}"
-        self.runs.setdefault(key, TrackedRun(
+        self.runs.setdefault(_run_key(delivery, agent_run_id), TrackedRun(
+            organization_id=delivery.organization_id,
             run_intent_id=delivery.run_intent_id,
             intent_id=delivery.intent_id,
             agent_run_id=agent_run_id,
@@ -1571,13 +1614,12 @@ class Spoke:
 
     def _pump(self, key: str, run: TrackedRun) -> bool:
         """Relay a bounded part of a run. True when more may be waiting."""
-        tracked = self.workloads.get(run.intent_id)
+        tracked = self._own(self.workloads, run)
         if tracked is None:
             self.runs.pop(key, None)
             return False
         endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
-        token = self.driver.internal_token(tracked.namespace, tracked.name,
-                                           tracked.workload_class)
+        token = self._token(tracked)
         if endpoint is None or token is None:
             return False
         try:
@@ -1765,8 +1807,7 @@ class Spoke:
                     tracked.model_unpushed = self.hub.refresh_model_token(
                         tracked.organization_id, tracked.intent_id)
                 endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
-                token = self.driver.internal_token(tracked.namespace, tracked.name,
-                                                   tracked.workload_class)
+                token = self._token(tracked)
                 if endpoint is None or token is None:
                     tracked.model_retry_at = now + _MODEL_PUSH_RETRY
                     continue
@@ -1809,14 +1850,13 @@ class Spoke:
         delivery_id = pending.delivery_id
         if self._is_held("result", delivery_id):
             return
-        tracked = self.workloads.get(pending.intent_id)
+        tracked = self._own(self.workloads, pending)
         if tracked is None:
             self.pending_results.pop(delivery_id, None)
             return
         try:
             endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
-            token = self.driver.internal_token(tracked.namespace, tracked.name,
-                                               tracked.workload_class)
+            token = self._token(tracked)
             if endpoint is None or token is None:
                 return
             with self._item_turn(pending):
@@ -1922,6 +1962,10 @@ class Spoke:
             return False
         self.runs.pop(key, None)
         return True
+
+
+def _run_key(item: ClaimedDelivery | OpenRun, agent_run_id: str) -> str:
+    return f"{item.organization_id}/{item.intent_id}/{agent_run_id}"
 
 
 def _iso(value: str | None) -> str | None:

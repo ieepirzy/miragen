@@ -192,7 +192,7 @@ def test_an_agents_refusal_with_any_text_is_settled():
 def _finished_turn(world: World) -> PendingTurnResult:
     """A finished turn of the first agent, whose record the hub has not got."""
     run = next(iter(world.spoke.runs.values()))
-    pending = PendingTurnResult(UUID(int=7), run.intent_id, "i", "t")
+    pending = PendingTurnResult(run.organization_id, UUID(int=7), run.intent_id, "i", "t")
     world.spoke.pending_results = {pending.delivery_id: pending}
     world.spoke.agents.get_turn = lambda *a, **k: {"status": "succeeded"}
     return pending
