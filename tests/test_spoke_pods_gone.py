@@ -251,6 +251,23 @@ def test_another_job_says_nothing_about_this_generation(generation):
     assert _reports(world, 1) == before and world.k8s.objects["jobs"] != {}
 
 
+def test_an_ended_job_that_goes_by_itself_after_the_last_report_leaves_nothing():
+    world, intent = _world()
+    _pod_goes(world, intent)
+    _new_pod_ended(world, intent)
+    look = world.spoke.driver.look
+
+    def then_gone(*args, **kwargs):
+        world.k8s.objects["jobs"].clear()
+        return look(*args, **kwargs)
+
+    world.spoke.driver.look = then_gone
+    world.spoke.tick()
+    world.spoke.tick()
+    assert _reports(world, 1)[-1] == ("failed", "new")
+    assert world.k8s.objects["configmaps"] == {}
+
+
 def test_a_job_that_comes_after_the_last_report_does_not_go_with_the_ended_one():
     world, intent = _world()
     _pod_goes(world, intent)

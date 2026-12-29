@@ -388,6 +388,7 @@ def test_a_stop_only_scales_down():
     world, intent, name = _taken_off("persistent")
     (profile,) = world.k8s.objects["configmaps"].values()
     unit = world.k8s.objects["statefulsets"][name]
+    unit["metadata"]["annotations"]["example.com/note"] = "kept"
     was = (dict(profile["data"]), str(unit["spec"]["template"]))
     before = len(world.timeline)
     _offer(world, intent, 2, STOPPED, profile_yaml="name: changed\n")
@@ -395,6 +396,7 @@ def test_a_stop_only_scales_down():
     unit = world.k8s.objects["statefulsets"][name]
     assert (dict(profile["data"]), str(unit["spec"]["template"])) == was
     assert unit["spec"]["replicas"] == 0
+    assert unit["metadata"]["annotations"]["example.com/note"] == "kept"
     writes = [what for who, what in list(world.timeline)[before:] if who == "k8s"]
     assert writes == [f"PATCH /apis/apps/v1/namespaces/{NS}/statefulsets/{name}"]
 

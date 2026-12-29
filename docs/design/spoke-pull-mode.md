@@ -127,7 +127,9 @@ listed in §6, which the spoke's own driver does not have.
      Once nothing of the workload is left, 90 seconds without a restart are
      enough.
    - The 30 seconds are an assumption about the cluster, not a proof. A pod
-     that comes later than that is not waited for.
+     that comes later than that is not waited for. After a start or a delete
+     that failed, they must also be enough for the cluster to carry it out all
+     the same.
    - A generation that is refused is acknowledged at once. `refused` says
      nothing about the pods of the earlier ones: they run on.
    - If the pod is still there when the generation is offered again, one
@@ -182,8 +184,8 @@ listed in §6, which the spoke's own driver does not have.
 3. **Deliveries.** `POST /api/spoke/v1/deliveries/claim`. Each delivery is
    forwarded to its agent in-cluster (pod IP, `X-Miragen-Token`) and then
    settled. It counts only for a workload of its own organization. If there is
-   none, it is `rejected`. And nothing is sent to an agent whose Job or
-   StatefulSet carries another organization's label.
+   none, it is `rejected` (`resolve` needs no agent). And nothing is sent to an
+   agent whose Job or StatefulSet carries another organization's label.
 
    | Kind | Agent call | On an unknown outcome |
    |---|---|---|

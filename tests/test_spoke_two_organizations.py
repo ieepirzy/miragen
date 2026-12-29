@@ -229,6 +229,17 @@ def test_a_refusal_does_not_start_the_other_organizations_wait_anew():
     assert _reports(world, 2)[1:] == [("apply_failed", None)]
 
 
+def test_a_wait_counts_only_for_its_own_organization():
+    """Nothing is left of the workload, but a pod may still come. The first
+    offer of each only waits, without saying why."""
+    world, _ = _world()
+    intent = world.offer()
+    world.spoke.tick()
+    _offer(world, intent, 2, STOPPED)
+    _offer(world, intent, 2, STOPPED, organization_id=str(OTHER))
+    assert (_acked(world)[-1][0], _reports(world, 2)) == (1, [])
+
+
 def _claimed(world: World, intent: dict, generation: int, desired: dict):
     world.hub.intents.append({**intent, "generation": generation, **desired,
                               "organization_id": str(OTHER)})

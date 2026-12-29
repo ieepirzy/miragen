@@ -326,6 +326,22 @@ def test_a_pod_that_comes_while_the_answer_is_on_its_way_counts(word, at, takes)
     assert timed.broken == [] and word in timed.said[timed.generation]
 
 
+@pytest.mark.parametrize("last", [STOPPED, NEXT])
+def test_a_spoke_that_has_just_started_counts_from_before_the_look_too(last):
+    timed = Timed()
+    timed.go(0)
+    timed.order(STOPPED)
+    timed.go(0)
+    _restart(timed.world)
+    timed.wait(28.0)
+    timed.order(last)
+    timed.slow["/pods"] = (0.0, 5.0)
+    timed.go(0)
+    timed.slow.clear()
+    timed.go(300)
+    assert timed.broken == [] and 3 in timed.acks
+
+
 def test_a_job_that_comes_while_the_answers_are_on_their_way_counts():
     """The one of a start that was not answered, made just before the time is
     over. It would run on with nobody watching it."""
