@@ -445,8 +445,15 @@ class AcpSession:
         # Process.stdin is a StreamWriter in create_subprocess_exec
         writer = self._writer
         if hasattr(writer, "write"):
-            writer.write(payload)  # type: ignore[union-attr]
-            await writer.drain()  # type: ignore[union-attr]
+            try:
+                writer.write(payload)  # type: ignore[union-attr]
+                await writer.drain()  # type: ignore[union-attr]
+            except ConnectionError:
+                # The agent went away before it read this. The pipe only says
+                # "Connection lost"; the read loop finds out why.
+                self._pending.pop(req_id, None)
+                await asyncio.wait({self._reader_task}, timeout=3 * _DEATH_GRACE_S)  # type: ignore[arg-type]
+                raise ConnectionError(self.close_reason or "ACP agent closed") from None
         else:
             raise RuntimeError("ACP writer does not support write()")
         try:

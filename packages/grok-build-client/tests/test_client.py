@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
-from grok_build_client import build_headless_argv, normalize_acp_update, normalize_headless_event
+import asyncio
+import os
+
+import pytest
+
+from grok_build_client import (
+    AcpSession,
+    build_headless_argv,
+    normalize_acp_update,
+    normalize_headless_event,
+)
 
 
 def test_normalize_headless_text_end_error():
@@ -149,6 +159,54 @@ def _fake_grok(tmp_path, body: str):
     fake.write_text("#!/usr/bin/env python3\nimport os, sys, time\n" + body)
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
     return str(fake)
+
+
+@pytest.mark.parametrize("known", [False, True], ids=["while it is found out", "already known"])
+async def test_acp_request_to_an_agent_that_is_gone_says_why(tmp_path, known):
+    """An agent can be gone before the request is written. The pipe then says
+    "Connection lost", which must not take the place of the reason."""
+    grok = _fake_grok(tmp_path, (
+        "sys.stderr.write('no threads left\\n'); sys.stderr.flush()\n"
+        "if os.fork() == 0:\n"  # holds stderr open, so finding out takes a second
+        "    os.close(0); os.close(1); time.sleep(5); os._exit(0)\n"
+        "os._exit(3)\n"))
+    acp = AcpSession(grok_bin=grok, env={"PATH": os.environ.get("PATH", "")}, cwd=str(tmp_path))
+    handshake = acp._handshake
+
+    async def late():
+        while not acp._writer.transport.is_closing():
+            await asyncio.sleep(0.01)
+        if known:
+            await asyncio.wait({acp._reader_task})
+        else:
+            await asyncio.sleep(0.05)
+            assert not acp._reader_task.done()
+        await handshake()
+
+    acp._handshake = late
+    with pytest.raises(ConnectionError) as err:
+        await asyncio.wait_for(acp.start(), timeout=10)
+    assert str(err.value) == "ACP agent closed (exit 3); stderr: no threads left"
+    assert acp._pending == {}
+    await acp.close()
+
+
+async def test_acp_request_to_an_agent_that_no_longer_reads_does_not_wait_long(tmp_path):
+    """It closed its input but lives on, so there is no reason to find."""
+    grok = _fake_grok(tmp_path, "os.close(0)\ntime.sleep(30)\n")
+    acp = AcpSession(grok_bin=grok, env={"PATH": os.environ.get("PATH", "")}, cwd=str(tmp_path))
+    handshake = acp._handshake
+
+    async def late():
+        while not acp._writer.transport.is_closing():
+            await asyncio.sleep(0.01)
+        await handshake()
+
+    acp._handshake = late
+    with pytest.raises(ConnectionError) as err:
+        await asyncio.wait_for(acp.start(), timeout=10)
+    assert str(err.value) == "ACP agent closed"
+    await acp.close()
 
 
 async def test_acp_close_during_death_grace_still_fails_waiters(tmp_path):
