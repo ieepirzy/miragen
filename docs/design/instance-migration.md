@@ -274,12 +274,13 @@ Each runtime keeps one record per instance, next to the conversation it guards
   owner.
 - **state**: see below. No record means "active here, never moved".
 
-Every way to start work for an instance goes through one function in
-`miragen/app.py`: turns, launches, schedules, `POST /instances/{name}/rotate`, and
-an approved call that runs after its turn. Today the last two do not go through it.
-(`POST /runs` with a history and no instance belongs to `default`.) The function
+Every way to start work for an instance goes through one function, `enter` in
+`miragen/migration/gate.py`: turns, launches, schedules, rotating and deleting an
+instance, and an approved call that runs after its turn. (`POST /runs` with a history
+and no instance belongs to `default`.) The function
 
-1. takes the instance's lock, a lock file that every process on the volume shares;
+1. takes the instance's lock, a lock file that every process on the volume shares: any
+   number of turns together, but none beside a step of a move;
 2. **then** reads the record, and refuses unless the state is `active`;
 3. keeps the lock until the work is done.
 
@@ -293,9 +294,59 @@ that another process is still doing.
 
 Two versions of miragen that both have the lock may overlap on one volume, as in a
 rolling restart. **The first rollout must not overlap with a version that has no
-lock:** stop the old process, then start the new one. The lock also needs a file
-system where `flock` works between all processes that use the volume. Some network
-file systems do not have that, and miragen cannot notice.
+lock:** stop the old process, then start the new one.
+
+The lock also needs a file system where `flock` works between all processes that use
+the volume, in one container or in several. Every local Linux file system has that, and
+NFS from version 4 on. On some other network file systems each machine has locks of its
+own, and miragen cannot notice. Where `flock` fails or does nothing, no move begins. A
+lock file is never deleted: whoever has it open would hold a lock that nobody else sees.
+
+**Codex and Grok Build also work between turns**, when they compact a session, and Grok
+Build can start a session ahead of its turn. That does not go through the function. They
+do not move yet; what makes them movable has to close this.
+
+### An instance that has never moved
+
+It has no record, and nothing is different for it or its caller. What is new on its
+volume is one empty file, `.migration/locks/<instance>.lock`, from its first turn on.
+
+**No volume, a full one, one that is read-only or belongs to another user, and one
+without locks stop nothing that ran before.** The work goes on without the lock, as it
+did before there was one. The log says so once, and no move can begin there.
+
+The other side of that: **when a volume is gone, or nobody can look into it, so is the
+record on it.** An instance that had moved away then looks like a new one and starts
+with an empty conversation.
+
+### When the function refuses
+
+The answer has the reason (see "What a caller is told"), and so has the log, also for a
+schedule, which has no caller. The ways out:
+
+| The answer says | Why | What a person does |
+|---|---|---|
+| is being moved | `suspended`, or a step is running | wait, or roll the move back |
+| has arrived here and may not run yet | `importing`, `prepared` | activate it with the source's grant, or discard it |
+| has moved to runtime X | `handed_over` | use it there. If X is lost for good, copy the conversation out under a new name; the answer has the path. That is a fork, with an identity of its own |
+| the record cannot be read | damaged, or written by a newer version | go back to that version. Or find out where the instance runs, and only if it is nowhere else, take the file away: then it runs here |
+| the record is gone, and there is a conversation from a move | somebody deleted it, or restored half a backup | the same question. Only if it runs nowhere else, move `history.json` to where the answer says. In both cases take away the rest |
+| an older version began another conversation | miragen was rolled back in between | look at it, keep what matters, and take it out of `stray/` |
+| its lock cannot be taken | it has moved before, and the volume is read-only, full or without locks now | repair the volume |
+
+### Going back to a version without this
+
+It ignores `.migration/`, so it runs every instance under its name:
+
+| Record | What the older version does |
+|---|---|
+| none, or `active` | the same as before |
+| `suspended` | goes on with the conversation, which is in place. The move is lost, not the turns |
+| `handed_over`, `importing`, `prepared` | starts an **empty** conversation under the name, beside the one in `.migration/`. For `handed_over` that is a second agent while the first one runs elsewhere |
+
+So finish or roll back every move first, and take the triggers of instances that have
+moved away out of the profile. Afterwards the newer version still has the records and
+refuses as before.
 
 ### A conversation out of sight
 

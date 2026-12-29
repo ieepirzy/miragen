@@ -231,6 +231,32 @@ def test_credential_stores_are_neither_served_nor_exported(tmp_path):
     assert any(m.endswith("agent.yaml") for m in members)
 
 
+def test_who_may_run_a_moved_instance_is_neither_served_nor_exported(tmp_path):
+    core = _core(tmp_path, {})
+    core.create_agent("alpha", _yaml())
+    agent = tmp_path / "agents" / "alpha"
+    for path in ("histories/.migration/locks/x.lock", "histories/x.json", "work/.migration/mine"):
+        (agent / path).parent.mkdir(parents=True, exist_ok=True)
+        (agent / path).write_text("a")
+
+    # An agent whose instances have never moved: nothing is missing, so nothing is said.
+    result = core.export_agent("alpha")
+    assert {"histories/x.json", "work/.migration/mine"} <= set(result["included"])
+    assert ".migration" not in str(result["skipped"]) and "x.lock" not in str(result)
+
+    record = agent / "histories/.migration/records/x.json"
+    record.parent.mkdir()
+    record.write_text("a")
+    result = core.export_agent("alpha")
+    assert "histories/.migration/records/x.json" not in result["included"]
+    assert [s["path"] for s in result["skipped"] if ".migration" in s["path"]] == ["histories/.migration"]
+    for rel in ("histories/.migration/records/x.json", "./histories//.migration/locks/x.lock"):
+        for call, more in ((core.read_file, ()), (core.write_file, ("b",)), (core.edit_file, ("a", "b"))):
+            with pytest.raises(InvalidPath, match="have moved are not served"):
+                call("alpha", rel, *more)
+    assert core.read_file("alpha", "work/.migration/mine") == "a"
+
+
 # ── the deployable stack and the example profile ─────────────────────────────
 
 ROOT = __import__("pathlib").Path(__file__).parent.parent

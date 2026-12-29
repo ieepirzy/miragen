@@ -148,6 +148,9 @@ CREDENTIAL_STORE_FILES = frozenset({".credentials.json"})
 # directory and extract with tarfile's "data" filter (rejects absolute paths,
 # traversal, and links).
 EXPORT_EXCLUDE_DIRS = frozenset({"runs", "__pycache__"})
+# Who may run an instance that has moved, and its conversation (miragen/migration/). A
+# second copy of that, in an archive or through the file API, could wake a second agent.
+MIGRATION_DIR = "histories/.migration"
 EXPORT_EXCLUDE_FILES = frozenset({"history.json", *CREDENTIAL_STORE_FILES})
 MAX_EXPORT_FILE_BYTES = 10 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
@@ -707,6 +710,8 @@ class LifecycleCore:
             raise InvalidPath("path traversal not allowed")
         if parts[-1] in CREDENTIAL_STORE_FILES:
             raise InvalidPath("credential stores are not served")
+        if "/".join(parts[:2]) == MIGRATION_DIR:
+            raise InvalidPath("the records of instances that have moved are not served")
         return "/".join(parts)
 
     def _safe_export_path(self, archive_path: str) -> Path:
@@ -1861,8 +1866,12 @@ class LifecycleCore:
         included: list[str] = []
         skipped: list[dict] = []
         members: list[tuple[Path, str]] = []
+        if (d / MIGRATION_DIR / "records").exists():  # without: only lock files
+            skipped.append({"path": MIGRATION_DIR,
+                            "reason": "instances that have moved, or are moving, are not exported"})
         for root, dirs, files in os.walk(d):
-            dirs[:] = [sub for sub in dirs if sub not in EXPORT_EXCLUDE_DIRS]
+            dirs[:] = [sub for sub in dirs if sub not in EXPORT_EXCLUDE_DIRS
+                       and Path(root, sub) != d / MIGRATION_DIR]
             for fname in files:
                 fp = Path(root) / fname
                 rel = fp.relative_to(d)

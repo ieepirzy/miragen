@@ -32,6 +32,7 @@ class _AsyncEntry:
     execute: AsyncExecute
     handle: asyncio.TimerHandle
     run_id: str | None = None
+    instance: str | None = None
 
 
 class ApprovalBroker:
@@ -113,7 +114,8 @@ class ApprovalBroker:
         return future
 
     def submit_async(self, request: ApprovalRequest, timeout_s: int,
-                     execute: AsyncExecute, *, run_id: str | None = None) -> PendingApproval:
+                     execute: AsyncExecute, *, run_id: str | None = None,
+                     instance: str | None = None) -> PendingApproval:
         """Park an async request: nothing waits on it. Approving it through
         resolve_async runs `execute`; denial or expiry never does."""
         now = datetime.now(timezone.utc)
@@ -130,7 +132,7 @@ class ApprovalBroker:
 
         handle = asyncio.get_event_loop().call_later(timeout_s, _expire)
         self._async[request.request_id] = _AsyncEntry(execute=execute, handle=handle,
-                                                        run_id=run_id)
+                                                        run_id=run_id, instance=instance)
         self._bump()
         return pending
 
@@ -151,6 +153,11 @@ class ApprovalBroker:
 
     def is_async(self, request_id: str) -> bool:
         return request_id in self._async
+
+    def instance_of(self, request_id: str) -> str | None:
+        """The instance that an async request would act for."""
+        entry = self._async.get(request_id)
+        return entry.instance if entry is not None else None
 
     async def resolve_async(self, request_id: str,
                             response: ApprovalResponse) -> dict[str, Any] | None:
