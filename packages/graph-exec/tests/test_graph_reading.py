@@ -397,10 +397,11 @@ async def test_a_child_ends_when_nobody_waits_for_it(monkeypatch):
 
 
 async def test_a_pattern_that_takes_all_its_time_costs_as_much(monkeypatch):
-    monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 0.2)
     world = world_of(page="a" * 40 + "!")
-    spec = {"nodes": [node("a", "page", each=list(range(16)), args={"q": "{{item}}"}, filter=[{"grep": "(a+)+$"}])]}
-    run, = (await run_graph(spec, world)).run.nodes
+    graph = parse({"nodes": [node("a", "page", each=list(range(16)), args={"q": "{{item}}"}, filter=[{"grep": "(a+)+$"}])]},
+                  world.traits)
+    monkeypatch.setattr(filters, "GREP_TIMEOUT_S", 0.2)  # only now: a busy machine needs more to read the pattern
+    run, = (await GraphRun(graph, world, Limits()).run()).nodes
     slow = [call for call in run.calls if "use a simpler pattern" in call.misfit]
     assert len(slow) == Limits().reading // filters.GREP_TIMEOUT_COSTS == 7 and run.status == "unread"
 
