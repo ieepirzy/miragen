@@ -217,9 +217,10 @@ read `secrets/`" does not reach them. What is allowed is decided here:
   main repository names it.
 - **On Linux 5.13 or later, Landlock keeps git to the repository**: beside the system's
   libraries, the kernel lets it open only the folder with the files, the objects and its
-  private folder, whatever is in the repository or happens to it meanwhile. If git does
-  not start like that, the server says so when it starts, and git runs without it. What
-  is known to lead git out is refused then as well, but see "Known limits".
+  private folder, and start no other program, whatever is in the repository or happens
+  to it meanwhile. If git does not start like that, the server says so when it starts,
+  and git runs without it. What is known to lead git out is refused then as well, but
+  see "Known limits".
 - A command runs only if you put it in the configuration file. That file, the log
   and the cache (see below) cannot be in the folders, nor lead through one by a
   link: the server does not start then.

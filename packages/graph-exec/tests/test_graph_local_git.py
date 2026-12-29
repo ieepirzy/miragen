@@ -856,7 +856,9 @@ async def test_what_the_wall_lets_through(tmp_path):
         assert await said(f"read -r x < {path}; echo -n $x") == says, path
     for path, says in (("../private/new", "written"), ("new", "denied"), ("../out/new", "denied"), ("file", "denied")):
         assert await said(f"echo x > {path} && echo -n written") == says, path
-    assert await said("/usr/bin/env") == "denied"  # no other program
+    for other in ("/usr/bin/env", "/usr/lib/git-core/git"):  # some have programs beside the libraries, some all
+        if os.path.exists(other):
+            assert await said(f"{other} --version") == "denied", other
     assert await said("ulimit -v") == f"{git_tool.MEMORY // 1024}\n"
 
 
@@ -1160,7 +1162,8 @@ async def test_when_there_is_no_git(repo, tmp_path, monkeypatch):
         monkeypatch.setattr(tempfile, "tempdir", str(folder))
         assert "git" not in LocalTools(Config(roots=(repo,))).names
     monkeypatch.undo()
-    (tmp_path / "git").symlink_to(shutil.which("false") or "")
+    (tmp_path / "git").write_text("#!/bin/sh\nexit 1\n")
+    (tmp_path / "git").chmod(0o755)
     with monkeypatch.context() as patch:
         patch.setenv("PATH", str(tmp_path))
         tools = LocalTools(Config(roots=(repo,)))

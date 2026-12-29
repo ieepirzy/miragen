@@ -1,5 +1,5 @@
 """Start a program that gets only so much memory and, with "wall", can read only
-the files it is given. That is Landlock, on Linux since 5.13. It is a program of
+the files it is given, and start no other. That is Landlock, on Linux since 5.13. It is a program of
 its own, because neither can be taken back:
 
     python -I -S confine.py wall|open MEMORY FD,FD WRITABLE PROGRAM ARG...
@@ -11,6 +11,7 @@ their place since then can take their part. `WRITABLE`: a folder.
 from __future__ import annotations
 
 import ctypes
+import glob
 import os
 import stat
 import sys
@@ -26,8 +27,9 @@ except ImportError:
 _EXECUTE, _WRITE, _READ, _LIST, _ALL = 1, 2, 4, 8, 0x1FFF
 _CREATE_RULESET, _ADD_RULE, _RESTRICT_SELF, _NO_NEW_PRIVILEGES = 444, 445, 446, 38
 # What a program needs to start, and to know the time where we are.
-_SYSTEM = ("/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/libexec/git-core", "/usr/share/locale",
-           "/usr/share/zoneinfo", "/etc/ld.so.cache", "/etc/localtime")
+_SYSTEM = ("/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/share/locale", "/usr/share/zoneinfo",
+           "/etc/ld.so.cache", "/etc/localtime")
+_LOADERS = "/lib*/ld-*.so*"  # the kernel starts it with every program
 
 
 class _Rule(ctypes.Structure):
@@ -52,9 +54,11 @@ def _wall(readable: Sequence[int], writable: str, program: str) -> None:
 
     for fd in readable:
         allow(fd, _READ | _LIST)
-    for path in (*_SYSTEM, program):
+    # Nothing else can be started: some systems have all their programs in /usr/lib.
+    starts = (program, *glob.glob(_LOADERS))
+    for path in (*_SYSTEM, *starts):
         if os.path.exists(path):
-            allow(os.open(path, os.O_PATH), _READ | _LIST | _EXECUTE)
+            allow(os.open(path, os.O_PATH), _READ | _LIST | (_EXECUTE if path in starts else 0))
     allow(os.open(os.devnull, os.O_PATH), _READ | _WRITE)
     allow(os.open(writable, os.O_PATH), _ALL & ~_EXECUTE)
     libc.prctl(_NO_NEW_PRIVILEGES, 1, 0, 0, 0)  # without it, the next one fails
