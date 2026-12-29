@@ -16,7 +16,8 @@ from pathlib import Path
 import pytest
 from graph_fakes import World, fixed
 
-from graph_exec import DirSpill, GraphError, GraphRun, Limits, engine, filters, parse, reading, refs, render, run_graph
+from graph_exec import (DirSpill, GraphError, GraphRun, Limits, ToolResult, engine, filters, parse, reading, refs, render,
+                        run_graph)
 from graph_exec import render as render_function
 from graph_exec import spec as spec_module
 from graph_exec.engine import NodeRun
@@ -30,6 +31,10 @@ THEIRS = {str(Path(module.__file__)) for module in (copy, json)}  # if one of ou
 
 def node(name, tool="look", **more):
     return {"id": name, "tool": tool, **more}
+
+
+def call(index, status):
+    return engine.CallRun(index, {}, "", status=status)
 
 
 def world_with_a_change(name, said):
@@ -163,6 +168,7 @@ async def test_a_change_that_was_made_is_never_called_failed():
     ]}, world, Limits(reading=1_000))
     lines, rest = result.text.split("\n\n", 1)
     assert lines.splitlines() == [
+        "do not run again, already done: ship, filtered, each, after",
         f"failed: burn ({TOO_MUCH}: take less from the outputs before it)",
         f"done, output not read: filtered ({TOO_MUCH})", f"done, output not read: each (2 done; {TOO_MUCH})",
         "skipped: undo (the calls it needs succeeded)", "skipped: tell (filtered is done, and its output was not read)",
@@ -181,7 +187,7 @@ async def test_who_cannot_use_the_output_of_a_change_says_that_it_was_made():
     for name, said in (("long", "line\n" * 300_000), ("log", "[INFO] line\n" * 100_000), ("many", rows), ("mixed", f"note\n{rows}")):
         world.add(name, fixed(said))
         world.add(f"read_{name}", fixed(said), read_only=True)
-    for before, first in (("", "s is done: do not run it again. "), ("read_", "")):
+    for before, first in (("", "do not run again, already done: s. "), ("read_", "")):
         for source, user, advice in (
                 (node("s", before + "long"), node("t", args={"q": "{{s}}"}), "the output of s was too long and part of it is missing: narrow that call"),
                 (node("s", before + "log", filter=[{"head": 2}]), node("t", args={"q": "{{s}}"}), "the output of s was cut and starts like JSON"),
@@ -196,9 +202,28 @@ async def test_who_cannot_use_the_output_of_a_change_says_that_it_was_made():
     nodes = [node("s", "many"), node("u", "change", each=[1, 2], args={"q": "{{item}}"}), node("r", "read_many"),
              node("t", args={"q": "{{s[99]}} {{u}} {{r}}"}), *(node(f"p{i}", "read_long", needs=["t"], when="always") for i in range(9))]
     result = await run_graph({"nodes": nodes}, world, Limits(result_chars=2_000))
-    assert "failed: t (s, u are done: do not run them again. s[99]: " in result.text
+    assert "failed: t (do not run again, already done: s, u. s[99]: " in result.text
     result = await run_graph({"nodes": [node("s", "many"), node("t", args={"q": "{{s[0]}}"})]}, world, Limits(reading=100))
-    assert result.run.nodes[1].reason == f"s is done: do not run it again. {TOO_MUCH}: take less from the outputs before it"
+    assert result.run.nodes[1].reason == f"do not run again, already done: s. {TOO_MUCH}: take less from the outputs before it"
+
+
+async def test_a_failure_anywhere_names_the_changes_that_were_made():
+    """Sent again as a whole, the graph would make them again."""
+    async def first_line(*nodes, limits=Limits()):
+        return (await run_graph({"nodes": list(nodes)}, World(), limits)).text.splitlines()[0]
+
+    changes = node("deploy", "change"), node("read", "look"), node("rel", "change", each=[1, 2], args={"q": "{{item}}"})
+    assert await first_line(*changes, node("bad", "break")) == "do not run again, already done: deploy, rel"
+    assert await first_line(*changes, node("no", "refuse")) == "do not run again, already done: deploy, rel"
+    assert (await first_line(*changes)).startswith("ok: ")  # nothing failed
+    assert (await first_line(*changes, node("undo", "change", needs=["deploy"], when="failed"))).startswith("skipped: undo")
+    assert (await first_line(node("read", "look"), node("bad", "break"))).startswith("failed: bad")  # no change
+    assert await first_line(node("bad", "break"), node("undo", "change", needs=["bad"], when="failed")) \
+        == "do not run again, already done: undo"
+
+    many = [node(f"c{i}", "change") for i in range(13)]
+    assert await first_line(*many, node("bad", "break"), limits=Limits(result_chars=2_000)) \
+        == "do not run again, already done: " + ", ".join(f"c{i}" for i in range(10)) + ", and 3 more"
 
 
 async def test_only_a_change_that_was_made_is_said_to_be_done():
@@ -208,7 +233,62 @@ async def test_only_a_change_that_was_made_is_said_to_be_done():
         node("none", "empty"), node("c", args={"q": "{{none}}"})]}, world_with_a_change("empty", ""))
     a, b, c = (result.run.nodes[i] for i in (1, 3, 5))
     assert a.status == b.status == "failed" and c.status == "skipped"
-    assert "is done" not in a.reason + b.reason + c.reason
+    assert "already done" not in a.reason + b.reason + c.reason
+
+
+async def test_of_a_change_that_was_partly_made_only_the_calls_that_were_are_named():
+    """The others are still to be done."""
+    async def some(call):
+        if call.args["q"] == "slow":
+            await asyncio.sleep(30)
+        return ToolResult("ok" if call.args["q"] == "good" else "failed", "x")
+    world = World()
+    world.add("some", some)
+
+    async def lines(*items, **more):
+        nodes = [node("s", "some", each=list(items), args={"q": "{{item}}"}, **more), node("bad", "miss"),
+                 node("t", args={"q": "{{s}}"}, when="always")]
+        result = await run_graph({"nodes": nodes}, world)
+        return result.text.splitlines()[0], result.run.nodes[2].reason
+
+    assert await lines("good", "bad", "good") == ("do not run again, already done: s[0]", "do not run again, already done: s[0]. "
+                                                  "the output of s is not whole: 1 of its items were not run")
+    assert (await lines("good", "slow", timeout_s=1))[0] == "do not run again, already done: s[0]"
+    assert (await lines(*["good"] * 8, "bad"))[0] == "do not run again, already done: s[0] to s[7]"
+    assert (await lines("bad", "good"))[0].startswith("failed: s ")
+    made = [call(i, "ok" if i not in (0, 4, 6) else "failed") for i in range(16)]
+    run = NodeRun(parse({"nodes": [node("s", "some", each=[1] * 16, args={"q": "{{item}}"})]}, world.traits).nodes[0], calls=made)
+    assert engine.already_done([run], 3) == "do not run again, already done: s[1] to s[3], s[5], s[7] to s[15]"
+    assert engine.already_done([run, run], 3) == "do not run again, already done: s[1] to s[3], s[5], s[7] to s[15], and 3 more"
+
+
+async def test_the_words_stay_when_the_names_have_no_room():
+    async def wrong(call):
+        return ToolResult("failed", "x" * 300, reason=f"{call.args['q']} " * 60)
+    world = World()
+    world.add("wrong", wrong)
+    names = ["deploy-api", "deploy-web", "migrate-database", "notify-users", "tag-release"]
+    result = await run_graph({"nodes": [
+        *(node(name, "change", show=False) for name in names),
+        node("t", args={"q": " ".join("{{%s[9]}}" % name for name in names)}),
+        *(node(f"x{i}", "wrong", args={"q": f"bad{i}"}) for i in range(24))]}, world)
+    line = next(line for line in result.text.splitlines() if line.startswith("failed: t"))
+    assert line.startswith("failed: t (do not run again, already done: deploy-api, deploy-web, migrate-da") and len(line) < 100
+
+
+async def test_a_change_that_its_filter_does_not_fit_is_done():
+    class Odd(dict):
+        def __iter__(self):
+            raise ValueError("odd")
+    world = World()
+    world.add("read", fixed("plain"), read_only=True)
+    world.add("poor", fixed("plain\nplain", "failed", structured=Odd(a=1)))
+    wrong = [{"json": "a"}]
+    text = (await run_graph({"nodes": [node("s", "change", filter=wrong), node("r", "read", filter=wrong),
+                                       node("p", "poor", filter=wrong)]}, world)).text
+    assert "== s\n(done, do not run it again; the filter did not fit: the output is not JSON" in text
+    assert "== p\n(the filter did not fit: ValueError: odd)" in text
+    assert "== r\n(the filter did not fit: the output is not JSON" in text and text.count("done, do not run it again") == 1
 
 
 @pytest.mark.parametrize("work, least", [
