@@ -191,6 +191,15 @@ listed in §6, which the spoke's own driver does not have.
    duplicate}`: the agent's turn id is the run the hub's queued launch maps
    to.
 
+A turn's result or a workload's status that the hub refuses as invalid or too
+large (422, 413) goes up again at once, reduced:
+
+- a turn's result keeps its status, times and usage, and as much of the error and
+  the reply as fits. It says `truncated: true` and names every field it left out
+  or cut in `omitted`. A status keeps its phase;
+- if that is refused too, both are tried again, less and less often (below). A Job
+  whose ending the hub refuses stays until the hub takes it, or its TTL ends.
+
 A hub that is unreachable means exponential backoff with jitter, capped at
 `poll.max_backoff_seconds`. Claims long-poll (`wait_seconds`, at most 25):
 
@@ -253,8 +262,9 @@ agents write, and an agent can write anything.
   traceback. If the spoke itself tries it again (a run, a result, a settle, a
   workload, a deletion), it is left alone for 5 seconds first, doubled each
   time up to 5 minutes, until it goes well. So is a run or a result that the
-  hub refuses or answers with a 5xx, so that the others go first next time. An
-  intent or a delivery is offered again by the hub when its lease ends.
+  hub refuses or answers with a 5xx, so that the others go first next time, and
+  a status that it refuses. An intent or a delivery is offered again by the hub
+  when its lease ends.
 - Events read but not yet sent are kept for the next tick, up to about 64 MiB
   of memory for all runs together. Past that a page is dropped and read again
   in smaller parts.

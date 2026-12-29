@@ -21,6 +21,9 @@ import jsonschema
 
 SPEC = json.loads((Path(__file__).parent / "contracts" / "spoke-api.openapi.json").read_text())
 DELIVERY_SETTLED = ("accepted", "rejected", "uncertain")
+# The published hub's limits on a turn result: its JSON, and the whole body.
+MAX_RESULT_BYTES = 256 * 1024
+MAX_BODY_BYTES = 1024 * 1024
 NOW = datetime(2026, 10, 23, 12, 0, tzinfo=UTC)
 
 
@@ -222,6 +225,11 @@ class StrictHub:
         settled = self.settled.get(delivery_id)
         if settled is None or settled["status"] != "accepted":
             return _refuse(404, "not found")
+        size = len(json.dumps(body["result"], separators=(",", ":")))
+        if size > MAX_BODY_BYTES:
+            return _refuse(413, "body exceeds the size limit")
+        if size > MAX_RESULT_BYTES:
+            return _refuse(422, f"payload is larger than {MAX_RESULT_BYTES} bytes")
         previous = self.turn_results.get(delivery_id)
         if previous is not None and previous != body["result"]:
             return _refuse(409, "a different reply is already recorded")
@@ -260,6 +268,7 @@ class FakeAgent:
         self.timeline = timeline
         self.turns: dict[str, str] = {}
         self.turn_status: dict[str, str] = {}
+        self.turn_record: dict[str, Any] = {}  # more fields of every turn's record
         self.forwarded: list[tuple[str, str]] = []
         self.events: list[dict] = []
         self.status = "running"
@@ -290,7 +299,7 @@ class FakeAgent:
                 return httpx.Response(404, json={"detail": "no such turn"})
             return httpx.Response(200, json={"run_id": turn_id,
                                              "status": self.turn_status[turn_id],
-                                             "output": "the reply"})
+                                             "output": "the reply", **self.turn_record})
         if request.method == "PUT" and path == "/credentials/model":
             self.model_tokens.append(json.loads(request.content))
             return httpx.Response(204)
