@@ -82,11 +82,17 @@ the dangerous settings one by one would not do: there are too many, and a later 
 of git can have a new one. The copy needs as much room as the repository, until the
 bundle is written.
 
+**That copy holds the whole history, so whoever starts an export deletes it in every
+case**, also after a refusal or at the deadline. After a crash nobody can, so miragen
+deletes what is left of earlier exports when it starts, before it takes a new one.
+Nothing starts an export yet. This is a rule for the change that does.
+
 git still reads a few files from the workspace itself: `.gitignore`, and `HEAD` and
 `commondir` of a repository inside this one, to see that it is one. They are looked at
 first, because git would wait for ever for a pipe, and reads a file of any size as a
-whole. A `.git` that is a file could lead it outside and stops the export. git starts
-nothing from there.
+whole. A `.git` that is a file or a link leads git to another place. It stops the export,
+unless git ignores the directory it is in. Then it stays behind, and the place it leads to
+is looked at in the same way. git starts nothing from there.
 
 **git ends with the export.** At the deadline, and when anything goes wrong, it is killed
 with whatever it started. On Linux the system kills it as well when miragen itself is
@@ -112,7 +118,8 @@ so only something that was left running can cause this.
   was broken before stops the export as well, and the answer says that. One thing that
   git calls an error is fine: `origin/HEAD` for a branch that is gone at origin.
 - Not seen: a program that has a file mapped into memory and writes there. The system
-  notes the time of that late.
+  notes the time of that late. Nor, on a file system that keeps times only to a second or
+  two (FAT, HFS+, some network ones), a second write of the same size within that time.
 
 ## What stops an export
 
@@ -123,7 +130,8 @@ With the path in the answer:
   objects may have one: a local clone shares them).
 - Names that are not UTF-8.
 - Worktrees, submodules, repositories that borrow objects from elsewhere, and a pack
-  without its index: their data is outside the directory, or cannot be searched.
+  without its index: their data is outside the directory, or cannot be searched. When the
+  last submodule is removed, git keeps `.git/modules`. Delete it then.
 - A directory that is a git directory without being called `.git`, the workspace itself
   included. git would read its settings. Also a name that some system takes for `.git`.
 - **A rebase, a `git am` or a series of cherry-picks or reverts in progress.** Its files
@@ -154,6 +162,10 @@ has in memory as a whole has a limit of its own.
 | Names in the index | 64 MiB |
 | Findings in one history | 100,000 |
 | Memory of git, for whatever these do not cover | 1 GiB (Linux) |
+
+When git reaches the limit for its memory, the export always stops. Only `git fsck` gives
+that as the reason. After any other command the answer is that git failed, or cannot read
+its objects.
 
 ## At the target
 

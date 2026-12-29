@@ -56,6 +56,8 @@ def rewrite(path, text="new"):
     (lambda w: rewrite(w / "a/deep/file"), "'a/deep/file'"),   # read before
     (lambda w: rewrite(w / "last"), "'last'"),                 # read after
     (lambda w: (w / "a/deep/late").write_text("x"), "'a/deep/late'"),
+    (lambda w: ((w / "brief").mkdir(), (w / "brief").rmdir()), r"'\.'"),
+    (lambda w: ((w / "a/brief").symlink_to("x"), (w / "a/brief").unlink()), r"'\.'"),
     (lambda w: (w / "a/deep/file").unlink(), "'a/deep'"),
     (lambda w: (w / "a/deep/file").chmod(0o755), "'a/deep/file'"),
     (lambda w: (w / "a/deep").rename(w / "a/moved"), "'a/moved/file'"),

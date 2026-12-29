@@ -30,6 +30,7 @@ class AtRest:
     def __init__(self, root: Path, *, most: int, deadline: float,
                  look: Callable[[str, os.stat_result], None]) -> None:
         self._root, self._most, self._deadline = os.fspath(root), most, deadline
+        self._top = _mark("", os.lstat(root))
         self._before = {at: marks for at, _, _, marks in self._walk(look)}
         time.sleep(_SEVERAL_TICKS)
 
@@ -45,8 +46,9 @@ class AtRest:
                 if mark not in known and name not in below:
                     raise _changed(_join(at, name))
             changed = at  # something is gone, or the change is further down
-        if changed is not None:
-            raise _changed(changed)
+        # Its time says so when something was made there and is gone again.
+        if changed is not None or _mark("", os.lstat(self._root)) != self._top:
+            raise _changed(changed or "")
 
     def _walk(self, look: Callable[[str, os.stat_result], None]) \
             -> Iterator[tuple[str, list[str], set[str], array]]:
@@ -65,8 +67,7 @@ class AtRest:
                 except OSError:
                     raise _changed(path) from None
                 look(path, info)
-                marks.append(hash((name, info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns,
-                                   info.st_ctime_ns)))
+                marks.append(_mark(name, info))
                 if stat.S_ISDIR(info.st_mode):
                     below.add(name)
                     waiting.append(path)
@@ -85,6 +86,10 @@ class AtRest:
         if len(names) > left:
             raise CannotCarry(f"more than {self._most} files and directories, with those that stay behind")
         return names
+
+
+def _mark(name: str, info: os.stat_result) -> int:
+    return hash((name, info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
 
 
 def _join(at: str, name: str) -> str:

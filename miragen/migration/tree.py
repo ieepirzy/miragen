@@ -276,7 +276,11 @@ def capture(root: Path, *, scan: SecretScan, private: Path,
             limits: Limits = DEFAULT_LIMITS) -> Captured:
     """What of `root` may travel. Raises CannotCarry when something that belongs
     to it cannot. `private`: an empty directory that the agent cannot write to. The
-    git data in the result is there, so it has to stay until the last content is read."""
+    git data in the result is there, so it has to stay until the last content is read.
+
+    **It holds the whole history. The caller deletes it in every case**, also after a
+    refusal, and deletes what is left of earlier exports when it starts: after a crash
+    nobody else can."""
     return _Reader(root, scan, private, limits).read()
 
 
@@ -319,22 +323,19 @@ class _Reader:
     def _look(self, path: str, info: os.stat_result) -> None:
         """git reads a few files from the workspace itself, as a whole: what to ignore,
         and whether a directory in it is another repository. For a pipe it would wait."""
+        limit = self.limits.git.settings_bytes
         if (shown := self.scan.without_live_values(path)) != path:
             self.secret_name = shown
         if is_credential_path(path):
             self.credentials.add(path)
         name = path.rpartition("/")[2].lower()
         if name == ".git" and not stat.S_ISDIR(info.st_mode):
-            raise CannotCarry(f"{quoted([path])}: a worktree or submodule; its repository is elsewhere")
+            # A worktree or submodule. If git ignores the place, it is fine and stays behind.
+            repository = _led_to(self.root / path, path, limit)
+            _check_for_git(repository / "HEAD", path, None)
+            _check_for_git(repository / "commondir", path, limit)
         if name in (".gitignore", "head", "commondir"):
-            try:
-                info = os.stat(self.root / path)
-            except OSError:
-                return  # a link that leads nowhere
-            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
-                raise CannotCarry(f"{quoted([path])}: a socket, pipe or device")
-            if name != "head" and info.st_size > self.limits.git.settings_bytes:
-                raise CannotCarry(f"{quoted([path])}: more than {self.limits.git.settings_bytes} bytes")
+            _check_for_git(self.root / path, path, None if name == "head" else limit)
 
     def _read(self, fd: int) -> Captured:
         self._directory(fd, ())
@@ -425,6 +426,8 @@ class _Reader:
     def _repository(self, fd: int, at: tuple[str, ...]) -> None:
         info = os.stat(".git", dir_fd=fd, follow_symlinks=False)
         where = "/".join((*at, ".git"))
+        if not stat.S_ISDIR(info.st_mode):
+            raise CannotCarry(f"{quoted([where])}: a worktree or submodule; its repository is elsewhere")
         copy = self.private / str(self.repositories)
         self.repositories += 1
         copy.mkdir(mode=0o700)
@@ -499,6 +502,31 @@ class _Reader:
         if below == "config":
             check_config(copy.read_bytes(), quoted([path]))
         self._content(path, mode, reader, lambda: copy.open("rb"))
+
+
+def _check_for_git(file: Path, path: str, most: int | None) -> None:
+    """`file` is what git opens for `path`."""
+    try:
+        info = os.stat(file)
+    except OSError:
+        return  # a link that leads nowhere
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+        raise CannotCarry(f"{quoted([path])}: a socket, pipe or device, or it leads to one")
+    if most is not None and info.st_size > most:
+        raise CannotCarry(f"{quoted([path])}: more than {most} bytes")
+
+
+def _led_to(git: Path, path: str, most: int) -> Path:
+    """The directory where git looks for the repository of a `.git` that is a file or a
+    link."""
+    _check_for_git(git, path, most)
+    try:
+        with open(git, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as file:
+            text = file.read(most)
+    except OSError:  # a link to a directory, or to nothing
+        return git
+    target = text.removeprefix(b"gitdir: ").partition(b"\0")[0].rstrip(b"\r\n")
+    return git.parent / os.fsdecode(target)
 
 
 def _mode(info: os.stat_result) -> int:

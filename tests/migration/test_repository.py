@@ -293,15 +293,55 @@ def test_a_pipe_does_not_make_git_wait(repo, path):
         capture(repo, limits=Limits(seconds=20))
 
 
+def lead(at: Path, outside: Path, how: str) -> None:
+    """Makes `at` a .git that leads to `outside`."""
+    at.parent.mkdir(parents=True)
+    if how == "a link":
+        at.symlink_to(outside)
+    else:
+        target = os.path.relpath(outside, at.parent) if how == "a file with a relative path" else outside
+        at.write_text(f"gitdir: {target}\0more\n" if how == "a file with a zero byte" else f"gitdir: {target}\n")
+
+
 @pytest.mark.parametrize("name", [".git", ".GIT"])
-def test_git_is_not_led_outside_by_a_file(repo, tmp_path, name):
+@pytest.mark.parametrize("how", ["a file", "a file with a relative path", "a file with a zero byte", "a link"])
+@pytest.mark.parametrize("pipe", ["HEAD", "commondir"])
+def test_git_is_not_led_to_a_pipe_outside(repo, tmp_path, name, how, pipe):
     outside = repository(tmp_path / "outside") / ".git"
-    (outside / "HEAD").unlink()
-    os.mkfifo(outside / "HEAD")
-    (repo / "build/sub").mkdir(parents=True)  # git ignores build
-    (repo / "build/sub" / name).write_text(f"gitdir: {outside}\n")
-    with pytest.raises(CannotCarry, match=f"^'build/sub/{name}': a worktree or submodule"):
+    (outside / pipe).unlink(missing_ok=True)
+    os.mkfifo(outside / pipe)
+    lead(repo / "build/sub" / name, outside, how)  # git ignores build
+    started = time.monotonic()
+    with pytest.raises(CannotCarry, match=f"^'build/sub/{name}': a socket, pipe or device"):
         capture(repo, limits=Limits(seconds=20))
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("how", ["a file", "a link"])
+def test_a_worktree_stops_it_only_where_git_does_not_ignore_it(repo, tmp_path, how):
+    outside = repository(tmp_path / "outside") / ".git"
+    lead(repo / "build/sub/.git", outside, how)
+    (repo / "build/lost").mkdir()
+    (repo / "build/lost/.git").write_text("gitdir: ../gone/away\n")
+    captured = capture(repo)
+    assert [item.path for item in captured.left_out if item.reason == "ignored_by_git"] == ["build"]
+    assert not any(entry.path.startswith("build") for entry in captured.tree.entries)
+    lead(repo / "other/sub/.git", outside, how)
+    with pytest.raises(CannotCarry, match=r"^'other/sub/\.git': a worktree or submodule"):
+        capture(repo)
+
+
+def test_a_dot_git_file_that_is_too_large_for_git_stops_it(repo):
+    (repo / "build/sub").mkdir(parents=True)
+    (repo / "build/sub/.git").write_text("gitdir: x" + " " * 2_000_000)
+    with pytest.raises(CannotCarry, match=r"^'build/sub/\.git': more than"):
+        capture(repo)
+
+
+def test_when_a_submodule_is_gone_its_repository_may_be_deleted(repo):
+    (repo / ".git/modules/lib").mkdir(parents=True)
+    with pytest.raises(CannotCarry, match=r"^'\.git/modules': it has submodules.* Delete this directory if"):
+        capture(repo)
 
 
 def test_a_link_in_dot_git_stops_it(repo, tmp_path):
@@ -366,13 +406,28 @@ def test_a_repository_that_is_not_whole_stops_it(repo, named_by):
         capture(repo)
 
 
-@pytest.mark.parametrize("says", ["error: refs/heads/main: invalid sha1 pointer 000", "error: something new",
-                                  "error: refs/x: invalid sha1 pointer 000", ""])
-def test_only_the_one_known_complaint_of_fsck_is_fine(repo, tmp_path, monkeypatch, says):
+@pytest.mark.parametrize("does", [
+    'echo "error: refs/heads/main: invalid sha1 pointer 000"', 'echo "error: something new"',
+    'echo "error: refs/x: invalid sha1 pointer 000"', "echo", "true"])
+def test_only_the_one_known_complaint_of_fsck_is_fine(repo, tmp_path, monkeypatch, does):
     (tmp_path / "bin").mkdir()
     fake = tmp_path / "bin/git"
     fake.write_text(f'#!/bin/sh\nPATH={os.environ["PATH"]}\n'
-                    f'case "$*" in *fsck*) echo "{says}"; exit 2;; esac\nexec git "$@"\n')
+                    f'case "$*" in *fsck*) {does}; exit 2;; esac\nexec git "$@"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
+    with pytest.raises(CannotCarry, match="are missing or broken"):
+        capture(repo)
+
+
+@pytest.mark.parametrize("end", ["kill -9 $$", "exit 3", "exit 0"])
+def test_after_the_known_complaint_git_has_to_end_as_it_does_for_that_one(repo, tmp_path, monkeypatch, end):
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/gone")
+    capture(repo)
+    (tmp_path / "bin").mkdir()
+    fake = tmp_path / "bin/git"
+    fake.write_text(f'#!/bin/sh\nPATH={os.environ["PATH"]}\n'
+                    f'case "$*" in *fsck*) git "$@"; {end};; esac\nexec git "$@"\n')
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
     with pytest.raises(CannotCarry, match="are missing or broken"):
@@ -605,7 +660,8 @@ def test_nor_is_a_small_one_whose_base_is_large(repo):
     capture(repo)
     with pytest.raises(CannotCarry, match="stored as a difference"):
         capture(repo, limits=Limits(git=GitLimits(delta_bytes=2_000_000)))
-    git(repo, "-c", "gc.pruneExpire=never", "repack", "-adkF", "--depth=0", "-q")  # as the answer says
+    # As the answer says, for the limit of this test. A text of the same history stays small.
+    git(repo, "-c", "gc.pruneExpire=never", "-c", "core.bigFileThreshold=1500000", "repack", "-adkF", "-q")
     capture(repo, limits=Limits(git=GitLimits(delta_bytes=2_000_000)))
 
 

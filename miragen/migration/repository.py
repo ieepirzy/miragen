@@ -56,7 +56,8 @@ _TRAVELS = re.compile("|".join((
 # that it needs, and the last ones hold commands and names of programs, which git would
 # run when the rebase goes on.
 _STOPS = {
-    "modules": "it has submodules, which is not supported",
+    "modules": "it has submodules, which is not supported. Delete this directory if no submodule "
+               "is left",
     "worktrees": "it has linked worktrees, which is not supported",
     "commondir": "it is a linked worktree, which is not supported",
     "gitdir": "it is a linked worktree, which is not supported",
@@ -67,6 +68,10 @@ _STOPS = {
     "rebase-apply": "a rebase or git am is in progress; finish or abort it first",
     "sequencer": "a series of cherry-picks or reverts is in progress; finish or abort it first",
 }
+
+
+# What git fsck ends with when it had that kind of complaint and no other.
+_FSCK_OF_A_BRANCH = 2
 
 
 def travels(inside: str, path: str = "") -> bool:
@@ -279,7 +284,8 @@ class Repository:
         # together, and what it is made from, it has in memory.
         if not fine:
             raise CannotCarry(f"{self._name}: a large file in its history is stored as a difference to "
-                              "another; git repack -adF --depth=0 stores each as a whole")
+                              "another; git -c core.bigFileThreshold=100m repack -adF stores "
+                              "such files as a whole")
 
     def _sizes(self) -> Iterator[tuple[str, str, int, str | None]]:
         """Id, kind and size, and for an object that is stored as a difference to
@@ -304,7 +310,8 @@ class Repository:
                 if not self._is_dangling_link(line):
                     raise self._not_whole()
                 explained = True
-        if git.returncode and not explained:
+        # And nothing else than that one, for example that something killed git.
+        if git.returncode != (_FSCK_OF_A_BRANCH if explained else 0):
             raise self._not_whole()
 
     def _not_whole(self) -> CannotCarry:
