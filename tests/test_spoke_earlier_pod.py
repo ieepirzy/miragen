@@ -14,7 +14,7 @@ from miragen.daemon.spawn.base import SpawnOperationFailed
 from miragen.daemon.spawn.kubernetes_workloads import WORKLOAD_LABEL
 from miragen.daemon.spoke.agents import AgentClient
 from miragen.daemon.spoke.hub import HubUnavailable
-from miragen.daemon.spoke.loop import Spoke, workload_name
+from miragen.daemon.spoke.loop import _LATE_POD_SECONDS, Spoke, workload_name
 from tests.test_kubernetes_workloads import NS
 from tests.test_spoke_pull_mode import SlowAgents, World
 
@@ -22,6 +22,7 @@ RUNNING = {"running": {"startedAt": "2026-10-23T10:00:00Z"}}
 NEXT = {"desired_state": "running", "instance_count": 1}
 STOPPED = {"desired_state": "stopped", "instance_count": 0}
 DELETED = {"desired_state": "deleted", "instance_count": 0}
+LEASE = 60.0
 
 
 def _world() -> tuple[World, dict]:
@@ -35,9 +36,16 @@ def _world() -> tuple[World, dict]:
     return world, intent
 
 
+def _later(world: World, seconds: float) -> None:
+    before = world.spoke.monotonic
+    world.spoke.monotonic = lambda: before() + seconds
+
+
 def _offer(world: World, intent: dict, generation: int, desired: dict, *, attempt: int = 1,
            **changes) -> None:
     """The hub offers it, again with the next attempt when its lease ended."""
+    if attempt > 1:
+        _later(world, LEASE)
     world.hub.intents.append(
         {**intent, "generation": generation, "attempt": attempt, **desired, **changes})
     world.spoke.tick()
@@ -181,7 +189,12 @@ def test_the_pod_of_a_job_that_outlasts_its_deletion_is_waited_for(desired):
         assert _acked(world) == [(1, 1)]
         jobs.clear()
         world.spoke.tick()
-    assert _acked(world)[-1] == (2, 2)
+        assert _acked(world)[-1] == (2, 2)
+        return
+    # Forgotten by now that its pod was seen, so that waits once more, not for good.
+    assert _acked(world) == [(1, 1)]
+    _offer(world, intent, 2, desired, attempt=3)
+    assert _acked(world)[-1] == (2, 3)
 
 
 @pytest.mark.parametrize("made", [False, True])
@@ -233,7 +246,7 @@ def test_a_stop_after_an_unanswered_start_is_not_confirmed_at_the_first_look(mad
         world.k8s.objects["jobs"].update(job)
         _offer(world, intent, 2, STOPPED, attempt=2)
         assert (_acked(world), _reports(world, 2)) == ([], [("apply_failed", None)])
-        assert "looking once more" in world.hub.reports[-1][1]["reason"]
+        assert "may still come" in world.hub.reports[-1][1]["reason"]
     _offer(world, intent, 2, STOPPED, attempt=3)
     assert _acked(world) == [(2, 3)] and _reports(world, 2)[-1] == ("stopped", None)
 
@@ -286,13 +299,14 @@ def test_the_look_of_an_earlier_stop_does_not_count():
     world = World()
     intent = world.offer(**STOPPED)
     world.spoke.tick()
+    assert _acked(world) == [(1, 1)]  # nothing was ever there
     _unanswered(world)
     _offer(world, intent, 2, NEXT)
     world.k8s.objects["jobs"].clear()
     _offer(world, intent, 3, STOPPED)
-    assert (_acked(world), _reports(world, 3)) == ([], [])
+    assert (_acked(world), _reports(world, 3)) == ([(1, 1)], [])
     _offer(world, intent, 3, STOPPED, attempt=2)
-    assert (_acked(world), _reports(world, 3)) == ([(3, 2)], [("stopped", None)])
+    assert (_acked(world)[-1], _reports(world, 3)) == ((3, 2), [("stopped", None)])
 
 
 def test_a_pod_seen_before_an_unanswered_start_says_nothing_about_the_new_one():
@@ -647,6 +661,7 @@ def test_a_late_acknowledgement_of_the_earlier_generation_is_not_its_own():
     assert _acked(world) == [(1, 1)]
     _new_pod_ended(world, intent)
     _pod_goes(world, intent)
+    _later(world, _LATE_POD_SECONDS)
     world.spoke.tick()
     world.spoke.tick()
     assert _reports(world, 2) == [("failed", "new")]
@@ -853,3 +868,13 @@ def test_a_persistent_workload_that_is_gone_is_absent_at_once():
     world.k8s.objects["statefulsets"].clear()
     world.spoke.tick()
     assert _reports(world, 1)[-1] == ("absent", None)
+
+
+def test_the_agents_key_stays_the_same_when_it_is_applied_again():
+    """Else the spoke could not ask the pod that still runs."""
+    world, intent = _persistent()
+    world.spoke.new_token = lambda: "another"
+    _offer(world, intent, 2, NEXT)
+    (unit,) = world.k8s.objects["statefulsets"].values()
+    env = unit["spec"]["template"]["spec"]["containers"][0]["env"]
+    assert "internal-1" in [item.get("value") for item in env]

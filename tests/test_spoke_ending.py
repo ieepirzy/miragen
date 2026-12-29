@@ -310,12 +310,30 @@ def test_what_was_shown_in_one_namespace_does_not_count_in_another():
         look(namespace, *args, **kwargs) if namespace == NS else Found("jobs", name))
     world.k8s.pods_linger = False
     _offer(world, intent, 2, STOPPED)
-    world.k8s.objects["pods"].clear()
-    _offer(world, intent, 2, STOPPED, attempt=2)
     assert _phases(world, 2) == ["stopped"]
     _offer(world, intent, 3, STOPPED, namespace="agents-other")
     assert _phases(world, 3) == ["refused"]
     assert world.hub.reports[-1][1]["reason"] == NOTHING_THERE
+
+
+def test_what_was_shown_of_one_workload_does_not_count_for_another():
+    world, intent, _ = _taken_off("ephemeral")
+    world.k8s.pods_linger = False
+    _offer(world, intent, 2, STOPPED)
+    assert _phases(world, 2) == ["stopped"]
+    world.offer(**STOPPED)
+    world.spoke.tick()
+    assert world.hub.reports[-1][1]["reason"] == NOTHING_THERE
+
+
+@pytest.mark.parametrize("workload_class", CLASSES)
+def test_an_order_for_another_organization_does_not_join_a_deletion(workload_class):
+    world, intent, _ = _taken_off(workload_class)
+    _offer(world, intent, 2, DELETED)
+    assert _phases(world, 2) == ["deleting"]
+    _offer(world, intent, 3, DELETED, organization_id=str(OTHER))
+    assert _phases(world, 3) == ["refused"]
+    assert world.hub.reports[-1][1]["reason"] == ANOTHERS
 
 
 @pytest.mark.parametrize("cause", ["the volume was not deleted", "a person deleted the unit"])
@@ -389,15 +407,19 @@ def test_what_another_organization_made_during_the_deletion_stays(workload_class
 def test_what_took_its_place_between_the_look_and_the_delete_stays(workload_class, desired):
     world, intent, name = _taken_off(workload_class)
     units, look = _objects(world, workload_class, "the unit"), world.spoke.driver.look
+    looks = [1, 2] if desired is DELETED else [1]  # a deletion looks for itself, too
 
     def then_replaced(*args, **kwargs):
         found = look(*args, **kwargs)
-        units[name]["metadata"].update(uid="new", labels={ORGANIZATION_LABEL: OTHER.hex})
+        looks.pop()
+        if not looks:
+            units[name]["metadata"].update(uid="new", labels={ORGANIZATION_LABEL: OTHER.hex})
         return found
 
     world.spoke.driver.look = then_replaced
     _offer(world, intent, 2, desired)
     assert units[name]["metadata"]["uid"] == "new" and world.k8s.objects["configmaps"]
+    assert "409" in world.hub.reports[-1][1]["reason"]
     world.spoke.driver.look = look
     _offer(world, intent, 2, desired, attempt=2)
     assert units[name]["metadata"]["uid"] == "new"

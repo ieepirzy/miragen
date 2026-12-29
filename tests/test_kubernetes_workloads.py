@@ -263,13 +263,43 @@ def test_only_the_unit_that_was_looked_at_is_deleted(workload_class):
     driver = _driver(fake)
     workload = _workload(workload_class=workload_class)
     driver.apply(workload)
-    uid = driver.look(NS, workload.name, workload_class).uid
-    with pytest.raises(SpawnOperationFailed, match="409"):
-        driver.delete(NS, workload.name, workload_class, uid="an earlier one", volumes=True)
+    found = driver.look(NS, workload.name, workload_class)
     units = fake.objects["jobs" if workload_class == "ephemeral" else "statefulsets"]
+    (unit,) = units.values()
+    unit["metadata"]["uid"] = "came since"
+    with pytest.raises(SpawnOperationFailed, match="409"):
+        driver.delete(NS, workload.name, workload_class, found=found, volumes=True)
     assert units and fake.objects["configmaps"]
-    driver.delete(NS, workload.name, workload_class, uid=uid, volumes=True)
+    driver.delete(NS, workload.name, workload_class, volumes=True,
+                  found=driver.look(NS, workload.name, workload_class))
     assert not units and not fake.objects["configmaps"]
+
+
+def test_an_agents_volume_is_only_deleted_when_that_is_asked_for():
+    fake = FakeKubernetes()
+    driver, workload = _driver(fake), _workload(workload_class="persistent")
+    driver.apply(workload)
+    volumes = fake.objects["persistentvolumeclaims"]
+    volumes[f"state-{workload.name}-0"] = {"metadata": {"name": f"state-{workload.name}-0"}}
+    driver.delete(NS, workload.name, "persistent")
+    assert volumes and not fake.objects["statefulsets"]
+    driver.delete(NS, workload.name, "persistent", volumes=True)
+    assert not volumes
+
+
+@pytest.mark.parametrize("there_before", [True, False])
+def test_a_job_that_came_after_the_look_is_not_replaced(there_before):
+    fake = FakeKubernetes()
+    driver, workload = _driver(fake), _workload()
+    if there_before:
+        driver.apply(workload)
+    found = driver.look(NS, workload.name, "ephemeral")
+    fake.objects["jobs"].clear()
+    driver.apply(workload)
+    jobs = dict(fake.objects["jobs"])
+    with pytest.raises(SpawnOperationFailed, match="409"):
+        driver.apply(_workload(generation=2), found)
+    assert fake.objects["jobs"] == jobs
 
 
 def test_ephemeral_not_running_is_deleted():

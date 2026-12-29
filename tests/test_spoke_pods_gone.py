@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from miragen.daemon.spoke.loop import _LOOK_AGAIN_SECONDS
+from miragen.daemon.spoke.loop import _LATE_POD_SECONDS
 from tests.test_kubernetes_workloads import NS
 from tests.test_spoke_earlier_pod import (
     NEXT,
@@ -69,13 +69,13 @@ def test_none_of_them_is_said_while_an_earlier_pod_is_left(word):
     now = _clock(world)
     _second(world, intent, word)
     for attempt in (2, 3):
-        now[0] += 10 * _LOOK_AGAIN_SECONDS
+        now[0] += 10 * _LATE_POD_SECONDS
         world.spoke.tick()
         _offer(world, intent, 2, STOPPED if word == "stopped" else NEXT, attempt=attempt)
     assert _acked(world) == [(1, 1)] and _reports(world, 2) == [("apply_failed", None)]
     _pod_goes(world, intent)
     _offer(world, intent, 2, STOPPED if word == "stopped" else NEXT, attempt=4)
-    now[0] += _LOOK_AGAIN_SECONDS
+    now[0] += _LATE_POD_SECONDS
     world.spoke.tick()
     assert _acked(world)[-1] == (2, 4) and _reports(world, 2)[-1][0] == word
 
@@ -87,7 +87,7 @@ def test_none_of_them_is_said_at_the_first_look_when_an_earlier_pod_may_still_co
     world.spoke.tick()
     assert _acked(world) == [(1, 1)] and _reports(world, 2) == []
     _offer(world, intent, 2, STOPPED if word == "stopped" else NEXT, attempt=2)
-    now[0] += _LOOK_AGAIN_SECONDS
+    now[0] += _LATE_POD_SECONDS
     world.spoke.tick()
     assert _acked(world)[-1] == (2, 2) and _reports(world, 2)[-1][0] == word
 
@@ -101,7 +101,7 @@ def test_neither_is_said_while_its_own_pod_is_left(word):
     else:
         _offer(world, intent, 2, STOPPED)
     for _ in range(3):
-        now[0] += 10 * _LOOK_AGAIN_SECONDS
+        now[0] += 10 * _LATE_POD_SECONDS
         world.spoke.tick()
     assert word not in [body["phase"] for _, body in world.hub.reports]
     _pod_goes(world, intent)
@@ -147,11 +147,11 @@ def test_refused_says_nothing_about_earlier_pods(desired):
 # -- `absent` when the pod was never seen ------------------------------------------
 
 
-def test_a_job_that_is_gone_before_its_pod_was_seen_is_absent_only_a_lease_later():
+def test_a_job_that_is_gone_before_its_pod_was_seen_is_absent_only_later():
     world, _, now = _never_seen()
     world.k8s.objects["jobs"].clear()
     world.spoke.tick()
-    now[0] += _LOOK_AGAIN_SECONDS - 1
+    now[0] += _LATE_POD_SECONDS - 1
     world.spoke.tick()
     assert _reports(world, 1) == [("pending", None)]
     now[0] += 1
@@ -169,27 +169,10 @@ def test_a_pod_that_comes_meanwhile_is_waited_for():
     world.k8s.add_pod(_name(intent), phase="Running", state=RUNNING)
     jobs.clear()
     for _ in range(3):
-        now[0] += _LOOK_AGAIN_SECONDS
+        now[0] += _LATE_POD_SECONDS
         world.spoke.tick()
     assert _reports(world, 1) == [("pending", None)]
     _pod_goes(world, intent)
-    world.spoke.tick()
-    assert _reports(world, 1)[-1] == ("absent", None)
-
-
-def test_a_job_that_was_there_again_meanwhile_starts_the_time_anew():
-    world, _, now = _never_seen()
-    jobs = world.k8s.objects["jobs"]
-    job = dict(jobs)
-    jobs.clear()
-    world.spoke.tick()
-    jobs.update(job)
-    now[0] += _LOOK_AGAIN_SECONDS
-    world.spoke.tick()
-    jobs.clear()
-    world.spoke.tick()
-    assert _reports(world, 1) == [("pending", None)]
-    now[0] += _LOOK_AGAIN_SECONDS
     world.spoke.tick()
     assert _reports(world, 1)[-1] == ("absent", None)
 
@@ -203,7 +186,7 @@ def test_the_first_generation_is_not_absent_at_once_when_the_next_ones_start_fai
     world.spoke.tick()
     assert world.k8s.objects["jobs"] == {} and _reports(world, 1) == [("pending", None)]
     # The next offer of that start is the second look, so it needs no third.
-    now[0] += _LOOK_AGAIN_SECONDS - 1
+    now[0] += _LATE_POD_SECONDS - 1
     _offer(world, intent, 2, NEXT, attempt=2)
     assert _acked(world)[-1] == (2, 2) and _reports(world, 2)[-1] == ("pending", None)
 
@@ -245,8 +228,23 @@ def test_a_job_that_is_gone_is_not_absent_while_the_hub_may_offer_it_again():
     assert _reports(world, 1) == [("running", "pod-uid-1")]
     _pod_goes(world, intent)
     world.k8s.objects["jobs"].clear()
-    now[0] += _LOOK_AGAIN_SECONDS
+    now[0] += _LATE_POD_SECONDS
     world.spoke.tick()
     assert _reports(world, 1) == [("running", "pod-uid-1")]
     _offer(world, intent, 1, NEXT, attempt=2)
     assert _reports(world, 1)[-1] == ("absent", None) and _jobs_created(world) == 1
+
+
+def test_a_job_of_another_generation_says_nothing_about_this_one():
+    """One that somebody else made, or a start that was not answered."""
+    world, intent = _world()
+    _clock(world)
+    world.spoke.tick()
+    before = _reports(world, 1)
+    _pod_goes(world, intent)
+    job = world.k8s.objects["jobs"][_name(intent)]
+    job["metadata"].update(uid="another", annotations={
+        **job["metadata"]["annotations"], "miragen.io/generation": "2"})
+    _new_pod_ended(world, intent)
+    world.spoke.tick()
+    assert _reports(world, 1) == before and world.k8s.objects["jobs"] != {}

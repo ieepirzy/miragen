@@ -235,9 +235,12 @@ _ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopping", "stopped
 # that has restarted since. The time counts only while no offer can have been
 # missed (`Spoke._offers_known_since`).
 _UNOFFERED_SECONDS = 120.0
-# One lease. For so long an ephemeral workload that is gone before its pod was
-# seen is not reported `absent`: a stop waits for its next offer as long.
-_LOOK_AGAIN_SECONDS = 60.0
+# For so long after a Job has gone, a pod of it that nobody has seen may still
+# come: its controller works from what it knew before. This is an assumption
+# about the cluster, not a proof. In the simulation it was tried with, such pods
+# came up to 15 s late; this is twice that, and still less than a lease, so that
+# mostly the next offer of a generation finds the time over.
+_LATE_POD_SECONDS = 30.0
 
 
 def spoke_version() -> str:
@@ -284,10 +287,7 @@ class TrackedWorkload:
     acked: bool = False
     offered_at: float = 0.0
     pod_seen: bool = False
-    # Whether it took the place of a Job whose pod was never seen, until its
-    # next offer.
-    after_unseen: bool = False
-    absent_since: float | None = None  # when its Job was first found gone
+    job_uid: str | None = None
 
 
 @dataclass
@@ -355,7 +355,15 @@ class PodWait:
 
     generation: int
     told: bool = False
-    unit_uid: str | None = None  # the Job that a stop last asked to delete
+
+
+@dataclass(frozen=True)
+class LatePod:
+    """Until when a pod that nobody has seen may still come, and the Job that
+    has gone, None if it is not known whether there was one."""
+
+    until: float
+    job_uid: str | None
 
 
 @dataclass(frozen=True)
@@ -414,8 +422,7 @@ class Spoke:
     # `heartbeat.interval_seconds`, or rarely while the hub answers 404.
     _next_heartbeat: float = 0.0
     _heartbeat_supported: bool = True
-    # What the heartbeat reports beyond the base contract
-    # (docs/design/spoke-pull-mode.md §3).
+    # What the heartbeat reports beyond the base contract.
     capabilities: tuple[str, ...] = ("resolve", "ack-after-pods-gone")
     version: str = field(default_factory=lambda: spoke_version())
     host_name: Callable[[], str] = socket.gethostname
@@ -428,6 +435,10 @@ class Spoke:
     waiting: dict[UUID, ClaimedDelivery] = field(default_factory=dict)
     sent_once: OrderedDict[UUID, tuple[str, str | None]] = field(default_factory=OrderedDict)
     pod_waits: dict[UUID, PodWait] = field(default_factory=dict)
+    # By intent. Only time clears it: no acknowledgement, no refusal and no
+    # later generation's pod says anything about this one.
+    late_pods: dict[UUID, LatePod] = field(default_factory=dict)
+    _up_since: float = 0.0
     # (namespace, organization, intent) of the workloads found to be of an
     # organization that is no longer served, and let be ended for that.
     _theirs: set[tuple[str, UUID, UUID]] = field(default_factory=set)
@@ -440,6 +451,7 @@ class Spoke:
             self.events = self.hub
         if self.started_at is None:
             self.started_at = self.clock()
+        self._up_since = self.monotonic()
 
     # -- start-up ---------------------------------------------------------------
 
@@ -477,6 +489,7 @@ class Spoke:
                     model_expires_at=(self.clock() if template is not None
                                       and template.model_gateway_url else None),
                     offered_at=self.monotonic(),
+                    job_uid=item.uid,
                 )
                 if policy.runtime_class is not None and self.driver.runtime_class(
                         namespace, item.name, item.workload_class) != policy.runtime_class:
@@ -900,7 +913,34 @@ class Spoke:
         self._observe(intent, Observation(intent.generation, intent.attempt, "apply_failed",
                                           reason[:255], k8s_namespace=intent.namespace))
 
-    def _wait(self, intent: ClaimedIntent, reason: str, unit_uid: str | None = None) -> None:
+    def _job_gone(self, intent_id: UUID, uid: str | None, tracked: TrackedWorkload | None) -> None:
+        """A Job was deleted or replaced, or is found gone: `uid`, or else the
+        tracked one. If nobody has seen its pod, the time begins in which that
+        may still come, once for each Job, even if it outlasts its deletion."""
+        uid = uid or (tracked and tracked.job_uid)
+        if uid is None or tracked is not None and tracked.pod_seen and uid == tracked.job_uid:
+            return
+        late = self.late_pods.get(intent_id)
+        if late is None or late.job_uid != uid:
+            self._pod_may_come(intent_id, uid)
+
+    def _pod_may_come(self, intent_id: UUID, uid: str | None) -> None:
+        now = self.monotonic()
+        self.late_pods = {key: late for key, late in self.late_pods.items()
+                          if now - late.until < _UNOFFERED_SECONDS}
+        self.late_pods[intent_id] = LatePod(now + _LATE_POD_SECONDS, uid)
+
+    def _may_come(self, intent_id: UUID, generation: int) -> bool:
+        """Whether a pod that nobody has seen may still come, of an earlier
+        generation, or of this one if its Job has gone. For as long after its
+        start the spoke says so of every generation above 1: it does not know
+        what the one before it has just deleted."""
+        late = self.late_pods.get(intent_id)
+        now = self.monotonic()
+        return late is not None and now < late.until or (
+            generation > 1 and now - self._up_since < _LATE_POD_SECONDS)
+
+    def _wait(self, intent: ClaimedIntent, reason: str) -> None:
         """Leave a generation for its next offer, because an earlier one may
         still run. The hub takes a generation that is acknowledged or reported
         as proof that none does, so this one is neither. By the next offer
@@ -908,53 +948,40 @@ class Spoke:
         lost node: the hub is told why nothing happens, once."""
         wait = self.pod_waits.get(intent.intent_id)
         if wait is None or wait.generation != intent.generation:
-            self.pod_waits[intent.intent_id] = PodWait(intent.generation, unit_uid=unit_uid)
-            return
-        wait.unit_uid = unit_uid
-        if not wait.told:
+            self.pod_waits[intent.intent_id] = PodWait(intent.generation)
+        elif not wait.told:
             self._apply_failed(intent, reason)
             wait.told = True
 
     def _end(self, intent: ClaimedIntent, name: str, earlier: TrackedWorkload | None,
-             uid: str | None) -> None:
+             found: Found) -> None:
         """Stop an ephemeral workload. Nothing of it stays."""
         if not self._drain_runs(intent.intent_id):
             return  # not acknowledged: the hub offers it again
         try:
-            self.driver.delete(intent.namespace, name, intent.workload_class, uid=uid)
+            self.driver.delete(intent.namespace, name, intent.workload_class, found=found)
         except SpawnOperationFailed as exc:
             self._apply_failed(intent, str(exc))
             return
+        self._job_gone(intent.intent_id, found.uid, earlier)
         self.workloads.pop(intent.intent_id, None)
         pods = self.driver.live_pods(intent.namespace, name)
-        if pods:
-            self._wait(intent, f"waiting for pod {pods[0]} to end", uid)
+        if pods or self._may_come(intent.intent_id, intent.generation):
+            self._wait(intent, f"waiting for pod {pods[0]} to end" if pods
+                       else f"a pod of job {name} may still come")
             return
-        looked = self.pod_waits.get(intent.intent_id)
-        if (earlier is None or not earlier.pod_seen) and (
-                looked is None or looked.generation != intent.generation
-                or uid not in (None, looked.unit_uid)):
-            # As in `_left`: the cluster may still make its pod, from what it
-            # knew before the Job was deleted, or even the Job, if the request
-            # for it was not answered. The next offer shows whether it did.
-            self._wait(intent, f"looking once more: job {name} was there again", uid)
-            return
-        # If the report is lost, the next offer need not look twice.
-        self.pod_waits[intent.intent_id] = PodWait(intent.generation, unit_uid=uid)
         # Before the ack: if the report is lost, the generation is offered again.
         self._observe(intent, Observation(intent.generation, intent.attempt, "stopped",
                                           k8s_namespace=intent.namespace))
         self._ack(intent)
 
-    @staticmethod
-    def _still_earlier(tracked: TrackedWorkload, status: WorkloadStatus) -> str | None:
+    def _still_earlier(self, tracked: TrackedWorkload, status: WorkloadStatus) -> str | None:
         """What of an earlier generation this one waits for, or None."""
         if status.earlier_pods:
-            tracked.after_unseen = False  # there it is
             return f"waiting for pod {status.earlier_pods[0]} of an earlier generation to end"
-        if tracked.after_unseen:
-            # As in `_end`: the cluster may still make it.
-            return "looking once more for the pod of an earlier generation"
+        if tracked.workload_class == "ephemeral" and self._may_come(
+                tracked.intent_id, tracked.generation):
+            return "a pod of an earlier generation may still come"
         return None
 
     def _confirm(self, intent: ClaimedIntent, tracked: TrackedWorkload) -> None:
@@ -1018,13 +1045,12 @@ class Spoke:
             return
         self.deletions.pop(intent.intent_id, None)
         if ephemeral and not running:
-            self._end(intent, name, earlier, found.uid)
+            self._end(intent, name, earlier, found)
             return
         if earlier is not None and earlier.generation == intent.generation:
             # Offered again, because it was not acknowledged. It is started only
             # once, whatever became of its Job since.
             earlier.attempt, earlier.offered_at = intent.attempt, self.monotonic()
-            earlier.after_unseen = False
             self._confirm(intent, earlier)
             return
 
@@ -1062,19 +1088,19 @@ class Spoke:
             },
             deadline_seconds=deadline_seconds if ephemeral else None,
         )
-        replaced, looked = False, self.pod_waits.get(intent.intent_id)
+        job_uid = None
         try:
             if workload is None:  # only to be stopped: `allows` checks the rest
                 self.driver.stop_as_it_is(intent.namespace, name, intent.generation, annotations)
             else:
-                replaced = self.driver.apply(workload)
+                job_uid = self.driver.apply(workload, found)
         except SpawnOperationFailed as exc:
-            if earlier is not None:
-                earlier.pod_seen = False  # its Job may have been replaced all the same
-            if ephemeral:
-                self.pod_waits[intent.intent_id] = PodWait(intent.generation)
+            if ephemeral:  # its Job may be made all the same
+                self._pod_may_come(intent.intent_id, None)
             self._apply_failed(intent, str(exc))
             return
+        if ephemeral:
+            self._job_gone(intent.intent_id, found.uid if found.uid != job_uid else None, earlier)
         tracked = TrackedWorkload(
             organization_id=intent.organization_id,
             intent_id=intent.intent_id,
@@ -1084,9 +1110,7 @@ class Spoke:
             generation=intent.generation,
             attempt=intent.attempt,
             offered_at=self.monotonic(),
-            after_unseen=not (earlier is not None and earlier.pod_seen) and (
-                replaced or (earlier is not None if looked is None
-                             else looked.generation != intent.generation)),
+            job_uid=job_uid,
         )
         # Tracked before the ack: if the ack's answer is lost, the workload is
         # still watched, and the ack is retried.
@@ -1137,7 +1161,7 @@ class Spoke:
             if reason is not None:
                 return reason
             self.driver.delete(intent.namespace, name, intent.workload_class,
-                               uid=found.uid, volumes=True)
+                               found=found, volumes=True)
             deletion.asked, deletion.unit_uid = True, found.uid
             return found.left or "looking once more"
         return found.left
@@ -1148,6 +1172,10 @@ class Spoke:
         """Report the phase if it changed. True when the workload has ended
         and can go."""
         status = self.driver.status(tracked.namespace, tracked.name, tracked.workload_class)
+        if tracked.workload_class == "ephemeral" and status.generation != tracked.generation:
+            self._job_gone(tracked.intent_id, None, tracked)
+            if status.phase != "absent":
+                return False  # replaced, by a start that was not answered
         tracked.pod_seen = tracked.pod_seen or status.pod_uid is not None
         if self._still_earlier(tracked, status) is not None:
             return False  # as in `_confirm`; reported on the tick after they went
@@ -1155,15 +1183,8 @@ class Spoke:
         # here if the Job is gone: without either it would be started again.
         since = max(tracked.offered_at, self._offers_known_since)
         acked = tracked.acked or self.monotonic() - since >= _UNOFFERED_SECONDS
-        if status.phase != "absent":
-            tracked.absent_since = None
-        elif tracked.workload_class == "ephemeral":
-            if tracked.absent_since is None:
-                tracked.absent_since = self.monotonic()
-            # As in `_end`: the cluster may still make a pod nobody has seen.
-            if not acked or not tracked.pod_seen and (
-                    self.monotonic() - tracked.absent_since < _LOOK_AGAIN_SECONDS):
-                return False
+        if status.phase == "absent" and tracked.workload_class == "ephemeral" and not acked:
+            return False
         ended = status.terminal and acked
         if status.phase == tracked.last_phase:
             return ended
@@ -1235,6 +1256,7 @@ class Spoke:
                 except SpawnOperationFailed as exc:
                     logger.warning("deleting %s failed, retrying next tick: %s", tracked.name, exc)
                     continue
+                self._job_gone(intent_id, None, tracked)
                 self.workloads.pop(intent_id, None)
 
     # -- deliveries -------------------------------------------------------------

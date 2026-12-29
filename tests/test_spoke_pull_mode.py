@@ -90,6 +90,7 @@ class World:
             monotonic=lambda: 0.0,
         )
         self.spoke._next_resync = float("inf")  # resync only where a test asks
+        self.spoke._up_since = -3600.0  # it has run for a while
 
     def offer(self, **changes) -> dict:
         namespace = changes.pop("namespace", NS)

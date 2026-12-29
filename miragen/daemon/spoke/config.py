@@ -244,8 +244,7 @@ class SpokeConfig:
         return self.network_label_keys | (own.network_label_keys if own else frozenset())
 
     def serves(self, namespace: str, organization_id: UUID) -> bool:
-        policy = self.namespaces.get(namespace)
-        return policy is not None and organization_id in policy.organizations
+        return organization_id in self.namespaces[namespace].organizations
 
     def allows_ending(self, namespace: str, workload_class: str) -> str | None:
         """None when a workload may be stopped or deleted, if it is the
