@@ -78,8 +78,9 @@ to write instead.
 - **A change that was made is named when something failed**, because a model may send
   the whole graph again: the result starts with "do not run again, already done: ...",
   and with "may have been done: ..." for one that was cut off while it ran. If a change
-  with `when: failed` or `always` ran as well, which may have undone others, it says
-  "already done, look before you run any again: ...".
+  with `when: failed` or `always` ran after them, it may be there to undo them. Then the
+  line is "already done: deploy, rollback; rollback may have undone some of it: look
+  before you run any again".
   A node that could not use the output of such a change says so as well, before it
   says what to write instead. Of an `each` that was only partly made, the calls that
   were are named (`s[0]`), not the node: the others are still to be done. What a change

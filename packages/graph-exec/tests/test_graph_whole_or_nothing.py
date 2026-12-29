@@ -107,7 +107,7 @@ async def test_a_filter_that_does_not_fit_does_not_undo_a_success(wrong):
     assert world.version == 1
     # `use` would hide the output of t, but what was not filtered is shown.
     assert "ok: t (the filter did not fit)" in result.text
-    assert "== t\n(done, do not run it again; the filter did not fit: the output is not JSON" in result.text
+    assert "== t\n(already done; the filter did not fit: the output is not JSON" in result.text
     assert ")\nnow v1\n" in result.text
     assert "is not what its filter was to leave" in result.text
 

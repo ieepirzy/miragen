@@ -435,10 +435,10 @@ class GraphRun:
         if stop.status == "failed":
             # Such a reason says how to write the graph better. Whoever sends all
             # of it again would make the same change twice. First, because the
-            # end of a reason can be cut off.
+            # end of a reason can be cut off. What to do about it is in the
+            # result's first line: a later node can still undo the change.
             sources = referred(node)
-            if done := already_done([self._by_id[name] for name in node.needs if name in sources], 3,
-                                    undone=any(one.exclusive and one.when != "ok" for one in self.graph.nodes)):
+            if done := already_done([self._by_id[name] for name in node.needs if name in sources], 3, advice=False):
                 stop.reason = f"{done}. {stop.reason}"
         raise stop
 
@@ -700,23 +700,35 @@ def call_name(run: NodeRun, call: CallRun) -> str:
     return run.node.id if call.index is None else f"{run.node.id}[{call.index}]"
 
 
-def already_done(nodes: Iterable[NodeRun], most: int, *, undone: bool) -> str:
+def already_done(nodes: Iterable[NodeRun], most: int, *, advice: bool = True) -> str:
     """The changes that were made, and those that nobody knows of, in at most
-    `most` names of each. The words come first: the end can be cut off.
-    `undone`: a later change may have taken them back, and then they have to be
-    made again."""
-    done, maybe = [], []
+    `most` names of each. The words come first: the end can be cut off. `nodes`
+    are in the order they ran in: one with a `when` can be there to undo those
+    before it, and then they have to be made again. Nobody but the model knows."""
+    done: list[str] = []
+    maybe: list[str] = []
+    undid: list[str] = []
     for node in nodes:
         if node.node.exclusive:
+            if (done or maybe) and node.node.when != "ok" \
+                    and any(call.outcome not in ("denied", "cancelled") for call in node.calls):
+                undid.append(node.node.id)
             # It ends with the first call that does not succeed. The others are
             # still to be done.
             if made := sum(call.status == "ok" for call in node.calls):
                 ends = [call_name(node, node.calls[at]) for at in dict.fromkeys((0, made - 1))]
                 done.append(node.node.id if made == len(node.calls) else " to ".join(ends))
             maybe += [call_name(node, call) for call in node.calls if call.outcome == "unknown"]
-    return "; ".join(f"{words}: {', '.join(names[:most])}" + (f", and {len(names) - most} more" if len(names) > most else "")
-                     for words, names in (("already done, look before you run any again" if undone else
-                                           "do not run again, already done", done), ("may have been done", maybe)) if names)
+
+    def some(names: list[str]) -> str:
+        return ", ".join(names[:most]) + (f", and {len(names) - most} more" if len(names) > most else "")
+
+    said = [f"{words}: {some(names)}" for words, names in (
+        ("do not run again, already done" if advice and not undid else "already done", done),
+        ("may have been done", maybe)) if names]
+    if advice and undid:
+        said.append(f"{some(undid)} may have undone some of it: look before you run any again")
+    return "; ".join(said)
 
 
 def both_ends(text: str, most: int) -> str:

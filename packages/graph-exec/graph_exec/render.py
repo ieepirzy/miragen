@@ -93,10 +93,10 @@ def _render(run: GraphRun, nodes: list[NodeRun], spill: Spill | None) -> GraphRe
     lost = {node.node.id for node in nodes if node.node.id in lost and node.node.exclusive
             and not (node.node.show or node.node.hidden)}
     nodes = [replace(node, node=replace(node.node, show=True)) if node.node.id in lost else node for node in nodes]
-    head, sections, last = _summary(nodes, lost, most)
+    head, sections, last = _summary(run, nodes, lost)
     spilled: dict[str, str] = {}
-    body = _sections(sections, most - len(head) - _least(last), spill, spilled)
-    body += _sections(last, most - len(head) - len(body), spill, spilled)
+    body = _sections(sections, most - len(head), _least(last), spill, spilled)
+    body += _sections(last, most - len(head) - len(body), 0, spill, spilled)
     # Half a surrogate pair (JSON can hold one) could not be sent as UTF-8.
     text = (head + body).encode("utf-8", "replace").decode("utf-8")
     return GraphResult(ok=_all_well(nodes), text=text, run=run, spilled=spilled)
@@ -106,7 +106,7 @@ def _section(node: NodeRun, call: CallRun, body: str) -> _Section:
     name = call_name(node, call)
     frame = f"\n== {name}{' ' + call.label if call.label else ''}\n"
     if call.misfit:
-        done = "done, do not run it again; " if node.node.exclusive and call.status == "ok" else ""
+        done = "already done; " if node.node.exclusive and call.status == "ok" else ""
         frame += f"({done}the filter did not fit: {call.misfit})\n"
     return _Section(name, frame, body, whole=not call.cut)
 
@@ -125,17 +125,20 @@ def _said(call: CallRun, reason: int) -> str:
     return call.text
 
 
-def _summary(nodes: list[NodeRun], lost: set[str], most: int) -> tuple[str, list[_Section], list[_Section]]:
+def _summary(run: GraphRun, nodes: list[NodeRun], lost: set[str]) -> tuple[str, list[_Section], list[_Section]]:
     """Every node's status, and what comes after it: the outputs, and those of
     `lost`, which get the room that the others leave. The statuses are first, so
     an output that imitates them cannot pass for them. The reasons are only
     shortened, then left out, if there is no room for them: they get what the
     outputs leave, or half. Statuses stay, and so does every word on something
     that is missing."""
+    most = run.limits.result_chars
+    # If something went wrong, the whole graph may be sent again.
+    done = "" if _all_well(nodes) else already_done([nodes[at] for at in run.graph.order], MOST_DONE)
     lengths = [0, 80, 200, 4_000]
     while True:
         reason = lengths.pop()
-        text = _statuses(nodes, reason)
+        text = _statuses(nodes, reason, done)
         sections: list[_Section] = []
         last: list[_Section] = []
         for node in nodes:
@@ -147,8 +150,8 @@ def _summary(nodes: list[NodeRun], lost: set[str], most: int) -> tuple[str, list
             return text, sections, last
 
 
-def _statuses(nodes: list[NodeRun], reason: int) -> str:
-    out = _already_done(nodes)
+def _statuses(nodes: list[NodeRun], reason: int, done: str) -> str:
+    out = [done] if done else []
     for status in _LISTED:
         found = [node for node in nodes if node.status == status]
         name = _NAMES.get(status, status)
@@ -164,13 +167,6 @@ def _statuses(nodes: list[NodeRun], reason: int) -> str:
                 node.node.id + (f" ({', '.join(said)})" if (said := notes(node)) else "")
                 for node in found))
     return "\n".join(out) + "\n"
-
-
-def _already_done(nodes: list[NodeRun]) -> list[str]:
-    """If something went wrong, the whole graph may be sent again."""
-    undone = any(node.node.exclusive and node.node.when != "ok" and call.started is not None
-                 and call.status != "denied" for node in nodes for call in node.calls)
-    return [done] if not _all_well(nodes) and (done := already_done(nodes, MOST_DONE, undone=undone)) else []
 
 
 def _all_well(nodes: list[NodeRun]) -> bool:
@@ -207,15 +203,19 @@ def _safe(text: str) -> str:
     return _LIKE_OURS.sub(r"\1 ", text)
 
 
-def _sections(sections: list[_Section], room: int, spill: Spill | None,
+def _sections(sections: list[_Section], room: int, others: int, spill: Spill | None,
               spilled: dict[str, str]) -> str:
     """The outputs, each cut to a fair share of `room`: a short one leaves
-    what it does not use to the others."""
+    what it does not use to the others. `others`: what is kept free of it for
+    those that come later. That makes these shorter, but none is left out for it
+    as long as something is left of each."""
     if not sections:
         return ""
     fits = max(1, room // MIN_SHARE - 1)
+    enough = room if (room - others) // len(sections) >= MIN_SHARE // 3 else room - others
+    room -= others
     left_out = ""
-    if len(sections) > fits and _size(sections) > room:
+    if len(sections) > fits and _size(sections) > enough:
         rest = sections[fits:]
         # Several outputs in one file need our lines between them, there too.
         kept = _keep("\n".join(one.frame + _safe(one.text) for one in rest), spill)
