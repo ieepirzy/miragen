@@ -28,7 +28,8 @@ finishes, its record goes up separately, to `deliveries/{id}/result`
 
 The contract is MiraRun's published `docs/contracts/spoke-api/openapi.json`
 (a copy the tests validate against is in `tests/contracts/`). Two routes:
-- `TURN_RESULT_ROUTE`: `POST`, body `{"result": <the agent's turn record>}`.
+- `TURN_RESULT_ROUTE`: `POST`, body `{"result": <the agent's turn record, or
+  a reduced one after a refusal>}`.
   The same reply again is 200 and a different one is 409; it is accepted
   after the settle, and after the lease has expired;
 - `OPEN_RUNS_ROUTE`: `GET`, the spoke's accepted, unfinished runs, with the

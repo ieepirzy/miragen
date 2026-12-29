@@ -1274,7 +1274,7 @@ class TestBudgetGuardrails:
             run = app_module._start_run(agent_name="a", trigger="http", prompt="p")
             app_module._finish_run(run, status="succeeded", usage=RunUsage(
                 requests=1, input_tokens=1000, cached_input_tokens=950, output_tokens=0))
-            used[model] = app_module._daily_budget_status()[0]
+            used[model] = app_module._daily_budget()[0]
         cheap, dear = 50 + 19, 50 + 475
         # Only the run that names no model goes along with the profile.
         assert used == {"cheap": cheap + cheap, "dear": dear + cheap + dear}
