@@ -56,6 +56,8 @@ committed last year.
 - A credential file in the history, with one commit that has it.
 - Content that looks like a key, and an address with a password in git's log. A
   `git pull` from such an address writes it there.
+- A value that stands next to a secret in the agent's environment, and whose own name
+  does not say secret ([Secrets](instance-migration.md#secrets)).
 
 The bundle is encrypted for one known target, so these do not stop an export. **Only a
 credential that the agent has now, in its environment, does.** It is searched for in files, in

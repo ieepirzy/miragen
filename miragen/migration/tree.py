@@ -315,8 +315,10 @@ class _Reader:
                 before.check()
             except CannotCarry:
                 if self.secret_name:  # which any message about a file may quote
-                    raise CannotCarry(f"{quoted([self.secret_name])}: a file has this in its name. Change "
-                                      "it if it is a credential, or rename the file") from None
+                    raise CannotCarry(
+                        f"{quoted([self.secret_name])}: a file has this in its name. The export stopped "
+                        "for another reason, which is shown once that is gone: rename the file, or "
+                        "change the value if it is a credential") from None
                 raise
         return captured
 

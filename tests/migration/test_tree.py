@@ -177,9 +177,12 @@ def test_a_message_does_not_show_a_file_name_that_is_a_secret(work):
     os.mkfifo(work / f"{'x' * 45}{LIVE}")  # a message has room for 60 characters
     beside = SecretScan(LiveValues(beside={"X_KEYS: 'a'": (LIVE,)}))
     for scan, name in ((SCAN, "<X_TOKEN>'"), (beside, "<X_KEYS: 'a'>\"")):
-        with pytest.raises(CannotCarry, match=f"{name}: a file has this in its name. Change it if it is a "
-                                              "credential, or rename the file$"):
+        with pytest.raises(CannotCarry, match=f"{name}: a file has this in its name. The export stopped "
+                                              "for another reason, which is shown once that is gone: "):
             capture(work, scan=scan)
+    (work / f"{'x' * 45}{LIVE}").rename(work / "pipe")
+    with pytest.raises(CannotCarry, match="'pipe'"):
+        capture(work)
 
 
 def test_what_changes_kind_while_it_is_read_is_refused(work, tmp_path):
