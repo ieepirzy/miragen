@@ -484,15 +484,9 @@ class ToolGateway:
                 self._upstreams[name].optional for name in lacked):
             return False
         with self._listing_for(instance):
-            await self._list_tools_for(instance)
-            now = self._failed()
+            _, now = await self._list_tools_for(instance)
         self._lacked[instance] = lacked, time.monotonic() + _UPSTREAM_BACKOFF_S
         return now < lacked  # a part of them, so none that the process has is missing
-
-    def _failed(self) -> frozenset[str]:
-        """The servers whose last listing failed, for the calling turn's credential."""
-        return frozenset(up.name for up in self._upstreams.values()
-                         if not self._listing(up).fresh)
 
     async def _upstream_tools(self, up: _Upstream, *, again: bool = False) -> list[types.Tool]:
         # Read together: a turn may open or end while the server is asked, and
@@ -615,14 +609,15 @@ class ToolGateway:
     async def _list_tools(self) -> list[types.Tool]:
         caller = self._caller_instance()
         with self._listing_for(caller):
-            tools = await self._list_tools_for(caller)
+            tools, failed = await self._list_tools_for(caller)
             if caller is not None:
                 _remember(self._lacked, caller,
-                          (self._failed(), time.monotonic() + _UPSTREAM_BACKOFF_S))
+                          (failed, time.monotonic() + _UPSTREAM_BACKOFF_S))
             return tools
 
-    async def _list_tools_for(self, caller: str | None) -> list[types.Tool]:
+    async def _list_tools_for(self, caller: str | None) -> tuple[list[types.Tool], frozenset[str]]:
         out: list[types.Tool] = []
+        failed: set[str] = set()
         for local in self._local.values():
             t = local.fn_tool
             out.append(types.Tool(name=t.name, description=t.description or "",
@@ -640,6 +635,7 @@ class ToolGateway:
                 tools = await self._upstream_tools(up)
                 entry["ok"] = True
             except Exception as exc:  # one dead upstream must not hide the rest
+                failed.add(up.name)
                 entry.update(ok=False, error=type(exc).__name__)
                 logger.warning("gateway: listing %s failed: %s", up.name, type(exc).__name__)
             entry["end"] = time.monotonic()
@@ -661,7 +657,7 @@ class ToolGateway:
                                        up.name, t.name, name)
                     continue
                 out.append(t.model_copy(update={"name": name}))
-        return out
+        return out, frozenset(failed)
 
     def _resolve(self, name: str, instance: str | None = None) -> tuple[str, Any, str]:
         """(kind, target, raw_name) for a gateway tool name, going by the

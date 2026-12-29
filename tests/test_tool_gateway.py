@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import time
 from types import SimpleNamespace
 
 import anyio
@@ -745,6 +746,71 @@ async def test_a_process_does_not_lose_tools_for_those_of_a_server_that_is_back(
     process.later()
     await process.turn()
     assert process.has == ["slow_t", "good_t"]
+
+
+async def test_a_process_lacks_a_server_although_another_agent_reached_it(short_limit, monkeypatch):
+    """One request is lost, and the one of a second agent is answered meanwhile."""
+    servers = Servers("db", "good")
+    process = Process(servers, monkeypatch)
+
+    async def before(name):
+        if name == "db" and servers.asked.count("db") == 1:
+            await asyncio.Event().wait()
+
+    servers.before = before
+    first = asyncio.create_task(process.turn())
+    async with asyncio.timeout(5):
+        while "db" not in servers.asked:
+            await asyncio.sleep(0.01)
+        with servers.gateway._listing_for("second"):
+            seen, _ = await servers.gateway._list_tools_for("second")
+        await first
+    assert [t.name for t in seen] == ["db_t", "good_t"] and process.has == ["good_t"]
+    process.later()
+    await process.turn()
+    assert process.has == ["db_t", "good_t"]
+
+
+async def test_a_process_has_a_server_whose_list_expired_while_it_waited(short_limit, monkeypatch):
+    servers = Servers("web", "slow")
+    process = Process(servers, monkeypatch)
+    await servers.listed()
+    ups = servers.gateway._upstreams
+    ups["slow"].shared.fresh_until, ups["web"].shared.fresh_until = 0.0, time.monotonic() + 0.1
+    servers.silent = {"slow"}
+    await process.turn()
+    assert process.has == ["web_t"] and not ups["web"].shared.fresh
+    servers.silent = {"web"}
+    process.later()
+    await process.turn()  # `slow` is back, but a new list would lack `web`
+    assert process.has == ["web_t"] and process.fetched == 1
+
+
+async def test_a_process_gets_one_server_back_while_another_stays_down(short_limit, monkeypatch):
+    servers = Servers("a", "b", "good")
+    process = Process(servers, monkeypatch)
+    servers.silent = {"a", "b"}
+    await process.turn()
+    servers.silent = {"b"}
+    process.later()
+    await process.turn()
+    assert process.has == ["a_t", "good_t"]
+
+
+async def test_what_a_process_lacks_is_what_its_own_list_lacked(short_limit, monkeypatch):
+    """Not what is down at a later turn: that one it still has."""
+    servers = Servers("slow", "good")
+    process = Process(servers, monkeypatch)
+    servers.silent = {"slow"}
+    await process.turn()
+    servers.silent = {"slow", "good"}
+    servers.gateway._upstreams["good"].shared.fresh_until = 0.0
+    process.later()
+    await process.turn()
+    servers.silent = {"slow"}
+    process.later()
+    await process.turn()
+    assert process.has == ["good_t"] and process.fetched == 1
 
 
 async def test_no_turn_waits_for_an_optional_server_again(short_limit, monkeypatch):
