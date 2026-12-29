@@ -877,6 +877,8 @@ The request is queued as usual (`GET /approvals` shows `"delivery": "async"`).
   ```
 
   The client delivers the outcome as a later message; Mira's relay pushes it into the chat.
+
+  If the tool's server could not be reached or refused the sign-in, the outcome says `executed: false`. If the server took the call but its answer never came, it is `executed: true, ok: false`, and `result_text` says that it isn't known whether the call ran. It is not made again.
 - **Deny or expire.** A denied or expired request never runs. The outcome says `executed: false`, plus `reason` or `expired`.
 - **Answering twice is a 404,** so a call can't run twice.
 - **Recovering an outcome.** `GET /approvals/{id}/outcome` returns a resolved request's outcome. Use it if the POST timed out while the call ran.

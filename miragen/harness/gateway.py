@@ -46,11 +46,13 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+import anyio
+import httpx
 import mcp.types as types
-from mcp import ClientSession
+from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.server.fastmcp.tools.base import Tool as FnTool
 from mcp.server.lowlevel import Server
@@ -65,6 +67,7 @@ from miragen.approval import (
     with_approver_note,
 )
 from miragen.harness.threads import tracked_threads
+from miragen.harness.upstream_auth import OAuthUpstream, UpstreamAuthError
 from miragen.models import AgentProfile, ToolCallRecord
 
 logger = logging.getLogger("miragen.gateway")
@@ -86,6 +89,10 @@ _LISTING_S = 10.0
 _OPTIONAL_LISTING_S = 5.0
 # After that the client may still say goodbye to the server, for this long.
 _GOODBYE_S = 1.0
+# There was no connection yet, so nothing was sent.
+_NEVER_CONNECTED = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+# What the MCP client answers itself, in place of a server that is gone or says 404.
+_CLIENTS_OWN_ERRORS = ("Connection closed", "Session terminated")
 # Capabilities a gateway harness can carry. Others (WebSearch, Thinking, Peer,
 # custom PydanticAI capabilities) configure PydanticAI itself and mean
 # nothing to a foreign harness; a profile naming them fails loudly.
@@ -107,6 +114,16 @@ def current_call() -> tuple[str | None, str | None]:
 
 class GatewayConfigError(ValueError):
     pass
+
+
+class UpstreamCallError(RuntimeError):
+    """A tool call that got no result from its server, in words for the model.
+    `not_run`: it certainly did nothing. `failed`: the server itself says so.
+    `unknown`: it was sent, and may or may not have taken effect."""
+
+    def __init__(self, message: str, how: Literal["not_run", "failed", "unknown"]):
+        super().__init__(message)
+        self.how = how
 
 
 @dataclass
@@ -131,7 +148,7 @@ class _Upstream:
     url: str
     token: str | None
     allowed: set[str] | None
-    auth: "OAuthUpstream | None" = None
+    auth: OAuthUpstream | None = None
     # The capability's `bearer_token_env`: a turn's run-scoped value for this
     # name, when it carries one, is used instead of `token`.
     token_env: str | None = None
@@ -301,7 +318,6 @@ class ToolGateway:
             if cfg.get("oauth"):
                 if cfg.get("bearer_token_env"):
                     raise GatewayConfigError(f"MCP '{name}': use bearer_token_env or oauth, not both")
-                from miragen.harness.upstream_auth import OAuthUpstream
                 try:
                     auth = OAuthUpstream.from_config(cfg["url"], cfg["oauth"], self._env,
                                                      transport=oauth_transport)
@@ -772,7 +788,8 @@ class ToolGateway:
         except Exception as exc:
             logger.warning("gateway tool %s failed: %s", name, exc)
             timing.update(end=time.monotonic(), ok=False)
-            return self._record(log, name, arguments, ok=False, result=_error(f"{type(exc).__name__}: {exc}"))
+            return self._record(log, name, arguments, ok=False, result=_error(_failure(exc)),
+                                unknown=isinstance(exc, UpstreamCallError) and exc.how == "unknown")
         timing.update(end=time.monotonic(), ok=not result.isError)
         if response is not None and response.prompt:
             result = result.model_copy(update={"content": [
@@ -784,33 +801,11 @@ class ToolGateway:
                        run_id: str | None, instance: str | None, *,
                        timing: dict | None = None) -> types.CallToolResult:
         token = _CURRENT.set((run_id, instance))
-        timing = {} if timing is None else timing
-
-        async def call() -> types.CallToolResult:
-            opened = time.monotonic()
-
-            async def ask(session: ClientSession) -> types.CallToolResult:
-                ready = time.monotonic()
-                timing["connect_ms"] = round(timing.get("connect_ms", 0) + (ready - opened) * 1000, 1)
-                try:
-                    return await session.call_tool(raw, arguments)
-                finally:
-                    timing["call_ms"] = round((time.monotonic() - ready) * 1000, 1)
-
-            return await self._ask(target, self._turn_token(target), ask)
         try:
             with self._bind(run_id, instance):
                 if kind == "local":
                     return _text_result(await target.fn_tool.run(arguments))
-                try:
-                    return await call()
-                except Exception:
-                    if target.auth is None:
-                        raise
-                    # An expired or revoked token: one fresh authorization.
-                    target.auth.invalidate()
-                    timing["reauthorized"] = True
-                    return await call()
+                return await self._call_upstream(target, raw, arguments, timing)
         except asyncio.CancelledError as exc:
             if asyncio.current_task().cancelling():
                 raise  # the run was stopped, or whoever wants the result is gone
@@ -819,6 +814,52 @@ class ToolGateway:
             raise RuntimeError("something the tool was waiting for was cancelled") from exc
         finally:
             _CURRENT.reset(token)
+
+    async def _call_upstream(self, up: _Upstream, raw: str, arguments: dict,
+                             timing: dict | None = None, *,
+                             read_only: bool = False) -> types.CallToolResult:
+        """Call a tool at its server. Raises UpstreamCallError.
+
+        With OAuth a call that failed is made once more after a new sign-in,
+        but only if it can't have run: a server that ran it and then went
+        wrong must not run it twice. A read may always be repeated."""
+        timing = {} if timing is None else timing
+
+        async def call() -> types.CallToolResult:
+            opened, sent = time.monotonic(), False
+
+            async def ask(session: ClientSession) -> types.CallToolResult:
+                nonlocal sent
+                ready = time.monotonic()
+                timing["connect_ms"] = round(timing.get("connect_ms", 0) + (ready - opened) * 1000, 1)
+                sent = True
+                try:
+                    return await _call(session, raw, arguments)
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError) as exc:
+                    # The client's own queue was closed, so it never took the call.
+                    sent = False
+                    raise ConnectionError("the session had ended") from exc
+                finally:
+                    timing["call_ms"] = round((time.monotonic() - ready) * 1000, 1)
+
+            try:
+                return await self._ask(up, self._turn_token(up), ask)
+            except (Exception, asyncio.CancelledError) as exc:
+                if asyncio.current_task().cancelling():
+                    raise  # the run was stopped, or whoever wants the result is gone
+                raise _no_result(f"{up.name}_{raw}", exc, sent) from exc
+
+        try:
+            return await call()
+        except UpstreamCallError as exc:
+            if up.auth is None:
+                raise
+            # Perhaps an expired or revoked token: the next session signs in anew.
+            up.auth.invalidate()
+            if exc.how != "not_run" and not read_only:
+                raise
+            timing["reauthorized"] = True
+            return await call()
 
     def _defer(self, log: TurnLog, name: str, arguments: dict, kind: str, target: Any,
                raw: str, instance: str) -> types.CallToolResult:
@@ -842,8 +883,9 @@ class ToolGateway:
                 result = await self._execute(kind, target, raw, frozen, run_id, instance)
             except Exception as exc:
                 logger.warning("gateway: approved %s failed: %s", name, exc)
-                return {"executed": True, "ok": False, "run_id": run_id, "instance": instance,
-                        "result_text": f"{type(exc).__name__}: {exc}"}
+                not_run = isinstance(exc, UpstreamCallError) and exc.how == "not_run"
+                return {"executed": not not_run, "ok": False, "run_id": run_id,
+                        "instance": instance, "result_text": _failure(exc)}
             text = "".join(c.text for c in result.content if isinstance(c, types.TextContent))
             if not text and result.structuredContent is not None:
                 text = json.dumps(result.structuredContent, default=str)
@@ -882,29 +924,21 @@ class ToolGateway:
         if not getattr(hints, "readOnlyHint", False):
             raise PermissionError(f"'{name}' is not annotated read-only by its server")
 
-        async def ask(session: ClientSession) -> types.CallToolResult:
-            return await session.call_tool(raw, arguments)
-
         token = _CURRENT.set((None, None))
         try:
-            try:
-                return await self._ask(target, None, ask)
-            except Exception:
-                if target.auth is None:
-                    raise
-                target.auth.invalidate()
-                return await self._ask(target, None, ask)
+            return await self._call_upstream(target, raw, arguments, read_only=True)
         finally:
             _CURRENT.reset(token)
 
     def _record(self, log: TurnLog, name: str, arguments: dict, *, ok: bool,
-                result: types.CallToolResult,
-                gate_failure: str | None = None) -> types.CallToolResult:
+                result: types.CallToolResult, gate_failure: str | None = None,
+                unknown: bool = False) -> types.CallToolResult:
         if not log.stopped:  # else cut_run has recorded it
             log.calls.append(ToolCallRecord(
                 tool_name=name, args=_args_json(arguments), ok=ok,
                 result_status=_result_status(result),
-                outcome="not_run" if gate_failure else None, reason=gate_failure))
+                outcome="not_run" if gate_failure else "unknown" if unknown else None,
+                reason=gate_failure))
         if self._tz is not None:
             result = with_local_time(result, datetime.now(self._tz))
         return result
@@ -932,6 +966,59 @@ class ToolGateway:
 
 def _digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+async def _call(session: ClientSession, name: str, arguments: dict) -> types.CallToolResult:
+    """One tool call. Not session.call_tool(): after the tool has run, that asks
+    for the server's list to check the result against its schema, and if this
+    fails, the result of a call that ran is lost."""
+    return await session.send_request(
+        types.ClientRequest(types.CallToolRequest(
+            params=types.CallToolRequestParams(name=name, arguments=arguments))),
+        types.CallToolResult)
+
+
+def _causes(exc: BaseException) -> list[BaseException]:
+    """What went wrong: the client packs it into groups."""
+    if isinstance(exc, BaseExceptionGroup):
+        return [cause for inner in exc.exceptions for cause in _causes(inner)]
+    return [exc]
+
+
+def _status(exc: BaseException) -> int | None:
+    return exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+
+
+def _no_result(name: str, exc: BaseException, sent: bool) -> UpstreamCallError:
+    """Why a call has no result, and whether it can have run. ``sent``: the
+    client had taken the call when it failed."""
+    causes = _causes(exc)
+    why = "; ".join(dict.fromkeys(_in_words(cause) for cause in causes))
+    # A 401 says that the request was not applied (RFC 9110, 15.5.2). No other
+    # status does: a proxy also sends 403, 404 or 502 after the server has run it.
+    if not sent or all(isinstance(cause, _NEVER_CONNECTED) or _status(cause) == 401
+                       for cause in causes):
+        return UpstreamCallError(f"'{name}' was not run: {why}", "not_run")
+    if isinstance(exc, McpError) and str(exc) not in _CLIENTS_OWN_ERRORS:
+        return UpstreamCallError(f"'{name}' failed. Its server says: {exc}", "failed")
+    return UpstreamCallError(f"It is not known whether '{name}' ran: {why}. It may have taken "
+                             "effect, so look before you call it again.", "unknown")
+
+
+def _in_words(cause: BaseException) -> str:
+    """Only the kind of most failures: their text can hold a secret (a header
+    that isn't valid is quoted) or the server's address."""
+    if isinstance(cause, (McpError, UpstreamAuthError)):
+        return str(cause)
+    status = _status(cause)
+    if status == 401:
+        return "the server refused the sign-in (HTTP 401)"
+    return f"the server answered HTTP {status}" if status else type(cause).__name__
+
+
+def _failure(exc: Exception) -> str:
+    """The text of a failed call."""
+    return str(exc) if isinstance(exc, UpstreamCallError) else f"{type(exc).__name__}: {exc}"
 
 
 def _remember(entries: dict, key: str, value: Any) -> Any:
