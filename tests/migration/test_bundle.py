@@ -32,7 +32,7 @@ def manifest(parts: dict[str, bytes], **changes) -> bytes:
         "requirements": Requirements(harness="h", format="f", model=None, compared={}, noted={},
                                      own_triggers=0, tools={}, approval_handler="", bindings=[],
                                      filled_in={}, run_fields=[]),
-        "environment": None, "left_behind": [],
+        "environment": None, "left_behind": [], "to_look_at": ["X_KEYS: 'laptop'"],
         "parts": [b.part(name, data) for name, data in parts.items()], **changes}
     return b.encode(b.Manifest.model_validate(fields))
 

@@ -296,7 +296,7 @@ class _Reader:
         self.tracked_credentials: set[str] = set()  # and the directories they are in
         self.credentials: set[str] = set()  # every path that looks like one
         self.in_history: set[str] = set()
-        self.secret_name = ""  # of a file whose name has a live value in it
+        self.secret_name = ""  # of a file whose name has a value of the environment in it
         self.repositories = 0
         self.linked: Counter[tuple[int, int]] = Counter()
         self.names: dict[tuple[int, int], tuple[str, int]] = {}
@@ -315,8 +315,8 @@ class _Reader:
                 before.check()
             except CannotCarry:
                 if self.secret_name:  # which any message about a file may quote
-                    raise CannotCarry(f"{quoted([self.secret_name])}: change this credential first, "
-                                      "a file has it in its name") from None
+                    raise CannotCarry(f"{quoted([self.secret_name])}: a file has this in its name. Change "
+                                      "it if it is a credential, or rename the file") from None
                 raise
         return captured
 

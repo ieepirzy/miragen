@@ -1,8 +1,9 @@
 """Keeps an agent's own credentials out of a bundle.
 
-A value that the agent has now, in its environment, stops an export: whoever gets the
-bundle could use it. Something that only looks like a key is listed in the answer, and
-the export goes on: it is encrypted for one known target, and test data looks the same.
+A credential that the agent has now, in its environment, stops an export: whoever gets
+the bundle could use it. What was next to one and may be anything, and what only looks
+like a key, is listed in the answer, and the export goes on: it is encrypted for one
+known target, and an account's number or test data looks the same.
 
 Neither proves that content is free of secrets. A conversation can hold anything
 somebody printed or pasted, so at both ends a bundle's content needs the same
@@ -83,8 +84,10 @@ class Finding(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     where: str
-    kind: Literal["live_value", "looks_like"]
-    name: str  # of the variable that has this value, or of what it looks like
+    kind: Literal["live_value", "beside_secret", "looks_like"]
+    # Of the variable that has this value, with the name inside it (`X_KEYS: 'laptop'`)
+    # when it was only next to a secret. Or of what it looks like.
+    name: str
 
 
 def credential_file(where: str) -> Finding:
@@ -111,22 +114,32 @@ def may_be_credential(name: str) -> bool:
 def refuse_live_values(findings: Iterable[Finding]) -> None:
     """Nobody can allow one of these. The way on is to change the credential: then
     the old value, wherever it is, is worth nothing."""
-    if live := sorted({(found.name, found.where) for found in findings
-                       if found.kind == "live_value"}):
-        shown = [f"{name} (in {quoted([where])})" for name, where in live[:_SHOWN]]
-        more = f" and {len(live) - _SHOWN} more" if len(live) > _SHOWN else ""
-        raise CannotCarry("change these credentials first, their values would travel: "
-                          + ", ".join(shown) + more)
+    if live := _shown(findings, "live_value"):
+        raise CannotCarry(f"change these credentials first, their values would travel: {live}")
+
+
+def to_look_at(findings: Iterable[Finding]) -> str:
+    """For the answer of an export that goes on. Empty when there is nothing."""
+    beside = _shown(findings, "beside_secret")
+    return beside and ("these values stand next to a credential in the agent's environment, and they "
+                       f"travel: {beside}. Look whether they are secrets too, and change those that are")
+
+
+def _shown(findings: Iterable[Finding], kind: str) -> str:
+    places = sorted({(found.name, found.where) for found in findings if found.kind == kind})
+    more = f" and {len(places) - _SHOWN} more" if len(places) > _SHOWN else ""
+    return ", ".join(f"{name} (in {quoted([where])})" for name, where in places[:_SHOWN]) + more
 
 
 @dataclass(frozen=True)
 class LiveValues:
-    """The secrets this process has: what is searched for, by variable, and the
-    variables that hold, or by their name may hold, something that is not, with its
-    name inside the value (`SITE_COOKIE: 'consent'`). One that has several secrets can
-    be in both."""
+    """The secrets this process has, by variable, and what is next to them there under
+    another name (`X_KEYS: 'laptop'`). Both are searched for. And the variables that
+    hold, or by their name may hold, something that is not, with its name in the value
+    as well. One variable can be in all three."""
 
     searched: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
+    beside: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
     skipped: tuple[str, ...] = ()
 
 
@@ -137,6 +150,8 @@ def live_values(environ: Mapping[str, str]) -> LiveValues:
     parts = {name: SecretParts(name, value) for name, value in sorted(environ.items())}
     return LiveValues(
         {name: tuple(sorted(held.found)) for name, held in parts.items() if held.found},
+        {name + (f": {quoted([inner])}" if inner else ""): tuple(sorted(texts))
+         for name, held in parts.items() for inner, texts in held.beside.items()},
         tuple(name + (f": {quoted(inner)}" if (inner := sorted(held.missed - {""})) else "")
               for name, held in parts.items() if held.missed))
 
@@ -146,12 +161,14 @@ class SecretScan:
 
     def __init__(self, live: LiveValues | None = None) -> None:
         self._shapes = _SHAPES
-        values = [(name, form) for name, values in (live or LiveValues()).searched.items()
-                  for value in values for form in _forms(value)]
+        live = live or LiveValues()
+        values = [(kind, name, form)
+                  for kind, named in (("live_value", live.searched), ("beside_secret", live.beside))
+                  for name, values in named.items() for value in values for form in _forms(value)]
         # The longest first: of a value that is part of another, nothing is left.
-        self._values = sorted(values, key=lambda value: -len(value[1]))
-        self._texts = [(name, form.decode(errors="surrogateescape")) for name, form in self._values]
-        self._overlap = max([_OVERLAP, *(len(form) for _, form in self._values)])
+        self._values = sorted(values, key=lambda value: -len(value[2]))
+        self._texts = [(name, form.decode(errors="surrogateescape")) for _, name, form in self._values]
+        self._overlap = max([_OVERLAP, *(len(form) for *_, form in self._values)])
 
     def with_addresses(self) -> SecretScan:
         """The same, which also knows an address with a password in it."""
@@ -180,7 +197,7 @@ class SecretScan:
         return text
 
     def _search(self, data: bytes, *, last: bool) -> Iterator[tuple[str, str]]:
-        yield from (("live_value", name) for name, form in self._values if form in data)
+        yield from ((kind, name) for kind, name, form in self._values if form in data)
         text = data.translate(_ASCII).decode("ascii")
         lower = text.lower()
         shapes = [(name, shape) for name, marks, shape in self._shapes if any(mark in lower for mark in marks)]

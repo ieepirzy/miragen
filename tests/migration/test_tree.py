@@ -11,9 +11,11 @@ import pytest
 
 from miragen.migration import tree
 from miragen.migration.errors import CannotCarry
+from miragen.migration.secrets import LiveValues, SecretScan
 from miragen.migration.tree import Entry, Limits, Restore, Tree, check
 from tests.migration.fakes import FAKE_KEY, LIVE
 from tests.migration.workspace import (
+    SCAN,
     capture,
     found,
     left_out,
@@ -173,8 +175,11 @@ def test_what_is_not_utf8_stops_it(work):
 
 def test_a_message_does_not_show_a_file_name_that_is_a_secret(work):
     os.mkfifo(work / f"{'x' * 45}{LIVE}")  # a message has room for 60 characters
-    with pytest.raises(CannotCarry, match="<X_TOKEN>': change this credential first, a file has it in its name"):
-        capture(work)
+    beside = SecretScan(LiveValues(beside={"X_KEYS: 'a'": (LIVE,)}))
+    for scan, name in ((SCAN, "<X_TOKEN>'"), (beside, "<X_KEYS: 'a'>\"")):
+        with pytest.raises(CannotCarry, match=f"{name}: a file has this in its name. Change it if it is a "
+                                              "credential, or rename the file$"):
+            capture(work, scan=scan)
 
 
 def test_what_changes_kind_while_it_is_read_is_refused(work, tmp_path):

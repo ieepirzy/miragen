@@ -58,7 +58,7 @@ committed last year.
   `git pull` from such an address writes it there.
 
 The bundle is encrypted for one known target, so these do not stop an export. **Only a
-value that the agent has now, in its environment, does.** It is searched for in files, in
+credential that the agent has now, in its environment, does.** It is searched for in files, in
 names and link targets, and in everything git has, also inside its compressed objects.
 
 ## Inside `.git`
