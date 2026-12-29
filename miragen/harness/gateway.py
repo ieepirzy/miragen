@@ -78,10 +78,14 @@ _UPSTREAM_BACKOFF_S = 120.0
 # Per server: listings kept for turn credentials, and instances whose tool
 # names are remembered.
 _LISTINGS_MAX = 64
-# How long an `optional` server may take to list its tools. The servers are
-# listed in turn, and a harness waits only so long for the whole list: an
-# optional one that never answers must not cost it the others.
+# How long a server may take to list its tools. A harness waits only so long for
+# the whole list (30 s), so one that never answers must not cost it the others.
+# Twice this fits in there: before a turn fails for want of tools, the servers
+# that failed are asked again (list_again).
+_LISTING_S = 10.0
 _OPTIONAL_LISTING_S = 5.0
+# After that the client may still say goodbye to the server, for this long.
+_GOODBYE_S = 1.0
 # Capabilities a gateway harness can carry. Others (WebSearch, Thinking, Peer,
 # custom PydanticAI capabilities) configure PydanticAI itself and mean
 # nothing to a foreign harness; a profile naming them fails loudly.
@@ -475,19 +479,37 @@ class ToolGateway:
         if not again and time.monotonic() < listing.failed_until:
             raise RuntimeError(f"{up.name} unreachable recently; backing off")
         try:
-            async with asyncio.timeout(_OPTIONAL_LISTING_S if up.optional else None):
-                async with self._session(up) as session:
-                    listed = await session.list_tools()
+            listed = await self._ask_for_tools(up)
         except Exception:
             listing.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
             if up.auth is not None:
                 up.auth.invalidate()
             raise
-        tools = [t for t in listed.tools if up.allowed is None or t.name in up.allowed]
+        tools = [t for t in listed if up.allowed is None or t.name in up.allowed]
         listing.tools, listing.listed = tools, True
         listing.fresh_until = time.monotonic() + _UPSTREAM_TOOLS_TTL_S
         self._show(up, listing)
         return tools
+
+    async def _ask_for_tools(self, up: _Upstream) -> list[types.Tool]:
+        """What the server lists. Raises TimeoutError at the limit, whatever the
+        client still waits for: it says goodbye when it is cancelled, and a
+        server that went silent doesn't answer that either."""
+        async def ask() -> list[types.Tool]:
+            async with self._session(up) as session:
+                return (await session.list_tools()).tools
+
+        task = asyncio.create_task(ask())
+        try:
+            await asyncio.wait({task}, timeout=_OPTIONAL_LISTING_S if up.optional else _LISTING_S)
+            if not task.done():
+                raise TimeoutError
+            return task.result()
+        finally:
+            if not task.done():
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())  # nobody asks
+                task.cancel()
+                asyncio.get_running_loop().call_later(_GOODBYE_S, task.cancel)
 
     def _show(self, up: _Upstream, listing: _Listing) -> None:
         """Remember which tools the calling instance gets, for _resolve."""
@@ -559,25 +581,29 @@ class ToolGateway:
             t = local.fn_tool
             out.append(types.Tool(name=t.name, description=t.description or "",
                                   inputSchema=t.parameters))
-        # Fetch every upstream first: whether a name is shadowed depends on
-        # what the other upstreams actually serve (see _resolve).
-        listed: list[tuple[_Upstream, list[types.Tool]]] = []
-        for up in self._upstreams.values():
+
+        async def ask(up: _Upstream) -> list[types.Tool]:
             start = time.monotonic()
             listing = self._listing(up)
             cached = bool(listing.tools) and listing.fresh
             backing_off = not cached and start < listing.failed_until
             entry = {"upstream": up.name, "instance": caller, "start": start, "cached": cached,
                      "backing_off": backing_off}
+            tools: list[types.Tool] = []
             try:
-                listed.append((up, await self._upstream_tools(up)))
+                tools = await self._upstream_tools(up)
                 entry["ok"] = True
             except Exception as exc:  # one dead upstream must not hide the rest
                 entry.update(ok=False, error=type(exc).__name__)
                 logger.warning("gateway: listing %s failed: %s", up.name, type(exc).__name__)
             entry["end"] = time.monotonic()
             self.listings.append(entry)
-        for up, tools in listed:
+            return tools
+
+        # Fetch every upstream first: whether a name is shadowed depends on
+        # what the other upstreams actually serve (see _resolve).
+        ups = list(self._upstreams.values())
+        for up, tools in zip(ups, await asyncio.gather(*map(ask, ups)), strict=True):
             for t in tools:
                 name = f"{up.name}_{t.name}"
                 if self._resolve(name, caller)[1] is not up:
