@@ -43,7 +43,7 @@ import json
 import logging
 import secrets
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -504,7 +504,8 @@ class ToolGateway:
         if not again and time.monotonic() < listing.failed_until:
             raise RuntimeError(f"{up.name} unreachable recently; backing off")
         try:
-            listed = await self._ask_for_tools(up, turn_token)
+            listed = (await self._ask(up, turn_token, lambda session: session.list_tools(),
+                                      _OPTIONAL_LISTING_S if up.optional else _LISTING_S)).tools
         except Exception as exc:
             listing.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
             # That the server is slow says nothing about the sign-in.
@@ -517,26 +518,40 @@ class ToolGateway:
         self._show(up, listing)
         return tools
 
-    async def _ask_for_tools(self, up: _Upstream, turn_token: str | None) -> list[types.Tool]:
-        """What the server lists. Raises TimeoutError at the limit, whatever the
-        client still waits for: it says goodbye when it is cancelled, and a
-        server that went silent doesn't answer that either."""
-        async def ask() -> list[types.Tool]:
-            async with self._session(up, turn_token) as session:
-                return (await session.list_tools()).tools
+    async def _ask(self, up: _Upstream, turn_token: str | None,
+                   ask: Callable[[ClientSession], Awaitable[Any]],
+                   limit_s: float | None = None) -> Any:
+        """What ``ask`` gets from the server. Raises TimeoutError at the limit.
 
-        task = asyncio.create_task(ask())
-        # By the time it fails, perhaps nobody waits for it any more.
-        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        Whoever waits here waits for the answer only. The client says goodbye
+        after it, and also when it is cancelled, and a server that went silent
+        doesn't answer that: it gets _GOODBYE_S for it, behind our back."""
+        loop = asyncio.get_running_loop()
+        answer = loop.create_future()
+
+        async def talk() -> None:
+            async with self._session(up, turn_token) as session:
+                try:
+                    answer.set_result(await ask(session))
+                except Exception as exc:
+                    answer.set_exception(exc)
+
+        task = asyncio.create_task(talk())
+        for future in (task, answer):  # by the time one fails, perhaps nobody waits for it
+            future.add_done_callback(lambda f: f.cancelled() or f.exception())
         try:
-            await asyncio.wait({task}, timeout=_OPTIONAL_LISTING_S if up.optional else _LISTING_S)
+            await asyncio.wait({task, answer}, timeout=limit_s,
+                               return_when=asyncio.FIRST_COMPLETED)
+            if answer.done():
+                return answer.result()
             if not task.done():
                 raise TimeoutError
             return task.result()
         finally:
             if not task.done():
-                task.cancel()
-                asyncio.get_running_loop().call_later(_GOODBYE_S, task.cancel)
+                if not answer.done():
+                    task.cancel()
+                loop.call_later(_GOODBYE_S, task.cancel)
 
     def _show(self, up: _Upstream, listing: _Listing) -> None:
         """Remember which tools the calling instance gets, for _resolve."""
@@ -777,13 +792,16 @@ class ToolGateway:
 
         async def call() -> types.CallToolResult:
             opened = time.monotonic()
-            async with self._session(target, self._turn_token(target)) as session:
+
+            async def ask(session: ClientSession) -> types.CallToolResult:
                 ready = time.monotonic()
                 timing["connect_ms"] = round(timing.get("connect_ms", 0) + (ready - opened) * 1000, 1)
                 try:
                     return await session.call_tool(raw, arguments)
                 finally:
                     timing["call_ms"] = round((time.monotonic() - ready) * 1000, 1)
+
+            return await self._ask(target, self._turn_token(target), ask)
         try:
             with self._bind(run_id, instance):
                 if kind == "local":
@@ -867,17 +885,19 @@ class ToolGateway:
         hints = getattr(tool, "annotations", None)
         if not getattr(hints, "readOnlyHint", False):
             raise PermissionError(f"'{name}' is not annotated read-only by its server")
+
+        async def ask(session: ClientSession) -> types.CallToolResult:
+            return await session.call_tool(raw, arguments)
+
         token = _CURRENT.set((None, None))
         try:
             try:
-                async with self._session(target, None) as session:
-                    return await session.call_tool(raw, arguments)
+                return await self._ask(target, None, ask)
             except Exception:
                 if target.auth is None:
                     raise
                 target.auth.invalidate()
-                async with self._session(target, None) as session:
-                    return await session.call_tool(raw, arguments)
+                return await self._ask(target, None, ask)
         finally:
             _CURRENT.reset(token)
 
