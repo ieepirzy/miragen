@@ -201,7 +201,9 @@ async def _quiet(path: Path) -> None:
 def copy_session(session: Path, raw: Path, max_bytes: int) -> None:
     """Copy the session file and its subagents' files into ``raw``. Links are
     never followed: the agent can write in that directory."""
-    raw.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # The mode is for the last directory only, so the one above it comes first.
+    raw.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    raw.mkdir(exist_ok=True, mode=0o700)
     side = session.with_suffix("")
     names = [(session, "session.jsonl")]
     if side.is_dir() and not side.is_symlink():
@@ -394,6 +396,7 @@ class ConversationCaptures:
         else:
             self._set(capture.run_id, "ready", schema=SCHEMA,
                       retention_days=self.settings.retention_days, **found)
+            self._drop_later(UNCOLLECTED_S)
         finally:
             capture.secrets.clear()
             shutil.rmtree(capture.raw, ignore_errors=True)
@@ -429,6 +432,14 @@ class ConversationCaptures:
                 self.path(record.run_id).unlink(missing_ok=True)
                 self._set(record.run_id, "failed", reason="interrupted")
         self.drop_uncollected()
+        for path in self.root.glob("*.jsonl"):
+            with contextlib.suppress(OSError):
+                self._drop_later(path.stat().st_mtime + UNCOLLECTED_S - time.time())
+
+    def _drop_later(self, delay: float) -> None:
+        """An agent with nothing more to do drops an uncollected copy, too."""
+        with contextlib.suppress(RuntimeError):  # no loop: nothing runs here
+            asyncio.get_running_loop().call_later(max(0.0, delay) + 1.0, self.drop_uncollected)
 
     def drop_uncollected(self) -> None:
         for path in self.root.glob("*.jsonl"):

@@ -30,6 +30,12 @@ SHAPES = {
     "aws": "AKIA" + "IOSFODNN7EXAMPLE",
     "google": "AIza" + "Sy0" * 12,
     "slack": "xoxb-" + "123456789012-abcdefABCDEF",
+    "slack app": "xapp-" + "1-A012345-" + "9f8e7d" * 5,
+    "webhook secret": "whsec_" + "Mf9Ka2" * 5,
+    "sendgrid": "SG." + "aB3dE5" * 4 + "." + "Zx9Yw8" * 7,
+    "huggingface": "hf_" + "QwErTy" * 6,
+    "telegram": "123456789" + ":AA" + "Hx7_k-Lm2Pq" * 3,
+    "discord": "discord.com/api/" + "webhooks/112233445566778899/" + "aZ3-_kP9q" * 7,
     "jwt": "eyJhbGciOiJFUzI1NiJ9." + "eyJzdWIiOiJ4In0abc" + ".c2lnbmF0dXJlLXZhbHVl",
     "broker": "mrbk_" + "Q" * 43,
     "pem": "-----BEGIN OPENSSH " + "PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAA\n-----END OPENSSH "
@@ -210,6 +216,40 @@ def test_a_key_block_without_its_beginning_or_its_end():
     assert not any(line in redact(json.dumps({"key": PEM})) for line in KEY_LINES)
 
 
+NUMBERED = {
+    "Read": lambda lines: [f"{n:>6}→{x}" for n, x in enumerate(lines, 1)],
+    "cat -n": lambda lines: [f"{n:>6}\t{x}" for n, x in enumerate(lines, 1)],
+    "nl -s' '": lambda lines: [f"{n:>6} {x}" for n, x in enumerate(lines, 1)],
+    "grep -n": lambda lines: [f"{n}:{x}" for n, x in enumerate(lines, 1)],
+    "grep -n, context": lambda lines: [f"{n}-{x}" for n, x in enumerate(lines, 1)],
+    "grep -rn": lambda lines: [f"etc/id-1.pem:{n}:{x}" for n, x in enumerate(lines, 1)],
+    "grep -rn, context": lambda lines: [f"etc/id-1.pem-{n}-{x}" for n, x in enumerate(lines, 1)],
+    "grep -r": lambda lines: [f"etc/id-1.pem:{x}" for x in lines],
+    "a pager": lambda lines: [f"{n:>4} │ {x}" for n, x in enumerate(lines, 1)],
+}
+
+
+@pytest.mark.parametrize("tool", NUMBERED)
+def test_a_key_shown_with_something_before_each_line(tool):
+    lines = NUMBERED[tool](PEM.splitlines())
+    for part in (lines, lines[:4], lines[3:], lines[2:5]):
+        shown = "$ show\n" + "\n".join(part) + "\n$ exit"
+        for text in (shown, json.dumps({"content": shown})):
+            out = redact(text)
+            assert not kept("".join(KEY_LINES), out), out
+            assert "$ show" in out and "$ exit" in out
+    # The second look sees one with its beginning or its end by itself.
+    for part in (lines, lines[:4], lines[3:]):
+        assert Checker([]).remains(json.dumps("\n".join(part))) == "credential"
+
+
+def test_numbered_lines_that_are_no_key_stay_as_they_are():
+    code = ["import os", "", "def begin(name):", "    return name.upper()", "x = 1", "END"]
+    for number in NUMBERED.values():
+        text = "\n".join(number(code))
+        assert redact(text) == text
+
+
 P = "correcthorse"     # no digit, nothing random about it
 Q = "p&ss/w rd;x"      # what a careless pattern stops at
 # Joined here: a secret scanner takes them for real ones when written out.
@@ -239,6 +279,17 @@ ORDINARY = {
     "header": f"Authorization: {P}",
     "header with a scheme": f"Authorization: token {P}",
     "header in curl": f"curl -H 'X-Api-Key: {P}' -H 'Private-Token: {P}' https://h.invalid",
+    "JSON list": json.dumps({"password": [P, Q], "n": 1}),
+    "JSON object": json.dumps({"token": {"value": P, "kind": "x"}, "n": 1}, indent=2),
+    "JSON object in JSON": json.dumps(json.dumps({"token": {"value": P}})),
+    "SQL": f"CREATE ROLE app LOGIN PASSWORD '{Q}';",
+    "MySQL": f"CREATE USER app IDENTIFIED BY '{P}';",
+    "MySQL with a plugin": f"ALTER USER app IDENTIFIED WITH caching_sha2_password BY '{P}';",
+    "mysql": f"mysql -h db -u root -p{P} app",
+    "mysqldump, quoted": f"mysqldump --all-databases -p'{Q}' > x",
+    "sshpass": f"sshpass -p {P} ssh h.invalid",
+    "redis-cli": f"redis-cli -h db -a {P} ping",
+    "docker login": f"docker login -u me -p {P} h.invalid",
     "URL": f"amqp://me:{P}@h.invalid/v",
     "URL, a password with @ and /": f"postgres://me:{P}/a@b@h.invalid/db",
     "URL, only a token": f"https://{P}{P}@h.invalid/o/r.git",
@@ -263,6 +314,22 @@ def test_credential_fields_of_a_record():
     assert P not in json.dumps(out) and Q not in json.dumps(out)
     assert out["input_tokens"] == 12 and out["secret_env_names"] == ["A"]
     assert out["token"] == "required" and out["env"][1] == {"name": "PORT", "value": "80"}
+
+
+def test_a_credential_that_is_no_plain_string():
+    number, known = 84729103, 5566778899
+    out = Redactor([str(known)]).value({
+        "password": number, "secret": [P, number], "token": {"value": P, "ttl": 60},
+        "accessToken": {"a": [{"b": P}]}, "pass": True, "n": number, "seen": [known]})
+    line = json.dumps(out)
+    assert P not in line and str(known) not in line
+    assert line.count(str(number)) == 1 and out["n"] == number
+    assert out["pass"] is True and out["token"]["ttl"] == 60
+    # The second look reads numbers, too.
+    assert Checker([str(known)]).remains(json.dumps({"n": known})) == "known_secret"
+    # And the same written out in a text.
+    text = json.dumps({"password": number, "secret": [number], "n": number})
+    assert redact(text).count(str(number)) == 1
 
 
 def test_what_real_sessions_showed_the_first_look_missed():
@@ -341,6 +408,8 @@ def test_a_long_awkward_text_is_not_slow():
                  "&amp;" * 20_000, "name: value: " * 8_000, "-u a:b " * 14_000,
                  "https://a:" * 10_000, "abcd " * 20_000, "-----BEGIN " * 9_000,
                  "login a password " * 6_000, (b64(b"x" * 48) + "\n") * 1_500,
+                 "docker login " * 8_000, "mysql -h x " * 9_000, '"password": [' * 8_000,
+                 "a/b:12:" * 14_000, "identified with a " * 6_000, "1:" + "Ab1" * 30_000,
                  "  password: |\n    x\n" * 4_000, "machine a login b " * 5_000):
         before = time.process_time()
         out = Redactor([RUN_SECRET]).text(text)

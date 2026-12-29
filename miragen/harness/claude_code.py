@@ -493,7 +493,11 @@ class ClaudeCodeHarness(MiraRunEnv):
     async def _update_instance(self, instance: str, **fields: Any) -> dict:
         async with self._state_lock:
             state = self._load_state()
-            entry = {**state.get(instance, {}), **fields, "updated_at": time.time()}
+            before = state.get(instance, {})
+            entry = {**before, **fields, "updated_at": time.time()}
+            # The note goes on only through writers that know it (_runs_only).
+            if "runs_only" in fields or self._runs_only(before) is not None:
+                entry["runs_only_at"] = entry["updated_at"]
             state[instance] = entry
             self._write_state(state)
             return entry
@@ -927,7 +931,7 @@ class ClaudeCodeHarness(MiraRunEnv):
         """Remember, before the turn writes anything, whether this session has
         served runs only: a person's turns are never captured with a run's.
         A session from before this was noted counts as shared."""
-        noted = (self._load_state().get(agent.instance) or {}).get("runs_only")
+        noted = self._runs_only(self._load_state().get(agent.instance))
         run = bool((turn.mirarun or {}).get("run_id"))
         runs_only = agent.session_id if run and (
             agent.unused or noted == agent.session_id) else None
@@ -942,7 +946,18 @@ class ClaudeCodeHarness(MiraRunEnv):
                                agent.session_id, type(exc).__name__)
 
     def _shared(self, instance: str, session_id: str) -> bool:
-        return session_id in self._unnoted or (self._load_state().get(instance) or {}).get("runs_only") != session_id
+        return (session_id in self._unnoted
+                or self._runs_only(self._load_state().get(instance)) != session_id)
+
+    @staticmethod
+    def _runs_only(entry: dict | None) -> str | None:
+        """The session noted as serving runs only. A version that does not
+        know the note keeps it and moves `updated_at` on alone; whom it served
+        is not known, so the note no longer counts."""
+        entry = entry or {}
+        if entry.get("runs_only_at") != entry.get("updated_at"):
+            return None
+        return entry.get("runs_only")
 
     def _seq(self, instance: str, entry: dict) -> int:
         """The plane session number now (the same before and after a turn)."""

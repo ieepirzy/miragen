@@ -44,7 +44,7 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 from urllib.parse import quote, unquote
 
-VERSION = "conversation-redaction/2"
+VERSION = "conversation-redaction/3"
 
 # ── readings of a text ───────────────────────────────────────────────────────
 
@@ -62,6 +62,10 @@ _ESCAPES = re.compile(
     r"|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|\\0[0-3][0-7]{1,2}|\\\r?\n|\\[^\w\s]|\\[nrtbfe0]"
     r"|&(?:\#\d{1,7}|\#[xX][0-9a-fA-F]{1,6}|amp|lt|gt|quot|apos|nbsp);"
     r"|(?:%[0-9a-fA-F]{2})+")
+# What Read, `cat -n`, `nl`, `grep -n`, `grep -r` and pagers put before a line:
+# a number, a file name, or both.
+_LINE_MARK = re.compile(
+    r"(?m)^[ \t]*(?:(?:[^\s:]{1,200}[:-])?\d{1,7}(?:[ \t]*[→:|│┃-]|[ \t]+)|[^\s:]{1,200}:(?=\S))[ \t]*")
 _LETTER_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "b": "", "f": "\n", "e": "\x1b", "0": ""}
 _MAX_LAYERS = 6
 
@@ -94,6 +98,14 @@ class _View:
         self._starts, self._sources = starts or [], sources or []
 
     def next_layer(self) -> "_View | None":
+        return self._replaced(_ESCAPES, unescaped)
+
+    def without_line_marks(self) -> "_View | None":
+        """Without what a tool puts before each line it shows (_LINE_MARK)."""
+        return self._replaced(_LINE_MARK, lambda _match: "")
+
+    def _replaced(self, pattern: re.Pattern[str],
+                  reading: Callable[[re.Match[str]], str]) -> "_View | None":
         out: list[str] = []
         starts: list[int] = []
         sources: list[tuple[int, int, bool]] = []
@@ -107,9 +119,9 @@ class _View:
                 out.append(piece)
                 at += len(piece)
 
-        for match in _ESCAPES.finditer(self.text):
+        for match in pattern.finditer(self.text):
             add(self.text[position:match.start()], position, match.start(), True)
-            add(unescaped(match), match.start(), match.end(), False)
+            add(reading(match), match.start(), match.end(), False)
             position = match.end()
         if not position:
             return None
@@ -321,6 +333,20 @@ _NETRC = re.compile(
 _HEADER = re.compile(
     r"(?i)\b(?:proxy-)?authorization[\"']?\s*[:=,]\s*[\"']?(?P<v>[^\"'\r\n]{4,8192})")
 _BEARER = re.compile(r"(?i)\b(?:bearer|basic|token)\s+(?P<v>[\w.~+/-]{16,}=*)")
+# SQL: PASSWORD '…', IDENTIFIED BY '…', IDENTIFIED WITH plugin AS '…'.
+_SQL = re.compile(
+    r"(?i)\b(?:password|identified(?:\s+with\s+\S{1,60})?\s+(?:by|as)(?:\s+password)?)\s+"
+    r"(?P<v>'(?:[^'\n]|''){1,4096}'|\"[^\"\n]{1,4096}\")")
+# Passwords given to a one-letter option, of the commands that take them so.
+_SHORT_OPTION = re.compile(
+    r"(?<![\w-])(?:(?:mysql|mariadb)[\w-]{0,20}\b[^\n|;&]{0,300}?\s-p"
+    r"|sshpass\s+-p\s*|redis-cli\b[^\n|;&]{0,300}?\s-a\s*"
+    r"|(?:docker|podman|helm)\s(?:[^\n|;&]{0,40}?\s)?login\b[^\n|;&]{0,120}?\s-p\s*)"
+    r"(?P<v>'[^'\n]{1,4096}'|\"[^\"\n]{1,4096}\"|[^\s\"'`|;&<>]{1,4096})")
+# JSON in text: a list or an object under a credential's name.
+_NESTED = re.compile(
+    r"\"(?P<name>[A-Za-z_][\w.-]{1,99})\"\s{0,20}:\s{0,20}[\[{](?P<v>[^\]}]{1,4096})")
+_LEAF = re.compile(r"\"(?P<v>(?:[^\"\\\n]|\\.){0,4096})\"(?P<key>\s{0,20}:)?|(?<![\w.-])\d{4,}(?![\w-])")
 _CONSTANT = re.compile(r"[A-Z][A-Z0-9_]*")
 
 
@@ -352,7 +378,14 @@ def _by_name(text: str) -> Iterator[tuple[Span, str]]:
     for match in _OPTION.finditer(text):
         if credential_name(match["name"]) and not is_code(match["v"], constant=True):
             yield match.span("v"), "credential_value"
-    for pattern in (_USER_OPTION, _NETRC, _HEADER, _BEARER):
+    for match in _NESTED.finditer(text):
+        if credential_name(match["name"]):
+            for leaf in _LEAF.finditer(match["v"]):
+                if leaf["key"] or leaf["v"] == "" or (leaf["v"] or "").lower() in SETTING_WORDS:
+                    continue
+                start, end = leaf.span("v") if leaf["v"] else leaf.span()
+                yield (match.start("v") + start, match.start("v") + end), "credential_value"
+    for pattern in (_USER_OPTION, _NETRC, _HEADER, _BEARER, _SQL, _SHORT_OPTION):
         for match in pattern.finditer(text):
             if match["v"].strip("\"' ").lower() not in SETTING_WORDS and not _CODE.match(match["v"]):
                 yield match.span("v"), "authorization"
@@ -373,7 +406,14 @@ _FORMATS: tuple[tuple[str, re.Pattern[str], int | str], ...] = (
     ("gitlab_token", re.compile(r"gl[a-z]{2,5}-[\w-]{16,}"), 0),
     ("aws_key", re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])"), 0),
     ("google_key", re.compile(r"AIza[\w-]{30,}|ya29\.[\w.-]{20,}"), 0),
-    ("slack_token", re.compile(r"xox[a-z]-[A-Za-z0-9-]{10,}|hooks\.slack\.com/services/[\w/]+"), 0),
+    ("slack_token", re.compile(
+        r"(?:xox[a-z]|xapp)-[A-Za-z0-9-]{10,}|hooks\.slack\.com/services/[\w/]+"), 0),
+    ("discord_webhook", re.compile(
+        r"discord(?:app)?\.com/api/(?:v\d+/)?webhooks/(?P<v>\d+/[\w-]{20,})"), "v"),
+    ("telegram_token", re.compile(r"(?<!\d)\d{6,12}:[A-Za-z0-9_-]{35}(?![\w-])"), 0),
+    ("webhook_secret", re.compile(_START + r"whsec_[A-Za-z0-9+/=_-]{16,}"), 0),
+    ("sendgrid_key", re.compile(_START + r"SG\.[\w-]{16,}\.[\w-]{16,}"), 0),
+    ("huggingface_token", re.compile(_START + r"hf_[A-Za-z0-9]{20,}"), 0),
     ("package_token", re.compile(r"npm_[A-Za-z0-9]{30,}|pypi-[\w-]{40,}|dckr_pat_[\w-]{20,}|hvs\.[\w-]{20,}"), 0),
     # From the start of the word that holds it, so each word is read once.
     ("jwt", re.compile(r"(?<![\w-])(?=[\w-]*eyJ[\w-]{8})[\w-]+(?:\.[\w-]*){1,2}"), 0),
@@ -407,6 +447,22 @@ def _key_begin(text: str, end: int) -> int:
             break
         begin = line
     return begin
+
+
+def _key_blocks(text: str) -> Iterator[tuple[Span, str]]:
+    name, pattern, _ = _FORMATS[0]
+    for match in pattern.finditer(text):
+        yield match.span(), name
+    for match in _KEY_END.finditer(text):
+        yield (_key_begin(text, match.start()), match.end()), name
+
+
+def _blobs(text: str) -> Iterator[tuple[Span, str]]:
+    for match in _BLOB.finditer(text):
+        yield match.span(), "blob"
+    for match in _WRAPPED.finditer(text):
+        if not all(_LINE_HASH.fullmatch(line) for line in match.group(0).split("\n") if line):
+            yield match.span(), "blob"
 
 
 # ── personal data ────────────────────────────────────────────────────────────
@@ -461,6 +517,10 @@ _RANK = {name: rank for rank, name in enumerate(
      "credential_value", "blob"])}
 
 
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 class Redactor:
     """Redacts JSON values. ``counts`` says how many of each type went."""
 
@@ -473,6 +533,12 @@ class Redactor:
         for view in _views(text):
             for span, name in self._find(view.text):
                 found.append((*view.original(span), name))
+            # Keys and blobs run over lines, so what stands before each line
+            # would hide them. Nothing else is looked for in this reading.
+            plain = view.without_line_marks()
+            if plain is not None:
+                for span, name in (*_key_blocks(plain.text), *_blobs(plain.text)):
+                    found.append((*plain.original(span), name))
         if not found:
             return text
         found.sort()
@@ -496,17 +562,12 @@ class Redactor:
     def _find(self, text: str) -> Iterator[tuple[Span, str]]:
         for span in self._known.find(text):
             yield span, "known_secret"
-        for name, pattern, group in _FORMATS:
+        for name, pattern, group in _FORMATS[1:]:
             for match in pattern.finditer(text):
                 yield match.span(group), name
-        for match in _KEY_END.finditer(text):
-            yield (_key_begin(text, match.start()), match.end()), "private_key"
+        yield from _key_blocks(text)
         yield from _by_name(text)
-        for match in _BLOB.finditer(text):
-            yield match.span(), "blob"
-        for match in _WRAPPED.finditer(text):
-            if not all(_LINE_HASH.fullmatch(line) for line in match.group(0).split("\n") if line):
-                yield match.span(), "blob"
+        yield from _blobs(text)
         for name, pattern, real in _PERSONAL:
             for match in pattern.finditer(text):
                 if real(match.group(0)):
@@ -520,7 +581,22 @@ class Redactor:
             return [self.value(item) for item in value]
         if isinstance(value, dict):
             return {self.text(key): self._field(value, key, item) for key, item in value.items()}
+        if _number(value) and next(self._known.find(str(value)), None) is not None:
+            return self._gone("known_secret", "redacted")
         return value
+
+    def _under_credential(self, item: Any) -> Any:
+        """All a credential's name stands over, whatever its shape."""
+        if isinstance(item, list):
+            return [self._under_credential(one) for one in item]
+        if isinstance(item, dict):
+            return {self.text(key): self._under_credential(one) for key, one in item.items()}
+        if isinstance(item, str) and item and item.lower() not in SETTING_WORDS:
+            return self._gone("credential_field", "redacted")
+        # A shorter number is a count or a switch.
+        if _number(item) and len(str(item)) >= MIN_KNOWN:
+            return self._gone("credential_field", "redacted")
+        return item
 
     def _field(self, owner: dict, key: str, item: Any) -> Any:
         if isinstance(item, str) and item:
@@ -529,10 +605,9 @@ class Redactor:
                 return self._gone("binary", "omitted")
             if key == "signature" and kind == "thinking":
                 return self._gone("signature", "omitted")
-            named = owner.get("name") or owner.get("key") if key == "value" else key
-            if isinstance(named, str) and credential_name(named) \
-                    and item.lower() not in SETTING_WORDS:
-                return self._gone("credential_field", "redacted")
+        named = owner.get("name") or owner.get("key") if key == "value" else key
+        if isinstance(named, str) and credential_name(named):
+            return self._under_credential(item)
         return self.value(item)
 
     def _gone(self, name: str, word: str) -> str:

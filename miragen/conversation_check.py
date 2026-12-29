@@ -41,7 +41,7 @@ _PREFIXES = (
     ("ghp_", 20), ("gho_", 20), ("ghu_", 20), ("ghs_", 20), ("ghr_", 20), ("github_pat_", 20),
     ("glpat-", 16), ("sk-ant-", 16), ("sk-proj-", 16), ("sk_live_", 10), ("rk_live_", 10),
     ("xoxb-", 10), ("xoxp-", 10), ("xoxa-", 10), ("AKIA", 16), ("ASIA", 16), ("AIza", 30),
-    ("ya29.", 20), ("mrbk_", 40), ("mrsp_", 40), ("npm_", 30), ("dckr_pat_", 20), ("hvs.", 20))
+    ("xapp-", 10), ("whsec_", 20), ("SG.", 16), ("hf_", 30), ("ya29.", 20), ("mrbk_", 40), ("mrsp_", 40), ("npm_", 30), ("dckr_pat_", 20), ("hvs.", 20))
 _WORDS = ("password", "passwd", "passphrase", "secret", "token", "apikey", "api_key", "api-key",
           "access_key", "private_key", "authorization")
 
@@ -194,6 +194,8 @@ def _strings(value: Any) -> Iterator[str]:
         for key, item in value.items():
             yield key
             yield from _strings(item)
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        yield str(value)
 
 
 def _unmarked(text: str) -> str:
@@ -231,7 +233,21 @@ def _marked_credential(text: str) -> bool:
         if ends[2].startswith("END") and len(ends[0]) >= 20 and all(
                 c in _B64 or c == "=" for c in ends[0][-20:]):
             return True
+        if begins and _key_line(text[at + 16:at + 1000].split("\n")[:8]):
+            return True
+        if ends[2].startswith("END") and _key_line(text[max(0, at - 600):at].split("\n")[-4:-1]):
+            return True
         at = text.find("PRIVATE KEY-----", at + 1)
+    at = text.find(":AA")
+    while at >= 0:  # a Telegram bot's: its number, then 35 characters
+        if at >= 8 and text[at - 8:at].isdigit() and _token_after(text, at + 1) >= 35:
+            return True
+        at = text.find(":AA", at + 1)
+    at = text.find("/webhooks/")
+    while at >= 0:
+        if "discord" in text[max(0, at - 40):at] and _token_after(text, at + 10) >= 40:
+            return True
+        at = text.find("/webhooks/", at + 1)
     at = text.find("eyJ")
     while at >= 0:
         first = _token_after(text, at)
@@ -239,6 +255,21 @@ def _marked_credential(text: str) -> bool:
         if first >= 12 and text[dot:dot + 1] == "." and _token_after(text, dot + 1) >= 12:
             return True
         at = text.find("eyJ", dot)  # on after this word: each is read once
+    return False
+
+
+def _key_line(lines: list[str]) -> bool:
+    """Whether one of these lines ends like a line of a key, whatever a tool
+    put before it: a number, a file name."""
+    for line in lines:
+        line = line.rstrip(" \t\r\"',|>").rstrip("=")
+        start = len(line)
+        while start and line[start - 1] in _B64:
+            start -= 1
+        tail = line[start:]
+        if len(tail) >= 40 and any(c.isdigit() for c in tail) and any(
+                c.isupper() for c in tail) and any(c.islower() for c in tail):
+            return True
     return False
 
 

@@ -59,7 +59,10 @@ holds all of it. MiraGen notes, before a turn writes anything, whether a session
 has served runs only (`runs_only` in the harness state). One that has served
 any turn without a run id, or whose past is not known, is never captured
 (`shared_session`). This is asked before and after the copy, so a person who
-comes in between is noticed.
+comes in between is noticed. The note counts only while every write to the
+instance's state was made by a version that knows it (`runs_only_at`): after a
+rollback and a new roll-forward such a session counts as shared. What is not
+seen is a turn on an older version that failed before it wrote any state.
 
 ## Redaction
 
@@ -73,10 +76,11 @@ replacement hides a value from another detector. Found are:
   a credential's name, passwords inside its URLs, values that look random, and
   secret files. Also in base64 or hex, wrapped or doubly encoded, and any ten
   letters and digits in a row of one, so also a value that is cut or split.
-- **Credentials by format:** key blocks, also without their beginning or end,
-  vendor tokens, JWTs, credentials and signatures in URLs.
-- **Credentials by name:** assignments, fields, options, headers, `curl -u`,
-  netrc, Kubernetes `name`/`value` pairs, YAML blocks.
+- **Credentials by format:** key blocks, also without their beginning or end and
+  with a line number or file name before each line, vendor tokens, JWTs, credentials and signatures in URLs.
+- **Credentials by name:** assignments, fields with all that is in them,
+  options, headers, `curl -u`, `mysql -p` and its like, SQL passwords, netrc,
+  Kubernetes `name`/`value` pairs, YAML blocks.
 - **Personal data with a recognisable format:** email addresses, phone numbers,
   IBANs, payment cards, Finnish identity codes, numbered street addresses, user
   names in home paths.
@@ -126,6 +130,9 @@ anything.
   name only, as their values are no longer known.
 - An unquoted lower-case assignment to **something that reads like code**, such
   as `password=abc.def`, is taken for code.
+- A **number of three digits or fewer** under a credential's name.
+- The lines of a key with **anything else before them** than a number or a file
+  name (`git blame`), if the known values do not hold it.
 - What an agent **hides on purpose**. This is protection against accidents.
 
 The result is confidential, and only named readers get it.
