@@ -77,7 +77,7 @@ def as_read(gateway: ToolGateway, name: str,
     def read(given: dict[str, Any]) -> Any:
         return reader.arg_model.model_validate(reader.pre_parse_json(given))
     try:
-        got = read(args)
+        got = read(copy.deepcopy(args))  # the tool may change what is in it
         plain = json.loads(dumps(got.model_dump(mode="json", by_alias=True, exclude_unset=True)))
         if _same(read(plain), got):
             return plain, _left_out(_whole(got), plain) or {}, got

@@ -246,6 +246,7 @@ async def test_a_tool_that_changes_its_arguments_does_not_change_the_record(agen
     result = await agent.run(reply("", call(fn.__name__, **given)), reply("done"))
     assert heard == [given] and json.loads(result.tool_calls[0].args) == given
     assert agent.lines("started")[0]["args"] == given
+    assert [c.args for m in agent.requests[-1].messages for c in m.calls] == [given]
 
 
 async def test_an_answer_that_comes_too_late_is_none(agent):
