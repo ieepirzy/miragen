@@ -131,6 +131,8 @@ anything.
 - An unquoted lower-case assignment to **something that reads like code**, such
   as `password=abc.def`, is taken for code.
 - A **number of three digits or fewer** under a credential's name.
+- More than 20,000 characters into a **list or object** under a credential's
+  name, where it does not end before.
 - The lines of a key with **anything else before them** than a number or a file
   name (`git blame`), if the known values do not hold it.
 - What an agent **hides on purpose**. This is protection against accidents.

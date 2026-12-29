@@ -41,7 +41,7 @@ _PREFIXES = (
     ("ghp_", 20), ("gho_", 20), ("ghu_", 20), ("ghs_", 20), ("ghr_", 20), ("github_pat_", 20),
     ("glpat-", 16), ("sk-ant-", 16), ("sk-proj-", 16), ("sk_live_", 10), ("rk_live_", 10),
     ("xoxb-", 10), ("xoxp-", 10), ("xoxa-", 10), ("AKIA", 16), ("ASIA", 16), ("AIza", 30),
-    ("xapp-", 10), ("whsec_", 20), ("SG.", 16), ("hf_", 30), ("ya29.", 20), ("mrbk_", 40), ("mrsp_", 40), ("npm_", 30), ("dckr_pat_", 20), ("hvs.", 20))
+    ("whsec_", 20), ("ya29.", 20), ("mrbk_", 40), ("mrsp_", 40), ("npm_", 30), ("dckr_pat_", 20), ("hvs.", 20))
 _WORDS = ("password", "passwd", "passphrase", "secret", "token", "apikey", "api_key", "api-key",
           "access_key", "private_key", "authorization")
 
@@ -214,7 +214,62 @@ def _token_after(text: str, at: int, extra: str = "") -> int:
     return end - at
 
 
+def _letters_after(text: str, at: int, extra: str = "") -> int:
+    end = at
+    while end < len(text) and (text[end] in _ALNUM or text[end] in extra):
+        end += 1
+    return end - at
+
+
+def _strictly_marked(text: str) -> bool:
+    """Marks that ordinary names begin with as well (`hf_cache/…`,
+    `SG.internal_…`): what follows has to have the shape of a real one."""
+    for prefix in ("hf_", "xapp-", "SG."):
+        at = text.find(prefix)
+        while at >= 0:
+            after = at + len(prefix)
+            if at == 0 or text[at - 1] not in _ALNUM:
+                if prefix == "hf_":
+                    found = _letters_after(text, after) >= 20
+                elif prefix == "xapp-":
+                    part = text[after:after + _letters_after(text, after, "-")]
+                    found = len(part) >= 20 and any(c.isdigit() for c in part)
+                else:
+                    first = _letters_after(text, after, "-_")
+                    found = (first >= 16 and text[after + first:after + first + 1] == "."
+                             and _letters_after(text, after + first + 1, "-_") >= 16)
+                if found:
+                    return True
+            at = text.find(prefix, at + 1)
+    return False
+
+
+def _inside(text: str, at: int) -> tuple[bool, int]:
+    """Whether the list or object that opens here holds something random as a
+    value, up to its closing bracket; and how far that was."""
+    depth, end = 0, min(len(text), at + 20_000)
+    while at < end:
+        c = text[at]
+        if c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth <= 0:
+                return False, at + 1
+        elif c in "\"'":
+            stop = text.find(c, at + 1, end)
+            if stop < 0:
+                return False, end
+            if text[stop + 1:stop + 20].lstrip()[:1] != ":" and _random(text[at + 1:stop]):
+                return True, stop
+            at = stop
+        at += 1
+    return False, end
+
+
 def _marked_credential(text: str) -> bool:
+    if _strictly_marked(text):
+        return True
     for prefix, length in _PREFIXES:
         at = text.find(prefix)
         while at >= 0:
@@ -276,6 +331,7 @@ def _key_line(lines: list[str]) -> bool:
 def _assigned(text: str) -> bool:
     folded = text.lower()
     for word in _WORDS:
+        walked = 0
         at = folded.find(word)
         while at >= 0:
             i = at + len(word)
@@ -283,6 +339,14 @@ def _assigned(text: str) -> bool:
             while i < len(text) and seen < 6 and text[i] in "\"'`=: \t":
                 i, seen = i + 1, seen + (text[i] != " ")
             if seen and any(c in "=:" for c in text[at + len(word):i]):
+                opens = i
+                while opens < min(len(text), i + 20) and text[opens] in " \t\n":
+                    opens += 1
+                # Each stretch is walked once.
+                if opens >= walked and text[opens:opens + 1] in ("[", "{"):
+                    found, walked = _inside(text, opens)
+                    if found:
+                        return True
                 end = i
                 while end < min(len(text), i + 512) and text[end] not in "\"'`,; \t\r\n\0()[]{}<>":
                     end += 1

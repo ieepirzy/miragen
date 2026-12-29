@@ -225,6 +225,8 @@ NUMBERED = {
     "grep -rn": lambda lines: [f"etc/id-1.pem:{n}:{x}" for n, x in enumerate(lines, 1)],
     "grep -rn, context": lambda lines: [f"etc/id-1.pem-{n}-{x}" for n, x in enumerate(lines, 1)],
     "grep -r": lambda lines: [f"etc/id-1.pem:{x}" for x in lines],
+    "git grep -n": lambda lines: [
+        f"HEAD:etc/my id.pem:{n}:{x}" for n, x in enumerate(lines, 1)],
     "a pager": lambda lines: [f"{n:>4} │ {x}" for n, x in enumerate(lines, 1)],
 }
 
@@ -282,6 +284,15 @@ ORDINARY = {
     "JSON list": json.dumps({"password": [P, Q], "n": 1}),
     "JSON object": json.dumps({"token": {"value": P, "kind": "x"}, "n": 1}, indent=2),
     "JSON object in JSON": json.dumps(json.dumps({"token": {"value": P}})),
+    "JSON deeper": json.dumps({"config": {"db": {"password": [P]}}}),
+    "JSON deeper, in JSON": json.dumps(json.dumps({"config": {"password": [P]}})),
+    "JSON after an object": json.dumps({"credentials": {"db": {"user": "u"}, "api": P}}, indent=1),
+    "JSON after an object, in JSON": json.dumps(json.dumps(
+        {"credentials": {"db": {"user": "u"}, "api": P}})),
+    "JSON, a bracket in a string": json.dumps({"password": ["a]b", P]}),
+    "JSON, a bracket in a string, in JSON": json.dumps(json.dumps({"password": ["a]b", P]})),
+    "Python dict": f"{{'password': ['{P}'], 'n': 1}}",
+    "SQL, set": f"SET PASSWORD FOR 'app'@'%' = '{P}';",
     "SQL": f"CREATE ROLE app LOGIN PASSWORD '{Q}';",
     "MySQL": f"CREATE USER app IDENTIFIED BY '{P}';",
     "MySQL with a plugin": f"ALTER USER app IDENTIFIED WITH caching_sha2_password BY '{P}';",
@@ -324,6 +335,7 @@ def test_a_credential_that_is_no_plain_string():
     line = json.dumps(out)
     assert P not in line and str(known) not in line
     assert line.count(str(number)) == 1 and out["n"] == number
+    assert Redactor().value({"password": 0.25}) == {"password": 0.25}
     assert out["pass"] is True and out["token"]["ttl"] == 60
     # The second look reads numbers, too.
     assert Checker([str(known)]).remains(json.dumps({"n": known})) == "known_secret"
@@ -375,6 +387,10 @@ def test_ordinary_engineering_text_is_left_exactly_as_it_was():
         "commit 7d724aff595e51e57b6c6575bd267d29958f6729\n"
         "sha256:0e8f7a1c5b7f1d7a9c3e5b2d4f6a8c0e1b3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a\n"
         "run 0c529817-e016-4c39-bd1a-b44d668f6d67 at 10.200.0.12:8080, exit code 137\n"
+        "cp -r hf_cache/hub/models--org--some-model-name-v2 SG.internal_load_balancer_1\n"
+        "xapp-config/of-something-else\n"
+        "docker run --name mysql -p3306:3306 mysql:8\n"
+        '{"config": {"names": ["a", "b"], "limit": 5000}}\n'
         "Co-Authored-By: Bot <noreply@anthropic.com> git@github.com:o/r.git\n"
         "The token: required. Auth: OIDC. grep -rn '\\bfoo\\s+(bar)' src/ && git log -p --stat\n"
         "SELECT count(*) FROM runs WHERE id = 1234567890123;\n"
@@ -389,7 +405,10 @@ def test_the_second_look_knows_credentials_by_itself():
     for value in (SHAPES["github"], SHAPES["aws"], SHAPES["anthropic"], SHAPES["jwt"],
                   SHAPES["broker"], SHAPES["pem"].replace("AAAA", "A" * 40), PEM,
                   "\n".join(PEM.splitlines()[4:]), "api_key: " + "k9Xk2LmQ8vRt4",
-                  'token = "' + 'Hq83nFk29sLx"'):
+                  'token = "' + 'Hq83nFk29sLx"',
+                  '{"config": {"password": ["' + 'k9Xk2LmQ8vRt4"]}}',
+                  '{"token": {"a": ["x"], "b": \n"' + 'k9Xk2LmQ8vRt4"}}',
+                  '{"token": ["a"], "n": 1, "token": ["' + 'k9Xk2LmQ8vRt4"]}'):
         assert check.remains(json.dumps({"a": f"x {value}"})), value
         assert check.remains(json.dumps({"a": b64(f"x {value}")})), value
     for value in ("[redacted:jwt] https://h.invalid/a?b=c", "token = get_token2(environment)",
@@ -409,6 +428,8 @@ def test_a_long_awkward_text_is_not_slow():
                  "https://a:" * 10_000, "abcd " * 20_000, "-----BEGIN " * 9_000,
                  "login a password " * 6_000, (b64(b"x" * 48) + "\n") * 1_500,
                  "docker login " * 8_000, "mysql -h x " * 9_000, '"password": [' * 8_000,
+                 "-" * 100_000, "+" * 100_000, "1:" + "-" * 100_000, "a:b " * 25_000,
+                 '"token": ["a"], ' * 6_000, '"token": "' * 10_000, "'token': [" * 9_000,
                  "a/b:12:" * 14_000, "identified with a " * 6_000, "1:" + "Ab1" * 30_000,
                  "  password: |\n    x\n" * 4_000, "machine a login b " * 5_000):
         before = time.process_time()

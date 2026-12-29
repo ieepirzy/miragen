@@ -64,8 +64,10 @@ _ESCAPES = re.compile(
     r"|(?:%[0-9a-fA-F]{2})+")
 # What Read, `cat -n`, `nl`, `grep -n`, `grep -r` and pagers put before a line:
 # a number, a file name, or both.
+# `git grep` puts the revision before the name.
 _LINE_MARK = re.compile(
-    r"(?m)^[ \t]*(?:(?:[^\s:]{1,200}[:-])?\d{1,7}(?:[ \t]*[→:|│┃-]|[ \t]+)|[^\s:]{1,200}:(?=\S))[ \t]*")
+    r"(?m)^[ \t]*(?:(?:(?:[^\s:]{1,100}:)?[^\n:]{1,200}[:-])?\d{1,7}(?:[ \t]*[→:|│┃-]|[ \t]+)"
+    r"|(?:[^\s:]{1,100}:)?[^\n:]{1,200}:(?=\S))[ \t]*")
 _LETTER_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "b": "", "f": "\n", "e": "\x1b", "0": ""}
 _MAX_LAYERS = 6
 
@@ -333,20 +335,52 @@ _NETRC = re.compile(
 _HEADER = re.compile(
     r"(?i)\b(?:proxy-)?authorization[\"']?\s*[:=,]\s*[\"']?(?P<v>[^\"'\r\n]{4,8192})")
 _BEARER = re.compile(r"(?i)\b(?:bearer|basic|token)\s+(?P<v>[\w.~+/-]{16,}=*)")
-# SQL: PASSWORD '…', IDENTIFIED BY '…', IDENTIFIED WITH plugin AS '…'.
+# SQL: PASSWORD '…', SET PASSWORD FOR x = '…', IDENTIFIED BY '…', IDENTIFIED WITH plugin AS '…'.
 _SQL = re.compile(
-    r"(?i)\b(?:password|identified(?:\s+with\s+\S{1,60})?\s+(?:by|as)(?:\s+password)?)\s+"
+    r"(?i)\b(?:password\s+for\s+\S{1,100}\s{0,20}=\s{0,20}"
+    r"|(?:password|identified(?:\s+with\s+\S{1,60})?\s+(?:by|as)(?:\s+password)?)\s+)"
     r"(?P<v>'(?:[^'\n]|''){1,4096}'|\"[^\"\n]{1,4096}\")")
 # Passwords given to a one-letter option, of the commands that take them so.
 _SHORT_OPTION = re.compile(
-    r"(?<![\w-])(?:(?:mysql|mariadb)[\w-]{0,20}\b[^\n|;&]{0,300}?\s-p"
+    r"(?<![\w-])(?:(?:mysql|mariadb)[\w-]{0,20}\b[^\n|;&]{0,300}?\s-p(?!\d+:\d)"
     r"|sshpass\s+-p\s*|redis-cli\b[^\n|;&]{0,300}?\s-a\s*"
     r"|(?:docker|podman|helm)\s(?:[^\n|;&]{0,40}?\s)?login\b[^\n|;&]{0,120}?\s-p\s*)"
     r"(?P<v>'[^'\n]{1,4096}'|\"[^\"\n]{1,4096}\"|[^\s\"'`|;&<>]{1,4096})")
-# JSON in text: a list or an object under a credential's name.
-_NESTED = re.compile(
-    r"\"(?P<name>[A-Za-z_][\w.-]{1,99})\"\s{0,20}:\s{0,20}[\[{](?P<v>[^\]}]{1,4096})")
-_LEAF = re.compile(r"\"(?P<v>(?:[^\"\\\n]|\\.){0,4096})\"(?P<key>\s{0,20}:)?|(?<![\w.-])\d{4,}(?![\w-])")
+# A list or an object under a credential's name, in JSON or Python text, and
+# what it is made of.
+_NESTED = re.compile(r"[\"'](?P<name>[A-Za-z_][\w.-]{1,99})[\"']\s{0,20}:\s{0,20}(?=[\[{])")
+_PART = re.compile(
+    r"(?:\"(?P<d>(?:[^\"\\\n]|\\.){0,4096})\"|'(?P<s>(?:[^'\\\n]|\\.){0,4096})')(?P<key>\s{0,20}:)?"
+    r"|(?P<number>(?<![\w.-])\d{4,}(?![\w-]))|(?P<open>[\[{])|(?P<close>[\]}])")
+_NESTED_LIMIT = 20_000
+
+
+def _nested(text: str) -> Iterator[Span]:
+    """Every value inside such a list or object, however deep, to its closing
+    bracket."""
+    at = 0
+    while (start := _NESTED.search(text, at)) is not None:
+        # On from the bracket: what is in an object of another name counts too.
+        at = start.end()
+        if not credential_name(start["name"]):
+            continue
+        depth, limit = 0, min(len(text), at + _NESTED_LIMIT)
+        while (part := _PART.search(text, at, limit)) is not None:
+            at = part.end()
+            if part["open"]:
+                depth += 1
+            elif part["close"]:
+                depth -= 1
+                if depth == 0:
+                    break
+            elif part["number"]:
+                yield part.span()
+            elif not part["key"]:
+                group = "d" if part["d"] is not None else "s"
+                if part[group] and part[group].lower() not in SETTING_WORDS:
+                    yield part.span(group)
+
+
 _CONSTANT = re.compile(r"[A-Z][A-Z0-9_]*")
 
 
@@ -378,13 +412,8 @@ def _by_name(text: str) -> Iterator[tuple[Span, str]]:
     for match in _OPTION.finditer(text):
         if credential_name(match["name"]) and not is_code(match["v"], constant=True):
             yield match.span("v"), "credential_value"
-    for match in _NESTED.finditer(text):
-        if credential_name(match["name"]):
-            for leaf in _LEAF.finditer(match["v"]):
-                if leaf["key"] or leaf["v"] == "" or (leaf["v"] or "").lower() in SETTING_WORDS:
-                    continue
-                start, end = leaf.span("v") if leaf["v"] else leaf.span()
-                yield (match.start("v") + start, match.start("v") + end), "credential_value"
+    for span in _nested(text):
+        yield span, "credential_value"
     for pattern in (_USER_OPTION, _NETRC, _HEADER, _BEARER, _SQL, _SHORT_OPTION):
         for match in pattern.finditer(text):
             if match["v"].strip("\"' ").lower() not in SETTING_WORDS and not _CODE.match(match["v"]):
@@ -430,9 +459,9 @@ _KEY_BODY = re.compile(r"[A-Za-z0-9+/=]+")
 # line after line; a hash (hexadecimal, 128 at most) is let through.
 _BLOB = re.compile(r"(?<![A-Za-z0-9+/_=-])(?![0-9a-fA-F]{1,128}(?![A-Za-z0-9+/_=-]))"
                    r"(?=[A-Za-z+/_=-]*\d)(?=[\d+/_=-]*[A-Za-z])[A-Za-z0-9+/_=-]{120,}")
-_WRAPPED = re.compile(r"(?m)(?:^[ \t>|+-]*(?=[A-Za-z+/_-]*\d)(?=[^A-Z\s]*[A-Z])(?=[^a-z\s]*[a-z])[A-Za-z0-9+/_-]{56,}[ \t]*(?:\r?\n|\Z))+"
+_WRAPPED = re.compile(r"(?m)(?:^[ \t>|+-]{0,64}(?=[A-Za-z+/_-]*\d)(?=[^A-Z\s]*[A-Z])(?=[^a-z\s]*[a-z])[A-Za-z0-9+/_-]{56,}[ \t]*(?:\r?\n|\Z))+"
                       # and its last, shorter line
-                      r"(?:[ \t>|+-]*(?:[A-Za-z0-9+/_-]*={1,2}|(?=[a-z+/]*\d)(?=[^A-Z\s]*[A-Z])"
+                      r"(?:[ \t>|+-]{0,64}(?:[A-Za-z0-9+/_-]*={1,2}|(?=[a-z+/]*\d)(?=[^A-Z\s]*[A-Z])"
                       r"[A-Za-z0-9+/_-]+)(?=\s|\Z))?")
 _LINE_HASH = re.compile(r"\s*[0-9a-fA-F]{56,128}\s*")
 
@@ -594,7 +623,7 @@ class Redactor:
         if isinstance(item, str) and item and item.lower() not in SETTING_WORDS:
             return self._gone("credential_field", "redacted")
         # A shorter number is a count or a switch.
-        if _number(item) and len(str(item)) >= MIN_KNOWN:
+        if _number(item) and sum(c.isdigit() for c in str(item)) >= MIN_KNOWN:
             return self._gone("credential_field", "redacted")
         return item
 
