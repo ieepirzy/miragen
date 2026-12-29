@@ -24,7 +24,7 @@ from miragen.runs import RunStore
 from miragen.runtime_tools.scheduling import SchedulingBackend, build_scheduling_tools
 from miragen.schedules import ScheduleSpec, ScheduleStore
 
-from .migration.moves import record
+from .migration import moves
 
 NAME = "check"
 JOB = f"managed:{NAME}"
@@ -161,13 +161,14 @@ async def test_a_wakeup_due_while_the_budget_is_spent_comes_after_the_reset(worl
     assert provenance["scheduled_for"] < provenance["fired_at"]
 
 
-async def test_the_wakeup_of_an_instance_that_is_being_moved_waits(world, tmp_path):
-    volume = Volume(tmp_path / "histories")
-    volume.write(record("suspended", "chat"))
+@pytest.mark.parametrize("damaged", [False, True])
+async def test_the_wakeup_of_an_instance_that_is_being_moved_waits(world, tmp_path, damaged):
+    volume, there = Volume(tmp_path / "histories"), moves.record("suspended", "chat")
+    volume.write(there.model_copy(update={"move": None}) if damaged else there)
     await world.book(in_minutes=0)
     await world.fired()
     assert world.asked == [] and world.next_fire() > now()
-    volume.write(record("active", "chat"))
+    volume.write(moves.record("active", "chat"))
     await world.fired()
     assert world.asked == ["Check the deploy."] and world.schedules.get(NAME) is None
 

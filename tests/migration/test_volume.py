@@ -2,6 +2,7 @@
 
 import errno
 import fcntl
+import json
 import os
 import shutil
 import subprocess
@@ -15,11 +16,18 @@ import pytest
 
 from miragen.migration import disk, gate
 from miragen.migration import volume as volume_module
-from miragen.migration.errors import Busy, CannotCarry, HandedOver, NotHere, Unclear
-from miragen.migration.grants import Grant, Receipt, new_key, sign, verified
+from miragen.migration.errors import (
+    Busy,
+    CannotCarry,
+    HandedOver,
+    NotHere,
+    Unclear,
+    Waits,
+)
+from miragen.migration.grants import Grant, Receipt, Signed, new_key, sign, verified
 from miragen.migration.volume import Record, Volume
 
-from .moves import OTHER_RUNTIME, STATES, record
+from .moves import IMPORT, OTHER_RUNTIME, STATES, record
 
 
 @pytest.fixture
@@ -92,6 +100,33 @@ def test_nothing_is_overwritten_by_a_move_and_nothing_unknown_is_removed(tmp_pat
     assert (tmp_path / "one/file").read_bytes() == b"one" and (tmp_path / "two/file").read_bytes() == b"two"
 
 
+def test_only_one_user_reads_the_files_and_everybody_sees_their_names(volume):
+    before = os.umask(0)
+    try:
+        volume.write(record("suspended"))  # it has a private key in it
+        disk.write(volume.kept("alpha")["conversation/history.json"], b"[]")
+        gate.enter(volume, "beta")()
+    finally:
+        os.umask(before)
+    modes = {str(path.relative_to(volume.root)): oct(path.stat().st_mode & 0o777) for path in volume.root.rglob("*")}
+    assert modes == {
+        "records": "0o755", "records/alpha.json": "0o600", "kept": "0o755", "kept/alpha": "0o755",
+        "kept/alpha/history.json": "0o600", "locks": "0o755", "locks/beta.lock": "0o644"}
+
+
+def test_nothing_is_written_through_a_link(volume, tmp_path):
+    mine = tmp_path / "mine"
+    mine.write_text("mine")
+    disk.make(volume.root / "records")
+    (volume.root / "records/.alpha.json.new").symlink_to(mine)
+    with pytest.raises(OSError):
+        volume.write(record("active"))
+    (volume.root / "locks").mkdir()
+    volume.lock_path("alpha").symlink_to(tmp_path / "nothing")
+    assert runs(volume)  # without a lock
+    assert mine.read_text() == "mine" and not (tmp_path / "nothing").exists()
+
+
 # ── The record ────────────────────────────────────────────────────────────────
 
 
@@ -109,11 +144,66 @@ def test_a_record_comes_back_as_it_was_and_only_an_active_one_runs(volume, state
     assert volume.read("alpha") is None and runs(volume)
 
 
-def test_a_record_that_contradicts_itself_is_none():
-    whole = record("suspended")
-    for wrong in ({"state": "active"}, {"state": "handed_over"}, {"state": "prepared"}, {"move": None}):
-        with pytest.raises(ValueError):
-            Record(**{**dict(whole), **wrong})
+def _top(**changes):
+    return lambda _: changes
+
+
+def _move(**changes):
+    return lambda whole: {"move": whole.move.model_copy(update=changes)}
+
+
+def _grant(**changes):
+    """The right key has signed something else."""
+    def change(whole):
+        private, public = new_key()
+        names = {**whole.move.accepted.names(), "bundle_id": "1" * 64, **changes}
+        return _move(grant=sign(Grant(**names), private), public_key=public)(whole)
+    return change
+
+
+AWAY, SUSPENDED, ARRIVED = record("handed_over"), record("suspended"), record("prepared")
+CONTRADICTIONS = {
+    "active": [_top(epoch=3), _top(move=SUSPENDED.move), _top(arrival=ARRIVED.arrival), _top(previous=AWAY)],
+    "suspended": [
+        _top(move=None), _top(state="active"), _top(state="handed_over"), _top(offered=1), _top(previous=AWAY),
+        _top(arrival=ARRIVED.arrival), _move(private_key=None), _move(accepted=AWAY.move.accepted),
+        _move(grant=AWAY.move.grant), _move(released_at=AWAY.move.released_at)],
+    "handed_over": [
+        _top(move=None), _top(state="suspended"), _top(state="prepared"), _top(instance="beta"), _top(uid="f" * 32),
+        _top(offered=3), _top(previous=AWAY), _top(arrival=ARRIVED.arrival), _move(exported=None),
+        _move(accepted=None), _move(grant=None), _move(released_at=None), _move(private_key="0" * 64),
+        _move(migration_id="f" * 32), _move(public_key="0" * 64),
+        _move(exported=AWAY.move.exported.model_copy(update={"bundle_id": "2" * 64})),
+        _grant(import_id="f" * 32), _grant(bundle_id="2" * 64)],
+    "prepared": [
+        _top(arrival=None), _top(state="active"), _top(instance="beta"), _top(uid="f" * 32), _top(epoch=1),
+        _top(epoch=3, offered=3), _top(move=SUSPENDED.move), _top(previous=record("active")),
+        _top(previous=record("handed_over", "beta")), _top(previous=record("handed_over", uid="f" * 32))],
+}
+
+
+@pytest.mark.parametrize("state, number", [(state, n) for state, all_ in CONTRADICTIONS.items() for n in range(len(all_))])
+def test_a_record_that_contradicts_itself_is_damaged(volume, state, number):
+    whole = record(state)
+    assert Record(**dict(whole)) == whole
+    wrong = whole.model_copy(update=CONTRADICTIONS[state][number](whole))
+    volume.write(wrong)
+    with pytest.raises(Unclear, match="and it is damaged"):
+        gate.enter(volume, wrong.instance)
+
+
+def test_a_record_of_an_instance_that_comes_back_has_the_one_that_it_replaces(volume):
+    there = record("prepared", previous=record("handed_over"))
+    volume.write(there)
+    assert volume.read("alpha") == there
+
+
+@pytest.mark.parametrize("field, value", [("instance", "../alpha"), ("instance", "Alpha"), ("epoch", 0), ("uid", "a")])
+def test_a_record_has_only_names_and_numbers_that_can_be_one(field, value):
+    with pytest.raises(ValueError, match=field):
+        Record(**{**dict(record("active")), field: value})
+    with pytest.raises(ValueError, match="frozen"):
+        record("active").state = "suspended"
 
 
 def _damage(volume: Volume, how: str) -> None:
@@ -121,20 +211,28 @@ def _damage(volume: Volume, how: str) -> None:
     path.parent.mkdir(parents=True)
     if how == "a directory":
         return path.mkdir()
+    if how == "a pipe":
+        return os.mkfifo(path)
+    if how == "a link":
+        path.with_name("elsewhere").write_text(record("active").model_dump_json())
+        return path.symlink_to("elsewhere")
     path.write_text({
         "empty": "", "half": whole[:-9], "a field of a later version": whole.replace("{", '{"held_by": "x", ', 1),
         "another format": whole.replace("ownership/v1", "ownership/v2"),
-        "of another instance": whole.replace("alpha", "beta"), "no text": "\x00" * 300}[how])
+        "of another instance": whole.replace("alpha", "beta"), "no text": "\x00" * 300,
+        "endless": whole + " " * (1 << 20)}[how])
 
 
 @pytest.mark.parametrize("how", ["empty", "half", "a field of a later version", "another format",
-                                 "of another instance", "no text", "a directory"])
+                                 "of another instance", "no text", "a directory", "a pipe", "a link",
+                                 "endless"])
 def test_a_damaged_record_refuses_and_is_never_taken_for_none(volume, how):
     _damage(volume, how)
-    with pytest.raises(Unclear, match=f"{volume._record('alpha')} says who may run it, and cannot be read") as told:
+    with pytest.raises(Unclear, match=f"{volume._record('alpha')} says who may run it, and it is damaged") as told:
         gate.enter(volume, "alpha")
     assert told.value.answer["error"] == "instance_unclear" and told.value.retry_after_s is None
     assert "take it away only if no other runtime has the instance" in str(told.value)
+    assert "If a newer version of miragen wrote it, run that version again" in str(told.value)
     assert runs(volume, "beta")
     path = volume._record("alpha")
     shutil.rmtree(path) if how == "a directory" else path.unlink()
@@ -151,23 +249,62 @@ def test_the_message_about_a_damaged_record_does_not_show_its_key(volume):
     assert there.move.private_key[:8] not in str(told.value) and told.value.__cause__ is None
 
 
-def _cannot_look_at(monkeypatch, there: Path) -> None:
+def _cannot_look_at(monkeypatch, there: Path, code: int = errno.EIO) -> None:
     real = os.lstat
 
     def lstat(path, **more):
         if Path(path).is_relative_to(there):
-            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            raise OSError(code, os.strerror(code), str(path))
         return real(path, **more)
 
     monkeypatch.setattr(os, "lstat", lstat)
 
 
-@pytest.mark.parametrize("what", ["records/alpha.json", "stray/alpha", "kept/alpha", "incoming/alpha"])
-def test_what_cannot_be_looked_at_refuses(volume, monkeypatch, what):
-    assert runs(volume)
-    _cannot_look_at(monkeypatch, volume.root / what)
-    with pytest.raises(Unclear, match="Input/output error"):
+def test_the_message_about_a_damaged_record_is_one_short_line(volume):
+    path = volume._record("alpha")
+    disk.write(path, json.dumps({"delete\nall": 1, "x" * 100_000: 1}).encode())
+    with pytest.raises(Unclear, match=r"delete\\nall") as told:
         gate.enter(volume, "alpha")
+    assert "\n" not in str(told.value) and len(str(told.value)) < 1000
+
+
+@pytest.mark.parametrize("code, why", [
+    (errno.EIO, "Input/output error"), (errno.EACCES, "Permission denied"), (errno.EMFILE, "Too many open files")])
+@pytest.mark.parametrize("what", ["records/alpha.json", "stray/alpha", "kept/alpha", "incoming/alpha"])
+def test_what_cannot_be_looked_at_refuses(volume, monkeypatch, what, code, why):
+    assert runs(volume)
+    _cannot_look_at(monkeypatch, volume.root / what, code)
+    with pytest.raises(NotHere, match=why) as told:
+        gate.enter(volume, "alpha")
+    if code == errno.EMFILE:
+        assert told.value.retry_after_s == 30
+    else:  # after a restore as another user, for one
+        assert told.value.retry_after_s is None and "has to belong to the user that miragen runs as" in str(told.value)
+        assert "Do not delete anything there" in str(told.value) and "take it away" not in str(told.value)
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EMFILE])
+def test_a_record_that_is_there_and_cannot_be_opened_refuses(volume, monkeypatch, code):
+    volume.write(record("active"))
+    real = os.open
+
+    def opened(path, *args, **more):
+        if Path(path).name == "alpha.json":
+            raise OSError(code, os.strerror(code), str(path))
+        return real(path, *args, **more)
+
+    monkeypatch.setattr(os, "open", opened)
+    with pytest.raises(NotHere) as told:
+        gate.enter(volume, "alpha")
+    assert told.value.retry_after_s == (30 if code == errno.EMFILE else None)
+    assert "take it away" not in str(told.value) and runs(volume, "beta")
+
+
+def test_a_fault_in_the_gate_refuses_and_gives_the_lock_back(volume, monkeypatch, caplog):
+    monkeypatch.setattr(Volume, "read", lambda *_: 1 / 0)
+    with pytest.raises(Unclear, match="ZeroDivisionError"):
+        gate.enter(volume, "alpha")
+    assert _may_move(volume) and "who may run it cannot be told" in caplog.text
 
 
 def test_a_volume_that_nobody_can_look_into_stops_nothing(volume, monkeypatch):
@@ -194,27 +331,69 @@ def test_without_a_volume_there_was_no_move(tmp_path, make):
 # ── What nobody can account for, and the way out that the answer names ────────
 
 
-def test_a_conversation_without_its_record_refuses_until_it_is_put_where_it_belongs(volume):
-    for place in (volume.kept, volume.incoming):
-        for name, path in place("alpha").items():
-            disk.write(path, name.encode())
-        with pytest.raises(Unclear, match="the record of who may run it is gone") as told:
+def _lost(volume: Volume, places: list[str]) -> str:
+    """Its record is gone, and something of its moves is there. Returns the answer."""
+    for name in places:
+        disk.write(volume.root / name / "alpha/history.json", name.encode())
+        disk.write(volume.root / name / "alpha/runs.json", b"[]")
+    with pytest.raises(Unclear, match="the record of who may run it is gone") as told:
+        gate.enter(volume, "alpha")
+    return str(told.value)
+
+
+LOST = [["kept"], ["incoming"], ["stray"], ["incoming", "kept"], ["kept", "stray"], ["incoming", "kept", "stray"]]
+
+
+@pytest.mark.parametrize("places", LOST, ids=" and ".join)
+def test_without_its_record_it_stays_refused_if_another_runtime_has_it(volume, places):
+    said = _lost(volume, places)
+    wanted = " and ".join(str(volume.root / name / "alpha") for name in places)
+    assert (f"If another runtime has it, or may have it, leave everything as it is: it must not run "
+            f"here, and only what is in {wanted} still stops it") in said
+    # Whoever does that has nothing to do, and the next start is refused as well.
+    assert _lost(volume, places) == said
+
+
+@pytest.mark.parametrize("has_one", [False, True], ids=["", "a conversation is there"])
+@pytest.mark.parametrize("places", LOST, ids=" and ".join)
+def test_without_its_record_it_runs_after_what_the_answer_says_if_no_runtime_has_it(volume, places, has_one, tmp_path):
+    said, there = _lost(volume, places), volume.histories / "alpha.json"
+    if has_one:
+        there.write_text("turns since then")
+    _, _, todo = said.partition("If no runtime has it, ")
+    if places != ["stray"]:
+        first = volume.root / places[0] / "alpha"
+        assert todo.startswith(f"put {there} aside if it is there, move history.json from {first} to there, and ")
+        if has_one:
+            there.rename(tmp_path / "aside")
+        (first / "history.json").rename(there)
+        with pytest.raises(Unclear):  # not done yet
             gate.enter(volume, "alpha")
-        history, target = place("alpha")["conversation/history.json"], volume.histories / "alpha.json"
-        assert f"{history.parent} has its conversation" in str(told.value)
-        assert f"move history.json from there to {target}" in str(told.value)
-        history.rename(target)
-        with pytest.raises(Unclear):
-            gate.enter(volume, "alpha")
-        for path in history.parent.iterdir():
+    for name in places:
+        assert str(volume.root / name / "alpha") in todo.partition("take ")[2]
+        for path in (volume.root / name / "alpha").iterdir():
             path.unlink()
-        assert runs(volume) and target.read_bytes() == b"conversation/history.json"
+    assert runs(volume)
+    if places != ["stray"]:
+        assert there.read_text() == places[0]  # what arrived last, not what stayed when it left
+    assert not has_one or (tmp_path / "aside" if places != ["stray"] else there).read_text() == "turns since then"
 
 
-@pytest.mark.parametrize("state", [None, "active", "handed_over"])
+def test_a_conversation_that_should_have_come_out_of_incoming_refuses(volume):
+    volume.write(record("active"))
+    incoming, there = volume.incoming("alpha")["conversation/history.json"], volume.histories / "alpha.json"
+    disk.write(incoming, b"arrived")
+    with pytest.raises(Unclear, match="says that it has started here") as told:
+        gate.enter(volume, "alpha")
+    assert f"put that aside and move history.json from there to it. Then take the rest out of {incoming.parent}" in str(
+        told.value)
+    incoming.rename(there)
+    assert runs(volume)
+
+
+@pytest.mark.parametrize("state", ["active", "handed_over"])
 def test_a_conversation_that_an_older_version_began_refuses_until_somebody_has_looked(volume, state):
-    if state:
-        volume.write(record(state))
+    volume.write(record(state))
     stray = volume.stray("alpha") / "20270101.alpha.json"
     disk.write(stray, b"[]")
     with pytest.raises(Unclear, match=f"then take it out of {stray.parent}"):
@@ -234,15 +413,32 @@ def test_one_that_has_moved_away_says_where_it_is_and_what_a_copy_would_be(volum
     with pytest.raises(HandedOver) as told:
         gate.enter(volume, "alpha")
     said = str(told.value)
-    for part in (f"moved to runtime {OTHER_RUNTIME}", str(kept), f"{volume.histories}/<new name>.json",
+    assert told.value.answer["runtime_id"] == OTHER_RUNTIME
+    assert said.startswith(f"instance 'alpha' has moved to runtime {OTHER_RUNTIME[:12]}..., on ")
+    for part in (str(kept), f"{volume.histories}/<new name>.json",
                  "That is a fork, another instance with an identity of its own",
                  "There is no switch that starts 'alpha' here again", "two copies of it could run"):
         assert part in said
     shutil.copy(kept, volume.histories / "beta.json")
     assert runs(volume, "beta")
     disk.remove(kept)
-    with pytest.raises(HandedOver, match="The copy of the conversation that was here is deleted"):
+    with pytest.raises(HandedOver, match="There is no copy of its conversation here"):
         gate.enter(volume, "alpha")
+
+
+def test_one_that_has_moved_away_is_that_also_when_the_kept_copy_cannot_be_looked_at(volume, monkeypatch):
+    volume.write(record("handed_over"))
+    _cannot_look_at(monkeypatch, volume.kept("alpha")["conversation/history.json"])
+    with pytest.raises(HandedOver, match="miragen cannot look into it now"):
+        gate.enter(volume, "alpha")
+
+
+@pytest.mark.parametrize("state", ["importing", "prepared"])
+def test_one_that_has_arrived_waits_for_a_person_and_asks_nobody_to_try_again(volume, state):
+    volume.write(record(state))
+    with pytest.raises(Waits, match=f"or discard it .import {IMPORT}") as told:
+        gate.enter(volume, "alpha")
+    assert told.value.answer["error"] == "instance_waiting" and told.value.retry_after_s is None
 
 
 def test_a_move_that_nobody_ends_does_not_ask_for_the_turn_for_ever(volume):
@@ -277,7 +473,7 @@ def test_work_does_not_wait_for_work_and_a_move_waits_for_none(volume):
         assert not _may_move(volume) and runs(volume, "beta")
         with pytest.raises(NotHere, match="is being moved; nothing ran") as told:
             gate.enter(volume, "alpha")
-        assert told.value.retry_after_s == 30
+        assert told.value.retry_after_s == 30 and str(volume.lock_path("alpha")) in str(told.value)
         still_open = len(os.listdir("/proc/self/fd"))
         with pytest.raises(NotHere):
             gate.enter(volume, "alpha")
@@ -293,28 +489,44 @@ def test_the_record_is_read_when_no_move_can_begin_any_more(volume, monkeypatch)
     leave()
 
 
-@pytest.mark.parametrize("code", [errno.ENOLCK, errno.EOPNOTSUPP, errno.EROFS])
-def test_a_volume_without_locks_stops_only_moves_and_what_has_moved_before(volume, monkeypatch, code):
+@pytest.mark.parametrize("code", [errno.ENOLCK, errno.EOPNOTSUPP, errno.EROFS, errno.EMFILE])
+def test_a_volume_without_locks_stops_only_moves_and_what_has_moved_before(volume, monkeypatch, code, caplog):
+    caplog.set_level("INFO")
     def flock(*_):
         raise OSError(code, os.strerror(code))
 
     volume.write(record("active", "beta"))
     monkeypatch.setattr(fcntl, "flock", flock)
     leave = gate.enter(volume, "alpha")
+    assert runs(volume)
+    assert caplog.text.count("work goes on without it") == 1  # not for every turn
     with pytest.raises(Busy):  # this process knows of its own work without a lock
         volume.exclusive("alpha").__enter__()
     leave()
     with pytest.raises(CannotCarry, match="cannot be locked"):
         volume.exclusive("alpha").__enter__()
-    with pytest.raises(Unclear, match="it has moved before, and now its lock cannot be taken"):
+    with pytest.raises(NotHere, match="it has moved before, and now its lock cannot be taken") as told:
         gate.enter(volume, "beta")
-    assert not volume_module._unlocked[volume._lock_path("beta")]
+    assert told.value.retry_after_s == (30 if code == errno.EMFILE else None)
+    assert not volume_module._unlocked[volume.lock_path("beta")]
 
 
 def test_a_lock_that_cannot_be_given_back_costs_the_work_nothing(volume, monkeypatch):
-    real = fcntl.flock
-    monkeypatch.setattr(fcntl, "flock", lambda fd, how: os.close(-1) if how == fcntl.LOCK_UN else real(fd, how))
+    real, close = fcntl.flock, os.close
+    monkeypatch.setattr(fcntl, "flock", lambda fd, how: close(-1) if how == fcntl.LOCK_UN else real(fd, how))
     assert runs(volume) and _may_move(volume)
+    monkeypatch.setattr(os, "close", lambda fd: (close(fd), close(-1)))
+    assert runs(volume)
+
+
+def test_a_lock_is_given_back_also_when_a_child_still_has_the_file_open(volume):
+    leave = gate.enter(volume, "alpha")
+    [fd] = [fd for fd in os.listdir("/proc/self/fd")
+            if os.path.realpath(f"/proc/self/fd/{fd}") == str(volume.lock_path("alpha"))]
+    copy = os.dup(int(fd))  # as after a fork
+    leave()
+    assert _may_move(volume)
+    os.close(copy)
 
 
 def test_no_move_begins_where_a_lock_does_nothing_or_there_is_no_volume(volume, monkeypatch, tmp_path):
@@ -373,7 +585,7 @@ def _other(kind: str, volume: Volume):
 
 @pytest.mark.parametrize("kind", APART)
 def test_everybody_on_the_volume_has_the_same_lock_and_it_ends_with_its_process(volume, kind):
-    lock = volume._lock_path("alpha")
+    lock = volume.lock_path("alpha")
     with volume.exclusive("alpha"):
         pass
     file = lock.stat().st_ino
@@ -415,3 +627,18 @@ def test_only_what_the_right_key_signed_counts():
         with pytest.raises(CannotCarry, match=why):
             verified(signed, key, kind)
     assert verified(receipt, public, Receipt).outcome == "dead"
+
+
+@pytest.mark.parametrize("kind, field, value", [
+    (Grant, "type", "miragen/instance-receipt/v1"), (Receipt, "type", "miragen/instance-grant/v1"),
+    (Receipt, "outcome", "lost"), (Signed, "payload", "x" * 4097), (Signed, "signature", "0" * 127),
+    *((kind, field, value) for kind in (Grant, Receipt) for field, value in (
+        ("instance", "../alpha"), ("epoch", 1), ("uid", "x"), ("migration_id", "x"), ("import_id", "x"),
+        ("target_runtime_id", "x"), ("more", "x")))])
+def test_a_grant_and_a_receipt_say_only_what_they_can_say(kind, field, value):
+    names = record("handed_over").move.accepted.names()
+    whole = {Grant: {**names, "bundle_id": "1" * 64}, Receipt: {**names, "outcome": "dead"},
+             Signed: {"payload": "x", "signature": "0" * 128}}[kind]
+    kind(**whole)
+    with pytest.raises(ValueError, match=field):
+        kind(**{**whole, field: value})

@@ -38,6 +38,13 @@ class Unclear(NotHere):
     retry_after_s = None
 
 
+class Waits(NotHere):
+    """It has arrived, and a person or a driver has to go on with the move."""
+
+    code = "instance_waiting"
+    retry_after_s = None
+
+
 class HandedOver(NotHere):
     code = "instance_moved"
     retry_after_s = None

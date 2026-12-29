@@ -17,13 +17,20 @@ Several machines on another kind of network file system may each have a lock of 
 own, and miragen cannot see that. Where `flock` itself fails or locks nothing, no move
 can begin, and work goes on as it did before there were moves. A lock file is never
 deleted: whoever has it open would hold a lock that nobody else sees.
+
+The lock keeps work and a step of a move apart, not work and work: two processes on one
+volume can both run the same instance, as they always could. And work that found no lock
+is known to its own process alone. When that was for a moment only, as without a free file
+descriptor, another process on the volume can begin a move beside it.
 """
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import logging
 import os
+import stat
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -35,11 +42,23 @@ from pydantic import AwareDatetime, Field, ValidationError, model_validator
 
 from miragen.migration import disk
 from miragen.migration.bundle import HISTORY, RUNS, SAVES, Holder
-from miragen.migration.errors import Busy, CannotCarry, Unclear
-from miragen.migration.grants import Acceptance, Hex64, Id, Signed, Strict
+from miragen.migration.errors import Busy, CannotCarry, NotHere, Unclear, quoted
+from miragen.migration.grants import (
+    Acceptance,
+    Grant,
+    Hex64,
+    Id,
+    Signed,
+    Strict,
+    verified,
+)
 from miragen.models import INSTANCE_NAME_PATTERN
 
 logger = logging.getLogger(__name__)
+
+_RECORD_MAX = 1024 * 1024
+# What ends by itself. For anything else trying again changes nothing.
+PASSES = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EINTR, errno.EAGAIN})
 
 # The conversation itself goes out of sight first and comes back last.
 FILES = (HISTORY, SAVES, RUNS)
@@ -96,13 +115,50 @@ class Record(Strict):
 
     @model_validator(mode="after")
     def _whole(self) -> Record:
-        at_source = self.state in ("suspended", "handed_over")
-        if (self.move is not None) != at_source or (self.arrival is not None) != (
-                self.state in ("importing", "prepared")):
+        """Each state has all of its own parts, none of another, and they are about the
+        same move. Whoever reads a record relies on that."""
+        if self.epoch > self.offered:
+            raise ValueError("an epoch that was never offered")
+        move, arrival, before = self.move, self.arrival, self.previous
+        at_source, at_target = self.state in _AT_SOURCE, self.state in _AT_TARGET
+        if (move is not None, arrival is not None) != (at_source, at_target) or (
+                before is not None and not at_target):
             raise ValueError("the state does not go with the rest")
-        if at_source and (self.move.grant is None) != (self.state == "suspended"):
-            raise ValueError("a grant without a release, or the other way round")
+        if move is not None:
+            there = [move.accepted, move.grant, move.released_at]
+            if self.state == "suspended":
+                whole = move.private_key is not None and there == [None] * 3
+            else:  # the key is gone, so nobody can sign a second grant
+                whole = move.private_key is None and None not in (move.exported, *there)
+            if not whole or self.epoch == self.offered:
+                raise ValueError(f"not what belongs to a move that is {self.state}")
+        accepted = (move or arrival) and (move or arrival).accepted
+        if accepted is not None and (accepted.instance, accepted.uid, accepted.epoch) != (
+                self.instance, self.uid, self.offered):
+            raise ValueError("an acceptance of something else")
+        if self.state == "handed_over":
+            self._check_grant(move)
+        if arrival is not None and self.epoch != self.offered:
+            raise ValueError("an arrival with two epochs")
+        if before is not None and (before.state, before.instance, before.uid) != (
+                "handed_over", self.instance, self.uid):
+            raise ValueError("it cannot have replaced that")
         return self
+
+    def _check_grant(self, move: Move) -> None:
+        accepted = move.accepted
+        if (accepted.migration_id, accepted.bundle_id) != (move.migration_id, move.exported.bundle_id):
+            raise ValueError("an acceptance of something else")
+        try:
+            grant = verified(move.grant, move.public_key, Grant)
+        except CannotCarry as exc:
+            raise ValueError(str(exc)) from None
+        if (grant.names(), grant.bundle_id) != (accepted.names(), accepted.bundle_id):
+            raise ValueError("a grant for something else")
+
+
+_AT_SOURCE = ("suspended", "handed_over")
+_AT_TARGET = ("importing", "prepared")
 
 
 class Volume:
@@ -129,6 +185,17 @@ class Volume:
     def stray(self, instance: str) -> Path:
         return self.root / "stray" / instance
 
+    def known(self) -> list[str]:
+        """Every instance that something here speaks of, by the names of the files. OSError."""
+        names: set[str] = set()
+        for place in ("records", "stray", "incoming", "kept"):
+            directory = self.root / place
+            if directory.is_symlink():  # in an agent's hands; it can lead anywhere
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(directory))
+            with suppress(FileNotFoundError):
+                names.update(name.removesuffix(".json") for name in disk.entries(directory))
+        return sorted(names)
+
     def _record(self, instance: str) -> Path:
         return self.root / "records" / f"{instance}.json"
 
@@ -138,24 +205,27 @@ class Volume:
         """None: it has never moved, or the volume is not there at all. When there is a
         record and it cannot be read, nobody knows who may run the instance."""
         path = self._record(instance)
+        if not self._is_there(instance, path):
+            return None
         try:
-            if not self._is_there(path):
-                return None
-            record = Record.model_validate_json(path.read_bytes())
+            record = Record.model_validate_json(_plain(path))
         except OSError as exc:
-            why = exc.strerror or type(exc).__name__
+            raise self._cannot_see(instance, path, exc) from exc
         except ValidationError as exc:
             # Only places: pydantic's own text quotes the keys that are in it.
             places = sorted({".".join(map(str, error["loc"])) or "(top)" for error in exc.errors()})
-            why = f"not valid at {', '.join(places[:5])}"
+            why = f"not valid at {quoted(places)}"
+        except _NotPlain as exc:
+            why = str(exc)
         else:
             if record.instance == instance:
                 return record
             why = "it is about another instance"
         raise Unclear(
-            f"instance '{instance}' does not run: {path} says who may run it, and cannot be read "
-            f"({why}). An operator has to look. Without that file the instance runs here again. "
-            "So take it away only if no other runtime has the instance")
+            f"instance '{instance}' does not run: {path} says who may run it, and it is damaged "
+            f"({why}). If a newer version of miragen wrote it, run that version again. If not, an "
+            "operator has to find out where the instance is. Without that file it runs here, so "
+            "take it away only if no other runtime has the instance")
 
     def write(self, record: Record) -> Record:
         disk.write(self._record(record.instance), record.model_dump_json(indent=1).encode())
@@ -166,65 +236,80 @@ class Volume:
 
     def check_known(self, instance: str, record: Record | None) -> None:
         """Nothing here that nobody can account for."""
-        stray = self.stray(instance)
-        if self._holds(instance, stray):
+        stray, incoming, kept = (self.root / name / instance for name in ("stray", "incoming", "kept"))
+        # What arrived is newer than what stayed when it left.
+        found = [place for place in (incoming, kept, stray) if self._holds(instance, place)]
+        history, place = HISTORY.rpartition("/")[2], self.place(instance)[HISTORY]
+        if record is None and found:
+            raise Unclear(
+                f"instance '{instance}' does not run: it has moved before, and the record of who may "
+                "run it is gone. An operator has to find out where it is. If another runtime has it, "
+                "or may have it, leave everything as it is: it must not run here, and only what is "
+                f"in {_either(found)} still stops it. If no runtime has it, " + (
+                    "" if found[0] == stray else
+                    f"put {place} aside if it is there, move {history} from {found[0]} to there, and ")
+                + f"take {'everything' if found[0] == stray else 'the rest'} out of {_either(found)}: "
+                "then it runs here")
+        if stray in found:
             raise Unclear(
                 f"instance '{instance}' does not run and does not move: an older version of miragen "
                 f"began another conversation under its name. An operator has to look at it, and then "
                 f"take it out of {stray}")
-        if record is None:
-            for lost in (self.root / "kept" / instance, self.root / "incoming" / instance):
-                if self._holds(instance, lost):
-                    raise Unclear(
-                        f"instance '{instance}' does not run: {lost} has its conversation from a move, "
-                        "and the record of who may run it is gone. An operator has to look. If no other "
-                        f"runtime has the instance, move {HISTORY.rpartition('/')[2]} from there to "
-                        f"{self.place(instance)[HISTORY]}. In both cases take the rest out of there")
+        if record is not None and record.state == "active" and incoming in found:
+            raise Unclear(
+                f"instance '{instance}' does not run: its record says that it has started here, and "
+                f"its conversation from the move is still in {incoming}. An operator has to look if "
+                f"{place} is the newer one. If not, put that aside and move {history} from there to "
+                f"it. Then take the rest out of {incoming}")
 
     def _holds(self, instance: str, directory: Path) -> bool:
         """Something lies in it. A crash can leave an empty one."""
+        if not self._is_there(instance, directory):
+            return False
         try:
-            return self._is_there(directory) and bool(disk.entries(directory))
+            return bool(disk.entries(directory))
         except OSError as exc:
-            raise Unclear(f"instance '{instance}' does not run: miragen cannot see what is in "
-                          f"{directory} ({exc.strerror}). An operator has to look") from exc
+            raise self._cannot_see(instance, directory, exc) from exc
 
-    def _is_there(self, path: Path) -> bool:
+    def _is_there(self, instance: str, path: Path) -> bool:
         """`lstat` works also when this process has no file descriptor left."""
         try:
             os.lstat(path)
         except FileNotFoundError:
             return False
-        except OSError:
+        except OSError as exc:
             if not os.path.lexists(self.root):
                 return False  # no volume, or one that nobody can look into
-            raise
+            raise self._cannot_see(instance, path, exc) from exc
         return True
+
+    def _cannot_see(self, instance: str, path: Path, exc: OSError) -> NotHere:
+        if exc.errno in PASSES:
+            return NotHere(f"instance '{instance}' cannot run right now: miragen cannot see if it may "
+                           f"({exc.strerror}). Nothing ran. Try again later")
+        return Unclear(
+            f"instance '{instance}' does not run: miragen cannot see if it may ({path}: "
+            f"{exc.strerror}). An operator has to repair that. Everything in {self.root} has to belong "
+            "to the user that miragen runs as, also after a restore. Do not delete anything there")
 
     # -- the lock ----------------------------------------------------------------------
 
-    def _lock_path(self, instance: str) -> Path:
+    def lock_path(self, instance: str) -> Path:
         return self.root / "locks" / f"{instance}.lock"
 
-    def share(self, instance: str) -> Callable[[], None] | None:
-        """For work: any number of these go together. None: no lock can be had here, and
-        so no move can have begun. BlockingIOError: a step of a move is running."""
-        path = self._lock_path(instance)
-        try:
-            self.histories.mkdir(exist_ok=True)  # as the end of the first turn would
-            fd = _take(path, fcntl.LOCK_SH)
-        except BlockingIOError:
-            raise
-        except OSError as exc:
-            if self.histories not in _told:
-                _told.add(self.histories)
-                logger.info("no lock at %s (%s): work goes on without it, and no instance "
-                            "can move from or to this volume", path, exc.strerror)
-            return None
+    def share(self, instance: str) -> Callable[[], None]:
+        """For work: any number of these go together. BlockingIOError: a step of a move is
+        running. Any other OSError: no lock can be had."""
+        self.histories.mkdir(exist_ok=True)  # as the end of the first turn would
+        fd = _take(self.lock_path(instance), fcntl.LOCK_SH)
         return lambda: _give_back(fd)
 
-    def without_lock(self, instance: str) -> Callable[[], None]:
-        path = self._lock_path(instance)
+    def without_lock(self, instance: str, why: OSError) -> Callable[[], None]:
+        path = self.lock_path(instance)
+        if self.histories not in _told:
+            _told.add(self.histories)
+            logger.info("no lock at %s (%s): work goes on without it, and no instance can move "
+                        "from or to this volume", path, why.strerror)
         _unlocked[path] += 1
 
         def end() -> None:
@@ -235,7 +320,7 @@ class Volume:
     @contextmanager
     def exclusive(self, instance: str) -> Iterator[None]:
         """For every step of a move. It waits for nobody."""
-        path = self._lock_path(instance)
+        path = self.lock_path(instance)
         if not self.histories.is_dir():
             raise CannotCarry(f"there is no {self.histories}")
         if _unlocked[path]:
@@ -268,10 +353,34 @@ def _in(directory: Path) -> dict[str, Path]:
     return {name: directory / name.rpartition("/")[2] for name in FILES}
 
 
+def _either(places: list[Path]) -> str:
+    return " and ".join(map(str, places))
+
+
+class _NotPlain(Exception):
+    pass
+
+
+def _plain(path: Path) -> bytes:
+    """What is in a file of the size that a record can have. No link, which can lead
+    anywhere, and no pipe, which never answers."""
+    if stat.S_ISLNK(os.lstat(path).st_mode):
+        raise _NotPlain("it is a link")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _NotPlain("it is not a file")
+        with open(fd, "rb", closefd=False) as file:
+            data = file.read(_RECORD_MAX + 1)
+    finally:
+        os.close(fd)
+    if len(data) > _RECORD_MAX:
+        raise _NotPlain(f"it is larger than {_RECORD_MAX} bytes")
+    return data
+
+
 def _take(path: Path, how: int) -> int:
-    if not path.parent.is_dir():
-        # For everybody to look into, unlike the rest: a process of another user must be
-        # able to see that there is no record.
+    if not path.parent.is_dir():  # without `disk.make`, which would wait for the disk
         path.parent.parent.mkdir(mode=0o755, exist_ok=True)
         path.parent.mkdir(mode=0o755, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
@@ -285,10 +394,11 @@ def _take(path: Path, how: int) -> int:
 
 def _give_back(fd: int) -> None:
     # Unlocked first: a child that is about to start has a copy of the file open. When
-    # that fails, the work that is over must not fail for it.
+    # one of the two fails, the work that is over must not fail for it.
     with suppress(OSError):
         fcntl.flock(fd, fcntl.LOCK_UN)
-    os.close(fd)
+    with suppress(OSError):
+        os.close(fd)
 
 
 def _locks_nothing(path: Path) -> bool:

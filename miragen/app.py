@@ -3096,9 +3096,8 @@ async def resolve_approval(request_id: str, response: ApprovalResponse):
     if broker.is_async(request_id):
         # The call runs now, for an instance that may have left since it asked. Then
         # this answers 503 or 409, and the request stays in the queue.
-        instance = broker.instance_of(request_id) if response.approved else None
-        named = instance is not None and _INSTANCE_RE.fullmatch(instance)
-        with _at_home(instance) if named else nullcontext():
+        instance = _instance_that_asked(request_id) if response.approved else None
+        with _at_home(instance) if instance is not None else nullcontext():
             outcome = await broker.resolve_async(request_id, response)
         if outcome is not None:
             return ResolveApprovalResponse(resolved=True, outcome=outcome)
@@ -3109,6 +3108,15 @@ async def resolve_approval(request_id: str, response: ApprovalResponse):
             detail={"error": f"unknown, already resolved, or expired approval '{request_id}'", "pending": pending_ids},
         )
     return ResolveApprovalResponse(resolved=True)
+
+
+def _instance_that_asked(request_id: str) -> str | None:
+    """For an async approval. The run's record says it: a harness names a run without
+    history after itself, also when it is one of a named instance."""
+    run_id, named = get_broker().asked_by(request_id)
+    record = _run_store.get(run_id) if run_id and _run_store is not None else None
+    instance = record.instance if record is not None else named
+    return instance if instance is not None and _INSTANCE_RE.fullmatch(instance) else None
 
 
 @app.get("/approvals/{request_id}/outcome", dependencies=[_internal_auth])

@@ -56,6 +56,9 @@ class Runtime:
 
     async def _stream(self, _messages, _info):
         yield self.work()
+        await asyncio.sleep(0)
+        self.while_working()
+        yield "more"
 
     async def post(self, path: str, **body):
         return await self.client.post(path, json=body)
@@ -101,14 +104,14 @@ async def _delete(runtime):
     return await runtime.client.delete("/instances/alpha")
 
 
-async def _approve(runtime):
+async def _approve(runtime, *, instance="alpha", run_id="run-1"):
     def book() -> str:
         """Book."""
         return runtime.work()
 
     gateway = ToolGateway(app_module._profile, runtime_tools=[book])
-    with gateway.turn("alpha", "run-1"):
-        said = await gateway.call_tool("book", {}, instance="alpha")
+    with gateway.turn(instance, run_id):
+        said = await gateway.call_tool("book", {}, instance=instance)
     code = json.loads(said.content[0].text)["code"]
     [runtime.asked] = [p.request.request_id for p in get_broker().pending()
                        if approval_code(p.request.request_id) == code]
@@ -256,17 +259,47 @@ async def test_the_lock_is_held_while_the_work_runs_and_not_longer(way, start):
             seen.append(way)
 
     runtime.while_working = try_to_move
-    assert (await runtime.outcome(way))["worked"] == 1 and seen == [way]
+    # Also between two pieces of a stream, and until what came of it is written down.
+    finish = app_module._run_store.finish
+    app_module._run_store.finish = lambda *args, **more: (try_to_move(), finish(*args, **more))[1]
+    assert (await runtime.outcome(way))["worked"] == 1
+    assert len(seen) == {"run/stream": 3, "rotate": 1, "delete": 1, "approved call": 1}.get(way, 2)
     with runtime.volume.exclusive("alpha"):
         pass
+
+
+@pytest.mark.parametrize("way", WAYS)
+async def test_the_lock_is_given_back_when_the_work_fails(way, start):
+    runtime = start()
+    runtime.while_working = lambda: 1 / 0
+    await runtime.outcome(way)
+    assert runtime.worked == 1
+    with runtime.volume.exclusive("alpha"):
+        pass
+    assert app_module._active_runs == 0 and not app_module._busy_instances
+
+
+async def test_an_approved_call_has_a_lock_of_its_own_beside_a_turn(start):
+    runtime = start()
+    turn_ends = app_module._acquire_run_slot("alpha")
+
+    def end_the_turn_and_try_to_move():
+        turn_ends()
+        with pytest.raises(Busy), runtime.volume.exclusive("alpha"):
+            pass
+
+    runtime.while_working = end_the_turn_and_try_to_move
+    done = await _approve(runtime)
+    assert done.json()["outcome"]["ok"] and runtime.worked == 1
 
 
 # ── One that has ──────────────────────────────────────────────────────────────
 
 
 def _unclear(volume: Volume) -> None:
-    volume.write(record("active"))
-    volume._record("alpha").write_text("{")
+    """It says that the instance is somewhere else, and not where."""
+    there = record("handed_over")
+    volume.write(there.model_copy(update={"move": there.move.model_copy(update={"accepted": None})}))
 
 
 @pytest.mark.parametrize("state", ["handed_over", "suspended", "prepared", "unclear"])
@@ -275,7 +308,8 @@ async def test_nothing_runs_for_an_instance_that_may_not_run_here(way, state, st
     runtime = start(has_talked=True)
     _unclear(runtime.volume) if state == "unclear" else runtime.volume.write(record(state))
     before = {path: path.read_bytes() for path in runtime.root.rglob("*") if path.is_file()}
-    code = {"handed_over": "instance_moved", "unclear": "instance_unclear"}.get(state, "instance_suspended")
+    code = {"handed_over": "instance_moved", "unclear": "instance_unclear",
+            "prepared": "instance_waiting", "suspended": "instance_suspended"}[state]
 
     done = await WAYS[way](runtime)
     assert runtime.worked == 0 and list(app_module._run_store._iter_records()) == []
@@ -291,7 +325,7 @@ async def test_nothing_runs_for_an_instance_that_may_not_run_here(way, state, st
     assert "instance 'alpha'" in caplog.text  # also for whoever reads only the log
     after = {path: path.read_bytes() for path in runtime.root.rglob("*") if path.is_file()}
     assert {path for path in after if after[path] != before.get(path)} <= {
-        runtime.root / "schedules/nightly.json", runtime.volume._lock_path("alpha")}
+        runtime.root / "schedules/nightly.json", runtime.volume.lock_path("alpha")}
     with runtime.volume.exclusive("alpha"):  # it let go of the lock
         pass
 
@@ -321,6 +355,19 @@ async def test_a_call_that_cannot_run_stays_in_the_queue_and_can_be_denied(start
     answer = await runtime.post(f"/approvals/{runtime.asked}", approved=False)
     assert answer.status_code == 200 and json.loads(answer.text)["outcome"]["approved"] is False
     assert runtime.worked == 0
+
+
+async def test_a_call_of_a_run_without_history_is_one_of_the_instance_that_ran(start):
+    """The harnesses name such a run after itself."""
+    runtime = start()
+    ran = app_module._run_store.start(agent_name="a", trigger="http", prompt="hi", instance="alpha")
+    other = app_module._run_store.start(agent_name="a", trigger="http", prompt="hi", instance=None)
+    runtime.volume.write(record("handed_over"))
+    refused = await _approve(runtime, instance=f"run-{ran.run_id}", run_id=ran.run_id)
+    assert refused.status_code == 409 and runtime.worked == 0
+    assert (await _approve(runtime, instance=f"run-{other.run_id}", run_id=other.run_id)).status_code == 200
+    assert runtime.worked == 1
+    assert [path.name for path in (runtime.volume.root / "locks").iterdir()] == ["alpha.lock"]
 
 
 async def test_an_instance_that_came_back_runs(start):

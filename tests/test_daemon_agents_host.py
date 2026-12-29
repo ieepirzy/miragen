@@ -231,7 +231,8 @@ def test_credential_stores_are_neither_served_nor_exported(tmp_path):
     assert any(m.endswith("agent.yaml") for m in members)
 
 
-def test_who_may_run_a_moved_instance_is_neither_served_nor_exported(tmp_path):
+def test_who_may_run_a_moved_instance_is_not_served(tmp_path):
+    """tests/migration/test_copies.py has what an export takes of it."""
     core = _core(tmp_path, {})
     core.create_agent("alpha", _yaml())
     agent = tmp_path / "agents" / "alpha"
@@ -244,12 +245,8 @@ def test_who_may_run_a_moved_instance_is_neither_served_nor_exported(tmp_path):
     assert {"histories/x.json", "work/.migration/mine"} <= set(result["included"])
     assert ".migration" not in str(result["skipped"]) and "x.lock" not in str(result)
 
-    record = agent / "histories/.migration/records/x.json"
-    record.parent.mkdir()
-    record.write_text("a")
-    result = core.export_agent("alpha")
-    assert "histories/.migration/records/x.json" not in result["included"]
-    assert [s["path"] for s in result["skipped"] if ".migration" in s["path"]] == ["histories/.migration"]
+    (agent / "histories/.migration/records").mkdir()
+    (agent / "histories/.migration/records/x.json").write_text("a")
     for rel in ("histories/.migration/records/x.json", "./histories//.migration/locks/x.lock"):
         for call, more in ((core.read_file, ()), (core.write_file, ("b",)), (core.edit_file, ("a", "b"))):
             with pytest.raises(InvalidPath, match="have moved are not served"):

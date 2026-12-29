@@ -204,12 +204,21 @@ wait, encrypted, for at most 24 hours, for a machine that is switched off or a h
 that never connects into a cluster. That needs a key that outlives the process.
 
 **`.migration` stays on its volume.** It holds conversations of instances that have
-left, and signing keys. miragend's `export_agent` packs an agent's whole directory
-except `runs`, and its file API reads and writes in it. Both leave `.migration`
-out: the archive lists it under `skipped`, with the reason, because the
-conversation of an instance that has moved away is then not in the archive either.
-The file API answers that the path is not available. Without this, an archive
-would be a second copy of the records, and importing it a twin of the runtime.
+left, and signing keys. miragend's file API neither reads nor writes in it. Its
+`export_agent` packs an agent's whole directory, and a copy must not run what the
+original may not run:
+
+- **Moved away:** the record goes along, and the copy refuses the instance as well. There
+  is no key in such a record. The kept conversation does not go along, and the archive
+  lists `.migration` under `skipped`, with the reason.
+- **In the middle of a move, or unclear:** there is no export. The answer (409,
+  `instance_moving`) names each instance and what it waits for.
+- **Runs here:** no record goes along. In the copy it is another instance, which has never
+  moved.
+
+`import_agent` takes only records of the first kind and refuses an archive with anything
+else in `.migration`. An older miragend packs all of `.migration` and takes any of it, so
+**miragend is updated before the agents**.
 
 ### Redaction
 
@@ -300,10 +309,22 @@ the volume, in one container or in several. Every local Linux file system has th
 NFS from version 4 on. On some other network file systems each machine has locks of its
 own, and miragen cannot notice. Where `flock` fails or does nothing, no move begins. A
 lock file is never deleted: whoever has it open would hold a lock that nobody else sees.
+So there is one empty file for every name that was ever used, also after `DELETE`, and a
+name of its own for every launch makes one each. They cost nothing but their names. What
+deletes them one day has to look, after locking, if the file is still the one at its path.
 
-**Codex and Grok Build also work between turns**, when they compact a session, and Grok
-Build can start a session ahead of its turn. That does not go through the function. They
-do not move yet; what makes them movable has to close this.
+**The lock keeps work and a step of a move apart, not work and work.** Two processes on
+one volume can run the same instance at once, as they always could. And work that found
+no lock is known to its own process alone. That can be for a moment only, when a process
+has no file descriptor left. Then a second process on the volume, as in a rolling
+restart, can begin a move beside it, and the turn is not in what moves. So a step of a
+move also has to compare the conversation with what was exported, as the release does.
+
+**The other harnesses also work between turns.** Codex and Grok Build compact a session,
+Codex runs whole turns when it rotates, Grok Build can start a session ahead of its turn,
+and Claude Code keeps its process, with what runs in it, for a while after a turn. None of
+that goes through the function. They do not move yet; what makes them movable has to close
+this.
 
 ### An instance that has never moved
 
@@ -312,7 +333,9 @@ volume is one empty file, `.migration/locks/<instance>.lock`, from its first tur
 
 **No volume, a full one, one that is read-only or belongs to another user, and one
 without locks stop nothing that ran before.** The work goes on without the lock, as it
-did before there was one. The log says so once, and no move can begin there.
+did before there was one. The log says so once, and no move can begin there. The
+function waits for the disk, not for the lock. If `histories/` is a volume of its own
+that hangs, a run without history now hangs as well, and before it did not.
 
 The other side of that: **when a volume is gone, or nobody can look into it, so is the
 record on it.** An instance that had moved away then looks like a new one and starts
@@ -325,13 +348,21 @@ schedule, which has no caller. The ways out:
 
 | The answer says | Why | What a person does |
 |---|---|---|
-| is being moved | `suspended`, or a step is running | wait, or roll the move back |
+| is being moved | `suspended`, or a step is running | wait, or roll the move back. If a step never ends, the answer has the path of the lock: look which process holds it |
+| the move should have been over by now | `suspended`, past its time | roll it back, with the version that began it |
 | has arrived here and may not run yet | `importing`, `prepared` | activate it with the source's grant, or discard it |
 | has moved to runtime X | `handed_over` | use it there. If X is lost for good, copy the conversation out under a new name; the answer has the path. That is a fork, with an identity of its own |
-| the record cannot be read | damaged, or written by a newer version | go back to that version. Or find out where the instance runs, and only if it is nowhere else, take the file away: then it runs here |
-| the record is gone, and there is a conversation from a move | somebody deleted it, or restored half a backup | the same question. Only if it runs nowhere else, move `history.json` to where the answer says. In both cases take away the rest |
+| the record is damaged | it is, or a newer version wrote it | run that version again. If it is not that, find out where the instance is, and only if it is nowhere else, take the file away: then it runs here |
+| the record is gone, and it has moved before | somebody deleted it, or restored half a backup | find out where it is. **If another runtime has it, or may have it, leave everything as it is**: what lies in `.migration/` is all that still stops it here. If no runtime has it, put aside what is at the place of the conversation, move `history.json` to there as the answer says, and take out the rest: then it runs here |
+| its record says that it has started here, and the conversation is still in `incoming/` | half a backup, or somebody moved files | look which of the two is the newer one and put that in its place |
 | an older version began another conversation | miragen was rolled back in between | look at it, keep what matters, and take it out of `stray/` |
+| miragen cannot see if it may | the disk, or files of another user after a restore | repair that and delete nothing. An instance that never moved runs meanwhile |
 | its lock cannot be taken | it has moved before, and the volume is read-only, full or without locks now | repair the volume |
+
+**A record counts only if all of it is there and fits**: each state has all of its own
+parts and none of another, the acceptance and the grant are about this instance, this
+move and this bundle, and the grant's signature is right. Anything else is damaged. So is
+a file that is a link, a pipe or larger than 1 MiB.
 
 ### Going back to a version without this
 
@@ -346,6 +377,10 @@ It ignores `.migration/`, so it runs every instance under its name:
 So finish or roll back every move first, and take the triggers of instances that have
 moved away out of the profile. Afterwards the newer version still has the records and
 refuses as before.
+
+A version that has the function but does not know a field in a newer record takes that
+record for damaged. So it refuses the instance, also an `active` one, until the newer
+version is back. A new field needs this sentence in its release notes.
 
 ### A conversation out of sight
 
@@ -482,16 +517,18 @@ its acceptance. It signs one of the two, never both.
 
 | State | Answer to a turn | |
 |---|---|---|
-| `suspended`, `importing`, `prepared` | 503 with `Retry-After`, code `instance_suspended` | nothing ran; try again |
+| `suspended`, a step that is running, or a process without a free file descriptor | 503 with `Retry-After`, code `instance_suspended` | nothing ran; try again |
+| `importing`, `prepared` | 409, code `instance_waiting` | nothing ran. It needs the source's grant, and nobody sends turns here before that |
 | `handed_over` | 409, code `instance_moved`, with the new runtime's id | final |
-| any, while an operator has to look: a stray conversation, a record that is gone or cannot be read | 409, code `instance_unclear`, with the reason | nothing ran. A person has to look, and then send it again |
+| any, while an operator has to look: a stray conversation, a record that is gone, damaged or cannot be read, a lock that cannot be taken, a move past its time | 409, code `instance_unclear`, with the reason | nothing ran. A person has to look, and then send it again |
 
 The difference matters to the spoke, which settles a 4xx as rejected for good. It
 leaves a turn that got a 5xx open, and the hub offers it again. (Only a kind that
 may be sent once at most is settled `uncertain` after a 5xx. No such kind reaches
 an instance's turns.) So what waits for a person must not be a 503, or the hub would
 offer the turn for ever. A launch whose idempotency key is known already is answered
-with its first run in every state, since nothing runs.
+with its first run in every state, since nothing runs. The spoke passes the agent's
+message on, up to 900 characters, so the hub also has where the instance went.
 
 ### What protects each harness
 

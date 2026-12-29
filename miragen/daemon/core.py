@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -67,6 +68,8 @@ from miragen.credentials import (
     credential_plan,
 )
 from miragen.load import load_profile
+from miragen.migration.copies import check_copied, records_for_a_copy
+from miragen.migration.errors import CannotCarry
 from miragen.models import AgentProfile
 from miragen.model_rates import REFRESH_ENV as RATES_REFRESH_ENV
 from miragen.model_rates import TOKEN_ENV as RATES_TOKEN_ENV
@@ -148,8 +151,8 @@ CREDENTIAL_STORE_FILES = frozenset({".credentials.json"})
 # directory and extract with tarfile's "data" filter (rejects absolute paths,
 # traversal, and links).
 EXPORT_EXCLUDE_DIRS = frozenset({"runs", "__pycache__"})
-# Who may run an instance that has moved, and its conversation (miragen/migration/). A
-# second copy of that, in an archive or through the file API, could wake a second agent.
+# Who may run an instance that has moved, and its conversation (miragen/migration/). An
+# archive gets only what keeps the copy from running it (miragen/migration/copies.py).
 MIGRATION_DIR = "histories/.migration"
 EXPORT_EXCLUDE_FILES = frozenset({"history.json", *CREDENTIAL_STORE_FILES})
 MAX_EXPORT_FILE_BYTES = 10 * 1024 * 1024
@@ -272,6 +275,14 @@ class PublicAgentRefused(DaemonError):
 
     status = 422
     code = "public_agent_refused"
+
+
+class InstanceMoving(DaemonError):
+    """An instance of the agent is in the middle of a move, or nobody can tell
+    where it belongs. A copy of the agent could run it a second time."""
+
+    status = 409
+    code = "instance_moving"
 
 
 class ArchiveInvalid(DaemonError):
@@ -1866,9 +1877,10 @@ class LifecycleCore:
         included: list[str] = []
         skipped: list[dict] = []
         members: list[tuple[Path, str]] = []
+        away = self._moved_away(agent)
         if (d / MIGRATION_DIR / "records").exists():  # without: only lock files
-            skipped.append({"path": MIGRATION_DIR,
-                            "reason": "instances that have moved, or are moving, are not exported"})
+            skipped.append({"path": MIGRATION_DIR, "reason": "only the records of instances that "
+                            "have moved away are exported, so that a copy does not run them"})
         for root, dirs, files in os.walk(d):
             dirs[:] = [sub for sub in dirs if sub not in EXPORT_EXCLUDE_DIRS
                        and Path(root, sub) != d / MIGRATION_DIR]
@@ -1917,6 +1929,19 @@ class LifecycleCore:
                     info.mode = st.st_mode & 0o644
                     tar.addfile(info, handle)
                 included.append(rel)
+            for instance, record in away.items():
+                rel = f"{MIGRATION_DIR}/records/{instance}.json"
+                info = tarfile.TarInfo(f"{agent}/{rel}")
+                info.size = len(record)
+                tar.addfile(info, io.BytesIO(record))
+                included.append(rel)
+
+        try:
+            if self._moved_away(agent) != away:
+                raise InstanceMoving("an instance has moved while the archive was made; try again")
+        except InstanceMoving:
+            archive_path.unlink(missing_ok=True)
+            raise
 
         size_bytes = archive_path.stat().st_size
         if size_bytes > MAX_ARCHIVE_BYTES:
@@ -1932,6 +1957,14 @@ class LifecycleCore:
             "skipped": skipped,
             "size_bytes": size_bytes,
         }
+
+    def _moved_away(self, agent: str) -> dict[str, bytes]:
+        """The records that a copy of the agent needs. Refuses while an instance moves."""
+        histories = self._agent_dir(agent) / Path(MIGRATION_DIR).parent
+        try:
+            return records_for_a_copy(histories)
+        except CannotCarry as exc:
+            raise InstanceMoving(f"agent '{agent}' cannot be exported now: {exc}") from exc
 
     def import_agent(self, name: str, archive_path: str, *, start: bool = True) -> None:
         self.check_name(name)
@@ -2015,6 +2048,11 @@ class LifecycleCore:
                         f"archive profile is agent_type: {summary['agent_type']} but "
                         f"carries code the runtime would load: {offending}"
                     )
+
+            try:
+                check_copied(src_root / Path(MIGRATION_DIR).parent)
+            except CannotCarry as exc:
+                raise ArchiveInvalid(f"'{archive_path}' cannot be imported: {exc}") from exc
 
             # An import is a create by another door: the archive's profile
             # meets the same contract gate, or it lands as the crash loop

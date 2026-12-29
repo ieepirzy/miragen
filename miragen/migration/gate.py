@@ -7,11 +7,16 @@ the volume or its lock is missing. For any other, "cannot tell" means that it do
 
 from __future__ import annotations
 
+import logging
+import os
 from collections.abc import Callable
+from pathlib import Path
 
 from miragen.migration.bundle import HISTORY
-from miragen.migration.errors import HandedOver, NotHere, Unclear
-from miragen.migration.volume import Record, Volume
+from miragen.migration.errors import HandedOver, NotHere, Unclear, Waits
+from miragen.migration.volume import PASSES, Record, Volume
+
+logger = logging.getLogger(__name__)
 
 
 def enter(volume: Volume, instance: str) -> Callable[[], None]:
@@ -19,26 +24,47 @@ def enter(volume: Volume, instance: str) -> Callable[[], None]:
     has to be called when the work is over. Raises NotHere, and then nothing ran.
 
     The lock first and then the record, or a step of a move could come in between."""
+    unlocked = None
     try:
-        shared = volume.share(instance)
+        leave = volume.share(instance)
     except BlockingIOError:
-        raise NotHere(f"instance '{instance}' is being moved; nothing ran") from None
-    leave = shared or volume.without_lock(instance)
+        raise NotHere(f"instance '{instance}' is being moved; nothing ran. Try again later. If this "
+                      f"does not end, look which process holds {volume.lock_path(instance)}") from None
+    except OSError as exc:
+        unlocked, leave = exc, volume.without_lock(instance, exc)
     try:
-        record = volume.read(instance)
-        volume.check_known(instance, record)
-        if record is not None:
-            if shared is None:
-                raise Unclear(
-                    f"instance '{instance}' does not run: it has moved before, and now its lock cannot "
-                    "be taken, so nobody can tell whether it may run here. An operator has to look why "
-                    f"{volume.root} cannot be written to or locked")
-            if record.state != "active":
-                raise _not_here(volume, record)
-    except BaseException:
+        record = look(volume, instance)
+        if record is not None and unlocked is not None:
+            raise _not_locked(volume, instance, unlocked)
+    except NotHere:
         leave()
         raise
+    except BaseException as exc:
+        leave()
+        if not isinstance(exc, Exception):
+            raise
+        # A fault in here must not start an agent, and must not cost a caller the answer.
+        logger.exception("instance '%s': who may run it cannot be told", instance)
+        raise Unclear(f"instance '{instance}' does not run: miragen cannot tell if it may "
+                      f"({type(exc).__name__}). Its log has the rest") from exc
     return leave
+
+
+def look(volume: Volume, instance: str) -> Record | None:
+    """The record, if the instance may run here. If not, NotHere says why."""
+    record = volume.read(instance)
+    volume.check_known(instance, record)
+    if record is not None and record.state != "active":
+        raise _not_here(volume, record)
+    return record
+
+
+def _not_locked(volume: Volume, instance: str, why: OSError) -> NotHere:
+    said = (f"instance '{instance}' does not run: it has moved before, and now its lock cannot be "
+            f"taken ({why.strerror}), so nobody can tell if it may run here. ")
+    if why.errno in PASSES:
+        return NotHere(said + "Try again later")
+    return Unclear(said + f"An operator has to look why {volume.root} cannot be written to or locked")
 
 
 def _not_here(volume: Volume, record: Record) -> NotHere:
@@ -52,22 +78,37 @@ def _not_here(volume: Volume, record: Record) -> NotHere:
         # No answer that asks to try again, for something that does not end by itself.
         return Unclear(why + f"The move should have been over by {record.move.until:%Y-%m-%d %H:%M} UTC. "
                        "This version of miragen cannot take it back; the one that began it can")
-    return NotHere(
-        f"instance '{name}' has arrived here and may not run yet; nothing ran. It waits for the "
-        f"grant of the runtime that it comes from (import {record.arrival.accepted.import_id})")
+    return Waits(
+        f"instance '{name}' has arrived here and may not run yet; nothing ran. Somebody has to "
+        "activate it with the grant of the runtime that it comes from, or discard it "
+        f"(import {record.arrival.accepted.import_id})")
 
 
 def _moved(volume: Volume, record: Record) -> str:
-    """For a person, who may be here because the target is gone."""
+    """For a person, who may be here because the target is gone. The first sentence is
+    what a caller far away gets to see. The start of the id is enough to find the runtime,
+    and does not look like a key to whatever cleans texts of keys."""
     name, move = record.instance, record.move
-    said = (f"instance '{name}' has moved to runtime {move.accepted.target_runtime_id}, on "
-            f"{move.released_at:%Y-%m-%d %H:%M} UTC. It does not run here any more. ")
+    said = (f"instance '{name}' has moved to runtime {move.accepted.target_runtime_id[:12]}..., on "
+            f"{move.released_at:%Y-%m-%d %H:%M} UTC. It does not run here any more: send it there. ")
     kept = volume.kept(name)[HISTORY]
-    if not kept.exists():
-        return said + "The copy of the conversation that was here is deleted"
+    if (there := _is_there(kept)) is False:
+        return said + "There is no copy of its conversation here"
     return said + (
-        f"If that runtime is lost for good: the conversation as it left is still in {kept}. Copied "
+        f"If that runtime is lost for good: the conversation as it left is still in {kept}"
+        f"{'' if there else ' (miragen cannot look into it now)'}. Copied "
         f"to {volume.histories}/<new name>.json it goes on under the new name. That is a fork, "
         "another instance with an identity of its own, and what happened after the move is not in "
         f"it. There is no switch that starts '{name}' here again: a runtime that is lost and one "
         "that cannot be reached look the same from here, and then two copies of it could run")
+
+
+def _is_there(path: Path) -> bool | None:
+    """None: nobody can tell."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    return True

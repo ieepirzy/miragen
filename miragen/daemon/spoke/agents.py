@@ -229,8 +229,13 @@ def _detail(response: httpx.Response) -> str:
         body = response.json()
     except (ValueError, RecursionError):
         return scrub(response.text[:200])
-    if isinstance(body, dict) and isinstance(body.get("detail"), str):
-        return scrub(body["detail"][:200])
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, dict) and isinstance(detail.get("message"), str):
+        # An instance that may not run there (miragen/migration/errors.py): what the
+        # agent says to a person is longer. The hub takes 1,024 characters.
+        return scrub(detail["message"][:900])
+    if isinstance(detail, str):
+        return scrub(detail[:200])
     try:
         return scrub(str(body)[:200])
     except RecursionError:

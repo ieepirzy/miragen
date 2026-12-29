@@ -154,10 +154,10 @@ class ApprovalBroker:
     def is_async(self, request_id: str) -> bool:
         return request_id in self._async
 
-    def instance_of(self, request_id: str) -> str | None:
-        """The instance that an async request would act for."""
+    def asked_by(self, request_id: str) -> tuple[str | None, str | None]:
+        """The run that an async request comes from, and the instance that it named."""
         entry = self._async.get(request_id)
-        return entry.instance if entry is not None else None
+        return (entry.run_id, entry.instance) if entry is not None else (None, None)
 
     async def resolve_async(self, request_id: str,
                             response: ApprovalResponse) -> dict[str, Any] | None:

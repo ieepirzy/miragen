@@ -61,16 +61,18 @@ def _is_left_over(name: str) -> bool:
 
 
 def make(directory: Path) -> None:
-    """The directory, for this user alone, and what is missing above it."""
+    """The directory and what is missing above it. Everybody may look into it: after a
+    restore as another user miragen must still see that there is no record of an instance.
+    The names tell no more than those of the conversations do. The files are for one user."""
     if directory.is_dir():
         return
     make(directory.parent)
-    directory.mkdir(mode=0o700, exist_ok=True)
+    directory.mkdir(mode=0o755, exist_ok=True)
     _sync(directory.parent)
 
 
 def _sync(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
