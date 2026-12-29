@@ -452,7 +452,7 @@ class AcpSession:
         if hasattr(writer, "write"):
             try:
                 writer.write(payload)  # type: ignore[union-attr]
-                await writer.drain()  # type: ignore[union-attr]
+                await self._drained(writer)
             except ConnectionError:
                 # The agent went away before it read this. The pipe only says
                 # "Connection lost"; the read loop finds out why.
@@ -466,6 +466,18 @@ class AcpSession:
         except Exception:
             self._pending.pop(req_id, None)
             raise
+
+    async def _drained(self, writer: Any) -> None:
+        """Wait until the agent has read it, or until nobody reads its answers."""
+        drain = asyncio.ensure_future(writer.drain())
+        try:
+            await asyncio.wait({drain, self._reader_task},  # type: ignore[type-var]
+                               return_when=asyncio.FIRST_COMPLETED)
+            if not drain.done():
+                raise ConnectionError
+            drain.result()
+        finally:
+            drain.cancel()
 
     async def _read_loop(self) -> None:
         assert self._reader is not None

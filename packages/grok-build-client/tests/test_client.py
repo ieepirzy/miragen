@@ -224,18 +224,23 @@ async def test_acp_prompt_to_an_agent_that_goes_away_ends_with_the_reason(tmp_pa
     await acp.close()
 
 
-@pytest.mark.parametrize("body", ["os.close(0)\ntime.sleep(30)\n",
-                                  "os.close(1)\nsys.stdin.read()\n"],
-                         ids=["it no longer reads", "it no longer answers"])
-async def test_acp_request_to_an_agent_that_lives_on_does_not_wait_long(tmp_path, body):
+@pytest.mark.parametrize("does", ["no longer reads", "no longer answers", "does neither"])
+async def test_acp_request_to_an_agent_that_lives_on_does_not_wait_long(tmp_path, does):
     """It closed one of its pipes, so no answer can come, and no reason either."""
-    acp = await _started(tmp_path, body)
-    if body.startswith("os.close(0)"):
+    acp = await _started(tmp_path, {
+        "no longer reads": "os.close(0)\ntime.sleep(30)\n",
+        "no longer answers": "os.close(1)\nsys.stdin.read()\n",
+        "does neither": "sys.stdin.readline()\nos.close(1)\ntime.sleep(30)\n"}[does])
+    big = {}
+    if does == "no longer reads":
         await _gone(acp, known=False)
-    else:
+    elif does == "no longer answers":
         await asyncio.wait({acp._reader_task}, timeout=10)
+    else:  # and the request does not fit into the pipe
+        await acp._send({"go": "on"})
+        big = {"text": "x" * 1_000_000}
     with pytest.raises(ConnectionError) as err:
-        await asyncio.wait_for(acp.request("initialize"), timeout=10)
+        await asyncio.wait_for(acp.request("initialize", big), timeout=10)
     assert str(err.value) == "ACP agent closed"
     assert acp._pending == {}
     await acp.close()
