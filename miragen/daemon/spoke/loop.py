@@ -921,7 +921,7 @@ class Spoke:
         if not self._drain_runs(intent.intent_id):
             return  # not acknowledged: the hub offers it again
         try:
-            self.driver.delete(intent.namespace, name, intent.workload_class)
+            self.driver.delete(intent.namespace, name, intent.workload_class, uid=uid)
         except SpawnOperationFailed as exc:
             self._apply_failed(intent, str(exc))
             return
@@ -1136,7 +1136,8 @@ class Spoke:
             reason = self._not_theirs(intent, found)
             if reason is not None:
                 return reason
-            self.driver.delete(intent.namespace, name, intent.workload_class, volumes=True)
+            self.driver.delete(intent.namespace, name, intent.workload_class,
+                               uid=found.uid, volumes=True)
             deletion.asked, deletion.unit_uid = True, found.uid
             return found.left or "looking once more"
         return found.left

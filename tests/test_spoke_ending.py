@@ -384,6 +384,26 @@ def test_what_another_organization_made_during_the_deletion_stays(workload_class
     assert "lacks its label" in world.hub.reports[-1][1]["reason"]
 
 
+@pytest.mark.parametrize("workload_class,desired", [
+    ("ephemeral", STOPPED), ("ephemeral", DELETED), ("persistent", DELETED)])
+def test_what_took_its_place_between_the_look_and_the_delete_stays(workload_class, desired):
+    world, intent, name = _taken_off(workload_class)
+    units, look = _objects(world, workload_class, "the unit"), world.spoke.driver.look
+
+    def then_replaced(*args, **kwargs):
+        found = look(*args, **kwargs)
+        units[name]["metadata"].update(uid="new", labels={ORGANIZATION_LABEL: OTHER.hex})
+        return found
+
+    world.spoke.driver.look = then_replaced
+    _offer(world, intent, 2, desired)
+    assert units[name]["metadata"]["uid"] == "new" and world.k8s.objects["configmaps"]
+    world.spoke.driver.look = look
+    _offer(world, intent, 2, desired, attempt=2)
+    assert units[name]["metadata"]["uid"] == "new"
+    assert not {"stopped", "deleted"} & set(_phases(world, 2))
+
+
 # -- the operator's file ---------------------------------------------------------
 
 

@@ -325,11 +325,13 @@ class KubernetesWorkloadDriver:
             return None
         return self._expect(response, (200,), f"reading {kind}/{name}").json()
 
-    def _delete(self, namespace: str, kind: str, name: str) -> None:
-        response = self._request(
-            "DELETE", self._path(namespace, kind, name),
-            params={"propagationPolicy": "Background"},
-        )
+    def _delete(self, namespace: str, kind: str, name: str, uid: str | None = None) -> None:
+        """With a uid, only that very object: another one of the name is a 409."""
+        options: dict[str, Any] = {"apiVersion": "v1", "kind": "DeleteOptions",
+                                   "propagationPolicy": "Background"}
+        if uid is not None:
+            options["preconditions"] = {"uid": uid}
+        response = self._request("DELETE", self._path(namespace, kind, name), json=options)
         self._expect(response, (200, 202, 404), f"deleting {kind}/{name}")
 
     def _create(self, namespace: str, kind: str, body: dict) -> None:
@@ -552,7 +554,7 @@ class KubernetesWorkloadDriver:
             if annotations.get(GENERATION_ANNOTATION) == str(workload.generation):
                 return False
             # A Job's pod template is immutable: a new generation replaces it.
-            self._delete(workload.namespace, "jobs", workload.name)
+            self._delete(workload.namespace, "jobs", workload.name, existing["metadata"]["uid"])
         self._put_configmap(workload)
         self._create(workload.namespace, "jobs", self.render_job(workload))
         return existing is not None
@@ -604,11 +606,14 @@ class KubernetesWorkloadDriver:
             "/spec/replicas": 0,
         })
 
-    def delete(self, namespace: str, name: str, workload_class: str, *, volumes: bool = False) -> None:
+    def delete(self, namespace: str, name: str, workload_class: str, *,
+               uid: str | None = None, volumes: bool = False) -> None:
+        """With the uid of the Job or StatefulSet that was looked at, one that
+        took its place since is not deleted, and nothing else is either."""
         if workload_class == "ephemeral":
-            self._delete(namespace, "jobs", name)
+            self._delete(namespace, "jobs", name, uid)
         else:
-            self._delete(namespace, "statefulsets", name)
+            self._delete(namespace, "statefulsets", name, uid)
             if volumes:
                 self._delete(namespace, "persistentvolumeclaims", f"state-{name}-0")
         self._delete(namespace, "configmaps", profile_configmap_name(name))
