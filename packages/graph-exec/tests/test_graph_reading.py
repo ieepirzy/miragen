@@ -170,9 +170,9 @@ async def test_a_change_that_was_made_is_never_called_failed():
 @pytest.mark.parametrize("work, least", [
     (lambda: filters.lines("\n" * 9_000), 9_000), (lambda: filters.apply(({"grep": "a"},), "b\n" * 9_000), 18_000),
     (lambda: refs.walk([{"x": 1}] * 9_000, "[*].x"), 72_000), (lambda: refs.dumps("x" * 288_000), 14_400),
-    (lambda: filters.nothing("x" * 288_000), 14_400), (lambda: filters.parsed(json.dumps("x" * 288_000)), 14_400),
+    (lambda: [refs.dumps(one) for one in [{}] * 5_000], 100_000), (lambda: refs.dumps([1 / 3] * 5_000), 28_000), (lambda: filters.nothing("x" * 288_000), 14_400), (lambda: filters.parsed(json.dumps("x" * 288_000)), 14_400),
     (lambda: size([1] * 9_000, M), 36_000), (lambda: filters._grep("a.", ["b"]), 200_000)],
-    ids=["lines", "grep", "path", "dumps", "nothing", "json", "size", "child"])
+    ids=["lines", "grep", "path", "dumps", "small dumps", "dumps numbers", "nothing", "json", "size", "child"])
 async def test_all_that_goes_through_an_output_is_counted(work, least):
     reader = Reader(M)
     await reader.read(work)
@@ -187,8 +187,8 @@ async def test_all_that_goes_through_an_output_is_counted(work, least):
     lambda: refs.walk([{"x": [1]}] * 10_000, "[*].x[*]"), lambda: size([[]] * 30_000, M),
 ], ids=["small dumps", "dumps numbers", "dumps text", "json lists", "json numbers", "lines", "nothing", "long pattern", "grep", "path", "size"])
 async def test_all_of_the_budget_is_some_seconds_of_work_whatever_it_is(work):
-    """About 5 here. Wide, for a slower machine: the prices were up to eight
-    times apart once."""
+    """About 5, and several times that on a slow machine or with coverage. This
+    is for what gets far away from it; the test above has the prices."""
     def seconds():
         began = time.thread_time()
         work()
@@ -197,7 +197,7 @@ async def test_all_of_the_budget_is_some_seconds_of_work_whatever_it_is(work):
     reader = Reader(Limits().reading)
     took = min([await reader.read(seconds) for _ in range(5)])
     used = (Limits().reading - reader.left) / 5
-    assert took / used * Limits().reading < 20
+    assert took / used * Limits().reading < 60
 
 
 async def test_a_result_that_is_too_much_shows_how_the_outputs_begin_and_end(tmp_path):

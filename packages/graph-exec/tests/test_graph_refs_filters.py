@@ -208,3 +208,10 @@ def test_how_deep_a_value_is():
 async def test_json_from_something_else_says_what_it_got():
     with pytest.raises(filters.FilterError, match="not JSON \\(it starts: 'hello'\\)"):
         filters.apply(({"json": "a"},), "hello")
+
+
+def test_what_a_path_found_nothing_in_is_not_read_again():
+    """After a path that ends at `null`, the next one is not for all of it."""
+    with pytest.raises(filters.FilterError, match="not JSON .it starts: ''"):
+        filters.apply(({"json": "a"}, {"json": "b"}), '{"a": null, "b": 1}')
+    assert filters.apply(({"json": "a"}, {"head": 1}), '{"a": null, "b": 1}').text == ""
