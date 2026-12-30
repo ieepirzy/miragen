@@ -71,6 +71,7 @@ class Node:
     timeout_s: float
     exclusive: bool  # it may change something: nothing runs next to it
     structured: bool = False  # its results carry structured content
+    hidden: bool = False  # whoever wrote the graph said `show: false`
 
 
 @dataclass(frozen=True)
@@ -260,7 +261,7 @@ def _node(at: int, raw: Any, ids: list[str], traits: Callable[[str], ToolTraits 
                 filters=tuple(chain), show=raw.get("show", True),
                 timeout_s=min(float(timeout), limits.max_node_timeout_s),
                 exclusive=known is None or not known.read_only,
-                structured=known is not None and known.structured)
+                structured=known is not None and known.structured, hidden=raw.get("show") is False)
 
 
 def _check_args(args: dict[str, Any], tool: str, traits: ToolTraits,
