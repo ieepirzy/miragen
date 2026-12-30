@@ -109,9 +109,33 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  gateway-logs-init:
+    # Gives a fresh gateway-logs volume to nginx's uid, then exits: the
+    # official image ships /var/cache/nginx owned by root.
+    image: ${GATEWAY_IMAGE:-nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce}
+    container_name: gateway-logs-init
+    restart: "no"
+    network_mode: none
+    read_only: true
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    entrypoint: ["chown", "101:101", "/var/cache/nginx"]
+    volumes:
+      - gateway-logs:/var/cache/nginx:nocopy
+    security_opt:
+      - no-new-privileges:true
+
   lanes-gateway:
-    # Unprivileged nginx (uid 101, no root master), pinned by digest.
-    image: ${GATEWAY_IMAGE:-nginxinc/nginx-unprivileged:1.27.5-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0}
+    # The official nginx, pinned by digest and run as its nginx user (uid 101,
+    # no root master). Not nginxinc/nginx-unprivileged: that image has no
+    # release with the December 2026 security fixes (CVE-2026-137663 and
+    # others, fixed in 1.30.9).
+    image: ${GATEWAY_IMAGE:-nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce}
+    user: "101:101"
+    depends_on:
+      gateway-logs-init:
+        condition: service_completed_successfully
     container_name: lanes-gateway
     restart: unless-stopped
     read_only: true
@@ -124,10 +148,11 @@ services:
       - source: lanes-gateway-nginx
         target: /etc/lanes-gateway/nginx.conf
     volumes:
-      # nginx's cache dir (owned by its uid in the image, so the fresh
-      # volume is too) holds its temp files and the JSON access logs of
+      # nginx's cache dir (gateway-logs-init gives a fresh volume to its
+      # uid; nocopy, or Docker resets an empty volume to the image's root
+      # ownership) holds its temp files and the JSON access logs of
       # every proxied agent call (turns included) and broker connection.
-      - gateway-logs:/var/cache/nginx
+      - gateway-logs:/var/cache/nginx:nocopy
     ports:
       - ${AGENTS_HOST_BIND_ADDRESS}:${GATEWAY_PUBLISH_PORT:-8001}:8001
     networks:
