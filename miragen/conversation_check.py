@@ -160,7 +160,10 @@ class Checker:
     def remains(self, line: str) -> str | None:
         """What kind of thing a finished line still holds, or None. Never the
         thing itself."""
-        strings = [_unmarked(_decoded(text)) for text in _strings(json.loads(line))]
+        decoded = [_decoded(text) for text in _strings(json.loads(line))]
+        if any(_beside_a_key(text) for text in decoded):
+            return "credential"
+        strings = [_unmarked(text) for text in decoded]
         whole = "\n".join(strings)
         for text in (whole, *_hidden(whole)):
             if self._known_in(text):
@@ -215,8 +218,10 @@ def _token_after(text: str, at: int, extra: str = "") -> int:
 
 
 def _letters_after(text: str, at: int, extra: str = "") -> int:
-    end = at
-    while end < len(text) and (text[end] in _ALNUM or text[end] in extra):
+    """How many follow, a hundred at most: enough for any mark, and a text made
+    of one mark only is still read in one pass."""
+    end, limit = at, min(len(text), at + 100)
+    while end < limit and (text[end] in _ALNUM or text[end] in extra):
         end += 1
     return end - at
 
@@ -247,7 +252,7 @@ def _strictly_marked(text: str) -> bool:
 def _inside(text: str, at: int) -> tuple[bool, int]:
     """Whether the list or object that opens here holds something random as a
     value, up to its closing bracket; and how far that was."""
-    depth, end = 0, min(len(text), at + 20_000)
+    depth, end, quotes = 0, min(len(text), at + 20_000), "\"'"
     while at < end:
         c = text[at]
         if c in "[{":
@@ -256,11 +261,16 @@ def _inside(text: str, at: int) -> tuple[bool, int]:
             depth -= 1
             if depth <= 0:
                 return False, at + 1
-        elif c in "\"'":
+        elif c in quotes and not (c == "'" and text[at - 1] in _ALNUM):
             stop = text.find(c, at + 1, end)
             if stop < 0:
-                return False, end
-            if text[stop + 1:stop + 20].lstrip()[:1] != ":" and _random(text[at + 1:stop]):
+                quotes = quotes.replace(c, "")  # none to come: do not look again
+                at += 1
+                continue
+            inside = text[at + 1:stop]
+            # A sentence is no credential.
+            if not any(one.isspace() for one in inside) and _random(inside) \
+                    and text[stop + 1:stop + 20].lstrip()[:1] != ":":
                 return True, stop
             at = stop
         at += 1
@@ -310,6 +320,20 @@ def _marked_credential(text: str) -> bool:
         if first >= 12 and text[dot:dot + 1] == "." and _token_after(text, dot + 1) >= 12:
             return True
         at = text.find("eyJ", dot)  # on after this word: each is read once
+    return False
+
+
+def _beside_a_key(text: str) -> bool:
+    """Whether a key was replaced in part: the line before or after its mark
+    still ends like one of its lines."""
+    mark = "[redacted:private_key]"
+    at = text.find(mark)
+    while at >= 0:
+        after = text[at + len(mark):at + 600].split("\n")[:3]
+        before = text[max(0, at - 600):at].split("\n")[-3:]
+        if _key_line(after) or _key_line(before):
+            return True
+        at = text.find(mark, at + 1)
     return False
 
 

@@ -77,7 +77,7 @@ replacement hides a value from another detector. Found are:
   secret files. Also in base64 or hex, wrapped or doubly encoded, and any ten
   letters and digits in a row of one, so also a value that is cut or split.
 - **Credentials by format:** key blocks, also without their beginning or end and
-  with a line number or file name before each line, vendor tokens, JWTs, credentials and signatures in URLs.
+  with line numbers, a file name or a diff sign before each line, vendor tokens, JWTs, credentials and signatures in URLs.
 - **Credentials by name:** assignments, fields with all that is in them,
   options, headers, `curl -u`, `mysql -p` and its like, SQL passwords, netrc,
   Kubernetes `name`/`value` pairs, YAML blocks.

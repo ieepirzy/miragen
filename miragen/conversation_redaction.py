@@ -63,11 +63,12 @@ _ESCAPES = re.compile(
     r"|&(?:\#\d{1,7}|\#[xX][0-9a-fA-F]{1,6}|amp|lt|gt|quot|apos|nbsp);"
     r"|(?:%[0-9a-fA-F]{2})+")
 # What Read, `cat -n`, `nl`, `grep -n`, `grep -r` and pagers put before a line:
-# a number, a file name, or both.
+# numbers, a file name, or both; and the sign of a diff.
 # `git grep` puts the revision before the name.
 _LINE_MARK = re.compile(
-    r"(?m)^[ \t]*(?:(?:(?:[^\s:]{1,100}:)?[^\n:]{1,200}[:-])?\d{1,7}(?:[ \t]*[→:|│┃-]|[ \t]+)"
-    r"|(?:[^\s:]{1,100}:)?[^\n:]{1,200}:(?=\S))[ \t]*")
+    r"(?m)^[ \t]*(?:(?:(?:[^\s:]{1,100}:)?[^\n:]{1,200}[:-])?"
+    r"(?:\d{1,7}(?:[ \t]*(?:[→:|│┃-]|[.)](?=[ \t]))|[ \t]+)[ \t]*){1,3}(?:[+-](?=[A-Za-z0-9+/]))?"
+    r"|(?:[^\s:]{1,100}:)?[^\n:]{1,200}:(?=\S)|[+-](?=[A-Za-z0-9+/]))[ \t]*")
 _LETTER_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "b": "", "f": "\n", "e": "\x1b", "0": ""}
 _MAX_LAYERS = 6
 
@@ -331,18 +332,18 @@ _USER_OPTION = re.compile(
     r"(?<![\w-])(?:-u|--user|--proxy-user|-U)[ \t=]*(?P<v>\"[^\"\n]*:[^\"\n]*\"|'[^'\n]*:[^'\n]*'"
     r"|[^\s\"':/]+:[^\s\"'/]\S*)")
 _NETRC = re.compile(
-    r"(?i)\b(?:machine\s+\S+|default|login\s+\S+)(?:\s+(?:login|account)\s+\S+)*\s+password\s+(?P<v>\S+)")
+    r"(?i)\b(?:machine\s+\S+|default|login\s+\S+)(?:\s+(?:login|account)\s+\S+){0,3}\s+password\s+(?P<v>\S+)")
 _HEADER = re.compile(
     r"(?i)\b(?:proxy-)?authorization[\"']?\s*[:=,]\s*[\"']?(?P<v>[^\"'\r\n]{4,8192})")
 _BEARER = re.compile(r"(?i)\b(?:bearer|basic|token)\s+(?P<v>[\w.~+/-]{16,}=*)")
 # SQL: PASSWORD '…', SET PASSWORD FOR x = '…', IDENTIFIED BY '…', IDENTIFIED WITH plugin AS '…'.
 _SQL = re.compile(
     r"(?i)\b(?:password\s+for\s+\S{1,100}\s{0,20}=\s{0,20}"
-    r"|(?:password|identified(?:\s+with\s+\S{1,60})?\s+(?:by|as)(?:\s+password)?)\s+)"
+    r"|(?:password|identified\s+(?:with\s+\S{1,60}\s+(?:by|as)|by)(?:\s+password)?)\s+)"
     r"(?P<v>'(?:[^'\n]|''){1,4096}'|\"[^\"\n]{1,4096}\")")
 # Passwords given to a one-letter option, of the commands that take them so.
 _SHORT_OPTION = re.compile(
-    r"(?<![\w-])(?:(?:mysql|mariadb)[\w-]{0,20}\b[^\n|;&]{0,300}?\s-p(?!\d+:\d)"
+    r"(?<![\w-])(?:(?:mysql|mariadb)[\w-]{0,20}\b[^\n|;&]{0,300}?\s-p(?![\d.]+:\d)"
     r"|sshpass\s+-p\s*|redis-cli\b[^\n|;&]{0,300}?\s-a\s*"
     r"|(?:docker|podman|helm)\s(?:[^\n|;&]{0,40}?\s)?login\b[^\n|;&]{0,120}?\s-p\s*)"
     r"(?P<v>'[^'\n]{1,4096}'|\"[^\"\n]{1,4096}\"|[^\s\"'`|;&<>]{1,4096})")
@@ -564,10 +565,15 @@ class Redactor:
                 found.append((*view.original(span), name))
             # Keys and blobs run over lines, so what stands before each line
             # would hide them. Nothing else is looked for in this reading.
+            # Again on what is left: a file name with a number in it is taken
+            # off in two steps.
             plain = view.without_line_marks()
-            if plain is not None:
+            for _ in range(3):
+                if plain is None:
+                    break
                 for span, name in (*_key_blocks(plain.text), *_blobs(plain.text)):
                     found.append((*plain.original(span), name))
+                plain = plain.without_line_marks()
         if not found:
             return text
         found.sort()

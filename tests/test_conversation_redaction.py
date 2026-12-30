@@ -12,6 +12,7 @@ import json
 import re
 import shlex
 import textwrap
+from pathlib import Path
 from urllib.parse import quote, unquote
 
 import pytest
@@ -227,6 +228,12 @@ NUMBERED = {
     "grep -r": lambda lines: [f"etc/id-1.pem:{x}" for x in lines],
     "git grep -n": lambda lines: [
         f"HEAD:etc/my id.pem:{n}:{x}" for n, x in enumerate(lines, 1)],
+    "a numbered list": lambda lines: [f"{n}. {x}" for n, x in enumerate(lines, 1)],
+    "two columns": lambda lines: [f"{n:>5} {n + 7:>5}  {x}" for n, x in enumerate(lines, 1)],
+    "a diff": lambda lines: [f"+{x}" for x in lines],
+    "a numbered diff": lambda lines: [f"{n:>5} +{x}" for n, x in enumerate(lines, 1)],
+    "grep -r, numbers in the name": lambda lines: [
+        f"old/backup-2026-01-key 2.pem:{x}" for x in lines],
     "a pager": lambda lines: [f"{n:>4} │ {x}" for n, x in enumerate(lines, 1)],
 }
 
@@ -243,6 +250,23 @@ def test_a_key_shown_with_something_before_each_line(tool):
     # The second look sees one with its beginning or its end by itself.
     for part in (lines, lines[:4], lines[3:]):
         assert Checker([]).remains(json.dumps("\n".join(part))) == "credential"
+
+
+def test_the_second_look_sees_a_key_replaced_in_part():
+    mark = "[redacted:private_key]"
+    for text in (f"$ show\n{mark}\n<2> {KEY_LINES[1]}\n<3> {KEY_LINES[2]}",
+                 f"<2> {KEY_LINES[1]}\n{mark}\n$ exit"):
+        assert Checker([]).remains(json.dumps(text)) == "credential"
+    assert Checker([]).remains(json.dumps(f"$ show\n{mark}\nmade a key\n$ exit")) is None
+
+
+def test_this_repositorys_own_files_are_not_refused():
+    """A refusal drops the whole conversation, so ordinary files must pass."""
+    root = Path(__file__).parent.parent
+    for path in (root / "tests/contracts/spoke-api.openapi.json", root / "pyproject.toml",
+                 root / "README.md", root / "miragen/models.py"):
+        redact(path.read_text())
+    redact("token: { description: 'Valid for 24 hours after login', it's: 'A1b2C3 d4E5f6g7' }")
 
 
 def test_numbered_lines_that_are_no_key_stay_as_they_are():
@@ -390,6 +414,8 @@ def test_ordinary_engineering_text_is_left_exactly_as_it_was():
         "cp -r hf_cache/hub/models--org--some-model-name-v2 SG.internal_load_balancer_1\n"
         "xapp-config/of-something-else\n"
         "docker run --name mysql -p3306:3306 mysql:8\n"
+        "docker run --name mysql -p127.0.0.1:3306:3306 mysql:8\n"
+        "The failure was identified as 'race condition' in the relay\n"
         '{"config": {"names": ["a", "b"], "limit": 5000}}\n'
         "Co-Authored-By: Bot <noreply@anthropic.com> git@github.com:o/r.git\n"
         "The token: required. Auth: OIDC. grep -rn '\\bfoo\\s+(bar)' src/ && git log -p --stat\n"
@@ -403,7 +429,9 @@ def test_ordinary_engineering_text_is_left_exactly_as_it_was():
 def test_the_second_look_knows_credentials_by_itself():
     check = Checker([])
     for value in (SHAPES["github"], SHAPES["aws"], SHAPES["anthropic"], SHAPES["jwt"],
-                  SHAPES["broker"], SHAPES["pem"].replace("AAAA", "A" * 40), PEM,
+                  SHAPES["broker"], SHAPES["slack app"], SHAPES["webhook secret"],
+                  SHAPES["sendgrid"], SHAPES["huggingface"], SHAPES["telegram"],
+                  SHAPES["discord"], SHAPES["pem"].replace("AAAA", "A" * 40), PEM,
                   "\n".join(PEM.splitlines()[4:]), "api_key: " + "k9Xk2LmQ8vRt4",
                   'token = "' + 'Hq83nFk29sLx"',
                   '{"config": {"password": ["' + 'k9Xk2LmQ8vRt4"]}}',
@@ -428,7 +456,9 @@ def test_a_long_awkward_text_is_not_slow():
                  "https://a:" * 10_000, "abcd " * 20_000, "-----BEGIN " * 9_000,
                  "login a password " * 6_000, (b64(b"x" * 48) + "\n") * 1_500,
                  "docker login " * 8_000, "mysql -h x " * 9_000, '"password": [' * 8_000,
-                 "-" * 100_000, "+" * 100_000, "1:" + "-" * 100_000, "a:b " * 25_000,
+                 "xapp-" * 20_000, "hf_" * 33_000, "SG." * 33_000, "SG.a-" * 20_000,
+                 "{'token': {" + "it's " * 20_000, '{"token": {' + "' " * 40_000,
+                 "1 2 3 " * 16_000, "-" * 100_000, "+" * 100_000, "1:" + "-" * 100_000, "a:b " * 25_000,
                  '"token": ["a"], ' * 6_000, '"token": "' * 10_000, "'token': [" * 9_000,
                  "a/b:12:" * 14_000, "identified with a " * 6_000, "1:" + "Ab1" * 30_000,
                  "  password: |\n    x\n" * 4_000, "machine a login b " * 5_000):
