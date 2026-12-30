@@ -502,6 +502,8 @@ INTERNAL = {"type": "error", "message": "Internal error", "code": -32603}
 class _Stderr:
     """An agent's stderr as the harness reads it (AcpSession's mark API)."""
 
+    close_reason = None  # it lives
+
     def __init__(self, lines=()):
         self.lines = list(lines)
 
