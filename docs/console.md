@@ -17,6 +17,24 @@ MIRAGEND_TOKEN_FILE=~/.miragen/token miragen-console
 
 Then open <http://127.0.0.1:8430/>.
 
+## As a container
+
+`ghcr.io/ieepirzy/miragen-console` has the UI built in. It needs the host's network,
+because the console binds loopback only, and it starts again with Docker:
+
+```yaml
+services:
+  miragen-console:
+    image: ghcr.io/ieepirzy/miragen-console:latest
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      MIRAGEND_URL: http://127.0.0.1:8420
+      MIRAGEND_TOKEN_FILE: /run/secrets/miragend_token
+    volumes:
+      - ./miragend_token:/run/secrets/miragend_token:ro   # readable by uid 1000
+```
+
 ## Where its data comes from
 
 | Source | What the console reads | Can it act? |
