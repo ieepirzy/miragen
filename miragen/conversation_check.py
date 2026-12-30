@@ -41,7 +41,7 @@ _PREFIXES = (
     ("ghp_", 20), ("gho_", 20), ("ghu_", 20), ("ghs_", 20), ("ghr_", 20), ("github_pat_", 20),
     ("glpat-", 16), ("sk-ant-", 16), ("sk-proj-", 16), ("sk_live_", 10), ("rk_live_", 10),
     ("xoxb-", 10), ("xoxp-", 10), ("xoxa-", 10), ("AKIA", 16), ("ASIA", 16), ("AIza", 30),
-    ("ya29.", 20), ("mrbk_", 40), ("mrsp_", 40), ("npm_", 30), ("dckr_pat_", 20), ("hvs.", 20))
+    ("whsec_", 20), ("ya29.", 20), ("mrbk_", 40), ("mrsp_", 40), ("npm_", 30), ("dckr_pat_", 20), ("hvs.", 20))
 _WORDS = ("password", "passwd", "passphrase", "secret", "token", "apikey", "api_key", "api-key",
           "access_key", "private_key", "authorization")
 
@@ -160,7 +160,10 @@ class Checker:
     def remains(self, line: str) -> str | None:
         """What kind of thing a finished line still holds, or None. Never the
         thing itself."""
-        strings = [_unmarked(_decoded(text)) for text in _strings(json.loads(line))]
+        decoded = [_decoded(text) for text in _strings(json.loads(line))]
+        if any(_beside_a_key(text) for text in decoded):
+            return "credential"
+        strings = [_unmarked(text) for text in decoded]
         whole = "\n".join(strings)
         for text in (whole, *_hidden(whole)):
             if self._known_in(text):
@@ -194,6 +197,8 @@ def _strings(value: Any) -> Iterator[str]:
         for key, item in value.items():
             yield key
             yield from _strings(item)
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        yield str(value)
 
 
 def _unmarked(text: str) -> str:
@@ -212,7 +217,69 @@ def _token_after(text: str, at: int, extra: str = "") -> int:
     return end - at
 
 
+def _letters_after(text: str, at: int, extra: str = "") -> int:
+    """How many follow, a hundred at most: enough for any mark, and a text made
+    of one mark only is still read in one pass."""
+    end, limit = at, min(len(text), at + 100)
+    while end < limit and (text[end] in _ALNUM or text[end] in extra):
+        end += 1
+    return end - at
+
+
+def _strictly_marked(text: str) -> bool:
+    """Marks that ordinary names begin with as well (`hf_cache/…`,
+    `SG.internal_…`): what follows has to have the shape of a real one."""
+    for prefix in ("hf_", "xapp-", "SG."):
+        at = text.find(prefix)
+        while at >= 0:
+            after = at + len(prefix)
+            if at == 0 or text[at - 1] not in _ALNUM:
+                if prefix == "hf_":
+                    found = _letters_after(text, after) >= 20
+                elif prefix == "xapp-":
+                    part = text[after:after + _letters_after(text, after, "-")]
+                    found = len(part) >= 20 and any(c.isdigit() for c in part)
+                else:
+                    first = _letters_after(text, after, "-_")
+                    found = (first >= 16 and text[after + first:after + first + 1] == "."
+                             and _letters_after(text, after + first + 1, "-_") >= 16)
+                if found:
+                    return True
+            at = text.find(prefix, at + 1)
+    return False
+
+
+def _inside(text: str, at: int) -> tuple[bool, int]:
+    """Whether the list or object that opens here holds something random as a
+    value, up to its closing bracket; and how far that was."""
+    depth, end, quotes = 0, min(len(text), at + 20_000), "\"'"
+    while at < end:
+        c = text[at]
+        if c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth <= 0:
+                return False, at + 1
+        elif c in quotes and not (c == "'" and text[at - 1] in _ALNUM):
+            stop = text.find(c, at + 1, end)
+            if stop < 0:
+                quotes = quotes.replace(c, "")  # none to come: do not look again
+                at += 1
+                continue
+            inside = text[at + 1:stop]
+            # A sentence is no credential.
+            if not any(one.isspace() for one in inside) and _random(inside) \
+                    and text[stop + 1:stop + 20].lstrip()[:1] != ":":
+                return True, stop
+            at = stop
+        at += 1
+    return False, end
+
+
 def _marked_credential(text: str) -> bool:
+    if _strictly_marked(text):
+        return True
     for prefix, length in _PREFIXES:
         at = text.find(prefix)
         while at >= 0:
@@ -231,7 +298,21 @@ def _marked_credential(text: str) -> bool:
         if ends[2].startswith("END") and len(ends[0]) >= 20 and all(
                 c in _B64 or c == "=" for c in ends[0][-20:]):
             return True
+        if begins and _key_line(text[at + 16:at + 1000].split("\n")[:8]):
+            return True
+        if ends[2].startswith("END") and _key_line(text[max(0, at - 600):at].split("\n")[-4:-1]):
+            return True
         at = text.find("PRIVATE KEY-----", at + 1)
+    at = text.find(":AA")
+    while at >= 0:  # a Telegram bot's: its number, then 35 characters
+        if at >= 8 and text[at - 8:at].isdigit() and _token_after(text, at + 1) >= 35:
+            return True
+        at = text.find(":AA", at + 1)
+    at = text.find("/webhooks/")
+    while at >= 0:
+        if "discord" in text[max(0, at - 40):at] and _token_after(text, at + 10) >= 40:
+            return True
+        at = text.find("/webhooks/", at + 1)
     at = text.find("eyJ")
     while at >= 0:
         first = _token_after(text, at)
@@ -242,9 +323,39 @@ def _marked_credential(text: str) -> bool:
     return False
 
 
+def _beside_a_key(text: str) -> bool:
+    """Whether a key was replaced in part: the line before or after its mark
+    still ends like one of its lines."""
+    mark = "[redacted:private_key]"
+    at = text.find(mark)
+    while at >= 0:
+        after = text[at + len(mark):at + 600].split("\n")[:3]
+        before = text[max(0, at - 600):at].split("\n")[-3:]
+        if _key_line(after) or _key_line(before):
+            return True
+        at = text.find(mark, at + 1)
+    return False
+
+
+def _key_line(lines: list[str]) -> bool:
+    """Whether one of these lines ends like a line of a key, whatever a tool
+    put before it: a number, a file name."""
+    for line in lines:
+        line = line.rstrip(" \t\r\"',|>").rstrip("=")
+        start = len(line)
+        while start and line[start - 1] in _B64:
+            start -= 1
+        tail = line[start:]
+        if len(tail) >= 40 and any(c.isdigit() for c in tail) and any(
+                c.isupper() for c in tail) and any(c.islower() for c in tail):
+            return True
+    return False
+
+
 def _assigned(text: str) -> bool:
     folded = text.lower()
     for word in _WORDS:
+        walked = 0
         at = folded.find(word)
         while at >= 0:
             i = at + len(word)
@@ -252,6 +363,14 @@ def _assigned(text: str) -> bool:
             while i < len(text) and seen < 6 and text[i] in "\"'`=: \t":
                 i, seen = i + 1, seen + (text[i] != " ")
             if seen and any(c in "=:" for c in text[at + len(word):i]):
+                opens = i
+                while opens < min(len(text), i + 20) and text[opens] in " \t\n":
+                    opens += 1
+                # Each stretch is walked once.
+                if opens >= walked and text[opens:opens + 1] in ("[", "{"):
+                    found, walked = _inside(text, opens)
+                    if found:
+                        return True
                 end = i
                 while end < min(len(text), i + 512) and text[end] not in "\"'`,; \t\r\n\0()[]{}<>":
                     end += 1

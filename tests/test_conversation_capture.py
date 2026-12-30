@@ -131,6 +131,7 @@ async def test_a_one_off_runs_conversation_outlives_its_session_file(world):
     assert [p.name for p in (world.runs / "conversations").iterdir()] == [
         f"{record['run_id']}.jsonl"]
     assert os.stat(world.runs / "conversations" / f"{record['run_id']}.jsonl").st_mode & 0o77 == 0
+    assert os.stat(world.runs / "conversations").st_mode & 0o77 == 0
 
 
 async def test_a_spoke_turn_is_captured_too_and_its_own_credentials_are_known(world):
@@ -175,6 +176,30 @@ async def test_a_session_from_before_this_was_noted_counts_as_shared(world):
     path.write_text(json.dumps(state))
     after = await world.launch(instance="r-1", key="k2")
     assert (await world.settled(after["run_id"]))["reason"] == "shared_session"
+
+
+async def test_a_session_an_older_version_served_in_between_counts_as_shared(world, monkeypatch):
+    first = await world.launch(instance="r-1")
+    assert (await world.settled(first["run_id"]))["status"] == "ready"
+    path = world.env.home / "miragen-instances.json"
+
+    async def as_before(instance, **fields):
+        # What a version without the note writes: every field it does not know
+        # stays as it was.
+        state = json.loads(path.read_text())
+        fields.pop("runs_only", None)
+        state[instance] = {**state[instance], **fields, "updated_at": time.time()}
+        path.write_text(json.dumps(state))
+        return state[instance]
+
+    with monkeypatch.context() as older:
+        older.setattr(app_module._harness, "_update_instance", as_before)
+        await person_says(world, "between you and me", "p1")
+    state = json.loads(path.read_text())["r-1"]
+    assert state["runs_only"] == state["session_id"]  # it still says so
+    for key in ("k2", "k3"):
+        after = await world.launch(instance="r-1", key=key)
+        assert (await world.settled(after["run_id"]))["reason"] == "shared_session"
 
 
 async def test_an_audience_that_cannot_be_noted_fails_no_turn_and_captures_nothing(
@@ -426,6 +451,27 @@ async def test_an_interrupted_or_uncollected_capture_ends_and_shows(world, monke
     assert (old["status"], old["reason"]) == ("not_stored", "not_collected")
     assert app_module._run_store.get("f" * 32).conversation == {
         "status": "failed", "reason": "interrupted"}
+
+
+async def test_an_idle_agent_drops_an_uncollected_copy_by_itself(world, monkeypatch):
+    waits = []
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        app_module._conversations, "_drop_later", lambda delay: waits.append(delay))
+    record = await world.launch()
+    await world.settled(record["run_id"])
+    assert waits == [cc.UNCOLLECTED_S]
+    monkeypatch.undo()
+
+    path = app_module._conversations.path(record["run_id"])
+    os.utime(path, (1, 1))
+    monkeypatch.setattr(loop, "call_later", lambda _delay, call: loop.call_soon(call))
+    app_module._conversations._drop_later(0)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not path.exists()
+    state = (await world.client.get(f"/runs/{record['run_id']}")).json()["conversation"]
+    assert (state["status"], state["reason"]) == ("not_stored", "not_collected")
 
 
 def test_which_values_of_an_environment_are_secrets():
