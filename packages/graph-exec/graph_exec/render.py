@@ -9,16 +9,20 @@ Everything that varies is in `to_dict()`.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, replace
 from typing import Any
 
 from graph_exec import refs
-from graph_exec.engine import CallRun, GraphRun, NodeRun, call_name
+from graph_exec.engine import CallRun, GraphRun, NodeRun, already_done, both_ends, call_name
 from graph_exec.protocol import Spill
+from graph_exec.reading import Reader, TooMuch, spend
+from graph_exec.spec import referred
 
 # The order the statuses are listed in: what needs attention first.
-_LISTED = ("failed", "timeout", "unknown", "denied", "cancelled", "skipped", "ok")
-_NAMES = {"unknown": "cut off while it ran"}
+_LISTED = ("failed", "timeout", "unknown", "denied", "unread", "cancelled", "skipped", "ok")
+_NAMES = {"unknown": "cut off while it ran", "unread": "done, output not read"}
+MOST_DONE = 10  # names of changes that were made
 MIN_SHARE = 400  # characters: a smaller piece of an output is not worth its header
 # A line of an output that starts like one of ours, after anything that may
 # read as the end of a line.
@@ -68,28 +72,49 @@ class _Section:
     whole: bool  # nothing is missing from `text`
 
 
-def render(run: GraphRun, spill: Spill | None = None) -> GraphResult:
+async def render(run: GraphRun, spill: Spill | None = None) -> GraphResult:
+    """There is always a result: if the outputs are too much to go through,
+    one of what they start and end with."""
+    try:
+        return await Reader(run.limits.reading).read(lambda: _render(run, run.nodes, spill))
+    except TooMuch:
+        most = run.limits.result_chars
+        nodes = [replace(node, calls=[call if len(call.text) <= most else replace(
+            call, text=both_ends(call.text, most), cut=True) for call in node.calls]) for node in run.nodes]
+        return await Reader(sys.maxsize).read(lambda: _render(run, nodes, spill))
+
+
+def _render(run: GraphRun, nodes: list[NodeRun], spill: Spill | None) -> GraphResult:
     most = run.limits.result_chars
-    head, sections = _summary(run.nodes, most)
+    # What a change said cannot be had again. If a node was to use it and made
+    # no call, it is shown, unless the graph says `show: false`.
+    lost = {name for node in nodes if not (node.calls or node.status == "ok")
+            and not (node.by_condition and node.node.when == "failed") for name in referred(node.node)}
+    lost = {node.node.id for node in nodes if node.node.id in lost and node.node.exclusive
+            and not (node.node.show or node.node.hidden)}
+    nodes = [replace(node, node=replace(node.node, show=True)) if node.node.id in lost else node for node in nodes]
+    head, sections, last = _summary(run, nodes, lost)
     spilled: dict[str, str] = {}
-    body = _sections(sections, most - len(head), spill, spilled)
-    ok = all(node.status == "ok" or node.by_condition for node in run.nodes)
+    body = _sections(sections, most - len(head), _least(last), spill, spilled)
+    body += _sections(last, most - len(head) - len(body), 0, spill, spilled)
     # Half a surrogate pair (JSON can hold one) could not be sent as UTF-8.
     text = (head + body).encode("utf-8", "replace").decode("utf-8")
-    return GraphResult(ok=ok, text=text, run=run, spilled=spilled)
+    return GraphResult(ok=_all_well(nodes), text=text, run=run, spilled=spilled)
 
 
 def _section(node: NodeRun, call: CallRun, body: str) -> _Section:
     name = call_name(node, call)
     frame = f"\n== {name}{' ' + call.label if call.label else ''}\n"
     if call.misfit:
-        frame += f"(the filter did not fit: {call.misfit})\n"
+        done = "already done; " if node.node.exclusive and call.status == "ok" else ""
+        frame += f"({done}the filter did not fit: {call.misfit})\n"
     return _Section(name, frame, body, whole=not call.cut)
 
 
 def _said(call: CallRun, reason: int) -> str:
     """What there is to show of a call beside its status, which has `reason`
     characters of the reason."""
+    spend(0, len(call.text))
     if call.status == "denied" and call.label:
         # The model has not seen what the references became, and it may have
         # to make this call by itself.
@@ -100,26 +125,33 @@ def _said(call: CallRun, reason: int) -> str:
     return call.text
 
 
-def _summary(nodes: list[NodeRun], most: int) -> tuple[str, list[_Section]]:
-    """Every node's status, and what comes after it. The statuses are first, so
+def _summary(run: GraphRun, nodes: list[NodeRun], lost: set[str]) -> tuple[str, list[_Section], list[_Section]]:
+    """Every node's status, and what comes after it: the outputs, and those of
+    `lost`, which get the room that the others leave. The statuses are first, so
     an output that imitates them cannot pass for them. The reasons are only
     shortened, then left out, if there is no room for them: they get what the
     outputs leave, or half. Statuses stay, and so does every word on something
     that is missing."""
+    most = run.limits.result_chars
+    # If something went wrong, the whole graph may be sent again.
+    done = "" if _all_well(nodes) else already_done([nodes[at] for at in run.graph.order], MOST_DONE)
     lengths = [0, 80, 200, 4_000]
     while True:
         reason = lengths.pop()
-        text = _statuses(nodes, reason)
-        sections = [_section(node, call, body) for node in nodes for call in node.calls
-                    if (node.node.show or call.status != "ok" or call.misfit)
-                    and (body := _said(call, reason))]
-        free = most - sum(len(one.frame) + len(one.text) + 1 for one in sections)
+        text = _statuses(nodes, reason, done)
+        sections: list[_Section] = []
+        last: list[_Section] = []
+        for node in nodes:
+            (last if node.node.id in lost else sections).extend(
+                _section(node, call, body) for call in node.calls
+                if (node.node.show or call.status != "ok" or call.misfit) and (body := _said(call, reason)))
+        free = most - _size(sections) - _least(last)
         if not lengths or len(text) <= (free if reason > 200 else max(free, most // 2)):
-            return text, sections
+            return text, sections, last
 
 
-def _statuses(nodes: list[NodeRun], reason: int) -> str:
-    out = []
+def _statuses(nodes: list[NodeRun], reason: int, done: str) -> str:
+    out = [done] if done else []
     for status in _LISTED:
         found = [node for node in nodes if node.status == status]
         name = _NAMES.get(status, status)
@@ -135,6 +167,10 @@ def _statuses(nodes: list[NodeRun], reason: int) -> str:
                 node.node.id + (f" ({', '.join(said)})" if (said := notes(node)) else "")
                 for node in found))
     return "\n".join(out) + "\n"
+
+
+def _all_well(nodes: list[NodeRun]) -> bool:
+    return all(node.status == "ok" or node.by_condition for node in nodes)
 
 
 def _cut_note(node: NodeRun) -> str:
@@ -153,27 +189,33 @@ def _notes(node: NodeRun) -> list[str]:
         notes.append(cut)
     if any(call.misfit for call in node.calls):
         notes.append("the filter did not fit")
-    elif node.text and not node.node.show:
-        notes.append(f"{node.text.count(chr(10)) + 1} lines hidden")
-    if node.calls and not node.text:
+    elif not node.node.show and (hidden := sum(
+            call.text.count("\n") + 1 for call in node.calls if call.text)):
+        notes.append(f"{hidden} lines hidden")
+    if node.calls and not any(call.text for call in node.calls):
         notes.append("no output")
     return notes
 
 
 def _safe(text: str) -> str:
     """An output cannot look like one of our own lines."""
+    spend(len(text))  # odd ones cost ten times as much as others
     return _LIKE_OURS.sub(r"\1 ", text)
 
 
-def _sections(sections: list[_Section], room: int, spill: Spill | None,
+def _sections(sections: list[_Section], room: int, others: int, spill: Spill | None,
               spilled: dict[str, str]) -> str:
     """The outputs, each cut to a fair share of `room`: a short one leaves
-    what it does not use to the others."""
+    what it does not use to the others. `others`: what is kept free of it for
+    those that come later. That makes these shorter, but none is left out for it
+    as long as something is left of each."""
     if not sections:
         return ""
     fits = max(1, room // MIN_SHARE - 1)
+    enough = room if (room - others) // len(sections) >= MIN_SHARE // 3 else room - others
+    room -= others
     left_out = ""
-    if len(sections) > fits:
+    if len(sections) > fits and _size(sections) > enough:
         rest = sections[fits:]
         # Several outputs in one file need our lines between them, there too.
         kept = _keep("\n".join(one.frame + _safe(one.text) for one in rest), spill)
@@ -194,6 +236,15 @@ def _sections(sections: list[_Section], room: int, spill: Spill | None,
             body = _cut(one, text, share - len(one.frame), spill, spilled)
         out.append(one.frame + body)
     return "".join(out) + left_out
+
+
+def _size(sections: list[_Section]) -> int:
+    return sum(len(one.frame) + len(one.text) + 1 for one in sections)
+
+
+def _least(sections: list[_Section]) -> int:
+    """What is kept free for them: enough for one, or for a line that says where they are."""
+    return min(_size(sections), MIN_SHARE)
 
 
 def _shares(sizes: list[int], room: int) -> list[int]:

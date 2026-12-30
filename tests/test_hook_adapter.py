@@ -18,6 +18,7 @@ from miragen_hook.client import (
     TIMEOUT_CAPTURE_S,
     TIMEOUT_CONTEXT_S,
     TIMEOUT_SESSION_END_S,
+    UNSAVED_NOTICE,
     build_envelope,
     harness_pid,
     main,
@@ -232,14 +233,15 @@ class TestForwarding:
             daemon_url="http://127.0.0.1:1", token=None, opener=opener, pid=1,
         ) is None
 
-    def test_unreachable_daemon_fails_open(self, capsys):
+    def test_unreachable_daemon_fails_open(self, capsys, tmp_path):
         def opener(request, timeout):
             raise urllib.error.URLError("connection refused")
 
         assert run(
             "claude-code", {**LIVE, "hook_event_name": "SessionStart", "source": "startup"},
             daemon_url="http://127.0.0.1:1", token=None, opener=opener, pid=1,
-        ) is None
+            environ={"XDG_STATE_HOME": str(tmp_path), "HOME": str(tmp_path)},
+        ) == {"systemMessage": UNSAVED_NOTICE["unreachable"]}
         assert "unreachable" in capsys.readouterr().err
 
     def test_http_error_fails_open(self, capsys):
@@ -627,6 +629,55 @@ class TestBackgroundRecall:
         assert recall_marker_path(LIVE["session_id"], marker_env).exists()
         loud = invoke()
         assert loud.returncode == 0 and "unreachable" in loud.stderr, "fell through to a claim"
+
+
+class TestThePersonIsToldThatSavingFails:
+    @pytest.fixture
+    def env(self, tmp_path):
+        return {"XDG_STATE_HOME": str(tmp_path), "HOME": str(tmp_path)}
+
+    def _event(self, name, env, *, code=None, harness="claude-code", session=None):
+        def opener(request, timeout):
+            if code is None:
+                raise urllib.error.URLError("connection refused")
+            raise urllib.error.HTTPError(request.full_url, code, "x", {}, io.BytesIO(b"{}"))
+
+        payload = {**LIVE, "hook_event_name": name, "source": "startup", "prompt": "a prompt",
+                   "reason": "clear"}
+        if session:
+            payload["session_id"] = session
+        return run(harness, payload, daemon_url="http://127.0.0.1:1", token="t0ken",
+                   opener=opener, pid=1, environ=env)
+
+    @pytest.mark.parametrize("code", [401, 403])
+    def test_a_refusal_is_shown_once_per_session(self, env, code):
+        told = {"systemMessage": UNSAVED_NOTICE["refused"]}
+        assert self._event("SessionStart", env, code=code) == told
+        assert self._event("UserPromptSubmit", env, code=code) is None
+        assert self._event("SessionStart", env, code=code) is None
+        assert self._event("SessionStart", env, code=code, session="another") == told
+        assert "t0ken" not in json.dumps(told)
+
+    def test_a_refusal_after_an_outage_is_still_shown(self, env):
+        assert self._event("SessionStart", env) == {"systemMessage": UNSAVED_NOTICE["unreachable"]}
+        assert self._event("UserPromptSubmit", env, code=503) is None
+        assert self._event("UserPromptSubmit", env, code=401) == {
+            "systemMessage": UNSAVED_NOTICE["refused"]}
+
+    def test_other_events_answers_and_harnesses_show_nothing(self, env):
+        for name in ("Stop", "SubagentStop", "PreCompact", "SessionEnd"):
+            assert self._event(name, env, code=401) is None, name
+        assert self._event("SessionStart", env, code=422) is None
+        assert self._event("SessionStart", env, code=401, harness="codex") is None
+        ok = run("claude-code", {**LIVE, "hook_event_name": "SessionStart", "source": "startup"},
+                 daemon_url="http://127.0.0.1:1", token=None, opener=_opener_returning({}), pid=1,
+                 environ=env)
+        assert ok is None
+
+    def test_the_marker_goes_when_the_session_ends(self, env):
+        assert self._event("SessionStart", env, code=401)
+        self._event("SessionEnd", env, code=401)
+        assert self._event("SessionStart", env, code=401)
 
 
 def test_an_unreachable_daemon_on_a_new_prompt_still_clears_the_old_marker(tmp_path):

@@ -6,7 +6,7 @@ import itertools
 import re
 import time
 
-from miragen.observability import _TOKEN_SHAPES, redact_text
+from miragen.observability import TOKEN_SHAPES, redact_text
 
 
 def test_a_long_word_that_begins_like_a_token_is_read_once():
@@ -26,7 +26,7 @@ OLD_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-
 
 
 def _pattern(name: str) -> tuple[re.Pattern[str], int | str]:
-    return next((pattern, group) for shape, pattern, group in _TOKEN_SHAPES
+    return next((pattern, group) for shape, pattern, group in TOKEN_SHAPES
                 if shape == name)
 
 

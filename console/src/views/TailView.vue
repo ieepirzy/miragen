@@ -37,12 +37,17 @@ const runs = ref<RunSummary[]>([])
 const runsError = ref<string | null>(null)
 async function loadRuns() {
   if (!agentName.value) return
+  const asked = `${source.value}/${agentName.value}`
+  const moved = () => asked !== `${source.value}/${agentName.value}` // another agent was picked meanwhile
   try {
-    runs.value = (await api.runs(source.value, agentName.value, 25)).runs
+    const listed = (await api.runs(source.value, agentName.value, 25)).runs
+    if (moved()) return
+    runs.value = listed
     runsError.value = null
     const first = runs.value[0]
     if (!runId.value && first) void router.replace(`/tail/${source.value}/${agentName.value}/${first.run_id}`)
   } catch (e) {
+    if (moved()) return
     runs.value = []
     runsError.value = e instanceof Error ? e.message : 'could not list runs'
   }

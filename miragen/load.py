@@ -339,6 +339,18 @@ def _resolve_instructions_file(raw: dict, profile_path: Path) -> None:
     del spec["instructions_file"]
 
 
+def profile_document(path: str | Path) -> dict[str, Any]:
+    """The profile as written: `${VAR}` references are not filled in, so it holds
+    their names and not their values. An instructions file's text is in place. To know
+    what a process runs, read it when the process starts: the file may change later."""
+    path = Path(path)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError(f"Agent profile must be a YAML mapping, got: {type(document).__name__}")
+    _resolve_instructions_file(document, path)
+    return document
+
+
 def load_profile(
     path: str | Path,
     *,

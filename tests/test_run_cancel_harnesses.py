@@ -366,6 +366,20 @@ async def test_dropping_an_idle_process_never_waits_for_what_holds_its_pipes(cod
 
 
 @needs_proc
+async def test_what_a_grok_that_died_had_started_ends_with_its_turn(grok_env, pids):
+    harness = grok_env.harness()
+    dies = asyncio.create_task(harness.run(grok.turn(f"SPAWN {pids.path}\nSLEEP")))
+    grok_pid, holds_its_output, detached, _ = await pids.read()
+    os.kill(holds_its_output, 9)  # as long as that lives, nobody sees that grok is gone
+    os.kill(grok_pid, 9)
+    with pytest.raises(grok.GrokHarnessError, match="ACP agent closed"):
+        await asyncio.wait_for(dies, 60)
+    assert not _running(detached)
+    assert harness.status()["processes"] == []
+    assert (await harness.run(grok.turn("hi", run_id="r2"))).output == "echo: hi\n"
+
+
+@needs_proc
 async def test_a_stop_while_a_refused_run_is_tidied_up(client, grok_env, pids, monkeypatch):
     """No result this time, so the stop decides the ending; it still does not
     interrupt the ending of the process, and what the run had said is kept."""
