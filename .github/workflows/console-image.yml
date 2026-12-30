@@ -39,7 +39,8 @@ jobs:
           curl -fsS http://127.0.0.1:8430/ | tee index.html | grep -q '<div id="app">'
           script=$(grep -oE '/assets/[^"]+\.js' index.html | head -1)
           test -n "$script"
-          curl -fsS -o /dev/null "http://127.0.0.1:8430$script"
+          # A missing file is answered with the page itself, so look at the type.
+          curl -fsS -o /dev/null -w '%{content_type}' "http://127.0.0.1:8430$script" | grep -q javascript
           curl -fsS http://127.0.0.1:8430/api/overview | python3 -m json.tool > /dev/null
           docker exec console id -u | grep -qx 1000
 
