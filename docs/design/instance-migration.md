@@ -356,7 +356,7 @@ schedule, which has no caller. The ways out:
 | the record is gone, and it has moved before | somebody deleted it, or restored half a backup | find out where it is. **If another runtime has it, or may have it, leave everything as it is**: what lies in `.migration/` is all that still stops it here. If no runtime has it, put aside what is at the place of the conversation, move `history.json` to there as the answer says, and take out the rest: then it runs here |
 | its record says that it has started here, and the conversation is still in `incoming/` | half a backup, or somebody moved files | look which of the two is the newer one and put that in its place |
 | an older version began another conversation | miragen was rolled back in between | look at it, keep what matters, and take it out of `stray/` |
-| miragen cannot see if it may | the disk, or files of another user after a restore | repair that and delete nothing. An instance that never moved runs meanwhile |
+| miragen cannot see if it may | the disk, or files of another user after a restore | repair that and delete nothing. An instance that never moved runs meanwhile. Only if `.migration/` itself cannot be looked into does nothing here run, since nobody can tell which ones those are |
 | its lock cannot be taken | it has moved before, and the volume is read-only, full or without locks now | repair the volume |
 
 **A record counts only if all of it is there and fits**: each state has all of its own
