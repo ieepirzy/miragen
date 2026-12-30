@@ -400,9 +400,11 @@ class AcpSession:
             if get_update in done:
                 item = get_update.result()
                 if item is None:
-                    break
-                yield item
-            if req_task in done:
+                    # The agent went away: the request is about to say why.
+                    await asyncio.wait({req_task})
+                else:
+                    yield item
+            if req_task.done():
                 # Flush remaining updates briefly
                 while True:
                     try:
@@ -435,6 +437,9 @@ class AcpSession:
     async def request(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 3600) -> Any:
         if self._writer is None:
             raise RuntimeError("AcpSession not started")
+        if self._reader_task is not None and self._reader_task.done():
+            # Nobody is left to read an answer.
+            raise ConnectionError(self.close_reason or "ACP agent closed")
         req_id = self._next_id
         self._next_id += 1
         loop = asyncio.get_running_loop()
@@ -445,8 +450,15 @@ class AcpSession:
         # Process.stdin is a StreamWriter in create_subprocess_exec
         writer = self._writer
         if hasattr(writer, "write"):
-            writer.write(payload)  # type: ignore[union-attr]
-            await writer.drain()  # type: ignore[union-attr]
+            try:
+                writer.write(payload)  # type: ignore[union-attr]
+                await self._drained(writer)
+            except ConnectionError:
+                # The agent went away before it read this. The pipe only says
+                # "Connection lost"; the read loop finds out why.
+                self._pending.pop(req_id, None)
+                await asyncio.wait({self._reader_task}, timeout=3 * _DEATH_GRACE_S)  # type: ignore[arg-type]
+                raise ConnectionError(self.close_reason or "ACP agent closed") from None
         else:
             raise RuntimeError("ACP writer does not support write()")
         try:
@@ -454,6 +466,18 @@ class AcpSession:
         except Exception:
             self._pending.pop(req_id, None)
             raise
+
+    async def _drained(self, writer: Any) -> None:
+        """Wait until the agent has read it, or until nobody reads its answers."""
+        drain = asyncio.ensure_future(writer.drain())
+        try:
+            await asyncio.wait({drain, self._reader_task},  # type: ignore[type-var]
+                               return_when=asyncio.FIRST_COMPLETED)
+            if not drain.done():
+                raise ConnectionError
+            drain.result()
+        finally:
+            drain.cancel()
 
     async def _read_loop(self) -> None:
         assert self._reader is not None
