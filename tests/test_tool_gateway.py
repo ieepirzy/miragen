@@ -643,6 +643,20 @@ async def test_a_call_at_a_server_that_is_down_says_why(error):
     assert result.isError and text(result) == f"'a_t' was not run: {type(error).__name__}"
 
 
+async def test_the_limit_for_a_list_is_not_for_calls(monkeypatch):
+    monkeypatch.setattr("miragen.harness.gateway._LISTING_S", 0.01)
+    monkeypatch.setattr("miragen.harness.gateway._OPTIONAL_LISTING_S", 0.01)
+    servers = Servers("a")
+
+    async def before(name):
+        await asyncio.sleep(0.2)
+
+    servers.before = before
+    with servers.gateway.turn("inst", "r"):
+        result = await servers.gateway.call_tool("a_t", {}, instance="inst")
+    assert text(result) == "from a"
+
+
 @pytest.mark.parametrize("steps", range(5))
 async def test_a_turn_that_opens_during_a_listing_does_not_lend_it_its_credential(steps):
     """The list would be shown to every agent without one of its own."""

@@ -46,11 +46,12 @@ retired in 2026-12; harnesses are now the only way to run a coding CLI.
    PydanticAI tier.
 
    A call at an MCP server that fails is made again only if it can't have
-   run: the server refused the sign-in (HTTP 401), or the connection failed
-   before the call was sent. Then a server with `oauth` gets one new sign-in
-   and the call once more. The model is told which it was: *was not run*,
-   *failed* (the server says so), or *it is not known whether it ran*, which
-   the record has as `outcome: "unknown"`. A result is passed on as it is, also
+   run: the session could not be opened, the server refused the sign-in (HTTP
+   401 with a `WWW-Authenticate` header), or the call was never sent. Then a
+   server with `oauth` gets one new sign-in and the call once more. The model
+   is told which it was: *was not run*, *has no result* (the server answered
+   with an error), or *it is not known whether it ran*, which the record has as
+   `outcome: "unknown"`. A result is passed on as it is, also
    when it doesn't fit the schema that the server lists for it.
 4. **Grok's session is the conversation's source of truth.** Each instance
    maps to a native Grok session, and Grok compacts it itself.

@@ -118,8 +118,8 @@ class GatewayConfigError(ValueError):
 
 class UpstreamCallError(RuntimeError):
     """A tool call that got no result from its server, in words for the model.
-    `not_run`: it certainly did nothing. `failed`: the server itself says so.
-    `unknown`: it was sent, and may or may not have taken effect."""
+    `not_run`: it certainly did nothing. `failed`: its server answered with an
+    error. `unknown`: it was sent, and may or may not have taken effect."""
 
     def __init__(self, message: str, how: Literal["not_run", "failed", "unknown"]):
         super().__init__(message)
@@ -618,7 +618,7 @@ class ToolGateway:
                 if key:
                     headers["X-Harness-Session"] = key
         async with self._client_factory(up.url, headers=headers) as (read, write, _):
-            async with ClientSession(read, write) as session:
+            async with _Session(read, write, token) as session:
                 await session.initialize()
                 yield session
 
@@ -968,6 +968,24 @@ def _digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+class _Session(ClientSession):
+    """A session whose errors don't hold our token, if the server repeats it in
+    one: they reach the model and the log."""
+
+    def __init__(self, read: Any, write: Any, token: str | None):
+        super().__init__(read, write)
+        self._token = token
+
+    async def send_request(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await super().send_request(*args, **kwargs)
+        except McpError as exc:
+            if not self._token or self._token not in exc.error.message:
+                raise
+            raise McpError(exc.error.model_copy(update={
+                "message": exc.error.message.replace(self._token, "[the token]")})) from None
+
+
 async def _call(session: ClientSession, name: str, arguments: dict) -> types.CallToolResult:
     """One tool call. Not session.call_tool(): after the tool has run, that asks
     for the server's list to check the result against its schema, and if this
@@ -989,30 +1007,43 @@ def _status(exc: BaseException) -> int | None:
     return exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
 
 
+def _refused(exc: BaseException) -> bool:
+    """A 401 says that the request was not applied, and has to come with this
+    header (RFC 9110, 15.5.2). One without it can be another server's, passed on
+    by a tool that ran."""
+    return _status(exc) == 401 and "www-authenticate" in exc.response.headers
+
+
 def _no_result(name: str, exc: BaseException, sent: bool) -> UpstreamCallError:
     """Why a call has no result, and whether it can have run. ``sent``: the
     client had taken the call when it failed."""
     causes = _causes(exc)
     why = "; ".join(dict.fromkeys(_in_words(cause) for cause in causes))
-    # A 401 says that the request was not applied (RFC 9110, 15.5.2). No other
-    # status does: a proxy also sends 403, 404 or 502 after the server has run it.
-    if not sent or all(isinstance(cause, _NEVER_CONNECTED) or _status(cause) == 401
+    # No other status is as clear: a proxy also sends 403, 404 or 502 after the
+    # server has run the call.
+    if not sent or all(isinstance(cause, _NEVER_CONNECTED) or _refused(cause)
                        for cause in causes):
         return UpstreamCallError(f"'{name}' was not run: {why}", "not_run")
-    if isinstance(exc, McpError) and str(exc) not in _CLIENTS_OWN_ERRORS:
-        return UpstreamCallError(f"'{name}' failed. Its server says: {exc}", "failed")
+    if _servers_own(exc):
+        return UpstreamCallError(f"'{name}' has no result: {why}", "failed")
     return UpstreamCallError(f"It is not known whether '{name}' ran: {why}. It may have taken "
                              "effect, so look before you call it again.", "unknown")
+
+
+def _servers_own(exc: BaseException) -> bool:
+    return isinstance(exc, McpError) and str(exc) not in _CLIENTS_OWN_ERRORS
 
 
 def _in_words(cause: BaseException) -> str:
     """Only the kind of most failures: their text can hold a secret (a header
     that isn't valid is quoted) or the server's address."""
+    if _servers_own(cause):
+        return f"its server answered with an error: {cause}"
     if isinstance(cause, (McpError, UpstreamAuthError)):
         return str(cause)
-    status = _status(cause)
-    if status == 401:
+    if _refused(cause):
         return "the server refused the sign-in (HTTP 401)"
+    status = _status(cause)
     return f"the server answered HTTP {status}" if status else type(cause).__name__
 
 
