@@ -1,6 +1,6 @@
 /** Follow one run: its record, its classified steps and its phases, until it ends. */
 import { onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
-import { api, type PhaseSpan, type RunDetail, type RunEvent } from './api'
+import { ApiError, api, type PhaseSpan, type RunDetail, type RunEvent } from './api'
 
 export interface TailTarget {
   source: string
@@ -37,7 +37,7 @@ export function useRunTail(target: Readonly<Ref<TailTarget | null>>) {
     } catch (e) {
       if (mine !== generation) return
       error.value = e instanceof Error ? e.message : 'could not read this run'
-      wait = RETRY_MS
+      wait = e instanceof ApiError && e.status === 404 ? null : RETRY_MS // a run that is gone stays gone
     }
     if (wait !== null) timer = window.setTimeout(() => void poll(t, mine, next), wait)
   }
