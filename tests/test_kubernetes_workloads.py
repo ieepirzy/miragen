@@ -424,7 +424,7 @@ def test_endpoint_and_internal_token_are_read_back():
     assert driver.endpoint(NS, name) is None
     fake.add_pod(name, phase="Running", state={"running": {"startedAt": "x"}})
     assert driver.endpoint(NS, name) == "http://10.0.0.7:8000"
-    assert driver.internal_token(NS, name, "ephemeral") == "internal-1"
+    assert driver.token_of(driver.unit(NS, name, "ephemeral")) == "internal-1"
 
 
 @pytest.mark.parametrize("earlier_first", [True, False])

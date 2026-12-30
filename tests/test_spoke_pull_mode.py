@@ -339,8 +339,8 @@ def test_after_a_restart_an_agents_own_class_says_whether_it_has_a_model_token()
     world.spoke.tick()
     world.spoke.workloads.clear()
     world.spoke.recover()
-    assert world.spoke.workloads[UUID(own["intent_id"])].model_expires_at is not None
-    assert world.spoke.workloads[UUID(plain["intent_id"])].model_expires_at is None
+    assert world.spoke.workloads[TENANT, UUID(own["intent_id"])].model_expires_at is not None
+    assert world.spoke.workloads[TENANT, UUID(plain["intent_id"])].model_expires_at is None
 
 
 @pytest.mark.parametrize("own, more, match", [
@@ -394,7 +394,7 @@ def test_a_lost_ack_leaves_the_workload_tracked_and_is_retried():
     world.hub.fail["ack"] = 503
     with pytest.raises(HubUnavailable):
         world.spoke.tick()
-    assert UUID(intent["intent_id"]) in world.spoke.workloads
+    assert (TENANT, UUID(intent["intent_id"])) in world.spoke.workloads
     world.spoke.tick()
     assert len(world.hub.acks) == 1
     assert world.spoke.pending_acks == {}
@@ -624,7 +624,7 @@ def test_many_agents_that_all_stop_answering_do_not_stop_the_spoke():
 def test_one_slow_agent_with_much_to_do_gets_only_its_share():
     world, _, hosts = _fleet(1)
     intent = {"organization_id": str(TENANT),
-              "intent_id": str(next(iter(world.spoke.workloads)))}
+              "intent_id": str(next(iter(world.spoke.workloads))[1])}
     for _ in range(4):
         world.spoke.handle_delivery(ClaimedDelivery.from_json(
             offered_delivery(intent, kind="turn")))
@@ -759,7 +759,7 @@ def _with_runs(count: int, *, hosts: int = 1) -> tuple[World, list[str], list[st
     """As `_fleet`, with `count` runs on the first workload."""
     world, names, addresses = _fleet(hosts)
     first = {"organization_id": str(TENANT),
-             "intent_id": str(next(iter(world.spoke.workloads)))}
+             "intent_id": str(next(iter(world.spoke.workloads))[1])}
     for _ in range(count - 1):
         world.deliver(first, kind="launch")
     world.spoke.tick()
@@ -809,14 +809,14 @@ def test_a_run_that_could_not_be_asked_for_lack_of_time_is_kept():
 
 def test_a_finished_turn_is_posted_beside_agents_that_never_answer():
     world, _, hosts = _fleet(3, kind="turn")
-    for intent_id in world.spoke.workloads:
+    for _, intent_id in world.spoke.workloads:
         world.deliver({"organization_id": str(TENANT), "intent_id": str(intent_id)},
                       kind="launch")
     world.spoke.tick()
     agents = SlowAgents(world, {hosts[0]: 29.0, hosts[1]: 29.0, hosts[2]: 0.6})
     for turn_id in world.agent.turn_status:
         world.agent.turn_status[turn_id] = "succeeded"
-    honest = list(world.spoke.workloads)[2]
+    honest = list(world.spoke.workloads)[2][1]
     for _ in range(10):
         before = agents.now
         world.spoke.tick()
@@ -841,7 +841,7 @@ def test_a_short_remainder_does_not_cost_an_item_its_place():
     SlowAgents(world, {hosts[0]: 1.0})
     first, second = world.spoke.runs.values()
     first.asked_at, second.asked_at = 1.0, 2.0
-    world.spoke._turns.spent[first.intent_id] = 9.5
+    world.spoke._turns.spent[TENANT, first.intent_id] = 9.5
     world.spoke.relay()
     assert (first.asked_at, second.asked_at) == (1.0, 2.0)
 
@@ -911,7 +911,7 @@ def test_deliveries_sent_once_to_dead_agents_are_bounded_together():
 def test_an_abandon_that_waits_for_the_run_to_stop_is_not_uncertain():
     world, _, hosts = _fleet(1)
     intent = {"organization_id": str(TENANT),
-              "intent_id": str(next(iter(world.spoke.workloads)))}
+              "intent_id": str(next(iter(world.spoke.workloads))[1])}
     SlowAgents(world, {hosts[0]: 5.5})  # as long as miragen waits, and a little
     world.spoke._turns.work = 0.0
     delivery = world.deliver(intent, kind="abandon")
@@ -1238,7 +1238,7 @@ def test_a_unit_made_again_without_a_pod_is_looked_at_once_more():
 def test_a_unit_that_is_going_is_asked_only_once():
     world, intent, _ = _deleting()
     name = workload_name(UUID(intent["intent_id"]))
-    asked = world.spoke.deletions[UUID(intent["intent_id"])].unit_uid
+    asked = world.spoke.deletions[TENANT, UUID(intent["intent_id"])].unit_uid
     world.k8s.objects["statefulsets"][name] = {"metadata": {"name": name, "uid": asked}}
     deletes = [call for call in world.k8s.calls if call[0] == "DELETE"]
     world.spoke.tick()
@@ -1324,7 +1324,7 @@ def test_a_unit_that_outlasts_its_deletion_is_not_deleted():
     name = workload_name(UUID(intent["intent_id"]))
     world.k8s.objects["pods"].clear()
     world.k8s.objects["jobs"][name] = {"metadata": {"name": name, "uid": "jobs-uid-2"}}
-    assert world.spoke.deletions[UUID(intent["intent_id"])].unit_uid == "jobs-uid-2"
+    assert world.spoke.deletions[TENANT, UUID(intent["intent_id"])].unit_uid == "jobs-uid-2"
     world.spoke.tick()
     assert _said(world) == ["deleting"]
 
@@ -1806,7 +1806,7 @@ def test_recover_picks_up_running_workloads_from_their_labels():
     fresh = World()
     fresh.spoke.driver = world.spoke.driver
     fresh.spoke.recover()
-    tracked = fresh.spoke.workloads[UUID(intent["intent_id"])]
+    tracked = fresh.spoke.workloads[TENANT, UUID(intent["intent_id"])]
     assert tracked.organization_id == TENANT and tracked.generation == 1
 
 
@@ -1933,7 +1933,7 @@ def test_a_launchs_model_token_goes_into_the_turn_never_into_secret_env():
     world.deliver(intent, kind="launch", credentials={"secret_env": {}, "model": _model(15)})
     world.spoke.tick()
     assert bodies[0]["credentials"] == {"model": _model(15)}
-    tracked = world.spoke.workloads[UUID(intent["intent_id"])]
+    tracked = world.spoke.workloads[TENANT, UUID(intent["intent_id"])]
     assert tracked.model_expires_at == NOW + timedelta(minutes=15)
 
 
@@ -1949,7 +1949,7 @@ def test_a_token_near_expiry_is_refreshed_and_handed_to_the_agent():
     intent = _launch_with_model(world, minutes=4)
     world.spoke.tick()
     assert [t["token"] for t in world.agent.model_tokens] == ["minted-1"]
-    tracked = world.spoke.workloads[UUID(intent["intent_id"])]
+    tracked = world.spoke.workloads[TENANT, UUID(intent["intent_id"])]
     assert tracked.model_expires_at == NOW + timedelta(minutes=15)
 
 
@@ -1984,7 +1984,7 @@ def test_a_token_the_agent_did_not_take_is_pushed_again_without_minting_another(
 def test_an_ended_workload_gets_no_new_token():
     world = World()
     intent = _launch_with_model(world, minutes=14)
-    tracked = world.spoke.workloads[UUID(intent["intent_id"])]
+    tracked = world.spoke.workloads[TENANT, UUID(intent["intent_id"])]
     tracked.last_phase = "succeeded"
     tracked.model_expires_at = NOW + timedelta(minutes=1)
     world.spoke.refresh_model_tokens()
@@ -2025,7 +2025,7 @@ def test_an_agents_error_detail_is_scrubbed_before_it_is_settled_or_logged(caplo
 def test_a_stale_unpushed_token_is_replaced_not_handed_over():
     world = World()
     intent = _launch_with_model(world, minutes=14)
-    tracked = world.spoke.workloads[UUID(intent["intent_id"])]
+    tracked = world.spoke.workloads[TENANT, UUID(intent["intent_id"])]
     tracked.model_unpushed = _model(-1, token="stale")
     tracked.model_expires_at = NOW + timedelta(minutes=1)
     world.spoke.refresh_model_tokens()
@@ -2045,7 +2045,7 @@ def test_after_a_restart_gateway_workloads_are_refreshed_at_once():
     restarted._next_resync = float("inf")
     restarted._open_runs_supported = False
     restarted.recover()
-    tracked = restarted.workloads[UUID(intent["intent_id"])]
+    tracked = restarted.workloads[TENANT, UUID(intent["intent_id"])]
     assert tracked.model_expires_at == NOW
     restarted.refresh_model_tokens()
     assert [t["token"] for t in world.agent.model_tokens] == ["minted-1"]

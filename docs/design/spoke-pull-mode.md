@@ -43,9 +43,11 @@ listed in §6, which the spoke's own driver does not have.
      reads what is there under the workload's name: the Job or StatefulSet and
      the profile's ConfigMap, and the pods too before a stop or a delete. If
      one of them carries another organization's label, the order is refused and
-     nothing is changed. So it is while the spoke itself runs or deletes the
-     intent's workload for another organization. If the cluster does not answer,
-     the order is not acknowledged but reported with the reason (as
+     nothing is changed. If nothing there carries the intent's own label, the
+     spoke also looks at what it keeps itself: an order is refused while the
+     spoke runs or deletes the intent's workload for another organization, and a
+     start also while another one's stop waits for its pod. If the cluster does
+     not answer, the order is not acknowledged but reported with the reason (as
      `apply_failed`, or as `deleting` once a deletion has begun), and the next
      offer looks again.
      This guards against a mistake of the hub. It does not guard against a hub
@@ -184,8 +186,13 @@ listed in §6, which the spoke's own driver does not have.
 3. **Deliveries.** `POST /api/spoke/v1/deliveries/claim`. Each delivery is
    forwarded to its agent in-cluster (pod IP, `X-Miragen-Token`) and then
    settled. It counts only for a workload of its own organization. If there is
-   none, it is `rejected` (`resolve` needs no agent). And nothing is sent to an
-   agent whose Job or StatefulSet carries another organization's label.
+   none, it is `rejected` (`resolve` needs no agent).
+
+   **Nothing is sent to an agent whose Job or StatefulSet has another label**
+   than its organization's. An empty label is another one, a missing one is not.
+   A delivery is then `rejected` with that reason. The events of its runs, the
+   results of its turns and its model token wait until the label is right. The
+   spoke's log names the object once, and again if it happens again.
 
    | Kind | Agent call | On an unknown outcome |
    |---|---|---|

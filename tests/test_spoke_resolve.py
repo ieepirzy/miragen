@@ -459,7 +459,7 @@ def test_a_slow_heartbeat_and_slow_resolves_take_no_agents_time(monkeypatch):
         assert len(world.hub.heartbeats) == beats + 1
         assert next(what for who, what in world.timeline if who == "hub") == "heartbeat"
         # The slow agent had its whole share, and the prompt one its launch.
-        slow, prompt = (UUID(intent["intent_id"]) for intent in intents)
+        slow, prompt = ((TENANT, UUID(intent["intent_id"])) for intent in intents)
         assert world.spoke._turns.spent[slow] == pytest.approx(10.0)
         assert world.spoke._turns.work == pytest.approx(
             10.0 - world.spoke._turns.spent[prompt])
