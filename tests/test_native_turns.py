@@ -20,7 +20,7 @@ from pydantic import (
 )
 
 import miragen.app as app_module
-from miragen.broker import get_broker
+from miragen.broker import PendingApproval, get_broker
 from miragen.factory import register_approval_handler
 from miragen.harness.base import InstanceBusyError, TurnStopped
 from miragen.harness.gateway import GatewayConfigError
@@ -657,16 +657,21 @@ async def test_the_queue_shows_what_a_call_leaves_out_and_only_then(agent):
     def remove(path: str, recursive: bool = True) -> str:
         """Remove."""
     agent.tools = [remove, shout]
-    agent.over = {"approval_required": ["*"], "approval_mode": "queue"}
+    agent.over = {"name": "leaves-out", "approval_required": ["*"], "approval_mode": "queue"}
     turn = asyncio.create_task(agent.run(
         reply("", call("remove", path="x"), call("remove", "c2", path="x", recursive=False),
               call("shout", "c3", text="a")), reply("done")))
     shown = []
     async with asyncio.timeout(5):
         while len(shown) < 3:
+def waiting(agent: Agent) -> list[PendingApproval]:
+    """Its own requests: the queue is one for the whole process."""
+    return [p for p in get_broker().pending() if p.request.agent_name == agent.over["name"]]
+
+
             await asyncio.sleep(0.01)
-            for waiting in get_broker().pending():
-                request = waiting.model_dump(mode="json")["request"]
+            for asked in waiting(agent):
+                request = asked.model_dump(mode="json")["request"]
                 shown.append(request.get("tool_defaults", "none"))
                 get_broker().resolve(request["request_id"], ApprovalResponse(approved=True))
         await turn
@@ -924,7 +929,7 @@ async def test_in_the_app_a_stopped_run_says_why(tmp_path, monkeypatch):
     """Through the HTTP surface: launch, record, approvals broker, cancel."""
     agent = Agent(tmp_path, monkeypatch)
     agent.tools = [shout]
-    agent.over = {"approval_required": ["shout"], "approval_mode": "queue",
+    agent.over = {"name": "says-why", "approval_required": ["shout"], "approval_mode": "queue",
                   "inject_timestamp": False}
     monkeypatch.setattr(app_module, "_profile", agent.profile)
     monkeypatch.setattr(app_module, "_harness", agent.harness)
@@ -955,11 +960,11 @@ async def test_in_the_app_a_stopped_run_says_why(tmp_path, monkeypatch):
         agent.script = [reply("", call("shout", text="a"))]
         run_id = await launch("k2")
         async with asyncio.timeout(10):
-            while not get_broker().pending():
+            while not waiting(agent):
                 await asyncio.sleep(0.01)
         record = (await client.post(f"/runs/{run_id}/abandon")).json()
         assert (record["status"], record["exit_reason"]) == ("abandoned", "cancelled")
-        assert [c["outcome"] for c in record["tool_calls"]] == ["not_run"]
+        assert [c["outcome"] for c in record["tool_calls"]] == ["not_run"] and not waiting(agent)
 
         agent.script = [reply("fine")]
         record = await ended(client, await launch("k3"))
