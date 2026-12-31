@@ -52,7 +52,11 @@ def enter(volume: Volume, instance: str) -> Callable[[], None]:
 
 def look(volume: Volume, instance: str) -> Record | None:
     """The record, if the instance may run here. If not, NotHere says why."""
-    record = volume.read(instance)
+    return judge(volume, instance, volume.read(instance))
+
+
+def judge(volume: Volume, instance: str, record: Record | None) -> Record | None:
+    """The same for a record that has been read already."""
     volume.check_known(instance, record)
     if record is not None and record.state != "active":
         raise _not_here(volume, record)
@@ -72,32 +76,39 @@ def _not_here(volume: Volume, record: Record) -> NotHere:
     if record.state == "handed_over":
         return HandedOver(_moved(volume, record), runtime_id=record.move.accepted.target_runtime_id)
     if record.state == "suspended":
-        why = f"instance '{name}' is being moved (migration {record.move.migration_id}); nothing ran. "
-        if volume.now() < record.move.until:
-            return NotHere(why + "Try again later")
+        move = record.move
+        why = f"instance '{name}' is being moved (migration {_short(move.migration_id)}); nothing ran. "
+        if volume.now() < move.until:
+            return NotHere(why + "Try again later", migration_id=move.migration_id)
         # No answer that asks to try again, for something that does not end by itself.
-        return Unclear(why + f"The move should have been over by {record.move.until:%Y-%m-%d %H:%M} UTC. "
-                       "This version of miragen cannot take it back; the one that began it can")
+        return Unclear(why + f"The move should have been over by {move.until:%Y-%m-%d %H:%M} UTC. "
+                       "This version of miragen cannot take it back; the one that began it can",
+                       migration_id=move.migration_id)
+    import_id = record.arrival.accepted.import_id
     return Waits(
         f"instance '{name}' has arrived here and may not run yet; nothing ran. Somebody has to "
         "activate it with the grant of the runtime that it comes from, or discard it "
-        f"(import {record.arrival.accepted.import_id})")
+        f"(import {_short(import_id)})", import_id=import_id)
+
+
+def _short(name: str) -> str:
+    """The start of an id is enough to find it, and does not look like a key to whatever
+    cleans texts of keys. The answer has the whole one beside the text."""
+    return f"{name[:12]}..."
 
 
 def _moved(volume: Volume, record: Record) -> str:
-    """For a person, who may be here because the target is gone. The first sentence is
-    what a caller far away gets to see. The start of the id is enough to find the runtime,
-    and does not look like a key to whatever cleans texts of keys."""
+    """For a person, who may be here because the target is gone."""
     name, move = record.instance, record.move
-    said = (f"instance '{name}' has moved to runtime {move.accepted.target_runtime_id[:12]}..., on "
+    said = (f"instance '{name}' has moved to runtime {_short(move.accepted.target_runtime_id)}, on "
             f"{move.released_at:%Y-%m-%d %H:%M} UTC. It does not run here any more: send it there. ")
     kept = volume.kept(name)[HISTORY]
     if (there := _is_there(kept)) is False:
         return said + "There is no copy of its conversation here"
     return said + (
-        f"If that runtime is lost for good: the conversation as it left is still in {kept}"
-        f"{'' if there else ' (miragen cannot look into it now)'}. Copied "
-        f"to {volume.histories}/<new name>.json it goes on under the new name. That is a fork, "
+        f"If that runtime is lost for good: in {volume.histories} the conversation as it left is still "
+        f"there, as .migration/kept/<name>/{kept.name}{'' if there else ' (miragen cannot look into it now)'}. "
+        "Copied to <new name>.json it goes on under the new name. That is a fork, "
         "another instance with an identity of its own, and what happened after the move is not in "
         f"it. There is no switch that starts '{name}' here again: a runtime that is lost and one "
         "that cannot be reached look the same from here, and then two copies of it could run")
