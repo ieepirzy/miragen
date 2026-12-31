@@ -568,12 +568,13 @@ async def test_text_is_streamed_with_a_blank_line_after_a_tool_call(env):
         yield _block("Let me look.", "msg_1", _CALL_1)
         yield _tool_use("msg_1", _CALL_1)
         yield _block("Two files.", "msg_2", _CALL_2)
+        yield _block(" Both small.", "msg_2", _CALL_2)
         yield _final(client.session_id, _TOTAL)
 
     env.script = script
     async with env.harness().stream(turn("hi")) as stream:
         told = [text async for text in stream]
-    assert told == ["Let me look.", "\n\nTwo files."]
+    assert told == ["Let me look.", "\n\nTwo files.", " Both small."]
     assert stream.result.output == "".join(told)
 
 
