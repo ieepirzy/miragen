@@ -116,22 +116,29 @@ listed in §6, which the spoke's own driver does not have.
      Job's controller works from what it knew before. So the spoke remembers,
      for each intent, until when that may be: 30 seconds from when a Job whose
      pod it has not seen was deleted, replaced or found gone, or from when a
-     start or the delete of a Job failed. Until then the generation waits as if
-     the pod were there, and `absent` is not reported. Only time ends this. An
-     acknowledgement, a refusal or a later generation's pod does not. What
-     counts is when the spoke asked the cluster what is there, not when the
-     answer came.
-   - For the first 30 seconds after its start the spoke treats every generation
-     above 1 like that, because it does not know what was deleted just before.
-     It decides about a stop only when that is offered, about once a minute. So
-     after a restart it needs an offer that comes later than those 30 seconds,
-     and a spoke that restarts every 36, 40 or 60 seconds may never get one.
-     Once nothing of the workload is left, 90 seconds without a restart are
-     enough.
+     start failed. Until then the generation waits as if the pod were there, and
+     `absent` is not reported. Only time ends this. An acknowledgement, a
+     refusal or a later generation's pod does not. What counts is when the spoke
+     asked the cluster what is there, not when the answer came.
+   - The cluster may still delete a Job after the spoke's request has failed. So
+     the spoke remembers the Job's uid, and the 30 seconds begin when it first
+     finds that Job gone.
+   - At its start the spoke lists what is there. For the first 30 seconds after
+     that it treats every generation above 1 like that, because it does not know
+     what was deleted just before. It decides about a stop only when that is
+     offered, about once a minute. So after a restart it needs an offer that
+     comes later than those 30 seconds, and a spoke that restarts every 36, 40
+     or 60 seconds may never get one. Once nothing of the workload is left, 90
+     seconds without a restart are enough.
    - The 30 seconds are an assumption about the cluster, not a proof. A pod
-     that comes later than that is not waited for. After a start or a delete
-     that failed, they must also be enough for the cluster to carry it out all
-     the same.
+     that comes later than that is not waited for.
+   - After a start that failed, the 30 seconds must also be enough for the
+     cluster to make the Job all the same. A Job that a later order finds is
+     deleted or replaced like any other. One that is made only after a stop was
+     confirmed runs on after `stopped`. By default the API server works on a
+     request for up to 34 seconds, after up to 15 in its queue, and the spoke
+     gives up on one after 30. So the 30 seconds are enough after a request that
+     timed out. They may not be after a connection that broke at once.
    - A generation that is refused is acknowledged at once. `refused` says
      nothing about the pods of the earlier ones: they run on.
    - If the pod is still there when the generation is offered again, one

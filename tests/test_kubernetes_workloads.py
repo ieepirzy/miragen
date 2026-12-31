@@ -354,6 +354,20 @@ def test_a_profile_that_came_after_the_look_is_not_overwritten(workload_class):
     assert fake.objects == others
 
 
+@pytest.mark.parametrize("workload_class", ["ephemeral", "persistent"])
+def test_nothing_starts_without_its_profile(workload_class):
+    """The ConfigMap that was looked at has gone since."""
+    fake = FakeKubernetes()
+    driver, workload = _driver(fake), _workload(workload_class=workload_class)
+    driver.apply(workload)
+    found = driver.look(NS, workload.name, workload_class)
+    fake.objects["configmaps"].clear()
+    before = json.loads(json.dumps(fake.objects["statefulsets"]))
+    with pytest.raises(SpawnOperationFailed, match="404"):
+        driver.apply(_workload(workload_class=workload_class, generation=2), found)
+    assert (fake.objects["jobs"], fake.objects["statefulsets"]) == ({}, before)
+
+
 def test_only_the_profile_that_was_looked_at_is_deleted():
     fake = FakeKubernetes()
     driver, workload = _driver(fake), _workload()

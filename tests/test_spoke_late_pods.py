@@ -19,7 +19,7 @@ import pytest
 from miragen.daemon.spawn.kubernetes_workloads import KubernetesWorkloadDriver
 from miragen.daemon.spoke.loop import _LATE_POD_SECONDS
 from tests.test_kubernetes_workloads import NS
-from tests.test_spoke_earlier_pod import LEASE, NEXT, RUNNING, STOPPED, _restart
+from tests.test_spoke_earlier_pod import DELETED, LEASE, NEXT, RUNNING, STOPPED, _restart
 from tests.test_spoke_pull_mode import World
 
 LATEST = 29.9  # seconds after its Job has gone that a pod comes at the latest
@@ -298,6 +298,65 @@ def test_a_delete_that_failed_may_have_deleted_the_job(fails, last):
     assert timed.broken == [] and 3 in timed.acks
 
 
+@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("known", [True, False])
+@pytest.mark.parametrize("order", [STOPPED, NEXT])
+@pytest.mark.parametrize("seconds", [2.0, 12.0, 28.0, 45.0])
+def test_a_delete_may_be_carried_out_long_after_it_failed(seconds, order, known, last):
+    """The Job is the one the spoke watches, or one it never heard of."""
+    timed = Timed()
+    if not known:
+        timed.lose["POST " + JOBS] = 0.5
+    timed.go(LEASE - 25)
+    timed.order(order)
+    timed.lose["DELETE " + JOBS] = seconds
+    timed.go(seconds + 20)
+    timed.order(last)
+    timed.go(300)
+    assert timed.broken == [] and 3 in timed.acks
+
+
+@pytest.mark.parametrize("order", [STOPPED, NEXT, DELETED])
+def test_a_job_whose_delete_failed_is_forgotten_when_it_is_deleted_later(order):
+    """Otherwise it would cost some later order one more offer."""
+    timed = Timed()
+    timed.lose["POST " + JOBS] = 0.5
+    timed.go(LEASE - 25)
+    timed.order(STOPPED)
+    timed.lose["DELETE " + JOBS] = None
+    timed.go(0)
+    (job,) = timed.world.k8s.objects["jobs"].values()
+    assert list(timed.world.spoke.going.values()) == [job["metadata"]["uid"]]
+    timed.order(order)
+    timed.go(0)
+    assert timed.world.spoke.going == {}
+    assert job not in timed.world.k8s.objects["jobs"].values()
+
+
+def test_a_start_that_finds_another_job_made_meanwhile_may_leave_a_pod():
+    """The other one goes again before anybody has looked."""
+    timed = Timed()
+    driver = timed.world.spoke.driver
+    create = driver._create
+
+    def taken(namespace, kind, body):
+        if kind == "jobs":
+            driver._create = create
+            create(namespace, kind, body)
+            try:
+                return create(namespace, kind, body)
+            finally:
+                timed.job_vanishes()
+        return create(namespace, kind, body)
+
+    driver._create = taken
+    timed.go(5)
+    assert timed.said == {1: {"apply_failed"}}
+    timed.order(STOPPED)
+    timed.go(300)
+    assert timed.broken == [] and 2 in timed.acks
+
+
 def test_the_time_begins_again_when_a_later_delete_succeeds():
     timed = Timed()
     timed.lose["POST " + JOBS] = 0.5
@@ -342,13 +401,16 @@ def test_a_spoke_that_has_just_started_counts_from_before_the_look_too(last):
     assert timed.broken == [] and 3 in timed.acks
 
 
-def test_a_job_that_comes_while_the_answers_are_on_their_way_counts():
+@pytest.mark.parametrize("made,ordered", [
+    (28.0, 25.5),   # comes after the delete found none
+    (29.5, 27.0)])  # and the first look ends after the time
+def test_a_job_that_comes_while_the_answers_are_on_their_way_counts(made, ordered):
     """The one of a start that was not answered, made just before the time is
     over. It would run on with nobody watching it."""
     timed = Timed(pod_after=lambda: 5.0)
-    timed.lose["POST " + JOBS] = 28.0
+    timed.lose["POST " + JOBS] = made
     timed.go(0)
-    timed.wait(25.5)
+    timed.wait(ordered)
     timed.order(STOPPED)
     timed.slow[""] = (1.0, 0.0)
     timed.go(0)
@@ -428,6 +490,26 @@ def test_a_spoke_that_has_just_started_does_not_know_what_was_deleted_before(up)
     assert timed.acks == {2: ordered + (0.0 if up else LEASE)}
 
 
+@pytest.mark.parametrize("last", [STOPPED, NEXT])
+def test_what_went_while_a_new_spoke_was_still_looking_counts(last):
+    """The one before it had asked for a delete, and that is carried out before
+    the new one has listed the Jobs."""
+    timed = Timed()
+    timed.go(0)
+    timed.order(STOPPED)
+    timed.lose["DELETE " + JOBS] = 3.0
+    timed.go(0)
+    asked = timed.now
+    timed.slow[""] = (5.0, 0.0)
+    _restart(timed.world)
+    timed.slow.clear()
+    assert timed.world.spoke.workloads == {}
+    timed.wait(asked + 30.5 - timed.now)
+    timed.order(last)
+    timed.go(300)
+    assert timed.broken == [] and 3 in timed.acks
+
+
 def test_a_job_that_was_found_at_the_start_counts_when_it_vanishes():
     timed = Timed()
     timed.go(0)
@@ -457,7 +539,8 @@ def test_no_order_of_events_breaks_the_promise(seed):
         elif happens == "lost":
             timed.lose.update(chance.choice([
                 {"POST " + JOBS: 0.5}, {"POST " + JOBS: 10.0}, {"DELETE " + JOBS: 0.5},
-                {"DELETE " + JOBS: None}, {"DELETE /api/v1/": None}]))
+                {"DELETE " + JOBS: 12.0}, {"DELETE " + JOBS: 45.0}, {"DELETE " + JOBS: None},
+                {"DELETE /api/v1/": None}]))
         else:
             timed.order(STOPPED if happens == "stop" else NEXT,
                         **(_refused(timed) if happens == "refused" else {}))

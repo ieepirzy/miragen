@@ -446,6 +446,9 @@ class Spoke:
     # acknowledgement, no refusal and no later generation's pod says anything
     # about this one.
     late_pods: dict[UUID, LatePod] = field(default_factory=dict)
+    # By intent: the uid of a Job that an order found and failed to delete. The
+    # cluster may do it later all the same, so the time begins when it is gone.
+    going: dict[UUID, str] = field(default_factory=dict)
     _up_since: float = 0.0
     # (namespace, organization, intent) of the workloads found to be of an
     # organization that is no longer served, and let be ended for that.
@@ -514,6 +517,8 @@ class Spoke:
                     "%s: %s belong to organizations it no longer serves; they stay as they are,"
                     " turns included, until the hub stops or deletes them",
                     namespace, ", ".join(sorted(unserved)))
+        # What went before it was listed here is not known either.
+        self._up_since = self.monotonic()
         self.resync_open_runs()
 
     def resync_open_runs(self) -> None:
@@ -955,11 +960,19 @@ class Spoke:
         tracked one. If nobody has seen its pod, the time begins in which that
         may still come, once for each Job, even if it outlasts its deletion."""
         uid = uid or (tracked and tracked.job_uid)
+        if uid is not None and self.going.get(intent_id) == uid:
+            del self.going[intent_id]
         if uid is None or tracked is not None and tracked.pod_seen and uid == tracked.job_uid:
             return
         late = self.late_pods.get(intent_id)
         if late is None or late.job_uid != uid:
             self._pod_may_come(intent_id, uid)
+
+    def _may_go(self, intent_id: UUID, found: Found) -> None:
+        """The Job that was found may have been deleted, or may still be: the
+        request failed, but the cluster may carry it out all the same."""
+        if found.uid is not None:
+            self.going[intent_id] = found.uid
 
     def _pod_may_come(self, intent_id: UUID, uid: str | None) -> None:
         now = self.monotonic()
@@ -999,9 +1012,7 @@ class Spoke:
         try:
             self.driver.delete(intent.namespace, name, intent.workload_class, found)
         except SpawnOperationFailed as exc:
-            # Its Job may have gone all the same. The time begins again when it
-            # is deleted later, so its uid is not kept.
-            self._pod_may_come(intent.intent_id, None)
+            self._may_go(intent.intent_id, found)
             self._apply_failed(intent, str(exc))
             return
         self._job_gone(intent.intent_id, found.uid, earlier)
@@ -1061,6 +1072,9 @@ class Spoke:
             except SpawnOperationFailed as exc:
                 self._apply_failed(intent, str(exc))
                 return
+            going = self.going.get(intent.intent_id)
+            if going not in (None, found.uid):
+                self._job_gone(intent.intent_id, going, self.workloads.get(key))
             reason = self._not_theirs(intent, found, starts=running)
         if reason is not None:
             self._refuse(intent, reason)
@@ -1139,6 +1153,7 @@ class Spoke:
                 job_uid = self.driver.apply(workload, found)
         except SpawnOperationFailed as exc:
             if ephemeral:  # its Job may be made all the same
+                self._may_go(intent.intent_id, found)
                 self._pod_may_come(intent.intent_id, None)
             self._apply_failed(intent, str(exc))
             return
@@ -1204,6 +1219,7 @@ class Spoke:
             if reason is not None:
                 return reason
             self.driver.delete(intent.namespace, name, intent.workload_class, found, volumes=True)
+            self.going.pop(intent.intent_id, None)
             deletion.asked, deletion.unit_uid = True, found.uid
             return found.left or "looking once more"
         return found.left

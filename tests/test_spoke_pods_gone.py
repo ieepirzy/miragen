@@ -251,6 +251,34 @@ def test_another_job_says_nothing_about_this_generation(generation):
     assert _reports(world, 1) == before and world.k8s.objects["jobs"] != {}
 
 
+def test_an_ended_job_is_deleted_later_when_that_failed():
+    """The Job would stay for days, and its profile for good."""
+    world, intent = _world()
+    _pod_goes(world, intent)
+    _new_pod_ended(world, intent)
+    world.k8s_fail.add("DELETE /apis/batch")
+    world.spoke.tick()
+    assert _reports(world, 1)[-1] == ("failed", "new") and world.k8s.objects["jobs"] != {}
+    world.k8s_fail.clear()
+    world.spoke.tick()
+    assert (world.k8s.objects["jobs"], world.k8s.objects["configmaps"]) == ({}, {})
+
+
+def test_a_stop_that_failed_leaves_the_agent_as_it_was():
+    """It is still watched, and still gets its deliveries."""
+    world, intent = _world()
+    world.k8s_fail.add("DELETE /apis/batch")
+    _offer(world, intent, 2, STOPPED)
+    assert _reports(world, 2) == [("apply_failed", None)]
+    delivery = world.deliver(intent, "turn")
+    world.spoke.tick()
+    assert world.hub.settled[delivery["delivery_id"]]["status"] == "accepted"
+    _pod_goes(world, intent)
+    _new_pod_ended(world, intent)
+    world.spoke.tick()
+    assert _reports(world, 1)[-1] == ("failed", "new")
+
+
 def test_an_ended_job_that_goes_by_itself_after_the_last_report_leaves_nothing():
     world, intent = _world()
     _pod_goes(world, intent)
