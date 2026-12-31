@@ -230,6 +230,15 @@ def resolve_capabilities(
 _ENV_RE = re.compile(r"\$\$\{|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
+def holds_reference(value: Any) -> bool:
+    """Does it, or anything in it, take a value from the environment?"""
+    if isinstance(value, dict):
+        return any(map(holds_reference, value.values()))
+    if isinstance(value, list):
+        return any(map(holds_reference, value))
+    return isinstance(value, str) and any(m.group(1) for m in _ENV_RE.finditer(value))
+
+
 def interpolate_env(
     value: Any, path: str = "", *, environ: Mapping[str, str] | None = None
 ) -> Any:
@@ -349,6 +358,7 @@ def load_profile(
     allowed_hosts: Iterable[str] | str | None = None,
     environ: Mapping[str, str] | None = None,
     source: str | None = None,
+    builtin_plugins_only: bool = False,
 ) -> AgentProfile:
     """
     Load and validate an agent profile YAML file.
@@ -364,6 +374,8 @@ def load_profile(
     `environ`: what ${VAR} references resolve against (None = os.environ).
     `source`: the profile text to load instead of reading `path`; `path`
     still anchors a relative `spec.instructions_file`.
+    `builtin_plugins_only`: leave a native: profile's installed plugins
+    unchecked, for a caller that does not run in the agent's image (miragend).
     """
     path = Path(path)
 
@@ -393,12 +405,18 @@ def load_profile(
 
     # Validate + coerce via Pydantic
     profile = AgentProfile.model_validate(raw)
+    if profile.spec is not None and profile.spec.native is not None:
+        native = profile.spec.native
+        native._written = uninterpolated["spec"]["native"].get("plugins") or {}
+        native._from_env = {
+            name: sorted(key for key, value in given.items() if holds_reference(value))
+            for name, given in native._written.items() if isinstance(given, dict)}
     profile._canonical_sha256 = _written_sha256(uninterpolated, profile, path)
 
     # Eagerly resolve capabilities so we catch unknown names at load time
     # rather than at agent construction time (model tier only — executor
     # profiles carry no capability list; the executor's tools are its own)
-    from miragen.harness import PYDANTIC_AI, profile_harness
+    from miragen.harness import PYDANTIC_AI, check_profile, profile_harness
 
     # PydanticAI capabilities are resolved eagerly to catch unknown names at
     # load time; a gateway harness validates its capabilities when it builds.
@@ -426,4 +444,5 @@ def load_profile(
     check_agent_type(profile, allowed_providers, allowed_hosts=allowed_hosts,
                      uninterpolated=uninterpolated)
 
+    check_profile(profile, path.resolve().parent, builtin_plugins_only=builtin_plugins_only)
     return profile

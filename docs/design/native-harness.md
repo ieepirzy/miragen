@@ -129,7 +129,7 @@ folder in the session, and
 | Event | About | Any kind | `change` | `decide` |
 |---|---|---|---|---|
 | `input.received` | the message, and MiraGen's memory packet | `note` | | |
-| `tool.starting` | the call | | `args` | `deny` |
+| `tool.starting` | the call, and the `defaults` of what it leaves out | | `args` | `deny` |
 | `tool.finished` | the call, its outcome, text and structured content | `note` | `text`, `structured`, `keep`, `discard` | |
 | `step.finished` | the calls of the step, context, tokens, time | `note` | | `stop` |
 | `turn.finishing` | the answer the model wants to give | | | `deny` |
@@ -232,6 +232,16 @@ nobody to read the warning.
 The daemon loads profiles for agents whose image it does not have. It checks
 the built-ins and leaves other names to the agent, which refuses to start if
 one is wrong.
+
+**What is written down of a plugin**: its package with its version, and its settings
+as the profile has them. One that the profile takes from the environment stays
+`${LAB_API_KEY}` there, and the log names it as such. Its value is not recorded, nor
+a hash of it: next to its salt, a weak secret could be guessed from that. So the log
+cannot tell whether such a value has changed.
+
+`register` can be called more than once in a process, for example when a profile is
+only checked. Each time, the plugin's `on_close` functions are called when what it
+registered is no longer needed, also when a later plugin fails to load.
 
 The API has one number, `api = 1`. It changes only when a working plugin would
 break; new optional fields and events do not change it. What we promise is
@@ -449,9 +459,12 @@ versions.
 gets the list. A guard that sees the string would let through what it refuses in
 the list. So the core reads the arguments first, exactly as the tool will. The
 hooks, the approval gate, the log and the tool all get that form, and it is read
-once more after a hook has changed it. What does not fit is refused before anybody
-is asked. An argument the model left out is not in it, so a rule can tell "left
-out" from "given". For a tool of an MCP server the core cannot do this: only the
+once more after each hook that has changed it, before the next one is asked. What
+does not fit is refused before anybody is asked. An argument the model left out is
+not in it, so a rule can tell "left out" from "given". What the tool will use for it
+is in the event's `defaults`, so a guard on `delete(path, recursive=True)` sees that
+`recursive` is on, and so does the person who approves. A default that is made anew
+for each call has no value yet, and is shown as that. For a tool of an MCP server the core cannot do this: only the
 server knows how it reads what it is sent.
 
 **Structured content goes the same way as text.** A tool can give both, and a hook

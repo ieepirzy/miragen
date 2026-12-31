@@ -10,7 +10,8 @@ itself goes through this interface.
 Selection is by model prefix, mirroring the ``claude-code:<model>`` selector
 convention: ``spec.model: grok-build:grok-4.6`` picks the Grok Build
 harness, ``claude-code:sonnet`` the Claude Code harness, ``codex:gpt-5.5`` the
-Codex harness; any other string is a pydantic-ai model string.
+Codex harness, ``native:<provider>:<model>`` miragen's own
+(docs/design/native-harness.md); any other string is a pydantic-ai model string.
 
 (The retired executor tier, one-off worker jobs with a workspace, diff
 harvest and resumable threads, never went through here.)
@@ -35,6 +36,7 @@ HARNESS_PREFIXES: dict[str, str] = {
     "grok-build:": "grok-build",
     "claude-code:": "claude-code",
     "codex:": "codex",
+    "native:": "native",
 }
 
 
