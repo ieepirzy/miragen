@@ -7,13 +7,15 @@ import os
 import shutil
 import signal
 import tarfile
+import tracemalloc
 from pathlib import Path
 
 import pytest
 
-from miragen.daemon.core import ArchiveInvalid, InstanceMoving, LifecycleCore
+from miragen.daemon.agent_volume import AgentVolume
+from miragen.daemon.core import UNCHECKED, ArchiveInvalid, InstanceMoving, LifecycleCore
 from miragen.migration import copies, disk, gate
-from miragen.migration.errors import HandedOver, NotHere
+from miragen.migration.errors import CannotCarry, HandedOver, NotHere, Unclear
 from miragen.migration.volume import Volume
 
 from ..test_daemon_agents_host import _core, _yaml
@@ -30,6 +32,10 @@ def core(tmp_path) -> LifecycleCore:
 
 def _volume(core: LifecycleCore, agent: str = "alpha") -> Volume:
     return Volume(core.agents_dir / agent / "histories")
+
+
+def _records(core: LifecycleCore) -> dict[str, bytes]:
+    return copies.records_for_a_copy(AgentVolume(core.agents_dir / "alpha"))
 
 
 def _talked(volume: Volume, instance: str, what: str = "[]") -> Path:
@@ -169,11 +175,11 @@ def test_what_goes_along_is_what_was_looked_at(core, monkeypatch):
         return judge(volume, instance, record_)
 
     monkeypatch.setattr(gate, "judge", judging)
-    [found] = copies.records_for_a_copy(volume.histories).values()
+    [found] = _records(core).values()
     assert json.loads(found) == json.loads(away.model_dump_json()) and reads == ["alpha"]
 
 
-@pytest.mark.parametrize("what", ["histories", ".migration", "records", "kept"])
+@pytest.mark.parametrize("what", ["histories", ".migration", "records", "kept", "locks", "carried"])
 @pytest.mark.parametrize("leads", ["to a neighbour", "to nowhere"])
 def test_the_daemon_follows_no_link_of_an_agent(core, tmp_path, what, leads):
     neighbour = Volume(tmp_path / "elsewhere")
@@ -190,6 +196,62 @@ def test_the_daemon_follows_no_link_of_an_agent(core, tmp_path, what, leads):
     assert "gone" not in str(told.value) and not list(core.exports_dir.iterdir())
 
 
+@pytest.mark.parametrize("what", ["histories", ".migration", "records", "the record"])
+@pytest.mark.parametrize("known_there", [True, False])
+def test_the_daemon_follows_no_link_that_comes_between_two_looks(core, tmp_path, monkeypatch, what, known_there):
+    """At every single call that looks at something, for one that watches it. Where the link
+    leads there can be another record of it, or none, as if it had never moved."""
+    volume, neighbour = _volume(core), Volume(tmp_path / "elsewhere")
+    own = volume.write(record("handed_over", "gone"))
+    if known_there:
+        neighbour.write(record("handed_over", "gone", uid="7" * 32))
+    neighbour.write(record("handed_over", "theirs"))
+    path, link = {"histories": (volume.histories, neighbour.histories), ".migration": (volume.root, neighbour.root),
+                  "records": (volume.root / "records", neighbour.root / "records"),
+                  "the record": (volume._record("gone"), neighbour._record("gone" if known_there else "theirs"))}[what]
+    aside, calls, swap_at = tmp_path / "aside", 0, 0
+    real = {name: getattr(os, name) for name in ("open", "listdir", "lstat")}
+
+    def before(name):
+        def call(*args, **more):
+            nonlocal calls
+            calls += 1
+            if calls == swap_at:
+                path.rename(aside)
+                path.symlink_to(link)
+            return real[name](*args, **more)
+        return call
+
+    for name in real:
+        monkeypatch.setattr(os, name, before(name))
+    refused = 0
+    while calls >= swap_at:  # until it is over before the swap
+        calls, swap_at = 0, swap_at + 1
+        try:
+            assert [json.loads(found) for found in _records(core).values()] == [json.loads(own.model_dump_json())]
+        except CannotCarry as told:
+            assert "theirs" not in str(told)
+            refused += 1
+        if aside.exists():
+            path.unlink()
+            aside.rename(path)
+    assert refused > 3 and swap_at > 10
+
+
+@pytest.mark.parametrize("who", ["the agent", "the daemon"])
+def test_a_record_that_is_too_large_is_not_read_to_its_end(core, who):
+    volume = _volume(core)
+    disk.write(volume._record("alpha"), b"{")
+    os.truncate(volume._record("alpha"), 64 << 20)
+    tracemalloc.start()
+    try:
+        with pytest.raises((Unclear, CannotCarry), match="it is larger than 1048576 bytes"):
+            volume.read("alpha") if who == "the agent" else _records(core)
+        assert tracemalloc.get_traced_memory()[1] < 8 << 20
+    finally:
+        tracemalloc.stop()
+
+
 def test_what_is_kept_in_memory_has_a_limit(core, monkeypatch):
     volume, reads = _volume(core), []
     size = len(volume.write(record("handed_over", "a0")).model_dump_json(indent=1))
@@ -198,7 +260,7 @@ def test_what_is_kept_in_memory_has_a_limit(core, monkeypatch):
     read = Volume.read
     monkeypatch.setattr(Volume, "read", lambda self, instance: (reads.append(instance), read(self, instance))[1])
     monkeypatch.setattr(copies, "_MOST", size * 21)
-    assert len(copies.records_for_a_copy(volume.histories)) == 20
+    assert len(_records(core)) == 20
     reads.clear()
     monkeypatch.setattr(copies, "_MOST", size * 3)
     with pytest.raises(InstanceMoving, match="are larger than 0 MiB together"):
@@ -221,17 +283,18 @@ def test_it_stops_at_a_few_that_are_in_the_way(core, monkeypatch):
 def test_when_the_agent_is_another_user_the_answer_does_not_say_to_change_the_owner(core, monkeypatch, what):
     volume = _volume(core)
     volume.write(record("handed_over", "gone"))
-    closed, real, listed = volume._record("gone"), os.open, os.listdir
+    closed, real = volume._record("gone"), os.open
 
-    def may_not(path):
-        if Path(path) == (closed if what == "the record" else closed.parent):
+    def opened(path, *args, **more):
+        if Path(path).name == (closed if what == "the record" else closed.parent).name:
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real(path, *args, **more)
 
-    monkeypatch.setattr(os, "open", lambda path, *args, **more: (may_not(path), real(path, *args, **more))[1])
-    monkeypatch.setattr(os, "listdir", lambda path=".": (may_not(path) if isinstance(path, Path) else None, listed(path))[1])
-    with pytest.raises(InstanceMoving, match="to change the owner would stop the agent") as told:
+    monkeypatch.setattr(os, "open", opened)
+    with pytest.raises(InstanceMoving, match="finish or roll back the move and export again") as told:
         core.export_agent("alpha")
-    assert "has to belong to" not in str(told.value) and str(closed.parent) in str(told.value)
+    assert "Do not change the owner" in str(told.value) and "has to belong to" not in str(told.value)
+    assert str(closed.parent) in str(told.value)
 
 
 def _archive(core: LifecycleCore, fill) -> str:
@@ -295,6 +358,24 @@ def test_an_instance_that_ran_here_is_a_new_one_in_the_copy_from_an_older_archiv
     copy = _volume(core, "copy")
     assert copy.known() == ["gone"] and copy.read("alpha") is None
     gate.enter(copy, "alpha")()
+
+
+def test_an_older_archive_of_a_volume_where_moves_are_over_is_taken(core):
+    """What it has besides the records is about the original, and a copy is another runtime."""
+    def fill(volume):
+        volume.write(record("handed_over", "gone"))
+        for path in ("runtime-id", "receipts/alpha/1.json", "carried/alpha.json", "seen/alpha/x/history.json"):
+            disk.write(volume.root / path, b"{}")
+        _talked(volume, "alpha")
+
+    core.import_agent("copy", _archive(core, fill), start=False)
+    copy = _volume(core, "copy")
+    assert [path.name for path in copy.root.iterdir()] == ["records"] and copy.known() == ["gone"]
+
+
+def test_an_archive_does_not_have_the_name_in_it_that_it_had_until_it_was_checked(core):
+    archive = Path(core.export_agent("alpha")["archive_path"])
+    assert UNCHECKED.encode() not in archive.read_bytes()[:200]
 
 
 def test_the_agent_itself_can_have_a_link_for_its_histories(tmp_path):

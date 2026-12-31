@@ -303,7 +303,9 @@ never guarded and advertises `capabilities` for version-skew detection):
   `GET/PATCH/DELETE /agents/{name}/tools/{tool}`
 - **Files** — `GET/PUT/PATCH /agents/{name}/files`
 - **Transfer** — `POST /agents/{name}/export`, `POST /agents/import` (not while
-  one of the agent's instances is being moved to another runtime)
+  one of the agent's instances is being moved to another runtime). If miragend is
+  killed during an export, a hidden `exports/.<agent>-….unchecked` with the agent's
+  files stays behind; nothing removes it
 - **Validation** — `POST /validate` (in-process `load_profile`, the same code
   path `miragen validate` runs)
 - **Schedules** — `POST/GET /schedules`, `DELETE /schedules/{job_id}`

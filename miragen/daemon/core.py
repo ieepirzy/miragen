@@ -44,6 +44,7 @@ from miragen.daemon.spawn.base import (
     SpawnUnitNotFound,
 )
 from miragen.daemon import safe_fs
+from miragen.daemon.agent_volume import AgentVolume
 from miragen.daemon.audit import AuditLog, NullAuditLog, audit_log_from_env, names
 from miragen.daemon.spawn.docker_compose import (
     DEFAULT_AGENT_NETWORK,
@@ -1918,7 +1919,8 @@ class LifecycleCore:
                     continue
                 members.append((fp, f"{agent}/{rel.as_posix()}"))
 
-        with tarfile.open(archive_path, "w:gz") as tar:
+        # The name is also in the file, where some tools show it.
+        with open(archive_path, "wb") as file, tarfile.open(f"{agent}.tar.gz", "w:gz", fileobj=file) as tar:
             for fp, arcname in members:
                 # Opened again through safe_fs, on the fd that is archived:
                 # a file swapped for a link (or hard-linked) after the walk
@@ -1964,9 +1966,8 @@ class LifecycleCore:
 
     def _moved_away(self, agent: str) -> dict[str, bytes]:
         """The records that a copy of the agent needs. Refuses while an instance moves."""
-        histories = self._agent_dir(agent) / Path(MIGRATION_DIR).parent
         try:
-            return records_for_a_copy(histories)
+            return records_for_a_copy(AgentVolume(self._agent_dir(agent)))
         except CannotCarry as exc:
             raise InstanceMoving(f"agent '{agent}' cannot be exported now: {exc}") from exc
 
