@@ -3058,8 +3058,9 @@ class ApprovalListResponse(BaseModel):
 class ResolveApprovalResponse(BaseModel):
     resolved: bool
     # approval_delivery: async only — what happened: executed (bool), ok,
-    # result_text (truncated), approved/expired/reason, tool_name, tool_args,
-    # run_id, instance. None for blocking approvals (the waiting turn goes on).
+    # outcome ("unknown": the call may have run), result_text (truncated),
+    # approved/expired/reason, tool_name, tool_args, run_id, instance. None for
+    # blocking approvals (the waiting turn goes on).
     outcome: Optional[dict] = None
 
 

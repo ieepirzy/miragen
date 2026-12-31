@@ -932,14 +932,15 @@ class ToolGateway:
                 result = await self._execute(kind, target, raw, frozen, run_id, instance)
             except Exception as exc:
                 logger.warning("gateway: approved %s failed: %s", name, exc)
-                not_run = isinstance(exc, UpstreamCallError) and exc.how == "not_run"
-                return {"executed": not not_run, "ok": False, "run_id": run_id,
+                how = exc.how if isinstance(exc, UpstreamCallError) else "failed"
+                return {"executed": how != "not_run", "ok": False, "run_id": run_id,
+                        "outcome": "unknown" if how == "unknown" else None,  # as in a run's record
                         "instance": instance, "result_text": _failure(exc)}
             text = "".join(c.text for c in result.content if isinstance(c, types.TextContent))
             if not text and result.structuredContent is not None:
                 text = json.dumps(result.structuredContent, default=str)
             return {"executed": True, "ok": not result.isError, "run_id": run_id,
-                    "instance": instance, "approver_note": response.prompt,
+                    "outcome": None, "instance": instance, "approver_note": response.prompt,
                     "result_text": text[:_OUTCOME_MAX], "truncated": len(text) > _OUTCOME_MAX}
 
         get_broker().submit_async(request, self.profile.approval_timeout_s, execute,
