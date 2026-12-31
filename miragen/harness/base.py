@@ -30,6 +30,9 @@ from miragen.models import RunUsage, ToolCallRecord, mirarun_env
 PYDANTIC_AI = "pydantic-ai"
 # Reasoning-effort levels a turn may ask for (TurnRequest.effort).
 Effort = Literal["low", "medium", "high", "xhigh"]
+# How the id of a run begins that is a harness's own work between two turns, with the name
+# of the instance. The run store never has it.
+MAINTENANCE = "maintenance-"
 # Harness model prefixes. The part after the colon is the harness's own model
 # id (may be empty: "use the harness default").
 HARNESS_PREFIXES: dict[str, str] = {

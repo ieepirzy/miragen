@@ -69,7 +69,7 @@ class _Model(BaseModel):
 class Holder(_Model):
     """A runtime that owned the instance, and from which epoch on."""
 
-    runtime_id: str
+    runtime_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     epoch: int
 
 
@@ -106,7 +106,7 @@ class Manifest(_Model):
     migration_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     created_at: AwareDatetime
     instance: Identity
-    source_runtime_id: str
+    source_runtime_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     source: Runtime
     grant_key: str = Field(pattern=_HEX64)  # Ed25519, public
     requirements: Requirements

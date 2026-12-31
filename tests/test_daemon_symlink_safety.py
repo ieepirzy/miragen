@@ -2,6 +2,7 @@
 (review round 2, B1), and never writes through one."""
 
 import os
+import stat
 
 import pytest
 import yaml
@@ -213,3 +214,16 @@ def test_export_archives_the_checked_fd_even_if_the_name_is_swapped(setup, monke
             if member.isfile():
                 assert SECRET.encode() not in tar.extractfile(member).read()
     assert "notes.txt" not in result["included"]
+
+
+def test_a_directory_and_what_a_name_is_are_looked_at_without_following_a_link(setup):
+    _, workspace, secret = setup
+    (workspace / "adir").mkdir()
+    (workspace / "adir/file").write_text("plain")
+    (workspace / "link").symlink_to(secret.parent)
+    assert safe_fs.entries(workspace, "adir") == ["file"]
+    assert stat.S_ISREG(safe_fs.kind(workspace, "adir/file")) and stat.S_ISLNK(safe_fs.kind(workspace, "link"))
+    with pytest.raises(safe_fs.UnsafeAgentPath):
+        safe_fs.entries(workspace, "link")
+    with pytest.raises(safe_fs.UnsafeAgentPath):
+        safe_fs.kind(workspace, f"link/{secret.name}")

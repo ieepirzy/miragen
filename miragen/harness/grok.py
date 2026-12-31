@@ -52,7 +52,7 @@ from grok_build_client import AcpRequestError, AcpSession, resolve_grok_bin
 
 from miragen.harness.grok_hermetic import hermetic_home_dir, write_hermetic_home
 from miragen.harness.base import (
-    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, cuttable,
+    MAINTENANCE, HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, cuttable,
     parse_harness_model,
     turn_timed_out, usage_so_far,
 )
@@ -1391,7 +1391,7 @@ class GrokHarness(MiraRunEnv):
                               reason=decision.reason, error=str(exc)[:300])
             await self._update_instance(instance, rotation_pending=False)
             return
-        run_id = f"maintenance-{os.urandom(6).hex()}"
+        run_id = f"{MAINTENANCE}{os.urandom(6).hex()}"
         try:
             async with agent.lock:
                 agent.last_used = time.monotonic()

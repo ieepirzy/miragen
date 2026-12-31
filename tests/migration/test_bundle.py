@@ -28,7 +28,7 @@ def manifest(parts: dict[str, bytes], **changes) -> bytes:
         "format": b.BUNDLE_FORMAT, "purpose": "move", "tier": "instance-state",
         "migration_id": "a" * 32, "created_at": datetime(2026, 1, 1, tzinfo=UTC),
         "instance": {"name": "default", "uid": "b" * 32, "epoch": 2, "holders": []},
-        "source_runtime_id": "here", "source": this_runtime(), "grant_key": "c" * 64,
+        "source_runtime_id": "d" * 32, "source": this_runtime(), "grant_key": "c" * 64,
         "requirements": Requirements(harness="h", format="f", model=None, compared={}, noted={},
                                      own_triggers=0, tools={}, approval_handler="", bindings=[],
                                      filled_in={}, run_fields=[]),

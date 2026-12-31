@@ -15,6 +15,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from miragen.daemon.spoke.redact import scrub
 from miragen.migration import disk, gate
@@ -29,7 +30,7 @@ from miragen.migration.errors import (
     Waits,
 )
 from miragen.migration.grants import Grant, Receipt, Signed, new_key, sign, verified
-from miragen.migration.volume import Record, Volume
+from miragen.migration.volume import Arrival, Record, Volume
 
 from .moves import IMPORT, MOVE, OTHER_RUNTIME, STATES, UID, record
 
@@ -118,16 +119,64 @@ def test_only_one_user_reads_the_files_and_everybody_sees_their_names(volume):
         "kept/alpha/history.json": "0o600", "locks": "0o755", "locks/beta.lock": "0o644"}
 
 
+@pytest.mark.parametrize("umask", [0, 0o022, 0o077])
+@pytest.mark.parametrize("state", STATES)
+def test_a_record_is_readable_for_others_exactly_when_no_key_is_in_it(volume, monkeypatch, state, umask):
+    """Also over one that a crash left behind with other rights, which somebody has open.
+    And at no moment before, since whoever has opened it then can go on reading."""
+    made = record(state, previous=record("handed_over") if state in ("importing", "prepared") else None)
+    keys = [key for part in (made.move, made.arrival) if part is not None
+            for name in ("private_key", "receipt_key") if (key := getattr(part, name, None))]
+    left = volume.root / "records/.alpha.json.new"
+    disk.make(left.parent)
+    left.write_text("")
+    left.chmod(0o666)
+    change, first = os.fchmod, []
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: (first.append(os.fstat(fd).st_mode & 0o777), change(fd, mode)))
+    with open(left) as before:
+        old = os.umask(umask)
+        try:
+            volume.write(made)
+        finally:
+            os.umask(old)
+        assert before.read() == ""
+    path = volume.root / "records/alpha.json"
+    assert first == [0o600]
+    assert len(keys) == (state in ("suspended", "importing", "prepared"))
+    assert all(key in path.read_text() for key in keys)
+    assert path.stat().st_mode & 0o777 == (0o600 if keys else 0o644) and not left.exists()
+
+
+def test_a_file_that_somebody_has_put_there_meanwhile_is_not_written_to(volume, monkeypatch):
+    left = volume.root / "records/.alpha.json.new"
+    disk.make(left.parent)
+    left.write_text("")
+    monkeypatch.setattr(os, "unlink", lambda *_: None)
+    with pytest.raises(FileExistsError):
+        volume.write(record("suspended"))
+    assert left.read_text() == ""
+
+
+def test_every_name_of_a_runtime_that_a_record_takes_is_a_short_one():
+    """Or a record could be written that is too large to be read."""
+    made = record("importing")
+    for wrong in ("x" * 32, "a" * 33, ""):
+        with pytest.raises(ValidationError):
+            Holder(runtime_id=wrong, epoch=1)
+        with pytest.raises(ValidationError):
+            Arrival(**{**dict(made.arrival), "source_runtime_id": wrong})
+
+
 def test_nothing_is_written_through_a_link(volume, tmp_path):
     mine = tmp_path / "mine"
     mine.write_text("mine")
     disk.make(volume.root / "records")
     (volume.root / "records/.alpha.json.new").symlink_to(mine)
-    with pytest.raises(OSError):
-        volume.write(record("active"))
+    volume.write(record("active"))
     (volume.root / "locks").mkdir()
     volume.lock_path("alpha").symlink_to(tmp_path / "nothing")
-    assert runs(volume)  # without a lock
+    with pytest.raises(Unclear, match="its lock cannot be taken"):
+        gate.enter(volume, "alpha")
     assert mine.read_text() == "mine" and not (tmp_path / "nothing").exists()
 
 
@@ -323,7 +372,7 @@ def test_a_volume_that_nobody_can_look_into_stops_nothing(volume, monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["file", "link", "link to nowhere"])
-@pytest.mark.parametrize("what", ["", "records", "stray", "kept", "incoming"])
+@pytest.mark.parametrize("what", ["", "records", "stray", "kept", "incoming", "locks", "carried"])
 def test_what_is_there_in_place_of_a_directory_is_not_the_same_as_nothing(volume, tmp_path, what, kind):
     path = volume.root / what
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -337,6 +386,7 @@ def test_what_is_there_in_place_of_a_directory_is_not_the_same_as_nothing(volume
     with pytest.raises(Unclear, match=f"{path} is a {kind.split()[0]} and not a directory") as told:
         gate.enter(volume, "alpha")
     assert "If none has, move it away" in str(told.value) and not volume.nothing_moved()
+    assert not (tmp_path / "alpha.lock").exists() and not (tmp_path / "locks").exists()  # where the link leads
     path.rename(tmp_path / "away")
     assert runs(volume) and volume.nothing_moved()
 
@@ -352,25 +402,26 @@ def test_without_a_volume_there_was_no_move(tmp_path, make):
 # ── What nobody can account for, and the way out that the answer names ────────
 
 
-HISTORY_, RUNS_ = "history.json", "runs.json"
-LEFT = [(), (HISTORY_, RUNS_), (HISTORY_,), (RUNS_,)]
+HISTORY_, SAVES_, RUNS_ = "history.json", "runs.jsonl", "runs.json"
+LEFT = [(), (HISTORY_, SAVES_, RUNS_), (HISTORY_,), (RUNS_,)]
 
 
 def _leave(volume: Volume, instance: str = "alpha", *, ages=("place", "incoming", "kept"), place=False, **left) -> str | None:
-    """What a move can leave without a record. A conversation says how new it is. Returns
-    the newest one."""
+    """What a move can leave without a record. A conversation says how many turns it has,
+    and what its runs saved says of which one it is. Returns the right one."""
     volume.histories.mkdir(exist_ok=True)
     there = {}
     for name, files in left.items():
         for file in files:
             path = volume.root / name / instance / file
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(f"{ages.index(name)} {name}" if name in ages and file == HISTORY_ else "[]")
+            path.write_text(f"{ages.index(name)} {name}" if name in ages and file != RUNS_ else "[]")
             if name in ages and file == HISTORY_:
                 there[ages.index(name)] = path.read_text()
     if place:
         there[ages.index("place")] = f"{ages.index('place')} place"
-        (volume.histories / f"{instance}.json").write_text(there[ages.index("place")])
+        for end in (".json", ".runs.jsonl"):
+            (volume.histories / f"{instance}{end}").write_text(there[ages.index("place")])
     return there[max(there)] if there else None
 
 
@@ -383,26 +434,38 @@ def _answer(volume: Volume, instance: str = "alpha") -> str | None:
 
 def _steps(said: str, volume: Volume, outside: Path):
     """What a person does who takes the answer word for word: each step moves one file.
-    Which conversation is the newest is the one thing that the answer leaves to them."""
-    _, _, todo = said.partition(f"in {volume.histories}, where <name> is 'alpha'. Delete nothing, put what has "
+    Which conversation is the right one is the one thing that the answer leaves to them."""
+    _, _, todo = said.partition(f"in {volume.histories}, where <name> is its name. Delete nothing, put what has "
                                 "to go outside of it. ")
     todo = todo.replace("<name>", "alpha")
 
     def away(path: Path) -> None:
         path.rename(outside / f"{len(list(outside.iterdir()))}.{path.name}")
 
-    if named := re.search(r"Look which is the newest: (.+?)\. (If that is not the first, the first has to go, and "
-                          r"the newest comes to its place|Move that one to (\S+)\.json)\.? ", todo):
+    place, saved = volume.histories / "alpha.json", volume.histories / "alpha.runs.jsonl"
+    together = ("With each conversation goes, before it, what its runs saved: alpha.runs.jsonl, or the runs.jsonl "
+                "beside it. ") in todo
+
+    def comes(history: Path):
+        if together and history.with_name(SAVES_).exists():
+            yield history.with_name(SAVES_).rename(saved)
+        yield history.rename(place)
+
+    if named := re.search(r"Look which one also has the earlier turns: (.+?)\. The newest may not, and dates can "
+                          r"mislead\. (If it is not the first, the first has to go and it takes its place"
+                          r"|Move it to alpha\.json)\. ", todo):
         all_ = [volume.histories / path for path in named[1].split(", ")]
-        newest = max(all_, key=lambda path: path.read_text())
-        there = volume.histories / f"{named[3]}.json" if named[3] else all_[0]
-        if newest != there:
-            if not named[3]:
-                yield away(there)
-            yield newest.rename(there)
-    elif named := re.search(r"Move (\S+) to (\S+)\. ", todo):
-        yield (volume.histories / named[1]).rename(volume.histories / named[2])
-    for place in re.search(r"ll that is still in (.+) has to go", todo)[1].split(", "):
+        right = max(all_, key=lambda path: path.read_text())
+        if right != place:
+            if named[2].startswith("If"):
+                assert all_[0] == place
+                if together and saved.exists():
+                    yield away(saved)
+                yield away(place)
+            yield from comes(right)
+    elif named := re.search(r"Move (\S+) to alpha\.json\. ", todo):
+        yield from comes(volume.histories / named[1])
+    for place in re.search(r"ll still in (.+) has to go", todo)[1].split(", "):
         for path in sorted((volume.histories / place).iterdir()):
             yield away(path)
 
@@ -416,17 +479,24 @@ def test_without_its_record_it_runs_as_the_answer_says_if_no_runtime_has_it(tmp_
             continue
         volume, outside = Volume(tmp_path / f"{number}/histories"), tmp_path / f"{number}/outside"
         outside.mkdir(parents=True)
-        newest = _leave(volume, ages=ages, place=place, incoming=incoming, kept=kept, stray=stray)
-        before = len(incoming) + len(kept) + len(stray) + place
+        right = _leave(volume, ages=ages, place=place, incoming=incoming, kept=kept, stray=stray)
+        before = len(incoming) + len(kept) + len(stray) + 2 * place
         while said := _answer(volume):
             assert "the record of who may run it is gone" in said
-            assert ("it will begin an empty one" in said) == (newest is None)
+            assert ("it will begin an empty one" in said) == (right is None)
             for _ in _steps(said, volume, outside):
                 if reads != "once":
                     break
-        there = volume.histories / "alpha.json"
-        assert (there.read_text() if there.exists() else None) == newest
-        assert len(list(outside.iterdir())) + there.exists() == before  # nothing is lost
+            else:
+                assert _answer(volume) is None  # it named everything
+        assert _in_place(volume) in ([right, right], [right, None])
+        assert len(list(outside.iterdir())) + 2 - _in_place(volume).count(None) == before  # nothing is lost
+
+
+def _in_place(volume: Volume) -> list[str | None]:
+    """The conversation, and what its runs saved."""
+    return [path.read_text() if path.exists() else None
+            for path in (volume.histories / "alpha.json", volume.histories / "alpha.runs.jsonl")]
 
 
 @pytest.mark.parametrize("left", [
@@ -444,7 +514,7 @@ def test_without_its_record_it_stays_refused_if_another_runtime_has_it(volume, l
 @pytest.mark.parametrize("files, place", itertools.product(LEFT[1:], [False, True]))
 def test_what_should_have_come_out_of_incoming_refuses(volume, tmp_path, files, place):
     """What it left behind when it went away, before it came back, is not in question."""
-    newest = _leave(volume, incoming=files, place=place)
+    right = _leave(volume, incoming=files, place=place)
     _leave(volume, kept=LEFT[1])
     volume.write(record("active"))
     outside = tmp_path / "outside"
@@ -452,9 +522,8 @@ def test_what_should_have_come_out_of_incoming_refuses(volume, tmp_path, files, 
     said = _answer(volume)
     assert "its record says that it has started here" in said and "kept" not in said
     list(_steps(said, volume, outside))
-    assert runs(volume) and len(list((volume.root / "kept/alpha").iterdir())) == 2
-    there = volume.histories / "alpha.json"
-    assert (there.read_text() if there.exists() else None) == newest
+    assert runs(volume) and len(list((volume.root / "kept/alpha").iterdir())) == 3
+    assert _in_place(volume) in ([right, right], [right, None])
 
 
 def _one_of_each(volume: Volume, name: str) -> list[str]:
@@ -635,9 +704,10 @@ def _deleted_before_it_is_locked(monkeypatch, path: Path, *, times: int) -> list
 
 
 @pytest.mark.parametrize("first", ["work", "a step"])
-def test_a_lock_is_one_on_the_file_that_everybody_sees(volume, monkeypatch, first):
+@pytest.mark.parametrize("times", [2, 19])
+def test_a_lock_is_one_on_the_file_that_everybody_sees(volume, monkeypatch, first, times):
     assert runs(volume)
-    deleted = _deleted_before_it_is_locked(monkeypatch, volume.lock_path("alpha"), times=2)
+    deleted = _deleted_before_it_is_locked(monkeypatch, volume.lock_path("alpha"), times=times)
     if first == "work":
         leave = gate.enter(volume, "alpha")
         assert not _may_move(volume)
@@ -647,7 +717,7 @@ def test_a_lock_is_one_on_the_file_that_everybody_sees(volume, monkeypatch, firs
         with volume.exclusive("alpha"), pytest.raises(NotHere, match="is being moved"):
             gate.enter(volume, "alpha")
         assert runs(volume)
-    assert len(deleted) == 2
+    assert len(deleted) == times
 
 
 def test_where_no_lock_file_stays_there_is_no_lock(volume, monkeypatch):
@@ -656,13 +726,14 @@ def test_where_no_lock_file_stays_there_is_no_lock(volume, monkeypatch):
     before = len(os.listdir("/proc/self/fd"))
     _deleted_before_it_is_locked(monkeypatch, volume.lock_path("alpha"), times=99)
     assert runs(volume) and not volume.nothing_moved()
-    with pytest.raises(CannotCarry, match="cannot be locked: Stale file handle"), volume.exclusive("alpha"):
+    with pytest.raises(CannotCarry, match="cannot be locked: it is deleted again"), volume.exclusive("alpha"):
         pass
     monkeypatch.undo()
     assert runs(volume, "beta")
     _deleted_before_it_is_locked(monkeypatch, volume.lock_path("beta"), times=99)
-    with pytest.raises(Unclear, match="its lock cannot be taken .Stale file handle"):
+    with pytest.raises(NotHere, match="its lock cannot be taken .it is deleted again and again.+Try again") as told:
         gate.enter(volume, "beta")
+    assert told.value.code == "instance_suspended"  # 503: it can pass by itself
     assert len(os.listdir("/proc/self/fd")) == before
 
 

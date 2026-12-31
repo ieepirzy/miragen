@@ -213,7 +213,7 @@ original may not run:
   lists `.migration` under `skipped`, with the reason. All these records together may have
   16 MiB, since the agent can write as many as it likes.
 - **In the middle of a move, or unclear:** there is no export. The answer (409,
-  `instance_moving`) names each instance and what it waits for.
+  `instance_moving`) names the instances, five at most, and what each waits for.
 - **Runs here:** no record goes along. In the copy it is another instance, which has never
   moved.
 
@@ -222,18 +222,22 @@ if there is one. That includes `histories/` itself, also of an agent that has ne
 Before, such an archive was made without any conversation, and nothing said so. It is the
 same when miragend may not look into `histories/`.
 
-**miragend and the agent can be two users.** Records are for the agent's user only, and
-nobody has to change that. After a move such an agent can be exported only by a miragend
-that runs as the agent's user or as root, and the answer says so.
+The agent can swap a directory for a link between two looks. So miragend reads all of this
+through `safe_fs`, which opens one directory after the other and follows no link.
+
+**miragend and the agent can be two users.** The records that an export needs can be read
+by everybody. Those with a key in them cannot, and there is no export then anyway.
 
 An archive gets its name when all of this has been checked a second time, after it was
-written. If the export ends before that, there is at most a hidden file that no import
-takes.
+written. If miragend is killed before that, a hidden file `.<agent>-<id>.unchecked` stays
+in `exports/`. No import takes it, and **nothing ever removes it**: it has the agent's
+files in it, so delete it when no export is running.
 
-`import_agent` takes records of the first kind, leaves out those of instances that ran
-where the archive was made, and refuses an archive with anything else in `.migration`. An
-older miragend packs all of `.migration` and takes any of it, so **miragend is updated
-before the agents**.
+`import_agent` takes records of the first kind. It leaves out those of instances that ran
+where the archive was made, and what only says something about the original: its runtime
+id, receipts, carried run records, locks. It refuses an archive with a conversation in
+`.migration`, or with an instance in the middle of a move. An older miragend packs all of
+`.migration` and takes any of it, so **miragend is updated before the agents**.
 
 ### Redaction
 
@@ -296,6 +300,12 @@ Each runtime keeps one record per instance, next to the conversation it guards
 - **epoch**: a number that only goes up. The holder of the highest epoch is the
   owner.
 - **state**: see below. No record means "active here, never moved".
+
+**A record with a private key in it** (`suspended`, `importing`, `prepared`) **is for the
+agent's user alone. `active` and `handed_over` can be read by everybody**, like the
+conversations beside them: miragend can be another user, and has to see that an instance
+has moved. A record that loses its key is written as a new file and renamed into place, so
+no file with a key in it is readable for others at any moment.
 
 Every way to start work for an instance goes through one function, `enter` in
 `miragen/migration/gate.py`: turns, launches, schedules, rotating and deleting an
@@ -373,13 +383,13 @@ schedule, which has no caller. The ways out:
 | has arrived here and may not run yet | `importing`, `prepared` | activate it with the source's grant, or discard it |
 | has moved to runtime X | `handed_over` | use it there. If X is lost for good, copy the conversation out under a new name; the answer has the path. That is a fork, with an identity of its own |
 | the record is damaged | it is, or a newer version wrote it | run that version again. If it is not that, find out where the instance is, and only if it is nowhere else, move the file away: then it runs here |
-| the record is gone, and it has moved before | somebody deleted it, or restored half a backup | find out where it is. **If another runtime has it, or may have it, leave everything as it is**: what lies in `.migration/` is all that still stops it here. If no runtime has it, do what the answer says next. It names each place where a conversation of it lies now, and the person looks which is the newest. That one goes to its place, and everything else out of `histories/`. Nothing is deleted. The answer is made from what is there, so it stays right when it is read again after each step |
+| the record is gone, and it has moved before | somebody deleted it, or restored half a backup | find out where it is. **If another runtime has it, or may have it, leave everything as it is**: what lies in `.migration/` is all that still stops it here. If no runtime has it, do what the answer says next. It names each place where a conversation of it lies now, and the person looks which is the right one: it also has the earlier turns. The newest can be a short one that an older version began, and an import writes the file anew, so dates can mislead. The right one goes to its place, with what its runs saved (`runs.jsonl`), and everything else out of `histories/`. Nothing is deleted. The answer is made from what is there, so it stays right when it is read again after each step |
 | its record says that it has started here, and something is still in `incoming/` | half a backup, or somebody moved files | the same, for these two places |
 | an older version began another conversation | miragen was rolled back in between | look at it, and move it out of `stray/` |
 | miragen cannot see if it may | the disk, or files of another user after a restore | repair that and delete nothing. An instance that never moved runs meanwhile. Only if `.migration/` itself cannot be looked into does nothing here run, since nobody can tell which ones those are |
-| a link or a file is where `.migration/` or a directory in it belongs | it is not from miragen | nothing here runs, since nobody can tell what has moved. Find out what it is. If an instance here has ever moved, the directory has to come back. If not, move it away |
-| the record of the run is gone (an approved call) | the store keeps only so many runs (200, if nothing else is set), and only the record says for sure which instance asked | deny it and start the run again. Where nothing has ever moved, the call runs as before |
-| its lock cannot be taken | it has moved before, and the volume is read-only, full or without locks now | repair the volume |
+| a link or a file is where `.migration/` or one of its directories belongs, `locks/` and `carried/` too | it is not from miragen | nothing here runs, since nobody can tell what has moved. Find out what it is. If an instance here has ever moved, the directory has to come back. If not, move it away |
+| the record of the run is gone (an approved call) | the store keeps only so many runs (200, if nothing else is set), and only the record says for sure which instance asked. What Codex and Grok Build do between two turns has no record and names the instance itself | deny it and start the run again. Where nothing has ever moved, the call runs as before |
+| its lock cannot be taken | it has moved before, and the volume is read-only, full or without locks now | repair the volume. If the answer is a 503, try again: the lock file is deleted at every try, or there is no free file descriptor |
 
 **A record counts only if all of it is there and fits**: each state has all of its own
 parts and none of another, the acceptance and the grant are about this instance, this

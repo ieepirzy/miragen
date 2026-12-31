@@ -6,8 +6,8 @@ the record goes along. One in the middle of a move waits for something that a co
 gets, so there is no copy until that is over. One that runs here needs no record in the
 copy: there it is another instance, which has never moved.
 
-The agent can write to all of this. So this looks for links before it reads, and what it
-keeps in memory has a limit.
+The agent can write to all of this at any time. So miragend looks at it with
+`miragen/daemon/agent_volume.py`, and what it keeps in memory has a limit.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from contextlib import suppress
 from pathlib import Path
 
 from miragen.migration import gate
@@ -24,15 +25,16 @@ from miragen.models import INSTANCE_NAME_PATTERN
 
 _MOST = 16 * 1024 * 1024  # some thousand records
 _NAMED = 5
+_OF_THE_ORIGINAL = ("locks", "receipts", "carried", "seen")
 
 
-def records_for_a_copy(histories: Path) -> dict[str, bytes]:
+def records_for_a_copy(volume: Volume) -> dict[str, bytes]:
     """By instance, of those that have moved away. CannotCarry names others that may not
     run, and what they wait for."""
-    if histories.is_symlink():
-        raise CannotCarry(f"{histories} is a link. An archive has nothing of what is behind it, and "
+    if volume.histories.is_symlink():
+        raise CannotCarry(f"{volume.histories} is a link. An archive has nothing of what is behind it, and "
                           "nobody could tell what a copy may run")
-    volume, found, waiting, size = Volume(histories), {}, [], 0
+    found, waiting, size = {}, [], 0
     try:
         for instance in volume.known():
             if len(waiting) > _NAMED:
@@ -63,8 +65,10 @@ def _not_allowed(exc: BaseException | None) -> str | None:
     if not isinstance(exc, PermissionError):
         return None
     return (f"miragend may not look at {exc.filename}. If the agent runs as another user, that is as it "
-            "should be, and to change the owner would stop the agent. It can then be exported only by a "
-            "miragend that runs as the agent's user or as root")
+            "should be while an instance is in the middle of a move: finish or roll back the move and export "
+            "again. If it stays so afterwards, the agent makes files that nobody else may read. Then only a "
+            "miragend that runs as the agent's user or as root can export it. Do not change the owner, that "
+            "would stop the agent")
 
 
 def check_copied(histories: Path) -> None:
@@ -75,8 +79,12 @@ def check_copied(histories: Path) -> None:
     volume = Volume(histories)
     if not os.path.lexists(volume.root):
         return
-    # An older miragend packed these too. They are empty and say nothing.
-    shutil.rmtree(volume.root / "locks", ignore_errors=True)
+    # An older miragend packed these too. They say what the original is and has done, and
+    # nothing of what a copy may run.
+    for name in _OF_THE_ORIGINAL:
+        shutil.rmtree(volume.root / name, ignore_errors=True)
+    with suppress(OSError):
+        (volume.root / "runtime-id").unlink()
     if more := sorted(set(_names(volume.root)) - {"records"}):
         raise CannotCarry(f"it has {quoted(more)} of instances that were moving when it was made. "
                           "Export the agent again with this version of miragen")

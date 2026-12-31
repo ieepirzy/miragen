@@ -32,6 +32,7 @@ import fcntl
 import logging
 import os
 import stat
+import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -58,12 +59,13 @@ from miragen.models import INSTANCE_NAME_PATTERN
 
 logger = logging.getLogger(__name__)
 
-_RECORD_MAX = 1024 * 1024
+RECORD_MAX = 1024 * 1024
 # What ends by itself. For anything else trying again changes nothing.
-PASSES = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EINTR, errno.EAGAIN})
+PASSES = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EINTR, errno.EAGAIN, errno.EBUSY})
 
-_LOCK_TRIES = 5
-_PLACES = ("records", "stray", "incoming", "kept")
+_LOCK_TRIES = 20
+_SPEAK = ("records", "stray", "incoming", "kept")  # of an instance that has moved or moves
+_PLACES = (*_SPEAK, "carried", "locks")
 
 # The conversation itself goes out of sight first and comes back last.
 FILES = (HISTORY, SAVES, RUNS)
@@ -96,7 +98,7 @@ class Arrival(Strict):
     """At the target, until the instance is active or the import dead."""
 
     accepted: Acceptance
-    source_runtime_id: str
+    source_runtime_id: Id
     grant_key: Hex64  # public
     receipt_key: Hex64  # private
     files: dict[str, Hex64]
@@ -117,6 +119,10 @@ class Record(Strict):
     arrival: Arrival | None = None
     receipt: Signed | None = None  # how it came here, or that it has started elsewhere
     previous: Record | None = None  # what an import replaced
+
+    @property
+    def holds_key(self) -> bool:
+        return self.arrival is not None or (self.move is not None and self.move.private_key is not None)
 
     @model_validator(mode="after")
     def _whole(self) -> Record:
@@ -199,9 +205,9 @@ class Volume:
         names: set[str] = set()
         if wrong := self._no_directory():
             raise OSError(errno.ENOTDIR, wrong)
-        for place in _PLACES:
+        for place in _SPEAK:
             with suppress(FileNotFoundError):
-                names.update(name.removesuffix(".json") for name in disk.entries(self.root / place))
+                names.update(name.removesuffix(".json") for name in self._entries(self.root / place))
         return sorted(names)
 
     def nothing_moved(self) -> bool:
@@ -209,14 +215,35 @@ class Volume:
         try:
             return not self.known()
         except OSError:
-            return not os.path.lexists(self.root)
+            return self._no_volume()
+
+    def _no_volume(self) -> bool:
+        """Or one that nobody can look into."""
+        try:
+            self._kind(self.root)
+        except OSError:
+            return True
+        return False
+
+    # How it looks at what is there. miragend, which the agent must not lead anywhere,
+    # does it in another way (miragen/daemon/agent_volume.py).
+
+    def _kind(self, path: Path) -> int:
+        """`lstat` works also when this process has no file descriptor left."""
+        return os.lstat(path).st_mode
+
+    def _entries(self, directory: Path) -> list[str]:
+        return disk.entries(directory)
+
+    def _content(self, path: Path) -> bytes:
+        return _plain(path)
 
     def _no_directory(self) -> str | None:
         """What is in the way, if a link or a file is where one of the directories belongs.
         A link can lead anywhere, and one that leads to nowhere looks as if nothing had moved."""
         for directory in (self.root, *(self.root / place for place in _PLACES)):
             try:
-                mode = os.lstat(directory).st_mode
+                mode = self._kind(directory)
             except OSError:
                 continue  # not there; and what cannot be looked at stops whoever reads it
             if not stat.S_ISDIR(mode):
@@ -240,14 +267,14 @@ class Volume:
         if not self._is_there(instance, path):
             return None
         try:
-            record = Record.model_validate_json(_plain(path))
+            record = Record.model_validate_json(self._content(path))
         except OSError as exc:
             raise self._cannot_see(instance, path, exc) from exc
         except ValidationError as exc:
             # Only places: pydantic's own text quotes the keys that are in it.
             places = sorted({".".join(map(str, error["loc"])) or "(top)" for error in exc.errors()})
             why = f"not valid at {quoted(places)}"
-        except _NotPlain as exc:
+        except NotPlain as exc:
             why = str(exc)
         else:
             if record.instance == instance:
@@ -260,7 +287,10 @@ class Volume:
             "move it away only if no other runtime has the instance")
 
     def write(self, record: Record) -> Record:
-        disk.write(self._record(record.instance), record.model_dump_json(indent=1).encode())
+        """Only one with a key in it is for the agent's user alone. miragend can be another
+        user, and has to see that an instance has moved."""
+        disk.write(self._record(record.instance), record.model_dump_json(indent=1).encode(),
+                   0o600 if record.holds_key else 0o644)
         return record
 
     def forget(self, instance: str) -> None:
@@ -274,7 +304,7 @@ class Volume:
             raise Unclear(
                 f"instance '{instance}' does not run: it has moved before, and the record of who may run "
                 "it is gone. An operator has to find out where it is. If another runtime has it, or may "
-                "have it, leave everything as it is: only that still stops it here. If no runtime has "
+                "have it, leave everything as it is: only that still stops it here. If none has "
                 f"it, {self._way_back(instance, left)}")
         if "stray" in left:
             raise Unclear(
@@ -291,18 +321,24 @@ class Volume:
         """To a conversation that may run here and nothing left of a move, for a person. It
         names only what is there now, so it is also right for one who reads it again after
         each step. A conversation can lie in several places, and only a person can tell which
-        is the newest."""
-        history, place = HISTORY.rpartition("/")[2], self.place(instance)[HISTORY]
+        is the right one."""
+        history, saves = (part.rpartition("/")[2] for part in (HISTORY, SAVES))
+        place, saved = (self.histories / f"{instance}{end}" for end in (".json", ".runs.jsonl"))
         there = [f".migration/{name}/<name>/{history}" for name in ("incoming", "kept")
                  if history in left.get(name, [])]
         in_place = self._is_there(instance, place)
-        said = (f"do this in {self.histories}, where <name> is '{instance}'. Delete nothing, put what has "
+        look = ("Look which one also has the earlier turns: {}. The newest may not, and dates can "
+                "mislead. ")
+        said = (f"do this in {self.histories}, where <name> is its name. Delete nothing, put what has "
                 "to go outside of it. ")
+        if there and (self._is_there(instance, saved) or any(saves in names for names in left.values())):
+            said += ("With each conversation goes, before it, what its runs saved: <name>.runs.jsonl, or "
+                     f"the {saves} beside it. ")
         if there and in_place:
-            said += (f"Look which is the newest: {', '.join(['<name>.json', *there])}. If that is not the "
-                     "first, the first has to go, and the newest comes to its place. Then ")
+            said += look.format(", ".join(["<name>.json", *there])) + (
+                "If it is not the first, the first has to go and it takes its place. Then ")
         elif len(there) > 1:
-            said += f"Look which is the newest: {', '.join(there)}. Move that one to <name>.json. Then "
+            said += look.format(", ".join(there)) + "Move it to <name>.json. Then "
         elif there:
             said += f"Move {there[0]} to <name>.json. Then "
         elif in_place:
@@ -310,27 +346,26 @@ class Volume:
         else:
             said += "Its own conversation is not here any more, so it will begin an empty one. "
         rest = ", ".join(f".migration/{name}/<name>" for name in left)
-        return said + (f"{'all' if said.endswith('Then ') else 'All'} that is still in {rest} has to go. "
-                       "After that it runs here")
+        return said + (f"{'all' if said.endswith('Then ') else 'All'} still in {rest} has to go. "
+                       "Then it runs here")
 
     def _left(self, instance: str, directory: Path) -> list[str]:
         """What lies in it. A crash can leave an empty one."""
         if not self._is_there(instance, directory):
             return []
         try:
-            return disk.entries(directory)
+            return self._entries(directory)
         except OSError as exc:
             raise self._cannot_see(instance, directory, exc) from exc
 
     def _is_there(self, instance: str, path: Path) -> bool:
-        """`lstat` works also when this process has no file descriptor left."""
         try:
-            os.lstat(path)
+            self._kind(path)
         except FileNotFoundError:
             return False
         except OSError as exc:
-            if not os.path.lexists(self.root):
-                return False  # no volume, or one that nobody can look into
+            if self._no_volume():
+                return False
             raise self._cannot_see(instance, path, exc) from exc
         return True
 
@@ -404,7 +439,7 @@ def _in(directory: Path) -> dict[str, Path]:
     return {name: directory / name.rpartition("/")[2] for name in FILES}
 
 
-class _NotPlain(Exception):
+class NotPlain(Exception):
     pass
 
 
@@ -412,21 +447,25 @@ def _plain(path: Path) -> bytes:
     """What is in a file of the size that a record can have. No link, which can lead
     anywhere, and no pipe, which never answers."""
     if stat.S_ISLNK(os.lstat(path).st_mode):
-        raise _NotPlain("it is a link")
+        raise NotPlain("it is a link")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise _NotPlain("it is not a file")
+            raise NotPlain("it is not a file")
         with open(fd, "rb", closefd=False) as file:
-            data = file.read(_RECORD_MAX + 1)
+            data = file.read(RECORD_MAX + 1)
     finally:
         os.close(fd)
-    if len(data) > _RECORD_MAX:
-        raise _NotPlain(f"it is larger than {_RECORD_MAX} bytes")
+    if len(data) > RECORD_MAX:
+        raise NotPlain(f"it is larger than {RECORD_MAX} bytes")
     return data
 
 
 def _take(path: Path, how: int) -> int:
+    for directory in (path.parent.parent, path.parent):
+        with suppress(FileNotFoundError):
+            if not stat.S_ISDIR(os.lstat(directory).st_mode):  # a link can lead anywhere
+                raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(directory))
     if not path.parent.is_dir():  # without `disk.make`, which would wait for the disk
         path.parent.parent.mkdir(mode=0o755, exist_ok=True)
         path.parent.mkdir(mode=0o755, exist_ok=True)
@@ -441,7 +480,8 @@ def _take(path: Path, how: int) -> int:
             raise
         # Deleted after it was opened: whoever comes next would lock another file.
         os.close(fd)
-    raise OSError(errno.ESTALE, os.strerror(errno.ESTALE), str(path))
+        time.sleep(0.001)
+    raise OSError(errno.EBUSY, "it is deleted again and again", str(path))
 
 
 def _is_at(path: Path, fd: int) -> bool:

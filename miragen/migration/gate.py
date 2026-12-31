@@ -77,7 +77,7 @@ def _not_here(volume: Volume, record: Record) -> NotHere:
         return HandedOver(_moved(volume, record), runtime_id=record.move.accepted.target_runtime_id)
     if record.state == "suspended":
         move = record.move
-        why = f"instance '{name}' is being moved (migration {_short(move.migration_id)}); nothing ran. "
+        why = f"instance '{name}' is being moved (migration {short(move.migration_id)}); nothing ran. "
         if volume.now() < move.until:
             return NotHere(why + "Try again later", migration_id=move.migration_id)
         # No answer that asks to try again, for something that does not end by itself.
@@ -88,10 +88,10 @@ def _not_here(volume: Volume, record: Record) -> NotHere:
     return Waits(
         f"instance '{name}' has arrived here and may not run yet; nothing ran. Somebody has to "
         "activate it with the grant of the runtime that it comes from, or discard it "
-        f"(import {_short(import_id)})", import_id=import_id)
+        f"(import {short(import_id)})", import_id=import_id)
 
 
-def _short(name: str) -> str:
+def short(name: str) -> str:
     """The start of an id is enough to find it, and does not look like a key to whatever
     cleans texts of keys. The answer has the whole one beside the text."""
     return f"{name[:12]}..."
@@ -100,7 +100,7 @@ def _short(name: str) -> str:
 def _moved(volume: Volume, record: Record) -> str:
     """For a person, who may be here because the target is gone."""
     name, move = record.instance, record.move
-    said = (f"instance '{name}' has moved to runtime {_short(move.accepted.target_runtime_id)}, on "
+    said = (f"instance '{name}' has moved to runtime {short(move.accepted.target_runtime_id)}, on "
             f"{move.released_at:%Y-%m-%d %H:%M} UTC. It does not run here any more: send it there. ")
     kept = volume.kept(name)[HISTORY]
     if (there := _is_there(kept)) is False:

@@ -117,6 +117,19 @@ def read_text(base: Path, rel: str | os.PathLike) -> str:
     return read_bytes(base, rel).decode("utf-8")
 
 
+def kind(base: Path, rel: str | os.PathLike) -> int:
+    """The mode of what is there, without following a link, also not one in its place."""
+    *dirs, name = _parts(rel)
+    with _dir_fd(base, dirs) as dfd:
+        return os.lstat(name, dir_fd=dfd).st_mode
+
+
+def entries(base: Path, rel: str | os.PathLike) -> list[str]:
+    """The names in a directory under base."""
+    with _dir_fd(base, _parts(rel)) as dfd:
+        return os.listdir(dfd)
+
+
 def exists(base: Path, rel: str | os.PathLike) -> bool:
     """A regular, singly-linked file is there (a symlink or anything else
     counts as absent)."""
