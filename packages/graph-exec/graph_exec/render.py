@@ -24,6 +24,10 @@ _LISTED = ("failed", "timeout", "unknown", "denied", "unread", "cancelled", "ski
 _NAMES = {"unknown": "cut off while it ran", "unread": "done, output not read"}
 MOST_DONE = 10  # names of changes that were made
 MIN_SHARE = 400  # characters: a smaller piece of an output is not worth its header
+# If all fit but for the room of those that come later, all are shown as long as
+# this much is left of each: something to read, beside its header and, where cut
+# outputs are kept, the line that says in which file.
+LEAST, LEAST_WITH_FILES = 133, 250
 # A line of an output that starts like one of ours, after anything that may
 # read as the end of a line.
 _LIKE_OURS = re.compile(r"(^|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])(?=== |\[\.\.\. )")
@@ -134,11 +138,13 @@ def _summary(run: GraphRun, nodes: list[NodeRun], lost: set[str]) -> tuple[str, 
     that is missing."""
     most = run.limits.result_chars
     # If something went wrong, the whole graph may be sent again.
-    done = "" if _all_well(nodes) else already_done([nodes[at] for at in run.graph.order], MOST_DONE)
+    order = [] if _all_well(nodes) else [nodes[at] for at in run.graph.order]
     lengths = [0, 80, 200, 4_000]
     while True:
         reason = lengths.pop()
-        text = _statuses(nodes, reason, done)
+        text = _statuses(nodes, reason, already_done(order, MOST_DONE))
+        if not lengths and most - len(text) < MIN_SHARE:  # very long names, and no room for an error
+            text = _statuses(nodes, reason, already_done(order, 3))
         sections: list[_Section] = []
         last: list[_Section] = []
         for node in nodes:
@@ -212,7 +218,8 @@ def _sections(sections: list[_Section], room: int, others: int, spill: Spill | N
     if not sections:
         return ""
     fits = max(1, room // MIN_SHARE - 1)
-    enough = room if (room - others) // len(sections) >= MIN_SHARE // 3 else room - others
+    least = LEAST if spill is None else LEAST_WITH_FILES
+    enough = room if (room - others) // len(sections) >= least else room - others
     room -= others
     left_out = ""
     if len(sections) > fits and _size(sections) > enough:

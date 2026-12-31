@@ -704,7 +704,8 @@ def already_done(nodes: Iterable[NodeRun], most: int, *, advice: bool = True) ->
     """The changes that were made, and those that nobody knows of, in at most
     `most` names of each. The words come first: the end can be cut off. `nodes`
     are in the order they ran in: one with a `when` can be there to undo those
-    before it, and then they have to be made again. Nobody but the model knows."""
+    before it, and then they have to be made again. Nobody but the model knows,
+    so up to three of these are named."""
     done: list[str] = []
     maybe: list[str] = []
     undid: list[str] = []
@@ -720,14 +721,14 @@ def already_done(nodes: Iterable[NodeRun], most: int, *, advice: bool = True) ->
                 done.append(node.node.id if made == len(node.calls) else " to ".join(ends))
             maybe += [call_name(node, call) for call in node.calls if call.outcome == "unknown"]
 
-    def some(names: list[str]) -> str:
+    def some(names: list[str], most: int = most) -> str:
         return ", ".join(names[:most]) + (f", and {len(names) - most} more" if len(names) > most else "")
 
     said = [f"{words}: {some(names)}" for words, names in (
         ("do not run again, already done" if advice and not undid else "already done", done),
         ("may have been done", maybe)) if names]
     if advice and undid:
-        said.append(f"{some(undid)} may have undone some of it: look before you run any again")
+        said.append(f"{some(undid, 3)} may have undone some of it: look before you run any again")
     return "; ".join(said)
 
 
