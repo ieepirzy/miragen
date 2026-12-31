@@ -546,7 +546,7 @@ async def test_the_tool_gets_what_a_person_saw_however_long_they_took(agent, own
     assert got == [("/x", "monday")] and agent.sent()[-1] == "cleared" and result.tool_calls[0].ok
 
 
-TEAM: dict[str, list[str]] = {}
+TEAM: dict[str, list[Any]] = {}
 
 
 @dataclass
@@ -564,7 +564,7 @@ BOX = Box(mails=(Mail(["ann"]),))
 @pytest.mark.parametrize("own", [False, True])
 async def test_a_value_the_tool_shares_cannot_change_while_a_person_thinks(agent, own):
     """A default and a validator can give out a list that others have too."""
-    TEAM.update(ops=["ann"], cc=["bob"])
+    TEAM.update(ops=[{"to": ["ann"]}], cc=["bob"])
     BOX.mails[0].to[:] = ["ann"]
     got = []
 
@@ -576,7 +576,7 @@ async def test_a_value_the_tool_shares_cannot_change_while_a_person_thinks(agent
         return "sent"
 
     def later(request):
-        TEAM["ops"].append("everyone")
+        TEAM["ops"][0]["to"].append("everyone")
         TEAM["cc"].append("everyone")
         BOX.mails[0].to.append("everyone")
         return True
@@ -589,8 +589,8 @@ async def test_a_value_the_tool_shares_cannot_change_while_a_person_thinks(agent
     await agent.run(reply("", call("send", team="ops")), reply("done"))
     [asked] = approver.asked
     assert (asked.tool_args, asked.tool_defaults) == (
-        {"team": ["ann"]}, {"cc": ["bob"], "box": {"mails": [{"to": ["ann"]}]}})
-    assert got == [(["ann"], ["bob"], ["ann"])]
+        {"team": [{"to": ["ann"]}]}, {"cc": ["bob"], "box": {"mails": [{"to": ["ann"]}]}})
+    assert got == [([{"to": ["ann"]}], ["bob"], ["ann"])]
 
 
 UNSET = object()
