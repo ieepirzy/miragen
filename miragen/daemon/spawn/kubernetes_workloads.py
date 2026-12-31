@@ -249,6 +249,10 @@ class Found:
         return _template_marks(self.unit)
 
     @property
+    def generation(self) -> int | None:
+        return _generation(self.unit)
+
+    @property
     def left(self) -> str | None:
         """What a deletion waits for, in words, None for nothing."""
         if self.pods:
@@ -656,10 +660,16 @@ class KubernetesWorkloadDriver:
             raise SpawnOperationFailed(
                 f"creating configmaps/{name} failed: {response.status_code}")
         there = self._get(namespace, "configmaps", name)
-        owners = ((there or {}).get("metadata") or {}).get("ownerReferences") or []
         if (there is None or there.get("immutable") is not True or there.get("data") != body["data"]
-                or [owner.get("uid") for owner in owners] != [metadata["uid"]]):
+                or _owners(there) != [metadata["uid"]]):
             raise SpawnOperationFailed(f"configmaps/{name} is there and is not this workload's")
+
+    def has_file(self, namespace: str, found: Found) -> bool:
+        """Whether the ConfigMap that the unit's pods mount is there, its own."""
+        marks = found.environment
+        there = self._get(namespace, "configmaps", marks.configmap) if (
+            marks is not None and marks.configmap) else None
+        return there is not None and _owners(there) == [found.uid]
 
     def clear_environments(self, namespace: str, name: str) -> bool:
         """Delete the ConfigMaps of a StatefulSet's earlier environments that no
@@ -707,6 +717,14 @@ class KubernetesWorkloadDriver:
                     and found.environment == workload.marks):
                 self._put_environment_of(workload, existing)
                 return found.uid
+        if workload.marks is not None:
+            # Before the earlier Job goes: with another object under that name,
+            # the new one's pod would wait for good.
+            taken = self._get(workload.namespace, "configmaps", workload.marks.configmap)
+            if taken is not None and _owners(taken) != [found.uid]:
+                raise SpawnOperationFailed(
+                    f"configmaps/{workload.marks.configmap} is there and is not this workload's")
+        if existing is not None:
             # A Job's pod template is immutable: a new generation replaces it.
             self._delete(workload.namespace, "jobs", workload.name, found.uid)
         self._put_configmap(workload, found)
@@ -973,6 +991,10 @@ def environment_marks(item: dict | None) -> EnvironmentMarks | None:
 
 def _template_marks(unit: dict | None) -> EnvironmentMarks | None:
     return environment_marks(((unit or {}).get("spec") or {}).get("template"))
+
+
+def _owners(item: dict) -> list[str | None]:
+    return [owner.get("uid") for owner in item["metadata"].get("ownerReferences") or []]
 
 
 def _made(body: dict, uid: str) -> dict:

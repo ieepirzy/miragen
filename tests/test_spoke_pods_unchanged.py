@@ -148,14 +148,15 @@ def test_every_class_asks_for_what_it_did_before_environments():
 
 # The hub that knows environments always sends the field, and the namespace may
 # allow them: neither changes the pod of an agent that has none.
-@pytest.mark.parametrize("namespace,offered", [
-    ({}, {"environment": None}),
-    ({"environment": {"levels": ["closed"]}}, {"environment": None}),
-    ({"environment": {"levels": ["closed"]}}, {}),
+@pytest.mark.parametrize("allowed,offered", [
+    (False, {"environment": None}), (True, {"environment": None}), (True, {}),
 ])
 @pytest.mark.parametrize("shape", list(SHAPES))
-def test_switched_on_an_agent_without_one_is_written_the_same(shape, namespace, offered, golden):
+def test_switched_on_an_agent_without_one_is_written_the_same(shape, allowed, offered, golden):
     workload_class, _, principal = SHAPES[shape]
+    namespace = {"environment": {
+        "levels": ["closed"], "classes": ["engineer" if shape == "own" else workload_class],
+    }} if allowed else {}
     labels = {"access.mirarun.io/memory": "true"}
     if shape == "own":
         labels["access.mirarun.io/broker"] = "true"
