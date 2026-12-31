@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any
 
 from miragen.harness.base import (
-    HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, TurnPartial,
+    MAINTENANCE, HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, TurnPartial,
     cuttable, parse_harness_model, turn_timed_out,
 )
 from miragen.harness.gateway import ToolGateway, _capability_entries
@@ -928,7 +928,7 @@ class CodexHarness(MiraRunEnv):
             logger.warning("codex harness: maintenance of %s could not start: %s", instance, exc)
             await self._update_instance(instance, rotation_pending=False)
             return False
-        run_id = f"maintenance-{os.urandom(6).hex()}"
+        run_id = f"{MAINTENANCE}{os.urandom(6).hex()}"
         try:
             async with agent.lock:
                 agent.last_used = time.monotonic()

@@ -53,7 +53,7 @@ from miragen.harness import (
     pydantic_ai_model,
 )
 from miragen.harness import procs
-from miragen.harness.base import EXIT_ERROR
+from miragen.harness.base import EXIT_ERROR, MAINTENANCE
 from miragen.harness.threads import TrackedPool
 from miragen.load import load_profile
 from miragen.migration import gate
@@ -3112,18 +3112,26 @@ async def resolve_approval(request_id: str, response: ApprovalResponse):
 
 
 def _instance_that_asked(request_id: str) -> str | None:
-    """For an async approval. The run's record says it: a harness names a run without
-    history after itself, also when it is one of a named instance. The store keeps only so
-    many records. Without it nobody can tell which instance the call is for, and that is
-    all the same only where nothing has ever moved."""
+    """For an async approval. When nobody can tell, that is all the same only where nothing
+    has ever moved."""
     run_id, named = get_broker().asked_by(request_id)
-    record = _run_store.get(run_id) if run_id and _run_store is not None else None
-    if record is None and run_id and not Volume(HISTORIES_DIR).nothing_moved():
+    known, instance = _instance_of_a_call(run_id, named)
+    if not known and not Volume(HISTORIES_DIR).nothing_moved():
         raise _not_here_http(Unclear(
-            f"the approved call does not run: the record of run {run_id} is gone, so nobody can tell "
-            "which instance asked, and if that one may run here. Deny it and start the run again"))
-    instance = record.instance if record is not None else named
+            f"the approved call does not run: the record of run {gate.short(run_id)} is gone, so nobody "
+            "can tell which instance asked, and if that one may run here. Deny it and start the run again",
+            run_id=run_id))
     return instance if instance is not None and _INSTANCE_RE.fullmatch(instance) else None
+
+
+def _instance_of_a_call(run_id: str | None, named: str | None) -> tuple[bool, str | None]:
+    """And if that is certain. The run's record says it: a harness names a run without
+    history after itself, also when it is one of a named instance. The store keeps only so
+    many records."""
+    if not run_id or run_id.startswith(MAINTENANCE):
+        return True, named
+    record = _run_store.get(run_id) if _run_store is not None else None
+    return record is not None, record.instance if record is not None else named
 
 
 @app.get("/approvals/{request_id}/outcome", dependencies=[_internal_auth])

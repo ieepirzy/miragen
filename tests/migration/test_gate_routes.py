@@ -387,8 +387,18 @@ async def test_a_call_of_a_run_that_nobody_remembers_runs_only_where_nothing_has
     refused = await _approve(runtime, instance=instance, run_id="gone")
     assert refused.status_code == 409 and runtime.worked == 1
     detail = refused.json()["detail"]
-    assert detail["error"] == "instance_unclear" and "the record of run gone is gone" in detail["message"]
+    assert detail["error"] == "instance_unclear" and "the record of run gone... is gone" in detail["message"]
+    assert detail["run_id"] == "gone"  # whole only here: in the text it would look like a key
     assert (await runtime.post(f"/approvals/{runtime.asked}", approved=False)).status_code == 200
+
+
+async def test_a_call_from_a_harness_between_two_turns_is_one_of_the_instance_that_it_names(start):
+    """Codex and Grok Build. The run store never has such a run."""
+    runtime = start()
+    runtime.volume.write(record("handed_over", "beta"))
+    assert (await _approve(runtime, run_id="maintenance-0a1b2c3d4e5f")).status_code == 200 and runtime.worked == 1
+    refused = await _approve(runtime, instance="beta", run_id="maintenance-0a1b2c3d4e5f")
+    assert refused.status_code == 409 and refused.json()["detail"]["error"] == "instance_moved"
 
 
 async def test_an_instance_that_came_back_runs(start):
