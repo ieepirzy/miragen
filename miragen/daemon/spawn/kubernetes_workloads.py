@@ -61,6 +61,12 @@ MANAGED_BY_VALUE = "miragen-spoke"
 WORKLOAD_LABEL = "miragen.io/workload"
 GENERATION_ANNOTATION = "miragen.io/generation"
 
+# How long the API server may work on a create, counted from when the request
+# arrives, its queue included. It answers 504 then, before the client gives up.
+# What it had passed on to etcd may still be stored: for that etcd takes up to
+# 7 s by default. `_LATE_POD_SECONDS` in the spoke's loop allows for both.
+CREATE_SECONDS = 20
+
 _DNS1123 = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 # Names that look like a credential never reach a pod's spec (G2).
@@ -166,6 +172,7 @@ class WorkloadStatus:
     pod_uid: str | None = None
     pod_ip: str | None = None
     unit_uid: str | None = None  # the Job's or StatefulSet's
+    unit_labels: Mapping[str, str] = field(default_factory=dict)
     reason: str | None = None
     # An ephemeral workload's pods that are not its Job's own and have not
     # ended, by name: deleting a Job does not wait for its pod.
@@ -236,6 +243,9 @@ class KubernetesWorkloadDriver:
     ) -> None:
         if (token is None) == (auth is None):
             raise ValueError("pass exactly one of token and auth")
+        if timeout <= CREATE_SECONDS:
+            raise ValueError(f"the timeout must be longer than {CREATE_SECONDS} s, the API"
+                             " server's own for a create")
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
             headers={} if token is None else {"Authorization": f"Bearer {token}"},
@@ -327,18 +337,24 @@ class KubernetesWorkloadDriver:
             return None
         return self._expect(response, (200,), f"reading {kind}/{name}").json()
 
-    def _delete(self, namespace: str, kind: str, name: str, uid: str | None = None) -> None:
-        """With a uid, only that very object: another one of the name is a 409."""
+    def _delete(self, namespace: str, kind: str, name: str, uid: str | None = None,
+                version: str | None = None) -> None:
+        """With a uid, only that very object: another one of the name is a 409.
+        With a `version`, only if nothing was written to it since."""
+        expected = {key: value for key, value in (("uid", uid), ("resourceVersion", version))
+                    if value is not None}
         options: dict[str, Any] = {"apiVersion": "v1", "kind": "DeleteOptions",
                                    "propagationPolicy": "Background"}
-        if uid is not None:
-            options["preconditions"] = {"uid": uid}
+        if expected:
+            options["preconditions"] = expected
         response = self._request("DELETE", self._path(namespace, kind, name), json=options)
         self._expect(response, (200, 202, 404), f"deleting {kind}/{name}")
 
     def _create(self, namespace: str, kind: str, body: dict) -> str:
-        """The uid of what was made."""
-        response = self._request("POST", self._path(namespace, kind), json=body)
+        """The uid of what was made. If this fails, it may still be made, but
+        hardly later than `CREATE_SECONDS` from now."""
+        response = self._request("POST", self._path(namespace, kind), json=body,
+                                 params={"timeout": f"{CREATE_SECONDS}s"})
         what = f"creating {kind}/{body['metadata']['name']}"
         return self._expect(response, (200, 201), what).json()["metadata"]["uid"]
 
@@ -529,14 +545,17 @@ class KubernetesWorkloadDriver:
     # -- operations -------------------------------------------------------------
 
     def _put_configmap(self, workload: Workload, found: Found) -> None:
-        """Make it, or overwrite the one that was `found`: with a uid in it,
-        the API server changes only that very object."""
+        """Make it, or overwrite the one that was `found`: with its uid and its
+        version, the API server refuses if anything was written since. This
+        request may be carried out after the spoke has given up on it, and must
+        not undo what a later order wrote."""
         body = self.render_configmap(workload)
         if found.profile is None:
             self._create(workload.namespace, "configmaps", body)
             return
         name = body["metadata"]["name"]
-        body["metadata"]["uid"] = found.profile["metadata"]["uid"]
+        body["metadata"].update({key: found.profile["metadata"][key]
+                                 for key in ("uid", "resourceVersion")})
         response = self._request("PUT", self._path(workload.namespace, "configmaps", name),
                                  json=body)
         self._expect(response, (200,), f"writing configmaps/{name}")
@@ -591,12 +610,20 @@ class KubernetesWorkloadDriver:
         })
 
     def _patch_statefulset(self, namespace: str, found: Found, values: dict[str, Any]) -> None:
+        """Change the one that was `found`, as long as it is of the generation
+        found: as for the ConfigMap, but its version changes with its status."""
+        expected = {"/metadata/uid": found.uid}
+        annotations = found.unit["metadata"].get("annotations") or {}
+        if GENERATION_ANNOTATION in annotations:
+            pointer = GENERATION_ANNOTATION.replace("/", "~1")
+            expected[f"/metadata/annotations/{pointer}"] = annotations[GENERATION_ANNOTATION]
         response = self._request(
             "PATCH",
             self._path(namespace, "statefulsets", found.name),
-            # Nothing is changed if the first one does not hold. `add` on a
-            # member that is there replaces it.
-            json=[{"op": "test", "path": "/metadata/uid", "value": found.uid},
+            # Nothing is changed if a `test` does not hold. `add` on a member
+            # that is there replaces it.
+            json=[*({"op": "test", "path": path, "value": value}
+                    for path, value in expected.items()),
                   *({"op": "add", "path": path, "value": value}
                     for path, value in values.items())],
             headers={"Content-Type": "application/json-patch+json"},
@@ -628,15 +655,22 @@ class KubernetesWorkloadDriver:
             self._delete(namespace, "persistentvolumeclaims", f"state-{name}-0")
         if found.profile is not None:
             self._delete(namespace, "configmaps", profile_configmap_name(name),
-                         found.profile["metadata"]["uid"])
+                         found.profile["metadata"]["uid"],
+                         found.profile["metadata"]["resourceVersion"])
 
     def _pods(self, namespace: str, name: str) -> list[dict]:
         return self._list(namespace, "pods", f"{WORKLOAD_LABEL}={name}")
 
-    def look(self, namespace: str, name: str, workload_class: str, *, pods: bool = True) -> Found:
+    def look(self, namespace: str, name: str, workload_class: str, *,
+             pods: bool | None = True) -> Found:
+        """What is there. With `pods` None, those are listed only when nothing
+        else is there."""
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
-        return Found(kind, name, unit=self._get(namespace, kind, name),
-                     profile=self._get(namespace, "configmaps", profile_configmap_name(name)),
+        unit = self._get(namespace, kind, name)
+        profile = self._get(namespace, "configmaps", profile_configmap_name(name))
+        if pods is None:
+            pods = unit is None and profile is None
+        return Found(kind, name, unit=unit, profile=profile,
                      pods=self._pods(namespace, name) if pods else ())
 
     def live_pods(self, namespace: str, name: str) -> tuple[str, ...]:
@@ -700,19 +734,20 @@ class KubernetesWorkloadDriver:
             pod_uid=pod_uid,
             pod_ip=pod_ip,
             unit_uid=unit["metadata"]["uid"],
+            unit_labels=unit["metadata"].get("labels") or {},
             reason=reason,
             earlier_pods=earlier,
         )
 
-    def endpoint(self, namespace: str, name: str) -> str | None:
-        """Where the workload's agent answers, of whichever generation: to
-        read what it did, or to end it. Work goes to `work_endpoint`."""
-        return _address(self._reachable(namespace, name))
+    def pod(self, namespace: str, name: str) -> dict | None:
+        """The pod whose agent answers, of whichever generation: to read what
+        it did, or to end it. Work goes to `work_pod`."""
+        return _answering(self._reachable(namespace, name))
 
-    def work_endpoint(self, namespace: str, name: str, workload_class: str,
-                      generation: int | None) -> str | None:
-        """Where work meant for `generation` goes; None while no pod of it
-        takes any. Without a generation, the unit's own counts.
+    def work_pod(self, namespace: str, name: str, workload_class: str,
+                 generation: int | None) -> dict | None:
+        """The pod that work meant for `generation` goes to; None while no pod
+        of it takes any. Without a generation, the unit's own counts.
 
         The pod itself must say so: a StatefulSet's old pod runs on after the
         change, with the same address and token as before. The ConfigMap must
@@ -724,8 +759,12 @@ class KubernetesWorkloadDriver:
         profile = self._get(namespace, "configmaps", profile_configmap_name(name))
         if generation is None or _generation(profile) != generation:
             return None
-        return _address([pod for pod in self._reachable(namespace, name)
-                         if _generation(pod) == generation and not _going(pod)])
+        return _answering([pod for pod in self._reachable(namespace, name)
+                           if _generation(pod) == generation and not _going(pod)])
+
+    @staticmethod
+    def address_of(pod: dict) -> str:
+        return f"http://{pod['status']['podIP']}:{AGENT_PORT}"
 
     def _reachable(self, namespace: str, name: str) -> list[dict]:
         pods = self._pods(namespace, name)
@@ -799,11 +838,11 @@ def _ready(pod: dict | None) -> bool:
                for item in conditions)
 
 
-def _address(pods: Sequence[dict]) -> str | None:
+def _answering(pods: Sequence[dict]) -> dict | None:
     for pod in pods:
         status = pod.get("status") or {}
         if status.get("podIP") and status.get("phase") == "Running":
-            return f"http://{status['podIP']}:{AGENT_PORT}"
+            return pod
     return None
 
 

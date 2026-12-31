@@ -10,15 +10,16 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from miragen.daemon.spawn.kubernetes_workloads import Found
+from miragen.daemon.spawn.kubernetes_workloads import GENERATION_ANNOTATION, Found
 from miragen.daemon.spoke.config import SpokeConfigInvalid
-from miragen.daemon.spoke.loop import ORGANIZATION_LABEL, workload_name
+from miragen.daemon.spoke.loop import _LATE_POD_SECONDS, ORGANIZATION_LABEL, workload_name
 from tests.test_kubernetes_workloads import NS
 from tests.test_spoke_earlier_pod import (
     DELETED,
     NEXT,
     STOPPED,
     _acked,
+    _later,
     _offer,
     _reports,
     _restart,
@@ -270,6 +271,7 @@ def test_one_object_with_anothers_label_is_enough(workload_class, desired, where
     for kind, store in world.k8s.objects.items():
         if store is not _objects(world, workload_class, where):
             store.clear()
+    world.spoke.workloads.clear()  # else it tidies up what is left of this one
     before = len(world.timeline)
     _offer(world, intent, 2, desired, organization_id=str(OTHER))
     assert _phases(world, 2) == ["refused"]
@@ -295,12 +297,16 @@ def test_what_carries_no_label_is_a_served_organizations_to_touch(workload_class
     assert phase in _phases(world, 2) or desired is NEXT
 
 
-def test_a_start_does_not_ask_for_the_pods():
+@pytest.mark.parametrize("gone", [(), ("statefulsets",), ("configmaps",)])
+def test_a_start_asks_for_the_pods_only_when_nothing_else_is_there(gone):
     world = World()
+    intent = world.running(workload_class="persistent", deadline_at=None)
+    for kind in gone:
+        world.k8s.objects[kind].clear()
     world.k8s_fail.add("/pods")
-    intent = world.offer(workload_class="persistent", deadline_at=None)
-    world.spoke.tick()
-    assert workload_name(UUID(intent["intent_id"])) in world.k8s.objects["statefulsets"]
+    _offer(world, intent, 2, NEXT)
+    (unit,) = world.k8s.objects["statefulsets"].values()
+    assert unit["metadata"]["annotations"][GENERATION_ANNOTATION] == "2"
 
 
 @pytest.mark.parametrize("workload_class", CLASSES)
@@ -496,6 +502,7 @@ def test_the_last_organization_can_be_taken_off_and_its_agent_ended(caplog):
     assert _phases(world, 2) == ["refused"]
     _offer(world, intent, 3, DELETED)
     world.k8s.objects["pods"].clear()
+    _later(world, _LATE_POD_SECONDS)
     world.spoke.tick()
     assert _phases(world, 3)[-1] == "deleted"
 

@@ -27,7 +27,7 @@ from miragen.daemon.spoke.hub import (
     HubUnavailable,
     OpenRun,
 )
-from miragen.daemon.spoke.loop import _HUB_SECONDS, Spoke, workload_name
+from miragen.daemon.spoke.loop import _HUB_SECONDS, _LATE_POD_SECONDS, Spoke, workload_name
 from tests.spoke_fakes import (
     NOW,
     FakeAgent,
@@ -795,13 +795,13 @@ def test_a_run_that_could_not_be_asked_for_lack_of_time_is_kept():
     the cluster API."""
     world, _, hosts = _with_runs(1)
     agents = SlowAgents(world, {})
-    endpoint = world.spoke.driver.endpoint
+    pod = world.spoke.driver.pod
 
     def slowly(*args):
         agents.now += 11.0
-        return endpoint(*args)
+        return pod(*args)
 
-    world.spoke.driver.endpoint = slowly
+    world.spoke.driver.pod = slowly
     (intent_id,) = world.spoke.workloads
     assert not world.spoke._drain_runs(intent_id)
     assert len(world.spoke.runs) == 1
@@ -1315,6 +1315,7 @@ def test_a_pod_that_an_earlier_generations_job_left_behind_counts():
         world.spoke.tick()
     assert world.hub.reports[-1][1]["phase"] == "deleting"
     world.k8s.objects["pods"].clear()
+    world.spoke.monotonic = lambda: _LATE_POD_SECONDS  # that of 2 may have come until now
     world.spoke.tick()
     assert world.hub.reports[-1][1]["phase"] == "deleted"
 
@@ -1366,6 +1367,9 @@ def test_a_restarted_spoke_does_not_take_a_missing_unit_for_a_missing_pod():
     world.spoke.tick()
     assert (_said(world), _acked(world)) == (["deleting", "deleting"], [1])
     world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert _said(world)[-1] == "deleting"  # not known yet what the one before it asked for
+    world.spoke.monotonic = lambda: _LATE_POD_SECONDS
     world.spoke.tick()
     assert (_said(world)[-1], _acked(world)) == ("deleted", [1, 2])
 

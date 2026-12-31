@@ -41,15 +41,16 @@ listed in §6, which the spoke's own driver does not have.
    - **Look at whose the workload is.** The spoke writes the organization's
      label on everything it makes. Before every order, a start included, it
      reads what is there under the workload's name: the Job or StatefulSet and
-     the profile's ConfigMap, and the pods too before a stop or a delete. If
-     one of them carries another organization's label, the order is refused and
-     nothing is changed. If nothing there carries the intent's own label, the
-     spoke also looks at what it keeps itself: an order is refused while the
-     spoke runs or deletes the intent's workload for another organization, and a
-     start also while another one's stop waits for its pod. If the cluster does
-     not answer, the order is not acknowledged but reported with the reason (as
-     `apply_failed`, or as `deleting` once a deletion has begun), and the next
-     offer looks again.
+     the profile's ConfigMap, and the pods too before a stop or a delete, or if
+     neither of the others is there. If one of them carries another
+     organization's label, the order is refused and nothing is changed. If
+     nothing is there, or something there has no label, the spoke also looks at
+     what it keeps itself: an order is refused while the spoke runs or deletes
+     the intent's workload for another organization, and a start also while
+     another one's stop waits for its pod. If the cluster does not answer, the
+     order is not acknowledged but reported with the reason (as `apply_failed`,
+     or as `deleting` once a deletion has begun), and the next offer looks
+     again.
      This guards against a mistake of the hub. It does not guard against a hub
      that someone else has taken over: that one can name the right
      organization.
@@ -57,6 +58,10 @@ listed in §6, which the spoke's own driver does not have.
      replaced, changed or deleted by its uid, and made only if there was none.
      If something else has its name by then, the API server refuses, and the
      next offer looks again.
+   - **A late write does not undo a newer one.** The cluster may carry out a
+     change after the spoke has given up on it. So a StatefulSet is changed only
+     while it is of the generation that was found, and a ConfigMap is changed or
+     deleted only while nothing has been written to it since.
    - **The volume is the exception.** It is deleted by its name, and the spoke
      does not look whose it is: its role may delete volumes but not read them
      (§4).
@@ -88,6 +93,8 @@ listed in §6, which the spoke's own driver does not have.
      organization's label, nothing more is deleted. The generation stays
      `deleting`, with that as the reason, for as long as it is there. (After a
      restart of the spoke it is an order like any other, and refused.)
+   - What an earlier order asked for may still come. So `deleted` waits for the
+     30 seconds described below too, after a failed start of either class.
    - There is no time limit. A pod on a node that does not answer stays in the
      API, and an API error says nothing about the pod: both stay `deleting`.
      If it is still there when the hub offers the generation again, `deleting`
@@ -132,13 +139,11 @@ listed in §6, which the spoke's own driver does not have.
      seconds without a restart are enough.
    - The 30 seconds are an assumption about the cluster, not a proof. A pod
      that comes later than that is not waited for.
-   - After a start that failed, the 30 seconds must also be enough for the
-     cluster to make the Job all the same. A Job that a later order finds is
-     deleted or replaced like any other. One that is made only after a stop was
-     confirmed runs on after `stopped`. By default the API server works on a
-     request for up to 34 seconds, after up to 15 in its queue, and the spoke
-     gives up on one after 30. So the 30 seconds are enough after a request that
-     timed out. They may not be after a connection that broke at once.
+   - A Job may still be made after its start has failed. The spoke allows the
+     API server 20 seconds for a create, its queue included (`timeout` in the
+     request). What the server has passed on by then, etcd may still store: it
+     takes up to 7 seconds for that by default. So the Job is there before the
+     30 seconds are over, and the spoke finds it like any other.
    - A generation that is refused is acknowledged at once. `refused` says
      nothing about the pods of the earlier ones: they run on.
    - If the pod is still there when the generation is offered again, one
@@ -182,11 +187,17 @@ listed in §6, which the spoke's own driver does not have.
      lost, and a run that had finished stays `interrupted` too.
      The Job's `ttlSecondsAfterFinished` is a backstop of days, for a spoke
      that dies in between.
-   - It is deleted only if its generation was acknowledged. After a restart
+   - The Job is deleted only if its generation was acknowledged. After a restart
      the spoke does not know that, so it waits for two leases (120 seconds)
      without an offer. They start again after a claim that failed, was cut
      short or was full, because an offer may have been missed. The TTL alone
      would leave the profile's ConfigMap.
+   - The ConfigMap is deleted before the Job. While the Job is there, the spoke
+     knows that something is left, after a restart too. When a Job is `absent`,
+     its ConfigMap is deleted as well. If a delete fails, the next tick tries
+     again. A ConfigMap with another organization's label stays.
+   - A StatefulSet with another organization's label is not reported on. (A Job
+     is known by its uid.)
    - An agent is a server, so its Job does not end on its own. It ends
      when the hub sets the intent to `stopped` or `deleted`, or at its
      deadline (`activeDeadlineSeconds`).
@@ -195,11 +206,11 @@ listed in §6, which the spoke's own driver does not have.
    settled. It counts only for a workload of its own organization. If there is
    none, it is `rejected` (`resolve` needs no agent).
 
-   **Nothing is sent to an agent whose Job or StatefulSet has another label**
-   than its organization's. An empty label is another one, a missing one is not.
-   A delivery is then `rejected` with that reason. The events of its runs, the
-   results of its turns and its model token wait until the label is right. The
-   spoke's log names the object once, and again if it happens again.
+   **Nothing is sent to an agent whose pod, Job or StatefulSet has another
+   label** than its organization's. An empty label is another one, a missing one
+   is not. A delivery is then `rejected` with that reason. The events of its
+   runs, the results of its turns and its model token wait until the label is
+   right. The spoke's log names the object once, and again if it happens again.
 
    | Kind | Agent call | On an unknown outcome |
    |---|---|---|

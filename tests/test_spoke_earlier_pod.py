@@ -411,7 +411,7 @@ def test_a_pod_that_lost_its_owner_is_waited_for(desired):
     world.spoke.tick()
     _offer(world, intent, 2, desired, attempt=2)
     assert (_acked(world), _reports(world, 2)) == ([(1, 1)], [("apply_failed", None)])
-    assert world.spoke.driver.endpoint(intent["namespace"], _name(intent)) is None
+    assert world.spoke.driver.pod(intent["namespace"], _name(intent)) is None
 
 
 @pytest.mark.parametrize("desired", [NEXT, STOPPED, DELETED])

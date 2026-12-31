@@ -16,7 +16,10 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 
-from miragen.daemon.spawn.kubernetes_workloads import KubernetesWorkloadDriver
+from miragen.daemon.spawn.kubernetes_workloads import (
+    GENERATION_ANNOTATION,
+    KubernetesWorkloadDriver,
+)
 from miragen.daemon.spoke.loop import _LATE_POD_SECONDS
 from tests.test_kubernetes_workloads import NS
 from tests.test_spoke_earlier_pod import DELETED, LEASE, NEXT, RUNNING, STOPPED, _restart
@@ -25,8 +28,18 @@ from tests.test_spoke_pull_mode import World
 LATEST = 29.9  # seconds after its Job has gone that a pod comes at the latest
 NEVER = 10_000.0  # not while its Job is there
 JOBS = f"/apis/batch/v1/namespaces/{NS}/jobs"
+STATEFULSETS = f"/apis/apps/v1/namespaces/{NS}/statefulsets"
 OWN = {"stopped", "absent", "succeeded"}  # say something of their own pod too
 EARLIER = {"pending", "running", "failed"}
+
+
+def _at_the_latest(request: httpx.Request) -> float:
+    """When the API server has given up on a request that nobody waits for any
+    more. A create ends at its `timeout`, or else after 15 s in the queue and 34
+    at work, plus the 7 that etcd may take. For the others, any time is tried."""
+    if request.method != "POST":
+        return float("inf")
+    return float(request.url.params.get("timeout", "49s").removesuffix("s")) + 7
 
 
 class Timed:
@@ -37,7 +50,7 @@ class Timed:
 
     def __init__(self, pod_after: Callable[[], float] = lambda: NEVER,
                  late: Callable[[], float] = lambda: LATEST,
-                 ends_after: Callable[[], float | None] = lambda: None) -> None:
+                 ends_after: Callable[[], float | None] = lambda: None, **intent) -> None:
         self.world, self.now = World(), 1000.0
         self.looked_at_after = 0.0  # how long the rest of a claim takes first
         self.pod_after, self.late, self.ends_after = pod_after, late, ends_after
@@ -59,7 +72,7 @@ class Timed:
         self.world.spoke.monotonic = lambda: self.now
         self.world.spoke.driver = KubernetesWorkloadDriver(
             base_url="https://k8s.invalid", token="t", transport=httpx.MockTransport(self._k8s))
-        self.intent = self.world.offer()
+        self.intent = self.world.offer(**intent)
         self.world.hub.intents.clear()
         self.order(NEXT)
 
@@ -85,7 +98,7 @@ class Timed:
         lost = next((part for part in self.lose if part in what), None)
         if lost is not None:
             seconds = self.lose.pop(lost)
-            if seconds is not None:
+            if seconds is not None and seconds <= _at_the_latest(request):
                 self.later(seconds, lambda: self._carry_out(request))
             self.wait(1.0)
             raise httpx.ReadTimeout("lost")
@@ -298,6 +311,80 @@ def test_a_delete_that_failed_may_have_deleted_the_job(fails, last):
     assert timed.broken == [] and 3 in timed.acks
 
 
+@pytest.mark.parametrize("last", [STOPPED, NEXT, DELETED])
+@pytest.mark.parametrize("workload_class", ["ephemeral", "persistent"])
+@pytest.mark.parametrize("made", [2.0, 26.5, 32.0, 45.0])
+def test_nothing_of_a_start_that_failed_comes_after_a_later_order_was_confirmed(
+        made, workload_class, last):
+    """Whenever that is ordered, as when the connection breaks at once."""
+    unit = JOBS if workload_class == "ephemeral" else STATEFULSETS
+    for ordered in (0.0, 10.0, 30.5, 40.0):
+        timed = Timed(pod_after=lambda: 1.0, workload_class=workload_class)
+        timed.lose["POST " + unit] = made
+        timed.go(0)
+        timed.wait(ordered)
+        timed.order(last)
+        timed.go(200)
+        left = [item["spec"].get("replicas", 1) for kind in ("jobs", "statefulsets")
+                for item in timed.world.k8s.objects[kind].values()]
+        assert timed.broken == [] and 2 in timed.acks
+        assert left == ([1] if last is NEXT else [0] if last is STOPPED and unit != JOBS else [])
+
+
+@pytest.mark.parametrize("workload_class,desired,write", [
+    ("persistent", STOPPED, "PATCH " + STATEFULSETS), ("persistent", NEXT, "PATCH " + STATEFULSETS),
+    ("persistent", NEXT, "PUT /api/v1/"), ("ephemeral", NEXT, "PUT /api/v1/"),
+    ("ephemeral", STOPPED, "DELETE /api/v1/")])
+def test_a_write_that_is_carried_out_late_does_not_undo_a_later_start(
+        workload_class, desired, write):
+    timed = Timed(pod_after=lambda: 1.0, workload_class=workload_class)
+    timed.go(2)
+    timed.order(desired)
+    timed.lose[write] = 20.0
+    timed.go(5)
+    assert timed.lose == {} and 2 not in timed.acks
+    timed.order(NEXT)
+    timed.go(200)
+    assert timed.broken == [] and 3 in timed.acks
+    objects = timed.world.k8s.objects
+    (unit,) = objects["jobs" if workload_class == "ephemeral" else "statefulsets"].values()
+    (profile,) = objects["configmaps"].values()
+    assert [item["metadata"]["annotations"][GENERATION_ANNOTATION] for item in (unit, profile)] \
+        == ["3", "3"] and unit["spec"].get("replicas", 1) == 1
+
+
+def test_a_deletion_right_after_a_restart_waits_for_what_the_last_spoke_asked_for():
+    timed = Timed(pod_after=lambda: 1.0)
+    timed.go(0)
+    timed.lose["POST " + JOBS] = 25.0
+    timed.order(NEXT)
+    timed.go(0)
+    _restart(timed.world)
+    timed.order(DELETED)
+    timed.go(200)
+    assert 3 in timed.acks and timed.world.k8s.objects["jobs"] == {}
+
+
+@pytest.mark.parametrize("workload_class", ["ephemeral", "persistent"])
+def test_what_comes_while_a_deletion_waits_for_the_list_counts(workload_class):
+    """It is made after that look found none, and the answer is here after the time."""
+    unit = JOBS if workload_class == "ephemeral" else STATEFULSETS
+    timed = Timed(pod_after=lambda: 1.0, workload_class=workload_class)
+    timed.lose["POST " + unit] = 26.5
+    timed.go(0)
+    timed.wait(20)
+    timed.order(DELETED)
+    timed.go(0)
+    timed.wait(4)
+    timed.slow["/pods"] = (0.0, 8.0)
+    timed.go(0)
+    timed.slow.clear()
+    assert timed.acks.keys() == set()
+    timed.go(200)
+    assert 2 in timed.acks
+    assert not timed.world.k8s.objects["jobs"] and not timed.world.k8s.objects["statefulsets"]
+
+
 @pytest.mark.parametrize("last", [STOPPED, NEXT])
 @pytest.mark.parametrize("job", ["watched", "unknown", "unknown, in the watched one's place"])
 @pytest.mark.parametrize("order", [STOPPED, NEXT])
@@ -329,7 +416,7 @@ def test_a_job_whose_delete_failed_is_forgotten_when_it_is_deleted_later(order):
     timed.lose["DELETE " + JOBS] = None
     timed.go(0)
     (job,) = timed.world.k8s.objects["jobs"].values()
-    assert list(timed.world.spoke.going.values()) == [job["metadata"]["uid"]]
+    assert list(timed.world.spoke.going) == [job["metadata"]["uid"]]
     timed.order(order)
     timed.go(0)
     assert timed.world.spoke.going == {}
@@ -390,12 +477,13 @@ def test_a_pod_that_comes_while_the_answer_is_on_its_way_counts(word, at, takes)
 
 @pytest.mark.parametrize("last", [STOPPED, NEXT])
 def test_a_spoke_that_has_just_started_counts_from_before_the_look_too(last):
+    """The second list of the order finds no pod yet, and is here after the time."""
     timed = Timed()
     timed.go(0)
     timed.order(STOPPED)
     timed.go(0)
     _restart(timed.world)
-    timed.wait(28.0)
+    timed.wait(23.5)
     timed.order(last)
     timed.slow["/pods"] = (0.0, 5.0)
     timed.go(0)
@@ -404,18 +492,18 @@ def test_a_spoke_that_has_just_started_counts_from_before_the_look_too(last):
     assert timed.broken == [] and 3 in timed.acks
 
 
-@pytest.mark.parametrize("made,ordered", [
-    (28.0, 25.5),   # comes after the delete found none
-    (29.5, 27.0)])  # and the first look ends after the time
-def test_a_job_that_comes_while_the_answers_are_on_their_way_counts(made, ordered):
-    """The one of a start that was not answered, made just before the time is
-    over. It would run on with nobody watching it."""
-    timed = Timed(pod_after=lambda: 5.0)
-    timed.lose["POST " + JOBS] = made
+@pytest.mark.parametrize("ordered", [
+    17.0,   # it comes after the first look found none
+    21.5])  # and that look ends after the time
+def test_a_job_that_comes_while_the_answers_are_on_their_way_counts(ordered):
+    """The one of a start that was not answered, made as late as can be. It
+    would run on with nobody watching it."""
+    timed = Timed(pod_after=lambda: 15.0)
+    timed.lose["POST " + JOBS] = 26.5
     timed.go(0)
     timed.wait(ordered)
     timed.order(STOPPED)
-    timed.slow[""] = (1.0, 0.0)
+    timed.slow[""] = (3.0, 0.0)
     timed.go(0)
     timed.slow.clear()
     timed.go(300)
@@ -445,9 +533,10 @@ def test_the_time_of_each_intent_is_its_own_and_is_forgotten_in_the_end():
     spoke, intent = timed.world.spoke, UUID(timed.intent["intent_id"])
     spoke._pod_may_come(other, None)
     assert spoke._may_come(intent, 1, timed.now) and spoke._may_come(other, 1, timed.now)
+    assert not spoke._may_come(uuid4(), 1, timed.now)
     timed.wait(10 * LEASE)
     spoke._pod_may_come(other, None)
-    assert list(spoke.late_pods) == [other]
+    assert list(spoke.late_pods) == [(other, None)]
 
 
 def test_the_time_is_over_by_the_next_offer():
@@ -541,7 +630,8 @@ def test_no_order_of_events_breaks_the_promise(seed):
             timed.looked_at_after = chance.choice([0.0, 50.0])
         elif happens == "lost":
             timed.lose.update(chance.choice([
-                {"POST " + JOBS: 0.5}, {"POST " + JOBS: 10.0}, {"DELETE " + JOBS: 0.5},
+                {"POST " + JOBS: 0.5}, {"POST " + JOBS: 10.0}, {"POST " + JOBS: 26.5},
+                {"DELETE " + JOBS: 0.5},
                 {"DELETE " + JOBS: 12.0}, {"DELETE " + JOBS: 45.0}, {"DELETE " + JOBS: None},
                 {"DELETE /api/v1/": None}]))
         else:
