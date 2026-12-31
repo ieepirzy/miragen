@@ -108,7 +108,7 @@ async def test_a_failing_approved_call_is_reported_not_retried():
     gw = ToolGateway(profile(), runtime_tools=[book])
     _b, _l, rid = await _ask(gw, {"slot": "3"})
     outcome = await get_broker().resolve_async(rid, ApprovalResponse(approved=True))
-    assert outcome["executed"] is True and outcome["ok"] is False
+    assert outcome["executed"] is True and outcome["ok"] is False and outcome["outcome"] is None
     assert "upstream down" in outcome["result_text"]
     assert len(CALLS) == 1
 

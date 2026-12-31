@@ -36,7 +36,7 @@ async def client(tmp_path, monkeypatch):
         seen["value"] = dict(mcp_secret_env or {})
         seen["dict"] = mcp_secret_env
         logging.getLogger("miragen.test").info("running %s", prompt)
-        app_module._run_store.finish(record, status="succeeded", output="ok")
+        app_module._finish_run(record, status="succeeded", output="ok")
         return "ok"
 
     monkeypatch.setattr(app_module, "run_agent", fake_run_agent)
