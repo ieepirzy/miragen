@@ -84,7 +84,7 @@ from miragen.harness.engineer import (
 )
 from miragen.harness.gateway import ToolGateway, _capability_entries
 from miragen.harness.procs import (
-    ADOPT_ORPHANS, Proc, end_process, ended, spawned, uncancelled, watching,
+    ADOPT_ORPHANS, LAST_LINES_S, Proc, end_process, ended, exited, spawned, uncancelled, watching,
 )
 from miragen.harness.served import ServedLedger
 from miragen.memory.claude_code import SCRUBBED_ENV, WORKER_ENV
@@ -268,9 +268,38 @@ class _Agent:
         return self.reserved > 0 or self.lock.locked()
 
 
-def _cli(client: Any) -> Proc | None:
+def _process(client: Any) -> Any:
     """The CLI's process (the SDK keeps it private)."""
-    return spawned(getattr(getattr(client, "_transport", None), "_process", None))
+    return getattr(getattr(client, "_transport", None), "_process", None)
+
+
+def _cli(client: Any) -> Proc | None:
+    return spawned(_process(client))
+
+
+@contextlib.asynccontextmanager
+async def _while_it_runs(process: Any) -> AsyncIterator[None]:
+    """End the wait for the CLI's messages with a ConnectionError soon after it
+    has exited. The SDK reads on until its output ends, and a command it
+    started can hold that open for as long as it runs."""
+    async def watch() -> None:
+        await exited(process)
+        limit.reschedule(asyncio.get_running_loop().time() + LAST_LINES_S)
+
+    if process is None:
+        yield
+        return
+    try:
+        async with asyncio.timeout(None) as limit:
+            watcher = asyncio.create_task(watch())
+            try:
+                yield
+            finally:
+                watcher.cancel()
+    except TimeoutError:
+        if not limit.expired():
+            raise
+        raise ConnectionError(f"the process exited (exit {process.returncode})") from None
 
 
 def _run_token_digest(token: str | None) -> str | None:
@@ -1313,7 +1342,8 @@ class ClaudeCodeHarness(MiraRunEnv):
                     open_turn()
                     await self._require_tools(agent, turn.run_id)
                     try:
-                        async with asyncio.timeout(self.settings.turn_timeout_s):
+                        async with (asyncio.timeout(self.settings.turn_timeout_s),
+                                    _while_it_runs(_process(agent.client))):
                             await agent.client.query(self._compose(turn))
                             async for message in agent.client.receive_response():
                                 if isinstance(message, AssistantMessage):

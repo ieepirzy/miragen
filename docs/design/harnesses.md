@@ -722,6 +722,16 @@ own `seq`.
 
 **Verified live** (claude 2.1.284, claude-agent-sdk 0.2.161, subscription token, real gateway): a gateway tool call attributed to its instance through the env-expanded bearer; no built-ins reachable; a bogus `ANTHROPIC_API_KEY` in the parent did not reach the child; resume after a restart; streaming; ephemeral runs; rotate and forget; WebSearch + WebFetch; `MCP_TOOL_TIMEOUT` honoured through the wrapper (a 4 s limit timed out a 12 s tool); ~260 MB RSS per claude process.
 
+### A CLI that exits during a turn
+
+The turn fails within a few seconds, with the exit status or the CLI's last
+stderr lines, and keeps what the CLI had said and used until then. The harness
+watches the process for this and not only its output: a command the CLI started
+can hold that output open for as long as it runs. What the CLI wrote before it
+exited is still read (it has a second to arrive). Then the commands it left are
+ended, as after every turn that is cut short, and the next turn starts a new
+process.
+
 ## The Codex harness
 
 `spec.model: codex:<model>` (e.g. `codex:gpt-6-sol`) runs base-tier turns on

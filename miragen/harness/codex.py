@@ -61,7 +61,9 @@ from miragen.harness.grok_lifecycle import (
     Decision, Handoff, Ledger, LifecyclePolicy, SessionStats, ThresholdPolicy,
     accepted_memory_writes, load_policy, memory_save_prompt, rotation_prompt,
 )
-from miragen.harness.procs import Proc, adopting, end_process, ended, spawned, uncancelled, watching
+from miragen.harness.procs import (
+    Proc, adopting, end_process, ended, read_lines, spawned, uncancelled, watching,
+)
 from miragen.harness.served import ServedLedger
 from miragen.models import AgentProfile, RunUsage
 
@@ -196,6 +198,8 @@ class AppServer:
         await self.proc.stdin.drain()
 
     async def request(self, method: str, params: dict, *, timeout: float = 120.0) -> Any:
+        if self._tasks[0].done():  # nobody is left to read an answer
+            raise CodexHarnessError("codex app-server exited")
         self._next += 1
         rid = self._next
         fut = asyncio.get_running_loop().create_future()
@@ -214,9 +218,9 @@ class AppServer:
         self._subscribers.pop(thread_id, None)
 
     async def _read(self) -> None:
-        assert self.proc is not None and self.proc.stdout is not None
+        assert self.proc is not None
         try:
-            while line := await self.proc.stdout.readline():
+            async for line in read_lines(self.proc):
                 try:
                     msg = json.loads(line)
                 except ValueError:
