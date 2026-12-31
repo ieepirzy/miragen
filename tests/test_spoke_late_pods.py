@@ -18,18 +18,29 @@ import pytest
 
 from miragen.daemon.spawn.kubernetes_workloads import (
     GENERATION_ANNOTATION,
+    WORKLOAD_LABEL,
     KubernetesWorkloadDriver,
 )
-from miragen.daemon.spoke.loop import _LATE_POD_SECONDS
+from miragen.daemon.spoke.loop import _LATE_POD_SECONDS, workload_name
 from tests.test_kubernetes_workloads import NS
-from tests.test_spoke_earlier_pod import DELETED, LEASE, NEXT, RUNNING, STOPPED, _restart
-from tests.test_spoke_pull_mode import World
+from tests.test_spoke_earlier_pod import (
+    DELETED,
+    LEASE,
+    NEXT,
+    RUNNING,
+    STOPPED,
+    _acked,
+    _offer,
+    _reports,
+    _restart,
+)
+from tests.test_spoke_pull_mode import World, _later
 
 LATEST = 29.9  # seconds after its Job has gone that a pod comes at the latest
 NEVER = 10_000.0  # not while its Job is there
 JOBS = f"/apis/batch/v1/namespaces/{NS}/jobs"
 STATEFULSETS = f"/apis/apps/v1/namespaces/{NS}/statefulsets"
-OWN = {"stopped", "absent", "succeeded"}  # say something of their own pod too
+OWN = {"stopped", "absent", "succeeded", "deleted"}  # say something of their own pod too
 EARLIER = {"pending", "running", "failed"}
 
 
@@ -204,7 +215,7 @@ def _refused(timed: Timed) -> dict:
     return {"deadline_at": (timed.world.hub.now - timedelta(seconds=5)).isoformat()}
 
 
-@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("last", [STOPPED, NEXT, DELETED])
 def test_a_slow_first_look_does_not_shorten_the_time(last):
     """The lease runs from the claim, so its next offer may come soon after."""
     timed = Timed()
@@ -217,7 +228,7 @@ def test_a_slow_first_look_does_not_shorten_the_time(last):
     assert timed.broken == [] and 2 in timed.acks
 
 
-@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("last", [STOPPED, NEXT, DELETED])
 @pytest.mark.parametrize("between", ["another pod", "a restart", "a refusal"])
 def test_nothing_that_happens_between_shortens_the_time(between, last):
     pods = [NEVER, 0.0]
@@ -238,7 +249,7 @@ def test_nothing_that_happens_between_shortens_the_time(between, last):
     assert timed.broken == [] and timed.generation in timed.acks
 
 
-@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("last", [STOPPED, NEXT, DELETED])
 def test_a_job_that_comes_right_after_the_look_starts_the_time_anew(last):
     """The one of a start that was not answered: the spoke looks, finds nothing,
     and it is there when the spoke deletes or replaces."""
@@ -256,7 +267,7 @@ def test_a_job_that_comes_right_after_the_look_starts_the_time_anew(last):
     assert timed.broken == [] and 2 in timed.acks
 
 
-@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("last", [STOPPED, NEXT, DELETED])
 def test_the_time_begins_when_the_job_has_gone_and_not_when_that_was_asked(last):
     pods = [NEVER, 0.0, 0.0]
     timed = Timed(pod_after=lambda: pods.pop(0), ends_after=lambda: 0.0)
@@ -271,7 +282,7 @@ def test_the_time_begins_when_the_job_has_gone_and_not_when_that_was_asked(last)
     assert timed.broken == [] and 3 in timed.acks
 
 
-@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("last", [STOPPED, NEXT, DELETED])
 def test_the_time_is_as_long_as_a_pod_may_take(last):
     timed = Timed()
     timed.go(0)
@@ -282,7 +293,7 @@ def test_the_time_is_as_long_as_a_pod_may_take(last):
     assert timed.broken == [] and 3 in timed.acks
 
 
-@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("last", [STOPPED, NEXT, DELETED])
 def test_a_job_that_the_spoke_never_heard_of_counts_when_it_is_replaced(last):
     timed = Timed()
     timed.lose["POST " + JOBS] = 0.5
@@ -294,7 +305,7 @@ def test_a_job_that_the_spoke_never_heard_of_counts_when_it_is_replaced(last):
     assert timed.broken == [] and 3 in timed.acks
 
 
-@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("last", [STOPPED, NEXT, DELETED])
 @pytest.mark.parametrize("fails", ["answer", "profile"])
 def test_a_delete_that_failed_may_have_deleted_the_job(fails, last):
     """One that the spoke never heard of, so nothing else tells it."""
@@ -385,7 +396,7 @@ def test_what_comes_while_a_deletion_waits_for_the_list_counts(workload_class):
     assert not timed.world.k8s.objects["jobs"] and not timed.world.k8s.objects["statefulsets"]
 
 
-@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("last", [STOPPED, NEXT, DELETED])
 @pytest.mark.parametrize("job", ["watched", "unknown", "unknown, in the watched one's place"])
 @pytest.mark.parametrize("order", [STOPPED, NEXT])
 @pytest.mark.parametrize("seconds", [2.0, 12.0, 28.0, 45.0])
@@ -475,7 +486,7 @@ def test_a_pod_that_comes_while_the_answer_is_on_its_way_counts(word, at, takes)
     assert timed.broken == [] and word in timed.said[timed.generation]
 
 
-@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("last", [STOPPED, NEXT, DELETED])
 def test_a_spoke_that_has_just_started_counts_from_before_the_look_too(last):
     """The second list of the order finds no pod yet, and is here after the time."""
     timed = Timed()
@@ -582,7 +593,7 @@ def test_a_spoke_that_has_just_started_does_not_know_what_was_deleted_before(up)
     assert timed.acks == {2: ordered + (0.0 if up else LEASE)}
 
 
-@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("last", [STOPPED, NEXT, DELETED])
 def test_what_went_while_a_new_spoke_was_still_looking_counts(last):
     """The one before it had asked for a delete, and that is carried out before
     the new one has listed the Jobs."""
@@ -613,8 +624,105 @@ def test_a_job_that_was_found_at_the_start_counts_when_it_vanishes():
     assert timed.broken == [] and 2 in timed.acks
 
 
+@pytest.mark.parametrize("after", [12.0, 25.0, 29.0])
+@pytest.mark.parametrize("carried_out", ["at once", 0.5, 20.0, 45.0])
+@pytest.mark.parametrize("job", ["watched", "unknown"])
+def test_a_pod_may_come_after_the_job_that_the_deletion_removes(after, carried_out, job):
+    """Also when the delete got no answer, whenever the cluster carries it out:
+    the spoke asks again meanwhile. An unknown Job is one whose start got no answer."""
+    timed = Timed(late=lambda: after)
+    if job == "unknown":
+        timed.lose["POST " + JOBS] = 0.5
+    timed.go(LEASE - 25)
+    timed.order(DELETED)
+    if carried_out != "at once":
+        timed.lose["DELETE " + JOBS] = carried_out
+    timed.go(200)
+    assert timed.broken == [] and timed.lose == {} and 2 in timed.acks
+    assert timed.said[2] == {"deleting", "deleted"}
+
+
+def test_a_pod_may_come_after_a_job_that_was_gone_when_the_deletion_came():
+    timed = Timed(late=lambda: 29.0)
+    timed.go(1)
+    timed.job_vanishes()
+    timed.order(DELETED)
+    timed.go(200)
+    assert timed.broken == [] and 2 in timed.acks
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_the_deletion_of_a_statefulset_takes_the_same_time(answered):
+    timed = Timed(workload_class="persistent")
+    timed.go(1)
+    timed.order(DELETED)
+    ordered = timed.now
+    if not answered:
+        timed.lose["DELETE " + STATEFULSETS] = 0.5
+    timed.go(200)
+    assert timed.lose == {}
+    assert _LATE_POD_SECONDS <= timed.acks[2] - ordered <= _LATE_POD_SECONDS + 10.0
+
+
+@pytest.mark.parametrize("seen", [True, False])
+def test_a_statefulset_may_make_one_more_pod_after_its_deletion(seen):
+    """Whether or not one was seen: it makes a new one when that has gone."""
+    world = World()
+    world.k8s.pods_linger = True
+    intent = world.running(workload_class="persistent")
+    pods = world.k8s.objects["pods"]
+    if not seen:
+        pods.clear()
+    world.spoke.tick()
+    (pod,) = pods.values() if seen else [None]
+    _offer(world, intent, 2, DELETED)
+    pods.clear()
+    for _ in range(2):
+        _later(world, 14.5)
+        world.spoke.tick()
+        assert _reports(world, 2) == [("deleting", None)] and _acked(world) == [(1, 1)]
+    pods["another"] = {
+        "metadata": {"name": "another", "uid": "another", "labels": {
+            WORKLOAD_LABEL: workload_name(UUID(intent["intent_id"]))}},
+        "status": {"phase": "Running"}}
+    _later(world, 10)
+    world.spoke.tick()
+    assert _reports(world, 2) == [("deleting", None)]
+    pods.clear()
+    world.spoke.tick()
+    assert _reports(world, 2)[-1] == ("deleted", None) and _acked(world)[-1] == (2, 1)
+
+
+@pytest.mark.parametrize("gone", ["its pod was seen", "long ago", "stopped before"])
+def test_a_deletion_does_not_wait_for_what_cannot_come(gone):
+    timed = Timed(pod_after=lambda: 0.5 if gone == "its pod was seen" else NEVER)
+    timed.go(10)
+    if gone == "long ago":
+        timed.job_vanishes()
+        timed.go(100)
+        assert timed.said[1] == {"pending", "absent"}
+    elif gone == "stopped before":
+        timed.order(STOPPED)
+        timed.go(100)
+    timed.order(DELETED)
+    ordered = timed.now
+    timed.go(100)
+    assert timed.broken == [] and timed.acks[timed.generation] - ordered <= 10.0
+
+
+def test_a_start_that_takes_the_place_of_a_deletion_waits_for_its_pod():
+    timed = Timed(late=lambda: 25.0)
+    timed.go(1)
+    timed.order(DELETED)
+    timed.go(2)
+    timed.order(NEXT)
+    timed.go(200)
+    assert timed.broken == [] and 3 in timed.acks
+
+
+@pytest.mark.parametrize("last", [STOPPED, DELETED])
 @pytest.mark.parametrize("seed", range(20))
-def test_no_order_of_events_breaks_the_promise(seed):
+def test_no_order_of_events_breaks_the_promise(seed, last):
     """Pods come at once or late, and orders within seconds or after a lease."""
     chance = random.Random(seed)
     timed = Timed(pod_after=lambda: chance.choice([0.5, 20.0, NEVER]),
@@ -638,10 +746,11 @@ def test_no_order_of_events_breaks_the_promise(seed):
             timed.order(STOPPED if happens == "stop" else NEXT,
                         **(_refused(timed) if happens == "refused" else {}))
         timed.go(chance.choice([0.0, 2.0, 4.0, 10.0, 35.0, LEASE]))
-    timed.order(STOPPED)
+    timed.order(last)
     timed.slow.clear()
     timed.looked_at_after = 0.0
     timed.go(8 * LEASE)
-    assert timed.broken == []
-    assert timed.generation in timed.acks and "stopped" in timed.said[timed.generation]
+    assert timed.broken == [] and timed.generation in timed.acks
+    assert {STOPPED["desired_state"], DELETED["desired_state"]} \
+        & timed.said[timed.generation] == {last["desired_state"]}
     assert timed.world.k8s.objects["jobs"] == timed.world.k8s.objects["pods"] == {}

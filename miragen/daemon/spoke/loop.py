@@ -238,10 +238,10 @@ _ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopping", "stopped
 # that has restarted since. The time counts only while no offer can have been
 # missed (`Spoke._offers_known_since`).
 _UNOFFERED_SECONDS = 120.0
-# For so long after a Job has gone, a pod of it that nobody has seen may still
-# come: its controller works from what it knew before. This is an assumption
-# about the cluster, not a proof. It is less than a lease, so that mostly the
-# next offer of a generation finds the time over.
+# For so long after a Job or StatefulSet has gone, a pod of it that nobody has
+# seen may still come: its controller works from what it knew before. This is an
+# assumption about the cluster, not a proof. It is less than a lease, so that
+# mostly the next offer of a generation finds the time over.
 _LATE_POD_SECONDS = 30.0
 
 
@@ -348,6 +348,7 @@ class Deletion:
     that has restarted."""
 
     intent: ClaimedIntent
+    earlier: TrackedWorkload | None = None  # what the spoke knew of it
     asked: bool = False          # the cluster took the request to delete it
     unit_uid: str | None = None  # the Job or StatefulSet that was asked for
     told: bool = False           # the hub knows that it is being deleted,
@@ -434,14 +435,14 @@ class Spoke:
     sent_once: OrderedDict[_Key, tuple[str, str | None]] = field(default_factory=OrderedDict)
     pod_waits: dict[_Key, PodWait] = field(default_factory=dict)
     # Until when a pod that nobody has seen may still come: by intent, and by
-    # the uid of the Job that has gone, None if it is not known whether there
-    # was one. Only time clears it: no acknowledgement, no refusal and no later
-    # generation's pod says anything about this one.
+    # the uid of the Job or StatefulSet that has gone, None if it is not known
+    # whether there was one. Only time clears it: no acknowledgement, no refusal
+    # and no later generation's pod says anything about this one.
     late_pods: dict[tuple[UUID, str | None], float] = field(default_factory=dict)
-    # The Jobs, by uid, that an order found and failed to delete, and their
-    # namespace and intent. The cluster may delete one later all the same, so
-    # the time begins when it is gone.
-    going: dict[str, tuple[str, UUID]] = field(default_factory=dict)
+    # What an order found and failed to delete: by uid, its namespace, class
+    # and intent. The cluster may delete it later all the same, so the time
+    # begins when it is gone.
+    going: dict[str, tuple[str, str, UUID]] = field(default_factory=dict)
     _up_since: float = 0.0
     # (namespace, organization, intent) of the workloads found to be of an
     # organization that is no longer served, and let be ended for that.
@@ -961,10 +962,12 @@ class Spoke:
         self._observe(intent, Observation(intent.generation, intent.attempt, "apply_failed",
                                           reason[:255], k8s_namespace=intent.namespace))
 
-    def _job_gone(self, intent_id: UUID, uid: str | None, tracked: TrackedWorkload | None) -> None:
-        """A Job was deleted or replaced, or is found gone: `uid`, or else the
-        tracked one. If nobody has seen its pod, the time begins in which that
-        may still come, once for each Job, even if it outlasts its deletion."""
+    def _unit_gone(self, intent_id: UUID, uid: str | None,
+                   tracked: TrackedWorkload | None) -> None:
+        """A Job or StatefulSet was deleted or replaced, or is found gone:
+        `uid`, or else the tracked Job. The time begins in which its pod may
+        still come, once for each, even if it outlasts its deletion. Not if the
+        pod of a Job was seen: that makes only one, a StatefulSet makes more."""
         uid = uid or (tracked and tracked.job_uid)
         if uid is None:
             return
@@ -975,10 +978,17 @@ class Spoke:
             self._pod_may_come(intent_id, uid)
 
     def _may_go(self, intent: ClaimedIntent, found: Found) -> None:
-        """The Job that was found may have been deleted, or may still be: the
-        request failed, but the cluster may carry it out all the same."""
+        """What was found may have been deleted, or may still be: the request
+        failed, but the cluster may carry it out all the same."""
         if found.uid is not None:
-            self.going[found.uid] = (intent.namespace, intent.intent_id)
+            self.going[found.uid] = (intent.namespace, intent.workload_class, intent.intent_id)
+
+    def _have_gone(self, intent: ClaimedIntent, found: Found,
+                   tracked: TrackedWorkload | None) -> None:
+        """Notice what `_may_go` noted and was not found any more."""
+        where = (intent.namespace, intent.workload_class, intent.intent_id)
+        for uid in [uid for uid, was in self.going.items() if was == where and uid != found.uid]:
+            self._unit_gone(intent.intent_id, uid, tracked)
 
     def _pod_may_come(self, intent_id: UUID, uid: str | None) -> None:
         now = self.monotonic()
@@ -1021,7 +1031,7 @@ class Spoke:
             self._may_go(intent, found)
             self._apply_failed(intent, str(exc))
             return
-        self._job_gone(intent.intent_id, found.uid, earlier)
+        self._unit_gone(intent.intent_id, found.uid, earlier)
         self.workloads.pop(_key(intent), None)
         pods = self.driver.live_pods(intent.namespace, name)
         if pods or self._may_come(intent.intent_id, intent.generation, looked_at):
@@ -1084,9 +1094,7 @@ class Spoke:
             self._refuse(intent, reason)
             return
         ephemeral = intent.workload_class == "ephemeral"
-        for uid, where in list(self.going.items()) if ephemeral else ():
-            if where == (intent.namespace, intent.intent_id) and uid != found.uid:
-                self._job_gone(intent.intent_id, uid, self.workloads.get(key))
+        self._have_gone(intent, found, self.workloads.get(key))
         if intent.workload_class == "persistent" and intent.instance_count > 1:
             self._refuse(intent, "a persistent workload runs at most one instance")
             return
@@ -1103,8 +1111,7 @@ class Spoke:
         if intent.desired_state == "deleted":
             if not self._drain_runs(key):
                 return  # not acknowledged: the hub offers it again
-            self.workloads.pop(key, None)
-            deletion = self.deletions[key] = Deletion(intent)
+            deletion = self.deletions[key] = Deletion(intent, self.workloads.pop(key, None))
             self._carry_on(deletion, offered=True)
             return
         self.deletions.pop(key, None)
@@ -1166,7 +1173,7 @@ class Spoke:
             self._apply_failed(intent, str(exc))
             return
         if ephemeral:
-            self._job_gone(intent.intent_id, found.uid if found.uid != job_uid else None, earlier)
+            self._unit_gone(intent.intent_id, found.uid if found.uid != job_uid else None, earlier)
         tracked = TrackedWorkload(
             organization_id=intent.organization_id,
             intent_id=intent.intent_id,
@@ -1215,9 +1222,10 @@ class Spoke:
 
     def _left(self, deletion: Deletion) -> str | None:
         """What is left of the workload, None for nothing. The look that asks
-        for the delete never answers None: a controller may still make a pod,
-        from what it knew before, so a later one decides. Everything with the
-        workload's name or label counts: a deleted name never comes back."""
+        for the delete never answers None, and no other one while something may
+        still come: a controller may make a pod from what it knew before.
+        Everything with the workload's name or label counts: a deleted name
+        never comes back."""
         intent = deletion.intent
         name = workload_name(intent.intent_id)
         looked_at = self.monotonic()
@@ -1227,13 +1235,18 @@ class Spoke:
             reason = self._not_theirs(intent, found)
             if reason is not None:
                 return reason
-            self.driver.delete(intent.namespace, name, intent.workload_class, found, volumes=True)
-            if found.uid is not None:
-                self.going.pop(found.uid, None)
+            self._have_gone(intent, found, deletion.earlier)
+            try:
+                self.driver.delete(intent.namespace, name, intent.workload_class, found,
+                                   volumes=True)
+            except SpawnOperationFailed:
+                self._may_go(intent, found)
+                raise
+            self._unit_gone(intent.intent_id, found.uid, deletion.earlier)
             deletion.asked, deletion.unit_uid = True, found.uid
             return found.left or "looking once more"
         if found.left is None and self._may_come(intent.intent_id, intent.generation, looked_at):
-            return "something of an earlier order may still come"
+            return "something of the workload may still come"
         return found.left
 
     # -- watching ---------------------------------------------------------------
@@ -1244,7 +1257,7 @@ class Spoke:
         looked_at = self.monotonic()
         status = self.driver.status(tracked.namespace, tracked.name, tracked.workload_class)
         if tracked.workload_class == "ephemeral" and status.unit_uid != tracked.job_uid:
-            self._job_gone(tracked.intent_id, None, tracked)
+            self._unit_gone(tracked.intent_id, None, tracked)
             if status.phase != "absent":
                 return False  # another Job took its place
         if tracked.workload_class == "persistent" and not self._is_own(
@@ -1331,7 +1344,7 @@ class Spoke:
                 except SpawnOperationFailed as exc:
                     logger.warning("deleting %s failed, retrying next tick: %s", tracked.name, exc)
                     continue
-                self._job_gone(intent_id, None, tracked)
+                self._unit_gone(intent_id, None, tracked)
             self.workloads.pop(key, None)
 
     def _put_away(self, tracked: TrackedWorkload) -> None:

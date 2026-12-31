@@ -163,6 +163,7 @@ def test_an_organization_does_not_end_what_another_one_runs(workload_class, desi
     world.k8s.pods_linger = False
     _offer(world, intent, 3, DELETED)
     world.k8s.objects["pods"].clear()
+    _later(world, _LATE_POD_SECONDS)
     world.spoke.tick()
     assert _phases(world, 3)[-1] == "deleted"
     _offer(world, intent, 4, desired, organization_id=str(uuid4()))
@@ -412,6 +413,7 @@ def test_a_stop_after_the_delete_makes_nothing():
     world.k8s.pods_linger = False
     _offer(world, intent, 2, DELETED)
     world.k8s.objects["pods"].clear()
+    _later(world, _LATE_POD_SECONDS)
     world.spoke.tick()
     assert _phases(world, 2)[-1] == "deleted"
     _offer(world, intent, 3, STOPPED)

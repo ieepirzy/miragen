@@ -85,16 +85,18 @@ listed in §6, which the spoke's own driver does not have.
    **`deleted` means that nothing is left in the API.** Kubernetes answers a
    delete before the pods have ended. The spoke reports `deleting`, looks again
    on every tick, and reports `deleted` when the Job or StatefulSet and every
-   pod of the workload are gone. It always looks again after it asked, even if
-   there was nothing to delete.
+   pod of the workload are gone and none can still come. It always looks again
+   after it asked, even if there was nothing to delete.
    - Everything with the workload's name or label counts, whoever owns it. A
      deleted name never comes back, so a Job or StatefulSet that someone makes
      again under it is deleted too. But if anything there then carries another
      organization's label, nothing more is deleted. The generation stays
      `deleting`, with that as the reason, for as long as it is there. (After a
      restart of the spoke it is an order like any other, and refused.)
-   - What an earlier order asked for may still come. So `deleted` waits for the
-     30 seconds described below too, after a failed start of either class.
+   - `deleted` waits for the 30 seconds described below too, for both classes:
+     from when the Job or StatefulSet was deleted, a Job is found gone, or a
+     start failed. A Job whose pod was seen needs no such wait. A StatefulSet
+     always does, because it makes a new pod when the old one has gone.
    - There is no time limit. A pod on a node that does not answer stays in the
      API, and an API error says nothing about the pod: both stay `deleting`.
      If it is still there when the hub offers the generation again, `deleting`
@@ -127,9 +129,9 @@ listed in §6, which the spoke's own driver does not have.
      `absent` is not reported. Only time ends this. An acknowledgement, a
      refusal or a later generation's pod does not. What counts is when the spoke
      asked the cluster what is there, not when the answer came.
-   - The cluster may still delete a Job after the spoke's request has failed. So
-     the spoke remembers the Job's uid, and the 30 seconds begin when it first
-     finds that Job gone.
+   - The cluster may still delete a Job or StatefulSet after the spoke's request
+     has failed. So the spoke remembers its uid, and the 30 seconds begin when it
+     first finds that one gone.
    - At its start the spoke lists what is there. For the first 30 seconds after
      that it treats every generation above 1 like that, because it does not know
      what was deleted just before. It decides about a stop only when that is

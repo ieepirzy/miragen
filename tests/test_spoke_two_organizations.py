@@ -415,7 +415,7 @@ def test_a_refused_order_does_not_end_the_wait_for_a_job_whose_delete_failed(oth
     _offer(world, intent, 2, STOPPED)
     world.k8s_fail.clear()
     going = dict(world.spoke.going)
-    assert list(going.values()) == [(NS, intent_id)]
+    assert list(going.values()) == [(NS, "ephemeral", intent_id)]
     if other_class == "ephemeral":
         world.spoke.driver.look = lambda *args, look=world.spoke.driver.look, **kwargs: replace(
             look(*args, **kwargs), unit=None)
@@ -426,12 +426,13 @@ def test_a_refused_order_does_not_end_the_wait_for_a_job_whose_delete_failed(oth
 
 @pytest.mark.parametrize("workload_class,namespace,of", [
     ("persistent", NS, None), ("ephemeral", "agents-elsewhere", None), ("ephemeral", NS, uuid4())])
+@pytest.mark.parametrize("desired", [STOPPED, DELETED])
 def test_an_order_says_nothing_about_a_job_that_it_did_not_look_for(
-        workload_class, namespace, of):
+        workload_class, namespace, of, desired):
     world, intent = _world(workload_class)
-    going = {"a job": (namespace, of or UUID(intent["intent_id"]))}
+    going = {"a job": (namespace, "ephemeral", of or UUID(intent["intent_id"]))}
     world.spoke.going.update(going)
-    _offer(world, intent, 2, STOPPED)
+    _offer(world, intent, 2, desired)
     assert _reports(world, 2) != [("refused", None)] and world.spoke.going == going
 
 
@@ -524,6 +525,7 @@ def test_an_organization_that_was_taken_off_does_not_end_what_another_one_runs_n
     _serve(world, OTHER)
     _offer(world, intent, 2, DELETED)
     world.k8s.objects["pods"].clear()
+    _later(world, _LATE_POD_SECONDS)
     world.spoke.tick()
     assert _reports(world, 2)[-1] == ("deleted", None)
     _offer(world, intent, 3, NEXT, organization_id=str(OTHER))

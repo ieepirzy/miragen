@@ -16,7 +16,7 @@ from miragen.daemon.spoke.agents import AgentClient
 from miragen.daemon.spoke.hub import HubUnavailable
 from miragen.daemon.spoke.loop import _LATE_POD_SECONDS, Spoke, workload_name
 from tests.test_kubernetes_workloads import NS
-from tests.test_spoke_pull_mode import SlowAgents, World
+from tests.test_spoke_pull_mode import SlowAgents, World, _later
 
 RUNNING = {"running": {"startedAt": "2026-10-23T10:00:00Z"}}
 NEXT = {"desired_state": "running", "instance_count": 1}
@@ -34,11 +34,6 @@ def _world() -> tuple[World, dict]:
     world.spoke.tick()
     assert _reports(world, 1)[-1] == ("running", "pod-uid-1")
     return world, intent
-
-
-def _later(world: World, seconds: float) -> None:
-    before = world.spoke.monotonic
-    world.spoke.monotonic = lambda: before() + seconds
 
 
 def _offer(world: World, intent: dict, generation: int, desired: dict, *, attempt: int = 1,
@@ -154,6 +149,7 @@ def test_an_end_reaches_a_hub_that_was_away(workload_class, desired, phase, lost
     if desired is DELETED:
         _offer(world, intent, 2, desired)
         world.k8s.objects["pods"].clear()
+        _later(world, _LATE_POD_SECONDS)
     else:
         world.hub.intents.append({**intent, "generation": 2, **desired})
     before = _reports(world, 2)
