@@ -717,9 +717,10 @@ class GrokHarness(MiraRunEnv):
 
     async def _finish(self, agent: _Agent, *, ephemeral: bool) -> None:
         """The end of a turn, for its process. The agent stays reserved until
-        its process is gone, so nothing else drops it and calls it done."""
+        its process is gone, so nothing else drops it and calls it done. One
+        that died in the turn can have left commands running."""
         try:
-            if ephemeral or agent.dead:
+            if ephemeral or agent.dead or not agent.acp.alive:
                 if self._agents.get(agent.instance) is agent:
                     del self._agents[agent.instance]
                 await self._end(agent.acp, agent.proc, agent.instance, agent.seen)
@@ -874,8 +875,10 @@ class GrokHarness(MiraRunEnv):
                                   session_id=agent.session_id,
                                   message=str(update.get("message"))[:200],
                                   stderr=[line[:300] for line in new[-5:]])
-        detail = new[-5:] if new else agent.acp.stderr_tail()[-5:]
-        message = f"grok: {update.get('message')}; stderr: {' | '.join(detail)}"
+        message = f"grok: {update.get('message')}"
+        if update.get("message") != agent.acp.close_reason:  # that one has it already
+            detail = new[-5:] if new else agent.acp.stderr_tail()[-5:]
+            message += f"; stderr: {' | '.join(detail)}"
         if overflow is not None:
             error = GrokContextOverflowError(message, session_id=agent.session_id,
                                              progressed=progressed, **overflow)
@@ -1074,8 +1077,6 @@ class GrokHarness(MiraRunEnv):
             await self._turn_failed(agent, failure, stderr_mark,
                                     progressed=progressed or bool(calls), ephemeral=ephemeral,
                                     context_before=context_before)
-        if not agent.acp.alive and not ephemeral:
-            await self._drop(instance)  # next turn respawns and session/loads
         stop = end.get("stopReason")
         if deliver_update and stop not in ("cancelled", "refusal"):
             await self._save_instance(instance, agent.session_id)  # delivered: clear pending

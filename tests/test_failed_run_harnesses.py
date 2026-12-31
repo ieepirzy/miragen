@@ -233,6 +233,16 @@ async def test_grok_that_runs_out_of_time_in_a_tool_says_so(grok_env):
     assert result.usage.requests == 1
 
 
+async def test_grok_that_dies_in_a_turn_fails_it(grok_env):
+    """Not a success with the text there was so far."""
+    harness = grok_env.harness()
+    result, _ = await fails(harness, grok.turn("SAY Looking.\nROUND\nSTDERR out of memory\nDIE"),
+                            GrokHarnessError, r"^grok: ACP agent closed \(exit 4\); stderr: out of memory$")
+    assert result.output == "Looking."
+    assert (result.usage.requests, result.usage.output_tokens) == (1, 5)
+    assert (await harness.run(grok.turn("hi", run_id="r2"))).output == "echo: hi\n"
+
+
 async def test_grok_failed_turn_keeps_its_answered_requests(grok_env):
     result, reason = await fails(grok_env.harness(), grok.turn("SAY Looking.\nROUND\nFAIL"),
                                  GrokHarnessError, "Internal error")
