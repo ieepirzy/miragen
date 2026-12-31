@@ -23,7 +23,7 @@ from miragen.edf_v1alpha2 import (
 VECTORS_FILE = Path(__file__).parent / "contracts" / "edf-v1alpha2-vectors.json"
 # The same constant is in MiraRun's tests/unit/test_edf_v1alpha2.py. Change the
 # file in both repositories; a valid document keeps its hash.
-VECTORS_SHA256 = "73ab962498391b22ee09288196c51c168761f497887a2d1dfa4b770040f7349b"
+VECTORS_SHA256 = "3fe6161734acd8f7c7cae41d815f9f74cbd3d79747416bf77e9f2719c4243d57"
 VECTORS = json.loads(VECTORS_FILE.read_text(encoding="utf-8"))
 SMALLEST = VECTORS["valid"][0]["document"]
 
