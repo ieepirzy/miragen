@@ -30,7 +30,7 @@ def write(path: Path, data: bytes, mode: int | None = 0o600) -> None:
         file.flush()
         os.fsync(file.fileno())
     os.replace(new, path)
-    _sync(path.parent)
+    sync(path.parent)
 
 
 def move(source: Path, target: Path) -> None:
@@ -38,10 +38,10 @@ def move(source: Path, target: Path) -> None:
     make(target.parent)
     if os.path.lexists(target):
         raise FileExistsError(f"{target} is there already")
-    _sync(source)
+    sync(source)
     os.rename(source, target)
-    _sync(target.parent)
-    _sync(source.parent)
+    sync(target.parent)
+    sync(source.parent)
 
 
 def remove(path: Path) -> None:
@@ -56,7 +56,7 @@ def remove(path: Path) -> None:
             path.unlink()
     except FileNotFoundError:
         return
-    _sync(path.parent)
+    sync(path.parent)
 
 
 def entries(directory: Path) -> list[str]:
@@ -80,10 +80,11 @@ def make(directory: Path) -> None:
         return
     make(directory.parent)
     directory.mkdir(mode=0o755, exist_ok=True)
-    _sync(directory.parent)
+    sync(directory.parent)
 
 
-def _sync(path: Path) -> None:
+def sync(path: Path) -> None:
+    """A file, or which names a directory has."""
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)

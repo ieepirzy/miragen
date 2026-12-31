@@ -194,7 +194,7 @@ What this does and does not give:
 |---|---|---|---|
 | Source | memory, while it is built and sent. The conversation rests where it always was | whoever could read the conversation | with the request |
 | On the way | with the one who carries it. `miragen migrate` writes no file | nobody but the target | with the request |
-| Target | opened: `.migration/incoming/<instance>/`, mode 0600 | the agent's user, and so the agent's tools | moves into place at activation; at a discard; at the next start if the import was not finished; 24 hours after it was prepared |
+| Target | opened: `.migration/incoming/<instance>/`, readable like every conversation | the agent's user, and so the agent's tools | moves into place at activation; at a discard; at the next start if the import was not finished; 24 hours after it was prepared |
 | Old copy at the source | `.migration/kept/<instance>/` | the same | when an operator deletes it (below), or when the instance has moved back and is active |
 
 **A bundle goes from one runtime to the other and nowhere else** in v1. It may not
@@ -379,22 +379,22 @@ schedule, which has no caller. The ways out:
 | The answer says | Why | What a person does |
 |---|---|---|
 | is being moved | `suspended`, or a step is running | wait, or roll the move back. If a step never ends, the answer has the path of the lock: look which process holds it |
-| the move should have been over by now | `suspended`, past its time | roll it back, with the version that began it |
 | has arrived here and may not run yet | `importing`, `prepared` | activate it with the source's grant, or discard it |
 | has moved to runtime X | `handed_over` | use it there. If X is lost for good, copy the conversation out under a new name; the answer has the path. That is a fork, with an identity of its own |
 | the record is damaged | it is, or a newer version wrote it | run that version again. If it is not that, find out where the instance is, and only if it is nowhere else, move the file away: then it runs here |
 | the record is gone, and it has moved before | somebody deleted it, or restored half a backup | find out where it is. **If another runtime has it, or may have it, leave everything as it is**: what lies in `.migration/` is all that still stops it here. If no runtime has it, do what the answer says next. It names each place where a conversation of it lies now, and the person looks which is the right one: it also has the earlier turns. The newest can be a short one that an older version began, and an import writes the file anew, so dates can mislead. The right one goes to its place, with what its runs saved (`runs.jsonl`), and everything else out of `histories/`. Nothing is deleted. The answer is made from what is there, so it stays right when it is read again after each step |
-| its record says that it has started here, and something is still in `incoming/` | half a backup, or somebody moved files | the same, for these two places |
-| an older version began another conversation | miragen was rolled back in between | look at it, and move it out of `stray/` |
+| its record says that it runs here, and something is in `incoming/` or `kept/` that the record does not speak of | half a backup: a record from before a move, beside what the move left. Or somebody moved files | the same, for these two places |
+| an older version began another conversation | miragen was rolled back in between | look at it, and say so: then it goes to `.migration/seen/` (until there is a route for it, move it out of `stray/`) |
 | miragen cannot see if it may | the disk, or files of another user after a restore | repair that and delete nothing. An instance that never moved runs meanwhile. Only if `.migration/` itself cannot be looked into does nothing here run, since nobody can tell which ones those are |
 | a link or a file is where `.migration/` or one of its directories belongs, `locks/` and `carried/` too | it is not from miragen | nothing here runs, since nobody can tell what has moved. Find out what it is. If an instance here has ever moved, the directory has to come back. If not, move it away |
-| the record of the run is gone (an approved call) | the store keeps only so many runs (200, if nothing else is set), and only the record says for sure which instance asked. What Codex and Grok Build do between two turns has no record and names the instance itself | deny it and start the run again. Where nothing has ever moved, the call runs as before |
+| the record of the run is gone (an approved call) | the store keeps only so many runs (200, if nothing else is set), and only the record says for sure which instance asked. What Codex and Grok Build do between two turns has no record and names the instance itself | deny it and start the run again. Where nothing has ever moved, the call runs as before. While it waits or runs, no instance can be suspended, since it could be for any of them |
 | its lock cannot be taken | it has moved before, and the volume is read-only, full or without locks now | repair the volume. If the answer is a 503, try again: the lock file is deleted at every try, or there is no free file descriptor |
 
 **A record counts only if all of it is there and fits**: each state has all of its own
 parts and none of another, the acceptance and the grant are about this instance, this
-move and this bundle, and the grant's signature is right. Anything else is damaged. So is
-a file that is a link, a pipe or larger than 1 MiB.
+move and this bundle, and the grant's signature is right. A receipt beside `handed_over`,
+with which the old copy is deleted, is the target's "active" for this very import. Anything
+else is damaged. So is a file that is a link, a pipe or larger than 1 MiB.
 
 ### Going back to a version without this
 
@@ -428,6 +428,11 @@ So a lost record does not wake a second copy. When there is a conversation in
 **Files first, then the record**, also when an import is undone or an old copy
 deleted. After a crash in between, the record says where the conversation belongs,
 and whoever takes the lock next puts it there first.
+
+When an instance comes back, the old copy in `kept/` is out of date, and goes after the
+record has been written. Until then the record has the sha256 of what may go
+(`replaced`). Without that a copy in `kept/` beside an `active` record is something that
+nobody can account for, and the instance does not run.
 
 **A kept copy is never overwritten, by anything.** An older miragen, or a reverted
 one, does not know these rules. Where it finds no conversation it starts an empty one
@@ -477,6 +482,10 @@ on the disk** (`fsync`, of each file and its directory). That goes for all of th
 - the receipt "active", after `active`: lost, the source's copy could be deleted while
   the target has forgotten that it started.
 
+A process can die after it has written a record and before that is safe. So a step that is
+asked for again first makes sure of everything that the last one can have changed, and so
+does `status` before it shows what was signed.
+
 **When a target accepts an import.** Only if the name is unused there: no record, no
 conversation, nothing in `kept/`, `incoming/` or `stray/`. Or if its record is
 `handed_over`, with the same uid and a lower epoch: the instance comes back. Anything
@@ -516,11 +525,14 @@ The issue's states, as the two records show them:
 | failed_post_cutover | `handed_over` | `prepared` or unreachable | nobody | activate when it is back; or discard, and take back |
 | rolled_back | `active` | nothing, or a `prepared` that no grant will ever fit | source | discard the dead copy |
 
-- **Suspend** refuses while a turn runs. It waits for nothing and kills nothing.
+- **Suspend** refuses while a turn runs, and while an approval that is not tied to a turn
+  (`approval_delivery: async`) waits for an answer or its call runs. It waits for nothing
+  and kills nothing.
 - **A suspend ends by itself** after 30 minutes (`MIRAGEN_MIGRATION_SUSPEND_MINUTES`).
   There is no timer: the next turn or request that comes after it, and finds the
   instance not released yet, rolls back first, under the lock. A driver that has
-  died so blocks an instance for half an hour and not for ever.
+  died so blocks an instance for half an hour and not for ever. Only a conversation that an
+  older version began comes first: until an operator has looked, nothing changes.
 - **Rollback** works until release. It deletes the key, so a prepared copy can
   never start. After release it is refused.
 - **Discard** at the target first sets the record back to `importing`, from which
@@ -553,6 +565,11 @@ its acceptance. It signs one of the two, never both.
 | `importing`, `prepared` | 409, code `instance_waiting` | nothing ran. It needs the source's grant, and nobody sends turns here before that |
 | `handed_over` | 409, code `instance_moved`, with the new runtime's id | final |
 | any, while an operator has to look: a stray conversation, a record that is gone, damaged or cannot be read, a lock that cannot be taken, a move past its time | 409, code `instance_unclear`, with the reason | nothing ran. A person has to look, and then send it again |
+
+`GET /history` answers the same way, except while the instance is only suspended: then all
+of the conversation is still here, and can be read. `GET /instances` has a `migration`
+field for every instance that has ever moved, also for one that has left: its state, its
+epoch, and the answer that a turn would get.
 
 The difference matters to the spoke, which settles a 4xx as rejected for good. It
 leaves a turn that got a 5xx open, and the hub offers it again. (Only a kind that
@@ -632,8 +649,14 @@ expects the answer to change:
 
 What it does not show:
 
-- It is a model of the rules, not of the code. That the code follows them is for the
-  tests of the code, with a crash at each step.
+- It is a model of the rules, not of the code. `test_handover_every_order.py` compares the
+  two: it runs the real steps in every order on two volumes, with one process on each, and
+  lets it die before and after every write. Every state that comes out has to be one of the
+  model's, and S1 to S4 are asked of the code as well. That covers a move with one and with
+  two imports, and one with an older version in between. With lost records only S1 and S3
+  are asked. There, taken back, there again and home is one way and not every order: at each
+  station every request, also a late one, with a crash before and after every write, and then
+  a start. A second process has tests of its own.
 - It knows one instance. That another one with the same name is refused is for those
   tests as well.
 - It takes every write as durable at once. What a power cut can undo is for the rule
@@ -782,21 +805,37 @@ content. The records decide; a line can be missing after a crash.
 
 ## What a harness has to offer
 
-So that the next harness is a small change, the move asks one object for
-everything that depends on the harness (`miragen/migration/state.py`):
+So that the next harness is a small change, the steps of a move ask one object for what
+depends on the harness (`Keeps` in `miragen/migration/state.py`):
 
 | | |
 |---|---|
-| `format` | names the stored form. The target must have the same |
-| `files` | the conversation's own files, by name; copied byte for byte |
-| `directory` | the instance's directory; for a harness that keeps its session in one place, that |
-| `export_state`, `import_state` | a small JSON document, for a harness whose instance is one entry in a file that all instances share. Out: only this instance's entry. In: written into the target's file, with paths made again for this runtime. `harness/state.json` in the bundle; none for the model tier |
-| `problems` | why this version could not go on from these files without losing something. Asked on both sides |
-| `close` | from now on *no* process takes a turn in this copy. Model tier: the conversation goes to `.migration/kept/`. Native harness: its closing line. A CLI: stop its processes, and move the session and its entry where the CLI does not look |
-| `reopen` | the instance is active here (again): after a rollback, a take-back, or on arrival. Puts everything where the harness looks |
+| `parts` | the names that the parts have in a bundle. The conversation itself is the first: it goes out of sight first and comes back last |
+| `slots` | for each part of an instance, a `Slot`: the place where the harness looks for it |
 
-`close` and `reopen` can be repeated, and are repeated after a crash. `can_migrate`
-answers with the reason for a harness that has no such object.
+A `Slot` can do three things:
+
+| | |
+|---|---|
+| `sha256` | of what is there now, or nothing. By this the steps tell if it is what a record speaks of |
+| `hide` | takes it out of the harness's sight, to a place in `.migration/` |
+| `put` | brings it back from there |
+
+`hide` and `put` never write over something. If the process dies in the middle, the part
+is in one of the two places, and the next step does the rest. For the model tier each part
+is a file, and `hide` and `put` rename it.
+
+A harness that keeps an instance as one entry in a file that all instances share has a slot
+for this entry: `hide` writes the shared file without it, `put` writes it into the file
+again, with the paths made for this runtime. In the bundle that is `harness/state.json`.
+
+Three more things depend on the harness and come with the first one that has sessions of
+its own: the name of the stored form, which the target must have too; why this version
+could not go on from these parts without losing something, asked on both sides (`suspend`,
+`import` and `activate` already take such a list of problems); and the end of the
+instance's processes at `suspend`. The native harness has a closing line besides.
+
+`can_migrate` answers with the reason for a harness that has no such object.
 
 Which harness gets one first is open (see the question at the end). What each still
 needs:
@@ -807,7 +846,7 @@ needs:
 | Shared files | an entry in `miragen-instances.json` and in `served.json` | none |
 | Credentials beside it | yes, so only named files are ever copied | no |
 | Workspace | `locked` posture: one directory, so the files part applies. `engineer`: worktrees, so it refuses | one directory |
-| Second copy | `close` moves the transcript away. Someone who made a copy before can still resume it | the closing line |
+| Second copy | `hide` moves the transcript away. Someone who made a copy before can still resume it | the closing line |
 | Not known | whether the real provider accepts a moved session | whether it is on `main` in time |
 
 ## What MiraRun asks for, what miragen decides

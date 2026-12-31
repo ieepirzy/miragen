@@ -56,7 +56,7 @@ from miragen.harness import procs
 from miragen.harness.base import EXIT_ERROR, MAINTENANCE
 from miragen.harness.threads import TrackedPool
 from miragen.load import load_profile
-from miragen.migration import gate
+from miragen.migration import gate, handover, status
 from miragen.migration.errors import NotHere, Unclear
 from miragen.migration.volume import Volume
 from miragen.profile_contract import SUPPORTED_PROFILE_CONTRACTS
@@ -439,9 +439,13 @@ def _migrate_legacy_history() -> None:
         if not LEGACY_HISTORY_FILE.exists() or target.exists():
             return
         HISTORIES_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(LEGACY_HISTORY_FILE), str(target))
-        if LEGACY_HISTORY_SIDECAR.exists():
-            shutil.move(str(LEGACY_HISTORY_SIDECAR), str(_history_sidecar(DEFAULT_INSTANCE)))
+        leave = gate.enter(Volume(HISTORIES_DIR), DEFAULT_INSTANCE)  # it can have moved away
+        try:
+            shutil.move(str(LEGACY_HISTORY_FILE), str(target))
+            if LEGACY_HISTORY_SIDECAR.exists():
+                shutil.move(str(LEGACY_HISTORY_SIDECAR), str(_history_sidecar(DEFAULT_INSTANCE)))
+        finally:
+            leave()
         logger.info(
             f"Migrated {LEGACY_HISTORY_FILE} to {target} (the 'default' instance)"
         )
@@ -1475,6 +1479,9 @@ async def lifespan(app: FastAPI):
     _telemetry = telemetry_from_env(_profile)
     if _telemetry is not None:
         logger.info("OTLP telemetry enabled")
+
+    # Before anything can run: what a move left behind that was cut short.
+    handover.recover(Volume(HISTORIES_DIR))
 
     # asyncio.to_thread in a tool: a stopped run waits for it (harness/threads.py).
     asyncio.get_running_loop().set_default_executor(TrackedPool(thread_name_prefix="miragen"))
@@ -2871,8 +2878,13 @@ async def get_history(
     With run_id: the history up to that run's last message, recovered via the
     instance's sidecar, and whether its start is still there. 404 if that run
     never saved history there, or its messages are not in it.
+    409 as for a turn, if the instance has moved to another runtime.
     """
     _check_instance_name(instance)
+    try:
+        gate.check_readable(Volume(HISTORIES_DIR), instance)
+    except NotHere as exc:
+        raise _not_here_http(exc) from exc
     messages = _load_history_messages(instance)
 
     if run_id is not None:
@@ -2912,7 +2924,8 @@ async def list_instances():
     """Known instances: the union of persisted histories, instances named on
     retained run records, and instances currently holding a running turn.
     `history_message_count` is None for a history file that exists but does
-    not parse — distinct from 0 (no messages)."""
+    not parse — distinct from 0 (no messages). `migration` is there for one that
+    has moved: its state, and why it does not run here, if it does not."""
     infos: dict[str, dict] = {}
 
     def info(name: str) -> dict:
@@ -2951,6 +2964,17 @@ async def list_instances():
 
     for name in sorted(_busy_instances):
         info(name)
+
+    volume = Volume(HISTORIES_DIR)
+    with suppress(OSError):  # then nothing here runs, and each turn says why
+        for name in volume.known():
+            if _INSTANCE_RE.fullmatch(name):
+                info(name)
+    for name, entry in infos.items():
+        if (moved := status.in_short(volume, name)) is not None:
+            entry["migration"] = moved
+            if moved["state"] not in ("active", "suspended"):
+                entry["history_message_count"] = None
 
     session_info = getattr(_harness, "session_info", None)
     if session_info is not None:
@@ -3132,6 +3156,19 @@ def _instance_of_a_call(run_id: str | None, named: str | None) -> tuple[bool, st
         return True, named
     record = _run_store.get(run_id) if _run_store is not None else None
     return record is not None, record.instance if record is not None else named
+
+
+def approved_calls_in_the_way(instance: str) -> list[str]:
+    """Of a move of the instance: async approvals that wait, and approved calls that run.
+    One without the record of its run can be for any instance, and holds the lock of none."""
+    found = []
+    for request_id, (run_id, named) in get_broker().open_calls().items():
+        known, asked = _instance_of_a_call(run_id, named)
+        if not known:
+            found.append(f"approval {gate.short(request_id)} waits or runs, and nobody can tell which instance asked")
+        elif asked == instance:
+            found.append(f"approval {gate.short(request_id)} of this instance waits or runs")
+    return found
 
 
 @app.get("/approvals/{request_id}/outcome", dependencies=[_internal_auth])

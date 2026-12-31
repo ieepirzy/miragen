@@ -20,10 +20,11 @@ from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
 import miragen.app as app_module
-from miragen.broker import get_broker
+from miragen import broker as broker_module
+from miragen.broker import ApprovalBroker, get_broker
 from miragen.harness.gateway import ToolGateway, approval_code
-from miragen.migration import gate
-from miragen.migration.errors import Busy
+from miragen.migration import gate, handover
+from miragen.migration.errors import Busy, CannotCarry
 from miragen.migration.volume import Volume
 from miragen.models import AgentProfile
 from miragen.runs import RunStore
@@ -155,6 +156,7 @@ async def start(tmp_path, monkeypatch):
     for name, value in (("_profile", AgentProfile.model_validate(PROFILE)), ("_agent", None), ("_harness", None),
                         ("_run_store", None), ("_schedule_store", None)):
         monkeypatch.setattr(app_module, name, value)
+    monkeypatch.setattr(broker_module, "_broker", ApprovalBroker())
 
     transport = ASGITransport(app=app_module.app, raise_app_exceptions=False)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -399,9 +401,173 @@ async def test_a_call_from_a_harness_between_two_turns_is_one_of_the_instance_th
     assert (await _approve(runtime, run_id="maintenance-0a1b2c3d4e5f")).status_code == 200 and runtime.worked == 1
     refused = await _approve(runtime, instance="beta", run_id="maintenance-0a1b2c3d4e5f")
     assert refused.status_code == 409 and refused.json()["detail"]["error"] == "instance_moved"
+    assert app_module.approved_calls_in_the_way("alpha") == []
+    assert len(app_module.approved_calls_in_the_way("beta")) == 1
+
+
+@pytest.mark.parametrize("remembered", [True, False])
+async def test_an_approved_call_stops_the_first_move_while_it_waits_and_while_it_runs(start, remembered):
+    """Without the record of its run it holds the lock of a name that the harness gave."""
+    runtime, steps = start(has_talked=True), []
+
+    def suspend(instance="alpha"):
+        handover.suspend(runtime.volume, instance, "1" * 32,
+                         problems=lambda: app_module.approved_calls_in_the_way(instance))
+
+    def attempt(when):
+        with pytest.raises((Busy, CannotCarry)) as told:
+            suspend()
+        steps.append((when, type(told.value), str(told.value)))
+
+    work, submit = runtime.work, get_broker().submit_async
+
+    def submitted(*args, **more):
+        done = submit(*args, **more)
+        attempt("waits")
+        return done
+
+    runtime.work = lambda: (attempt("runs"), work())[1]
+    get_broker().submit_async = submitted
+    try:
+        answer = await _approve(runtime, **({} if remembered else {"instance": "run-gone", "run_id": "gone"}))
+    finally:
+        del get_broker().submit_async
+    assert answer.status_code == 200 and runtime.worked == 1
+    [waits, runs] = steps
+    said = "of this instance waits or runs" if remembered else "waits or runs, and nobody can tell which instance asked"
+    assert waits[:2] == ("waits", CannotCarry) and said in waits[2]
+    # With the record it has the instance's lock while it runs.
+    assert runs[:2] == ("runs", Busy if remembered else CannotCarry) and (remembered or said in runs[2])
+    assert app_module.approved_calls_in_the_way("alpha") == [] and runtime.volume.read("alpha") is None
+    suspend()
+    assert runtime.volume.read("alpha").state == "suspended"
+
+
+async def test_an_approved_call_of_another_instance_stops_no_move(start):
+    runtime, seen = start(), []
+    work = runtime.work
+    runtime.work = lambda: (seen.append([app_module.approved_calls_in_the_way(name) for name in ("alpha", "beta")]),
+                            work())[1]
+    assert (await _approve(runtime, instance="beta")).status_code == 200
+    [[alpha, beta]] = seen
+    assert alpha == [] and len(beta) == 1
+
+
+async def test_an_approved_call_that_fails_is_over_too(start):
+    runtime = start()
+    runtime.work = lambda: 1 / 0
+    await _approve(runtime)
+    assert get_broker().open_calls() == {}
 
 
 async def test_an_instance_that_came_back_runs(start):
     runtime = start()
     runtime.volume.write(record("active"))
     assert (await runtime.outcome("turns"))["worked"] == 1
+
+
+# ── What is said about it ─────────────────────────────────────────────────────
+
+
+async def _instances(runtime: Runtime) -> dict[str, dict]:
+    listed = (await runtime.client.get("/instances")).json()["instances"]
+    return {entry["name"]: entry for entry in listed}
+
+
+async def test_the_list_of_instances_says_which_have_moved(start):
+    runtime = start(has_talked=True)
+    assert "migration" not in (await _instances(runtime))["alpha"]
+    names = {"handed_over": "gone", "suspended": "going", "prepared": "waiting", "active": "back"}
+    for state, name in names.items():
+        runtime.volume.write(record(state, name))
+    (runtime.volume.root / "records/damaged.json").write_text("{")
+    listed = await _instances(runtime)
+    assert listed.keys() == {"alpha", "damaged", *names.values()} and "migration" not in listed["alpha"]
+    said = {name: entry["migration"] for name, entry in listed.items() if name != "alpha"}
+    assert {name: told["state"] for name, told in said.items()} == {
+        **{name: state for state, name in names.items()}, "damaged": "unclear"}
+    assert said["gone"]["runtime_id"] == OTHER_RUNTIME and said["gone"]["error"] == "instance_moved"
+    assert said["back"] == {"state": "active", "epoch": 1} and "it is damaged" in said["damaged"]["message"]
+    # Of these the conversation is not here, or nobody can tell. That is not the same as none.
+    counts = {name: entry["history_message_count"] for name, entry in listed.items()}
+    assert counts == {"alpha": 0, "back": 0, "going": 0, "gone": None, "waiting": None, "damaged": None}
+
+
+async def test_a_link_in_place_of_the_records_is_in_the_list_and_does_not_break_it(start):
+    runtime = start(has_talked=True)
+    runtime.volume.root.symlink_to("nowhere")
+    assert (await _instances(runtime))["alpha"]["migration"]["error"] == "instance_unclear"
+
+
+@pytest.mark.parametrize("state, code", [
+    (None, 200), ("active", 200), ("suspended", 200), ("handed_over", 409), ("prepared", 409), ("unclear", 409)])
+@pytest.mark.parametrize("query", ["", "&run_id=old"])
+async def test_a_conversation_that_is_not_here_is_not_an_empty_one(start, state, code, query):
+    runtime = start(has_talked=True)
+    if state in ("handed_over", "prepared"):
+        (runtime.volume.histories / "alpha.json").unlink()
+    if state is not None:
+        _unclear(runtime.volume) if state == "unclear" else runtime.volume.write(record(state))
+    done = await runtime.client.get(f"/history?instance=alpha{query}")
+    if code == 200:
+        assert done.status_code == (404 if query else 200)  # as before: that run has no messages
+        assert query or done.json()["message_count"] == 0
+    else:
+        assert done.status_code == code and done.json()["detail"]["error"].startswith("instance_")
+    assert (await runtime.client.get("/history?instance=nobody")).status_code == 200
+    # Nobody has worked on them, so there is nothing new for that on the volume.
+    assert not (runtime.volume.root / "locks").exists()
+
+
+async def test_a_conversation_that_is_on_its_way_out_is_not_an_empty_one(start):
+    """Between two writes of a release."""
+    runtime = start()
+    runtime.volume.histories.mkdir()
+    runtime.volume.write(record("suspended"))
+    done = await runtime.client.get("/history?instance=alpha")
+    assert done.status_code == 503 and done.json()["detail"]["error"] == "instance_suspended"
+
+
+@pytest.fixture
+def old_history(start, tmp_path, monkeypatch):
+    """What a miragen from before there were instances has left."""
+    runtime = start()
+    for name in ("LEGACY_HISTORY_FILE", "LEGACY_HISTORY_SIDECAR"):
+        monkeypatch.setattr(app_module, name, tmp_path / name)
+        (tmp_path / name).write_text(name)
+    return runtime
+
+
+@pytest.mark.parametrize("state", [None, "active"])
+async def test_the_old_history_becomes_the_conversation_of_default(old_history, state):
+    if state:
+        old_history.volume.write(record(state, "default"))
+    app_module._migrate_legacy_history()
+    assert (old_history.volume.histories / "default.json").read_text() == "LEGACY_HISTORY_FILE"
+    assert (old_history.volume.histories / "default.runs.jsonl").read_text() == "LEGACY_HISTORY_SIDECAR"
+    with old_history.volume.exclusive("default"):  # it let go of the lock
+        pass
+
+
+@pytest.mark.parametrize("state", ["handed_over", "suspended", "prepared"])
+async def test_the_old_history_stays_where_it_is_when_default_may_not_run_here(old_history, state, caplog):
+    old_history.volume.write(record(state, "default"))
+    app_module._migrate_legacy_history()
+    assert not (old_history.volume.histories / "default.json").exists()
+    assert app_module.LEGACY_HISTORY_FILE.exists() and app_module.LEGACY_HISTORY_SIDECAR.exists()
+    assert "Failed to migrate legacy history.json" in caplog.text
+
+
+async def test_the_start_puts_right_what_was_cut_short_before_anything_else(start, tmp_path, monkeypatch):
+    runtime = start()
+    runtime.volume.write(record("importing"))
+    profile = tmp_path / "agent.yaml"
+    profile.write_text(json.dumps({key: PROFILE[key] for key in ("name", "mode", "triggers", "spec")}))
+    monkeypatch.setenv("AGENT_PROFILE", str(profile))
+    order = []
+    monkeypatch.setattr(app_module, "_migrate_legacy_history", lambda: order.append(runtime.volume.read("alpha")))
+    monkeypatch.setattr(app_module, "RunStore", lambda **_: 1 / 0)  # no more of the start than this
+    with pytest.raises(ZeroDivisionError):
+        async with app_module.lifespan(app_module.app):
+            pass
+    assert order == [None]
