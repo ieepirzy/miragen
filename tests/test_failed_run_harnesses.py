@@ -46,6 +46,9 @@ slow.__name__ = "speak"
 
 
 # ── Claude Code ──────────────────────────────────────────────────────────
+
+# What a helper asked for, once it is counted.
+HELPER = {**claude._CALL_2, "output_tokens": 50}
 ANSWERED = claude._CALL_1["input_tokens"] + 11447 + 16500
 
 
@@ -83,12 +86,14 @@ async def test_claude_error_result_without_a_total_keeps_the_answered_requests(c
 async def test_claude_that_dies_keeps_the_answered_requests(claude_env):
     def script(_c, _prompt):
         yield claude._block("Working on it.", "msg_1", claude._CALL_1)
+        yield claude._block("a helper's words", "msg_2", claude._CALL_2, parent="toolu_1")
         raise RuntimeError("the process is gone")
 
     claude_env.script = script
     result, reason = await fails(claude_env.harness(), claude.turn("hi"),
                                  ClaudeCodeHarnessError, "the process is gone")
-    assert (result.usage.requests, result.usage.input_tokens) == (1, ANSWERED)
+    assert (result.usage.requests, result.usage.input_tokens, result.usage.output_tokens) == (
+        2, ANSWERED + 2 + 1553 + 27947, None)
     assert result.output == "Working on it." and reason is None
 
 
@@ -127,7 +132,8 @@ async def test_claude_that_is_cut_keeps_what_it_says_after_the_interrupt(claude_
         yield claude._block(" Looked at", "msg_2", claude._CALL_2)
         yield claude._block("a helper's words", "msg_3", claude._CALL_2, parent="toolu_1")
         yield claude._block(" two files.", "msg_2", claude._CALL_2)
-        yield claude._final(c.session_id, claude._TOTAL)
+        yield claude._final(c.session_id, claude._TOTAL,
+                            claude.per_model(small=[claude._TOTAL, HELPER]))
 
     claude_env.script = script
     turn = claude.turn("hi")
@@ -143,7 +149,8 @@ async def test_claude_that_is_cut_keeps_what_it_says_after_the_interrupt(claude_
                 await run
     result = turn.partial.result
     assert result.output == "Working on it. Looked at two files."
-    assert (result.usage.input_tokens, result.usage.output_tokens) == (4 + 18053 + 39394, 123)
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (
+        4 + 18053 + 39394 + 2 + 1553 + 27947, 123 + 50)
 
 
 async def test_claude_does_not_stream_what_it_says_after_the_interrupt(claude_env):
@@ -186,7 +193,8 @@ async def test_claude_counts_the_request_that_was_cut(claude_env, cut_in):
             await asyncio.sleep(600)
         if cut_in == "its text":
             yield second
-        yield claude._final(c.session_id, {**claude._CALL_1, "output_tokens": 77})
+        finished = {**claude._CALL_1, "output_tokens": 77}
+        yield claude._final(c.session_id, finished, claude.per_model(small=[finished, HELPER]))
 
     claude_env.script = script
     result, _ = await fails(claude_env.harness(turn_timeout_s=0.3), claude.turn("hi"),
@@ -194,9 +202,29 @@ async def test_claude_counts_the_request_that_was_cut(claude_env, cut_in):
     # The text after a tool call is a paragraph of its own.
     assert result.output == "Let me look.\n\nHere is the"
     usage = result.usage
-    assert (usage.requests, usage.input_tokens, usage.output_tokens) == (2, 4 + 18053 + 39394, 77)
+    # Three requests: the cut one, the one before it and the helper's.
+    assert usage.calls is None and (usage.requests, usage.input_tokens, usage.output_tokens) == (
+        3, 4 + 18053 + 39394 + 2 + 1553 + 27947, 77 + 50)
     assert (usage.cached_input_tokens, usage.cache_write_tokens,
-            usage.cache_write_1h_tokens) == (39394, 18053, 18053)
+            usage.cache_write_1h_tokens) == (39394 + 27947, 18053 + 1553, 18053 + 1553)
+
+
+async def test_claude_leaves_unreported_what_a_cut_turn_did_not_report(claude_env):
+    async def script(c, _prompt):
+        yield claude._block("Let me look.", "msg_1", {"input_tokens": 5})
+        yield claude._block("Here is the", "msg_2", {"input_tokens": 8})
+        if not c.prompts[1:]:
+            c.prompts.append("asked once")
+            await asyncio.sleep(600)
+        yield claude._final(c.session_id, {"input_tokens": 5, "output_tokens": 7})
+
+    claude_env.script = script
+    result, _ = await fails(claude_env.harness(turn_timeout_s=0.3), claude.turn("hi"),
+                            ClaudeCodeHarnessError, "exceeded")
+    usage = result.usage
+    assert (usage.requests, usage.input_tokens, usage.output_tokens) == (2, 13, 7)
+    assert (usage.cached_input_tokens, usage.cache_write_tokens,
+            usage.cache_write_1h_tokens) == (None, None, None)
 
 
 # ── Codex ────────────────────────────────────────────────────────────────

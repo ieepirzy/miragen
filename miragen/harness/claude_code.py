@@ -88,7 +88,9 @@ from miragen.harness.procs import (
 )
 from miragen.harness.served import ServedLedger
 from miragen.memory.claude_code import SCRUBBED_ENV, WORKER_ENV
-from miragen.models import AgentProfile, CallUsage, RunUsage, anthropic_usage_fields
+from miragen.models import (
+    AgentProfile, CallUsage, RunUsage, anthropic_usage_fields, sum_usage,
+)
 from miragen.skills import qualified as qualified_skill
 from miragen.skills import write_plugin as write_skill_plugin
 
@@ -262,10 +264,22 @@ class _Agent:
     plugin_ready: bool = False
     # Whether a turn has seen it with the tools of its last list, which it keeps.
     has_tools: bool = False
+    # Claude Code's own count of tokens (_count) up to the last turn's end, or
+    # as it started with. It runs on from turn to turn. None: not known.
+    counted: dict[str, int | None] | None = None
 
     @property
     def busy(self) -> bool:
         return self.reserved > 0 or self.lock.locked()
+
+    def spent(self, result: Any) -> dict[str, int | None] | None:
+        """What Claude Code counted since the last turn (RunUsage's fields).
+        Ask once per turn. None: not known."""
+        before, self.counted = self.counted, _count(result.model_usage)
+        if before is None or self.counted is None:
+            return None
+        return {key: None if now is None or before[key] is None else now - before[key]
+                for key, now in self.counted.items()}
 
 
 def _cli(client: Any) -> Proc | None:
@@ -1070,6 +1084,8 @@ class ClaudeCodeHarness(MiraRunEnv):
             await self._update_instance(instance, session_id=None, lost=True)
             known = None
         session_id = known or str(uuid.uuid4())
+        saved = self._session_file(known) if known else None
+        counted = _count({}) if saved is None else await asyncio.to_thread(_saved_count, saved)
         stderr: deque = deque(maxlen=40)
         client = self._client_factory(self._options(
             instance, cwd, resume=known, new_id=None if known else session_id, stderr=stderr,
@@ -1102,7 +1118,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                 await self._end(client, proc, instance)  # nobody else knows of it yet
                 raise
         return _Agent(instance=instance, client=client, proc=proc, session_id=session_id,
-                      ephemeral=ephemeral, stderr=stderr)
+                      ephemeral=ephemeral, stderr=stderr, counted=counted)
 
     def _seq(self, instance: str, entry: dict) -> int:
         """The plane session number now (the same before and after a turn)."""
@@ -1251,7 +1267,9 @@ class ClaudeCodeHarness(MiraRunEnv):
                        token: str | None,
                        on_text: Callable[[str], None] | None,
                        broker: str | None = None) -> HarnessResult:
-        from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
+        from claude_agent_sdk import (
+            AssistantMessage, ResultMessage, TextBlock, ToolUseBlock, UserMessage,
+        )
 
         await self._remember_mirarun(instance, ephemeral, turn.mirarun)
         # A `lost` the client could see before this turn is now consumed; one
@@ -1286,6 +1304,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         # keyed by API message id (one response arrives as one message per
         # content block, each repeating the response's usage).
         responses: dict[str, tuple[datetime, str | None, dict, str | None]] = {}
+        # What the turn used by Claude Code's own count. None: not known.
+        spent: dict[str, int | None] | None = None
 
         def said(message: AssistantMessage, tell: Callable[[str], None] | None = None) -> None:
             """Add the text of the agent's own message to the turn's."""
@@ -1325,6 +1345,8 @@ class ClaudeCodeHarness(MiraRunEnv):
                                         # size (the result's usage sums every call).
                                         context = _context_tokens(message.usage)
                                     said(message, on_text)
+                                elif isinstance(message, UserMessage):
+                                    _note_helper_answer(responses, message)
                                 elif isinstance(message, ResultMessage):
                                     result = message
                                     turn.partial.settled = True
@@ -1362,9 +1384,11 @@ class ClaudeCodeHarness(MiraRunEnv):
                         raise ClaudeCodeHarnessError(
                             f"claude: {exc}; stderr: {' | '.join(list(agent.stderr)[-5:])}") from exc
                     finally:  # however it ends: all there is of a failed or cut turn
+                        if result is not None:
+                            spent = agent.spent(result)
                         turn.partial.result = HarnessResult(
                             output="".join(chunks), tool_calls=self.gateway.calls_so_far(log),
-                            usage=_partial_usage(result, responses))
+                            usage=_partial_usage(result, responses, spent))
                     calls = list(log.calls)
                 agent.last_used = time.monotonic()
         finally:
@@ -1378,7 +1402,7 @@ class ClaudeCodeHarness(MiraRunEnv):
             raise ClaudeCodeHarnessError(
                 f"claude: {result.subtype}: {(result.result or '').strip()[:500]}")
         return HarnessResult(output="".join(chunks),
-                             usage=_usage(result.usage or {}, responses=responses),
+                             usage=_usage(result, responses, spent),
                              tool_calls=calls)
 
     async def _after_turn(self, instance: str, context: int | None, *,
@@ -1488,59 +1512,125 @@ def _context_tokens(usage: dict[str, Any]) -> int:
         "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
 
 
-def _usage(raw: dict[str, Any],
-           responses: dict[str, tuple[datetime, str | None, dict, str | None]] | None = None,
-           ) -> RunUsage:
-    # Claude Code reports Anthropic Messages usage: input_tokens is only the
-    # UNCACHED part; normalise to the inclusive RunUsage convention.
-    fields = anthropic_usage_fields(raw)
-    calls = _calls(fields, responses or {})
-    # requests agrees with calls when a breakdown reconciled (it may leave
-    # out subagent requests); otherwise every distinct response counts.
-    requests = len(calls) if calls else max(len(responses or {}), 1)
-    return RunUsage(requests=requests, **fields, calls=calls)
+_INPUTS = ("input_tokens", "cached_input_tokens", "cache_write_tokens")
+_COUNTED = (*_INPUTS, "output_tokens")
 
 
-def _partial_usage(result: Any, responses: dict) -> RunUsage | None:
+def _count(per_model: Any) -> dict[str, int | None] | None:
+    """Claude Code's own count of every request it made (`model_usage` in a
+    result, by model), summed up as RunUsage's fields. None: it isn't there, or
+    not all of it can be read."""
+    if not isinstance(per_model, dict):
+        return None
+    total: dict[str, int | None] = dict.fromkeys((*_COUNTED, "cache_write_1h_tokens"), 0)
+    for model in per_model.values():
+        counts = model if isinstance(model, dict) else {}
+        one = anthropic_usage_fields({
+            "input_tokens": counts.get("inputTokens"),
+            "output_tokens": counts.get("outputTokens"),
+            "cache_read_input_tokens": counts.get("cacheReadInputTokens"),
+            "cache_creation_input_tokens": counts.get("cacheCreationInputTokens"),
+            "cache_creation": {
+                "ephemeral_1h_input_tokens": counts.get("cacheCreationEphemeral1hInputTokens")}})
+        if any(one[key] is None for key in _COUNTED):
+            return None
+        total = {key: None if so_far is None or one[key] is None else so_far + one[key]
+                 for key, so_far in total.items()}
+    return total
+
+
+def _saved_count(session_file: Path) -> dict[str, int | None] | None:
+    """What Claude Code counts on from when it resumes this session: the last
+    `cost-state` in its file, written when a process of it ended (CLI 2.1.316).
+    None: there is none, so what the next process starts from isn't known."""
+    count = None
+    with contextlib.suppress(OSError), session_file.open("rb") as lines:
+        for line in lines:
+            if b'"cost-state"' in line:
+                with contextlib.suppress(ValueError):
+                    entry = json.loads(line)
+                    if isinstance(entry, dict) and entry.get("type") == "cost-state":
+                        count = _count(entry.get("modelUsage"))
+    return count
+
+
+def _answered(entries: Iterable[tuple]) -> RunUsage | None:
+    """The sum of these requests. Their output is provisional in the stream, so
+    not known (see _calls)."""
+    return usage_so_far([{**anthropic_usage_fields(usage), "output_tokens": None}
+                         for _at, _model, usage, _parent in entries])
+
+
+def _usage(result: Any, responses: dict, spent: dict[str, int | None] | None) -> RunUsage:
+    """What a turn used: every request the model answered in it, the main
+    agent's, its helpers' (subagents) and those Claude Code makes for itself,
+    like compacting the conversation.
+
+    The result's `usage` has the main agent's alone; `spent` has them all. When
+    that isn't known, the helpers' requests come from the stream, which doesn't
+    say what they put out: the turn's output is unknown then, not the main
+    agent's."""
+    fields = anthropic_usage_fields(result.usage or {})  # the convention: input incl. cache
+    if spent is not None and all(spent[key] >= (fields[key] or 0) for key in _COUNTED):
+        fields = spent
+    else:
+        helpers = _answered(entry for entry in responses.values() if entry[3])
+        if helpers is not None and len(_calls(fields, responses) or ()) < len(responses):
+            main = RunUsage(requests=0, **fields)
+            fields = {**sum_usage(main, helpers).model_dump(include=set(fields)),
+                      "output_tokens": None}
+    calls = _calls(fields, responses)
+    return RunUsage(requests=len(calls) if calls else max(len(responses), 1), **fields,
+                    calls=calls)
+
+
+def _partial_usage(result: Any, responses: dict,
+                   spent: dict[str, int | None] | None) -> RunUsage | None:
     """The usage of a turn that failed or was cut: its own result when the
-    CLI still gave one, else the answered requests (their output_tokens are
-    provisional in the stream, so unknown here; see _calls).
+    CLI still gave one, else the answered requests.
 
-    The CLI's result counts only finished requests. The model has read the
-    one that was cut in the middle of its answer all the same: when the main
-    agent's requests together have more input than the result, the input is
-    theirs, and only the output is the result's."""
-    def answered(entries: Iterable[tuple]) -> RunUsage | None:
-        return usage_so_far([{**anthropic_usage_fields(usage), "output_tokens": None}
-                             for _at, _model, usage, _parent in entries])
+    The CLI counts only finished requests. The model has read the one that was
+    cut in the middle of its answer all the same: when the main agent's
+    requests in the stream have more input than its result, the rest is added."""
+    usage = None if result is None else _usage(result, responses, spent)
+    if usage is None or not (usage.input_tokens or usage.output_tokens):
+        return _answered(responses.values())
+    own = anthropic_usage_fields(result.usage or {})
+    read = _answered(entry for entry in responses.values() if not entry[3])
+    if read is None or (read.input_tokens or 0) <= (own["input_tokens"] or 0):
+        return usage
+    return usage.model_copy(update={"requests": len(responses), "calls": None, **{
+        key: (getattr(usage, key) or 0) + seen - (own[key] or 0)
+        for key in (*_INPUTS, "cache_write_1h_tokens")
+        if (seen := getattr(read, key)) is not None}})
 
-    if result is not None and result.usage:
-        usage = _usage(result.usage, responses=responses)
-        if usage.input_tokens or usage.output_tokens:
-            main = answered(entry for entry in responses.values() if not entry[3])
-            if main is not None and (main.input_tokens or 0) > (usage.input_tokens or 0):
-                return main.model_copy(update={"output_tokens": usage.output_tokens})
-            return usage
-    return answered(responses.values())
+
+def _note(responses: dict, key: str, model: str | None, usage: dict, parent: str | None) -> None:
+    seen = responses.get(key)
+    responses[key] = (seen[0] if seen else datetime.now(timezone.utc), model, usage, parent)
 
 
 def _note_response(responses: dict, message: Any) -> None:
     message_id = getattr(message, "message_id", None)
     usage = getattr(message, "usage", None)
-    if not message_id or not isinstance(usage, dict):
-        return
-    seen = responses.get(message_id)
-    at = seen[0] if seen else datetime.now(timezone.utc)
-    responses[message_id] = (at, getattr(message, "model", None), usage,
-                             getattr(message, "parent_tool_use_id", None))
+    if message_id and isinstance(usage, dict):
+        _note(responses, message_id, getattr(message, "model", None), usage,
+              getattr(message, "parent_tool_use_id", None))
+
+
+def _note_helper_answer(responses: dict, message: Any) -> None:
+    """The last request of a helper the main agent waited for. It isn't in the
+    stream: its usage comes with the result of the call that started the helper
+    (CLI 2.1.316)."""
+    told = message.tool_use_result
+    if (isinstance(told, dict) and isinstance(agent_id := told.get("agentId"), str)
+            and isinstance(usage := told.get("usage"), dict)):
+        _note(responses, f"helper:{agent_id}", told.get("resolvedModel"), usage, agent_id)
 
 
 def _reported(value: Any) -> str | None:
     # "not_available" is how the API says it has no value for the field.
     return value if isinstance(value, str) and value and value != "not_available" else None
-
-
-_RECONCILED = ("input_tokens", "cached_input_tokens", "cache_write_tokens")
 
 
 def _calls(total: dict[str, Any], responses: dict) -> list[CallUsage] | None:
@@ -1550,8 +1640,8 @@ def _calls(total: dict[str, Any], responses: dict) -> list[CallUsage] | None:
     counts but a provisional output_tokens (observed live: 5 and 1 against a
     result total of 123), so each call reports output_tokens=None and the
     true output total stays on RunUsage. The breakdown is kept only when its
-    prompt-side sums equal the result's totals (with or without subagent
-    requests): a partial list would misstate the run."""
+    prompt-side sums equal the turn's totals: a partial list would misstate
+    the run."""
     def build(entries) -> list[CallUsage]:
         out = []
         for at, model, usage, _parent in entries:
@@ -1565,7 +1655,7 @@ def _calls(total: dict[str, Any], responses: dict) -> list[CallUsage] | None:
         if not calls or total.get("input_tokens") is None:
             return False
         return all(sum(getattr(c, k) or 0 for c in calls) == (total.get(k) or 0)
-                   for k in _RECONCILED)
+                   for k in _INPUTS)
 
     everything = build(responses.values())
     if reconciles(everything):

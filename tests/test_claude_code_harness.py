@@ -519,9 +519,25 @@ def _tool_use(message_id, usage):
         usage=usage, message_id=message_id)
 
 
-def _final(session_id, usage):
+def _final(session_id, usage, model_usage=None):
     return sdk.ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
-                             num_turns=1, session_id=session_id, result="ok", usage=usage)
+                             num_turns=1, session_id=session_id, result="ok", usage=usage,
+                             model_usage=model_usage)
+
+
+def per_model(**asked: list[dict]) -> dict:
+    """A result's `model_usage` after these requests of each model."""
+    def add(requests, key):
+        return sum(r.get(key) or 0 for r in requests)
+
+    return {model: {"inputTokens": add(requests, "input_tokens"),
+                    "outputTokens": add(requests, "output_tokens"),
+                    "cacheReadInputTokens": add(requests, "cache_read_input_tokens"),
+                    "cacheCreationInputTokens": add(requests, "cache_creation_input_tokens"),
+                    "cacheCreationEphemeral1hInputTokens": add(
+                        [r.get("cache_creation") or {} for r in requests],
+                        "ephemeral_1h_input_tokens"),
+                    "costUSD": 0.1} for model, requests in asked.items()}
 
 
 # Shapes observed live from Claude Code: each content block of one response
