@@ -1,0 +1,1266 @@
+{
+  "about": "Vectors of mirarun.io/v1alpha2 (ADR-066). The same file, byte for byte, is in ieepirzy/miragen (tests/contracts/edf-v1alpha2-vectors.json) and ieepirzy/mirarun (docs/contracts/edf/v1alpha2.vectors.json). The hash of a valid document never changes: a changed one needs a new apiVersion. 'at' is where the error is reported. A name or a value is tried as one variable. The credentials are made up, and in parts so that no scanner takes them for real ones: join the parts. 'patterns_sha256' is made from the patterns by the tests of both repositories. 'written' is about the size of all variables as they are written for a shell; a variable there is its name, a text and how often the text is repeated.",
+  "patterns_sha256": "283236745a72bbc2e49d98fc01166571e323f0c67bf9fcb5424a6c7a5297f1e4",
+  "limits": {
+    "variables": 64,
+    "value_bytes": 4096,
+    "total_bytes": 32768
+  },
+  "valid": [
+    {
+      "name": "the smallest document is closed",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {}
+      },
+      "canonical": "{\"apiVersion\":\"mirarun.io/v1alpha2\",\"kind\":\"Environment\",\"metadata\":{\"name\":\"data-work\"},\"spec\":{\"network\":{\"level\":\"closed\"}}}",
+      "sha256": "4696bb40a6d212f2f234919f1d808ce62befcb98229c3387f45718089c43a2e3"
+    },
+    {
+      "name": "a level that is written out is the same",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "network": {
+            "level": "closed"
+          }
+        }
+      },
+      "canonical": "{\"apiVersion\":\"mirarun.io/v1alpha2\",\"kind\":\"Environment\",\"metadata\":{\"name\":\"data-work\"},\"spec\":{\"network\":{\"level\":\"closed\"}}}",
+      "sha256": "4696bb40a6d212f2f234919f1d808ce62befcb98229c3387f45718089c43a2e3"
+    },
+    {
+      "name": "empty objects are the same as none",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "network": {},
+          "variables": {}
+        }
+      },
+      "canonical": "{\"apiVersion\":\"mirarun.io/v1alpha2\",\"kind\":\"Environment\",\"metadata\":{\"name\":\"data-work\"},\"spec\":{\"network\":{\"level\":\"closed\"}}}",
+      "sha256": "4696bb40a6d212f2f234919f1d808ce62befcb98229c3387f45718089c43a2e3"
+    },
+    {
+      "name": "variables are sorted by name and kept as they are",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": {
+            "REPORT_REGION": "eu",
+            "A": "",
+            "LINES": "one\n\ttwo",
+            "QUOTED": "\"\\ $HOME `x`",
+            "CITY": "Jyv\u00e4skyl\u00e4 \ud83d\ude9a"
+          }
+        }
+      },
+      "canonical": "{\"apiVersion\":\"mirarun.io/v1alpha2\",\"kind\":\"Environment\",\"metadata\":{\"name\":\"data-work\"},\"spec\":{\"network\":{\"level\":\"closed\"},\"variables\":{\"A\":\"\",\"CITY\":\"Jyv\u00e4skyl\u00e4 \ud83d\ude9a\",\"LINES\":\"one\\n\\ttwo\",\"QUOTED\":\"\\\"\\\\ $HOME `x`\",\"REPORT_REGION\":\"eu\"}}}",
+      "sha256": "7ff4dacfe6359019de8471e5ad37a9f0228abadece3905682d2d59c1bcee0432"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "another version",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha1",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {}
+      },
+      "at": "apiVersion"
+    },
+    {
+      "name": "another kind",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Agent",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {}
+      },
+      "at": "kind"
+    },
+    {
+      "name": "an unknown field",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {},
+        "extra": 1
+      },
+      "at": "extra"
+    },
+    {
+      "name": "no spec",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        }
+      },
+      "at": "spec"
+    },
+    {
+      "name": "a name in capitals",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "Data"
+        },
+        "spec": {}
+      },
+      "at": "metadata.name"
+    },
+    {
+      "name": "a name that ends in a newline",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data\n"
+        },
+        "spec": {}
+      },
+      "at": "metadata.name"
+    },
+    {
+      "name": "a name of 64 characters",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "spec": {}
+      },
+      "at": "metadata.name"
+    },
+    {
+      "name": "labels on the metadata",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data",
+          "labels": {}
+        },
+        "spec": {}
+      },
+      "at": "metadata.labels"
+    },
+    {
+      "name": "setup is not available yet",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "setup": {
+            "script": "true"
+          }
+        }
+      },
+      "at": "spec.setup"
+    },
+    {
+      "name": "a list of hosts is not available yet",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "network": {
+            "level": "closed",
+            "hosts": [
+              "pypi.org"
+            ]
+          }
+        }
+      },
+      "at": "spec.network.hosts"
+    },
+    {
+      "name": "the level listed is not available yet",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "network": {
+            "level": "listed"
+          }
+        }
+      },
+      "at": "spec.network.level"
+    },
+    {
+      "name": "the level open is not available yet",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "network": {
+            "level": "open"
+          }
+        }
+      },
+      "at": "spec.network.level"
+    },
+    {
+      "name": "a level of null",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "network": {
+            "level": null
+          }
+        }
+      },
+      "at": "spec.network.level"
+    },
+    {
+      "name": "a network of null",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "network": null
+        }
+      },
+      "at": "spec.network"
+    },
+    {
+      "name": "a field of a launch file",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "executor": {
+            "kind": "model"
+          }
+        }
+      },
+      "at": "spec.executor"
+    },
+    {
+      "name": "secrets are not part of an environment",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "secrets": []
+        }
+      },
+      "at": "spec.secrets"
+    },
+    {
+      "name": "variables of null",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": null
+        }
+      },
+      "at": "spec.variables"
+    },
+    {
+      "name": "variables as a list",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": []
+        }
+      },
+      "at": "spec.variables"
+    },
+    {
+      "name": "a number as a value",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": {
+            "PORT": 8080
+          }
+        }
+      },
+      "at": "spec.variables.PORT"
+    },
+    {
+      "name": "true as a value",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": {
+            "ON": true
+          }
+        }
+      },
+      "at": "spec.variables.ON"
+    },
+    {
+      "name": "null as a value",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": {
+            "EMPTY": null
+          }
+        }
+      },
+      "at": "spec.variables.EMPTY"
+    },
+    {
+      "name": "NUL in a value",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": {
+            "A": "a\u0000b"
+          }
+        }
+      },
+      "at": "spec.variables.A"
+    },
+    {
+      "name": "a carriage return in a value",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": {
+            "A": "a\r\n"
+          }
+        }
+      },
+      "at": "spec.variables.A"
+    },
+    {
+      "name": "an escape character in a value",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": {
+            "A": "\u001b[31m"
+          }
+        }
+      },
+      "at": "spec.variables.A"
+    },
+    {
+      "name": "a C1 control character in a value",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": {
+            "A": "\u0085"
+          }
+        }
+      },
+      "at": "spec.variables.A"
+    },
+    {
+      "name": "half a surrogate pair in a value",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": {
+            "A": "\ud800"
+          }
+        }
+      },
+      "at": "spec.variables.A"
+    },
+    {
+      "name": "a name in lower case",
+      "document": {
+        "apiVersion": "mirarun.io/v1alpha2",
+        "kind": "Environment",
+        "metadata": {
+          "name": "data-work"
+        },
+        "spec": {
+          "variables": {
+            "http_proxy": "x"
+          }
+        }
+      },
+      "at": "spec.variables.http_proxy"
+    }
+  ],
+  "names": {
+    "refused": [
+      "ENVIRONMENT_PYTHON",
+      "VIRTUAL_ENV",
+      "MIRAGEN_X",
+      "MIRARUN_X",
+      "MIRADESIGN_URL",
+      "ENGINEER_X",
+      "AGENT_NAME",
+      "KUBERNETES_SERVICE_HOST",
+      "OTEL_SDK_DISABLED",
+      "CLAUDE",
+      "CLAUDE_ENV_FILE",
+      "CLAUDECODE",
+      "ANTHROPIC_BASE_URL",
+      "OPENAI_BASE_URL",
+      "CODEX_HOME",
+      "XAI_X",
+      "GROK_X",
+      "KIMI_X",
+      "MCP_TIMEOUT",
+      "DISABLE_TELEMETRY",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "ALL_PROXY",
+      "NO_PROXY",
+      "SSL_CERT_FILE",
+      "CURL_CA_BUNDLE",
+      "REQUESTS_CA_BUNDLE",
+      "NODE_EXTRA_CA_CERTS",
+      "NODE_TLS_REJECT_UNAUTHORIZED",
+      "LD_PRELOAD",
+      "DYLD_INSERT_LIBRARIES",
+      "GLIBC_TUNABLES",
+      "GCONV_PATH",
+      "MALLOC_CHECK_",
+      "OPENSSL_CONF",
+      "PATH",
+      "HOME",
+      "USER",
+      "SHELL",
+      "PWD",
+      "TMPDIR",
+      "IFS",
+      "ENV",
+      "BASH",
+      "BASH_ENV",
+      "SHELLOPTS",
+      "PS4",
+      "PROMPT_COMMAND",
+      "PYTHONPATH",
+      "PYTHONSTARTUP",
+      "NODE_OPTIONS",
+      "NODE_PATH",
+      "PERL5LIB",
+      "PERL5OPT",
+      "RUBYOPT",
+      "RUBYLIB",
+      "JAVA_TOOL_OPTIONS",
+      "JDK_JAVA_OPTIONS",
+      "_",
+      "_X",
+      "GIT_SSH_COMMAND",
+      "GIT_CONFIG_GLOBAL",
+      "GH_HOST",
+      "GITHUB_ACTIONS",
+      "SSH_AUTH_SOCK",
+      "XDG_CONFIG_HOME",
+      "REPORT_TOKEN",
+      "CLIENT_SECRET",
+      "DB_PASSWORD",
+      "MAPS_API_KEY",
+      "SIGNING_PRIVATE_KEY",
+      "CREDENTIALS_FILE",
+      "lower",
+      "1A",
+      "A-B",
+      "A B",
+      "",
+      "A\n",
+      "\u00c5",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "PAGER",
+      "EDITOR",
+      "VISUAL",
+      "UID",
+      "EUID",
+      "PPID",
+      "DIRSTACK",
+      "EPOCHREALTIME",
+      "EPOCHSECONDS",
+      "FUNCNAME",
+      "GROUPS",
+      "HISTCMD",
+      "LINENO",
+      "OLDPWD",
+      "OPTARG",
+      "OPTERR",
+      "OPTIND",
+      "PIPESTATUS",
+      "RANDOM",
+      "SRANDOM",
+      "SECONDS",
+      "SHLVL",
+      "BASHOPTS",
+      "CDPATH",
+      "EXECIGNORE",
+      "FUNCNEST",
+      "GLOBIGNORE",
+      "GLOBSORT",
+      "INPUTRC",
+      "POSIXLY_CORRECT",
+      "TMOUT",
+      "AWS_CA_BUNDLE",
+      "NPM_CONFIG_CA",
+      "NPM_CONFIG_CAFILE",
+      "CARGO_HTTP_CAINFO",
+      "X_CA_FILE",
+      "X_CA_CERT",
+      "PIP_CERT",
+      "DENO_CERT",
+      "GNUTLS_SYSTEM_PRIORITY_FILE",
+      "P11_KIT_STRICT",
+      "SSLKEYLOGFILE",
+      "HOSTALIASES",
+      "LOCALDOMAIN",
+      "RES_OPTIONS",
+      "RESOLV_HOST_CONF",
+      "NIS_PATH",
+      "LOCPATH",
+      "NLSPATH",
+      "GETCONF_DIR",
+      "TZDIR",
+      "MANPAGER",
+      "BROWSER",
+      "LV",
+      "LESS",
+      "LESSOPEN",
+      "LESSCLOSE",
+      "LESSKEYIN",
+      "PIP_TRUSTED_HOST",
+      "UV_INSECURE_HOST",
+      "GOINSECURE",
+      "CARGO_INSECURE_X",
+      "NPM_CONFIG_REJECT_UNAUTHORIZED",
+      "NPM_CONFIG_STRICT_SSL",
+      "X_SKIP_VERIFY",
+      "X_SKIP_TLS_VERIFY",
+      "VAULT_SKIP_SSL_VERIFY",
+      "X_NO_VERIFY",
+      "PGX_SSL_VERIFY",
+      "HTTPSVERIFY",
+      "X_CERT_VERIFICATION",
+      "VERIFY_SSL",
+      "X_VERIFYPEER",
+      "X_VERIFY_HOST",
+      "POETRY_CERTIFICATES_X_CERT",
+      "GOFLAGS",
+      "GOENV",
+      "GOSUMDB",
+      "GONOSUMDB",
+      "GONOSUMCHECK",
+      "CACERT",
+      "X_CACERTS",
+      "X_CA_PATH",
+      "X_CAPATH",
+      "X_CA_DIR",
+      "DENO_TLS_CA_STORE",
+      "WGETRC",
+      "SYSTEM_WGETRC",
+      "NETRC",
+      "GNUPGHOME",
+      "PIP_CONFIG_FILE",
+      "UV_CONFIG_FILE",
+      "YARN_RC_FILENAME",
+      "BUNDLE_CONFIG",
+      "CONDARC",
+      "HGRCPATH",
+      "NPM_CONFIG_USERCONFIG",
+      "NPM_CONFIG_GLOBALCONFIG",
+      "NPM_CONFIG_NODE_OPTIONS",
+      "NPM_CONFIG_SCRIPT_SHELL",
+      "NPM_CONFIG_GIT",
+      "BUN_OPTIONS",
+      "NODE_REPL_EXTERNAL_MODULE",
+      "PHPRC",
+      "PHP_INI_SCAN_DIR",
+      "LUA_INIT",
+      "LUA_INIT_5_4",
+      "DOTNET_STARTUP_HOOKS"
+    ],
+    "allowed": [
+      "REPORT_REGION",
+      "A",
+      "A1",
+      "A_",
+      "PROXY",
+      "PROXY_HOST",
+      "ENVIRONMENT",
+      "AGENTS",
+      "GITLAB_X",
+      "GHOST",
+      "PATHS",
+      "MY_PATH",
+      "HOMEPAGE",
+      "USERNAME",
+      "USER_COUNT",
+      "ENVELOPE",
+      "NODE_ENV",
+      "NODE_VERSION",
+      "JAVA_HOME",
+      "PERL",
+      "RUB",
+      "PS1",
+      "LDAP_HOST",
+      "SSLMODE",
+      "MYCLAUDE",
+      "TMP",
+      "TZ",
+      "LANG",
+      "KEY_COUNT",
+      "PASS",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "PIP_INDEX_URL",
+      "UV_INDEX_URL",
+      "NPM_CONFIG_REGISTRY",
+      "GOPROXY",
+      "PAGERS",
+      "EDITOR_X",
+      "UIDS",
+      "USER_UID",
+      "GROUP",
+      "SECONDS_MAX",
+      "LC_ALL",
+      "HOSTNAME",
+      "TERM",
+      "CA_REGION",
+      "PIP_CERTS",
+      "LESSONS",
+      "LESSONS_URL",
+      "BROWSERS",
+      "LEVEL",
+      "GOPRIVATE",
+      "CARGO_HOME",
+      "PGSSLMODE",
+      "MAVEN_OPTS",
+      "GRADLE_OPTS",
+      "JAVA_OPTS",
+      "ALLOWED_HOSTS",
+      "VERIFY_EMAILS",
+      "NPM_CONFIG_LOGLEVEL"
+    ],
+    "not_repeated": [
+      [
+        "gh",
+        "p_gh",
+        "p_",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      [
+        "h",
+        "f_",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      [
+        "np",
+        "m_",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      [
+        "unknown_kind_",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ]
+    ]
+  },
+  "values": {
+    "refused": [
+      {
+        "kind": "private_key_block",
+        "parts": [
+          "-----BEGIN PRIV",
+          "ATE KEY-----\nabc"
+        ]
+      },
+      {
+        "kind": "anthropic_key",
+        "parts": [
+          "sk-",
+          "ant-",
+          "aaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "openai_key",
+        "parts": [
+          "sk-",
+          "proj-",
+          "aaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "stripe_live_key",
+        "parts": [
+          "sk_li",
+          "ve_",
+          "aaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "stripe_test_key",
+        "parts": [
+          "pk_te",
+          "st_",
+          "aaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "github_token",
+        "parts": [
+          "gh",
+          "p_",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "github_token",
+        "parts": [
+          "github_",
+          "pat_",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "gitlab_token",
+        "parts": [
+          "glp",
+          "at-",
+          "aaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "aws_access_key",
+        "parts": [
+          "AK",
+          "IA",
+          "AAAAAAAAAAAAAAAA"
+        ]
+      },
+      {
+        "kind": "google_api_key",
+        "parts": [
+          "AI",
+          "za",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "slack_webhook",
+        "parts": [
+          "https://hooks.sla",
+          "ck.com/services/T0/B0/x"
+        ]
+      },
+      {
+        "kind": "slack_token",
+        "parts": [
+          "xo",
+          "xb-",
+          "111111111111"
+        ]
+      },
+      {
+        "kind": "jwt",
+        "parts": [
+          "ey",
+          "J",
+          "aaaaaaaaaaaa",
+          ".",
+          "bbbbbbbbbbbb",
+          ".",
+          "cccccccccccc"
+        ]
+      },
+      {
+        "kind": "mirarun_broker_credential",
+        "parts": [
+          "mr",
+          "bk_",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "mirarun_spoke_token",
+        "parts": [
+          "mr",
+          "sp_",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "url_credentials",
+        "parts": [
+          "postgres://reader:",
+          "pass",
+          "@db/x"
+        ]
+      },
+      {
+        "kind": "bearer_header",
+        "parts": [
+          "Authorization: Ba",
+          "sic ",
+          "aaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "bearer_token",
+        "parts": [
+          "Bea",
+          "rer ",
+          "aaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "split by a zero-width space",
+        "parts": [
+          "gh",
+          "p_",
+          "aaaaaaaaaa",
+          "\u200b",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "inside other text",
+        "parts": [
+          "region=eu gh",
+          "p_",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          " end"
+        ]
+      },
+      {
+        "kind": "hugging_face_token",
+        "parts": [
+          "h",
+          "f_",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "npm_token",
+        "parts": [
+          "np",
+          "m_",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "a URL with a password and no user",
+        "parts": [
+          "redis://:",
+          "pass",
+          "@cache/0"
+        ]
+      },
+      {
+        "kind": "gitlab_token of a runner",
+        "parts": [
+          "gl",
+          "rt-",
+          "aaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "sendgrid_key",
+        "parts": [
+          "S",
+          "G.",
+          "aaaaaaaaaaaaaaaaaaaaaa",
+          ".",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ]
+      }
+    ],
+    "allowed": [
+      "",
+      "eu",
+      "1",
+      "https://example.org/a?b=c",
+      "token of our appreciation for you",
+      "sk-short",
+      "SG.1.2",
+      "SG.Helsinki.Tampere"
+    ]
+  },
+  "written": [
+    {
+      "name": "quotes, at the limit",
+      "variables": [
+        [
+          "Q1",
+          "'",
+          1020
+        ],
+        [
+          "Q2",
+          "'",
+          1020
+        ],
+        [
+          "Q3",
+          "'",
+          1020
+        ],
+        [
+          "Q4",
+          "'",
+          1020
+        ],
+        [
+          "Q5",
+          "'",
+          1020
+        ],
+        [
+          "Q6",
+          "'",
+          1020
+        ],
+        [
+          "Q7",
+          "'",
+          1020
+        ],
+        [
+          "Q8",
+          "'",
+          1020
+        ],
+        [
+          "Q9",
+          "a",
+          11
+        ]
+      ],
+      "bytes": 32768,
+      "fits": true
+    },
+    {
+      "name": "quotes, one byte over",
+      "variables": [
+        [
+          "Q1",
+          "'",
+          1020
+        ],
+        [
+          "Q2",
+          "'",
+          1020
+        ],
+        [
+          "Q3",
+          "'",
+          1020
+        ],
+        [
+          "Q4",
+          "'",
+          1020
+        ],
+        [
+          "Q5",
+          "'",
+          1020
+        ],
+        [
+          "Q6",
+          "'",
+          1020
+        ],
+        [
+          "Q7",
+          "'",
+          1020
+        ],
+        [
+          "Q8",
+          "'",
+          1020
+        ],
+        [
+          "Q9",
+          "a",
+          12
+        ]
+      ],
+      "bytes": 32769,
+      "fits": false
+    },
+    {
+      "name": "letters, at the limit",
+      "variables": [
+        [
+          "P1",
+          "a",
+          4096
+        ],
+        [
+          "P2",
+          "a",
+          4096
+        ],
+        [
+          "P3",
+          "a",
+          4096
+        ],
+        [
+          "P4",
+          "a",
+          4096
+        ],
+        [
+          "P5",
+          "a",
+          4096
+        ],
+        [
+          "P6",
+          "a",
+          4096
+        ],
+        [
+          "P7",
+          "a",
+          4096
+        ],
+        [
+          "P8",
+          "a",
+          3992
+        ]
+      ],
+      "bytes": 32768,
+      "fits": true
+    },
+    {
+      "name": "letters, one byte over",
+      "variables": [
+        [
+          "P1",
+          "a",
+          4096
+        ],
+        [
+          "P2",
+          "a",
+          4096
+        ],
+        [
+          "P3",
+          "a",
+          4096
+        ],
+        [
+          "P4",
+          "a",
+          4096
+        ],
+        [
+          "P5",
+          "a",
+          4096
+        ],
+        [
+          "P6",
+          "a",
+          4096
+        ],
+        [
+          "P7",
+          "a",
+          4096
+        ],
+        [
+          "P8",
+          "a",
+          3993
+        ]
+      ],
+      "bytes": 32769,
+      "fits": false
+    },
+    {
+      "name": "two-byte letters, at the limit",
+      "variables": [
+        [
+          "P1",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P2",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P3",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P4",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P5",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P6",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P7",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P8",
+          "\u00e4",
+          1996
+        ]
+      ],
+      "bytes": 32768,
+      "fits": true
+    },
+    {
+      "name": "two-byte letters, over",
+      "variables": [
+        [
+          "P1",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P2",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P3",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P4",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P5",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P6",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P7",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P8",
+          "\u00e4",
+          1997
+        ]
+      ],
+      "bytes": 32770,
+      "fits": false
+    }
+  ]
+}
