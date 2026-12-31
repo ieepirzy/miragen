@@ -5,7 +5,12 @@ from __future__ import annotations
 
 import pytest
 
-from miragen.daemon.spoke.loop import _LATE_POD_SECONDS
+from miragen.daemon.spawn.kubernetes_workloads import GENERATION_ANNOTATION
+from miragen.daemon.spoke.loop import (
+    _LATE_POD_SECONDS,
+    _UNOFFERED_SECONDS,
+    ORGANIZATION_LABEL,
+)
 from tests.test_kubernetes_workloads import NS
 from tests.test_spoke_earlier_pod import (
     NEXT,
@@ -13,6 +18,7 @@ from tests.test_spoke_earlier_pod import (
     STOPPED,
     _acked,
     _jobs_created,
+    _later,
     _name,
     _new_pod,
     _new_pod_ended,
@@ -23,7 +29,7 @@ from tests.test_spoke_earlier_pod import (
     _tick,
     _world,
 )
-from tests.test_spoke_pull_mode import World, _config
+from tests.test_spoke_pull_mode import OTHER, TENANT, World, _config
 
 WORDS = ["stopped", "absent", "succeeded", "failed", "pending", "running"]
 
@@ -262,6 +268,79 @@ def test_an_ended_job_is_deleted_later_when_that_failed():
     world.k8s_fail.clear()
     world.spoke.tick()
     assert (world.k8s.objects["jobs"], world.k8s.objects["configmaps"]) == ({}, {})
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("ends", ["ended", "vanished"])
+def test_a_profile_is_deleted_later_when_that_failed(ends, restarted):
+    if restarted and ends == "vanished":
+        pytest.skip("only its Job shows a new spoke that there was a workload")
+    world, intent = _world()
+    _pod_goes(world, intent)
+    if ends == "ended":
+        _new_pod_ended(world, intent)
+    else:
+        world.k8s.objects["jobs"].clear()
+    world.k8s_fail.add("DELETE /api/v1")
+    for _ in range(2):
+        world.spoke.tick()
+        assert world.k8s.objects["configmaps"] != {}
+    if restarted:
+        _restart(world)
+        _later(world, _LATE_POD_SECONDS + _UNOFFERED_SECONDS)
+    world.k8s_fail.clear()
+    world.spoke.tick()
+    assert _reports(world, 1)[-1][0] == ("failed" if ends == "ended" else "absent")
+    assert (world.k8s.objects["jobs"], world.k8s.objects["configmaps"]) == ({}, {})
+    assert world.spoke.workloads == {}
+
+
+def test_a_job_in_the_place_of_one_that_vanished_keeps_its_profile():
+    world, intent = _world()
+    _pod_goes(world, intent)
+    (job,) = world.k8s.objects["jobs"].values()
+    world.k8s.objects["jobs"].clear()
+    look = world.spoke.driver.look
+
+    def then_replaced(*args, **kwargs):
+        job["metadata"]["uid"] = "another"
+        world.k8s.objects["jobs"][_name(intent)] = job
+        return look(*args, **kwargs)
+
+    world.spoke.driver.look = then_replaced
+    world.spoke.tick()
+    assert _reports(world, 1)[-1][0] == "absent" and world.spoke.workloads == {}
+    assert world.k8s.objects["jobs"] != {} and world.k8s.objects["configmaps"] != {}
+
+
+def test_the_profile_of_the_next_generation_is_not_taken_for_a_leftover():
+    """Its Job was asked for without an answer, and needs it."""
+    world, intent = _world()
+    _pod_goes(world, intent)
+    world.k8s.objects["jobs"].clear()
+    world.k8s_fail.add("DELETE /api/v1")
+    world.spoke.tick()
+    assert _reports(world, 1)[-1][0] == "absent"
+    world.k8s_fail = {"POST /apis/batch"}
+    _offer(world, intent, 2, NEXT)
+    world.spoke.tick()
+    assert _reports(world, 2) == [("apply_failed", None)]
+    (profile,) = world.k8s.objects["configmaps"].values()
+    assert profile["metadata"]["annotations"][GENERATION_ANNOTATION] == "2"
+
+
+@pytest.mark.parametrize("label,stays", [(OTHER.hex, True), ("", True), (None, False),
+                                         (TENANT.hex, False)])
+def test_another_organizations_profile_stays_when_a_job_has_ended(label, stays, caplog):
+    world, intent = _world()
+    _pod_goes(world, intent)
+    _new_pod_ended(world, intent)
+    (profile,) = world.k8s.objects["configmaps"].values()
+    profile["metadata"]["labels"] = {} if label is None else {ORGANIZATION_LABEL: label}
+    world.spoke.tick()
+    assert _reports(world, 1)[-1] == ("failed", "new") and world.k8s.objects["jobs"] == {}
+    assert bool(world.k8s.objects["configmaps"]) == stays
+    assert ("the ConfigMap of" in caplog.text) == stays
 
 
 def test_a_stop_that_failed_leaves_the_agent_as_it_was():

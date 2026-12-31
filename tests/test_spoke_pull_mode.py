@@ -27,7 +27,7 @@ from miragen.daemon.spoke.hub import (
     HubUnavailable,
     OpenRun,
 )
-from miragen.daemon.spoke.loop import _HUB_SECONDS, Spoke, workload_name
+from miragen.daemon.spoke.loop import _HUB_SECONDS, _LATE_POD_SECONDS, Spoke, workload_name
 from tests.spoke_fakes import (
     NOW,
     FakeAgent,
@@ -795,13 +795,13 @@ def test_a_run_that_could_not_be_asked_for_lack_of_time_is_kept():
     the cluster API."""
     world, _, hosts = _with_runs(1)
     agents = SlowAgents(world, {})
-    endpoint = world.spoke.driver.endpoint
+    pod = world.spoke.driver.pod
 
     def slowly(*args):
         agents.now += 11.0
-        return endpoint(*args)
+        return pod(*args)
 
-    world.spoke.driver.endpoint = slowly
+    world.spoke.driver.pod = slowly
     (intent_id,) = world.spoke.workloads
     assert not world.spoke._drain_runs(intent_id)
     assert len(world.spoke.runs) == 1
@@ -1118,6 +1118,11 @@ def test_a_refused_status_does_not_hold_back_the_next_generation():
     assert [(r["generation"], r["phase"]) for _, r in world.hub.reports] == [(2, "pending")]
 
 
+def _later(world: World, seconds: float) -> None:
+    before = world.spoke.monotonic
+    world.spoke.monotonic = lambda: before() + seconds
+
+
 def test_a_deleted_intent_removes_everything_including_the_volume():
     world = World()
     intent = world.offer(workload_class="persistent", deadline_at=None)
@@ -1128,15 +1133,18 @@ def test_a_deleted_intent_removes_everything_including_the_volume():
     world.spoke.tick()
     assert world.k8s.objects["statefulsets"] == {}
     assert world.k8s.objects["persistentvolumeclaims"] == {}
-    # No pod was there, but its controller may still have been making one.
+    # No pod was there, but its controller may still make one.
+    world.spoke.tick()
     assert world.hub.reports[-1][1]["phase"] == "deleting"
+    _later(world, _LATE_POD_SECONDS)
     world.spoke.tick()
     assert world.hub.reports[-1][1]["phase"] == "deleted"
 
 
 def _deleting(workload_class: str = "persistent") -> tuple[World, dict, dict]:
     """A running workload whose deletion was claimed, its intent as offered,
-    and its pod: the cluster took the request, the pod is shutting down."""
+    and its pod: the cluster took the request, the pod is shutting down. No
+    other one will come any more."""
     world = World()
     world.k8s.pods_linger = True
     changes = {"deadline_at": None} if workload_class == "persistent" else {}
@@ -1147,6 +1155,7 @@ def _deleting(workload_class: str = "persistent") -> tuple[World, dict, dict]:
     world.hub.intents.append(intent)
     world.spoke.tick()
     pod["metadata"]["deletionTimestamp"] = "2026-10-23T12:00:00Z"
+    _later(world, _LATE_POD_SECONDS)
     return world, intent, pod
 
 
@@ -1218,19 +1227,24 @@ def test_a_workload_made_again_during_its_deletion_counts_and_is_deleted_too(wor
     world.spoke.tick()
     assert (units, _said(world)) == ({}, ["deleting"])
     world.spoke.tick()
+    _later(world, _LATE_POD_SECONDS)
+    world.spoke.tick()
     assert _said(world) == ["deleting"]  # its pod is still there
     world.k8s.objects["pods"].clear()
     world.spoke.tick()
     assert _said(world) == ["deleting", "deleted"]
 
 
-def test_a_unit_made_again_without_a_pod_is_looked_at_once_more():
+def test_a_unit_made_again_without_a_pod_has_the_time_anew():
     world, intent, _ = _deleting()
     name = workload_name(UUID(intent["intent_id"]))
     world.k8s.objects["pods"].clear()
     world.k8s.objects["statefulsets"][name] = {"metadata": {"name": name, "uid": "another-unit"}}
     world.spoke.tick()
     assert (world.k8s.objects["statefulsets"], _said(world)) == ({}, ["deleting"])
+    world.spoke.tick()
+    assert _said(world) == ["deleting"]
+    _later(world, _LATE_POD_SECONDS)
     world.spoke.tick()
     assert _said(world) == ["deleting", "deleted"]
 
@@ -1315,6 +1329,7 @@ def test_a_pod_that_an_earlier_generations_job_left_behind_counts():
         world.spoke.tick()
     assert world.hub.reports[-1][1]["phase"] == "deleting"
     world.k8s.objects["pods"].clear()
+    world.spoke.monotonic = lambda: _LATE_POD_SECONDS  # that of 2 may have come until now
     world.spoke.tick()
     assert world.hub.reports[-1][1]["phase"] == "deleted"
 
@@ -1353,6 +1368,7 @@ def test_a_delete_the_api_refused_is_asked_again():
     world.spoke.tick()
     assert _said(world) == ["deleting"] and not world.k8s.objects["statefulsets"]
     world.k8s.objects["pods"].clear()
+    _later(world, _LATE_POD_SECONDS)
     world.spoke.tick()
     assert _said(world) == ["deleting", "deleted"]
 
@@ -1366,6 +1382,9 @@ def test_a_restarted_spoke_does_not_take_a_missing_unit_for_a_missing_pod():
     world.spoke.tick()
     assert (_said(world), _acked(world)) == (["deleting", "deleting"], [1])
     world.k8s.objects["pods"].clear()
+    world.spoke.tick()
+    assert _said(world)[-1] == "deleting"  # not known yet what the one before it asked for
+    _later(world, _LATE_POD_SECONDS)
     world.spoke.tick()
     assert (_said(world)[-1], _acked(world)) == ("deleted", [1, 2])
 

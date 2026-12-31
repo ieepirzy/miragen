@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+from dataclasses import replace
 from typing import ClassVar
 from urllib.parse import parse_qs
 
@@ -13,12 +14,14 @@ import pytest
 
 from miragen.daemon.spawn.base import SpawnOperationFailed
 from miragen.daemon.spawn.kubernetes_workloads import (
+    CREATE_SECONDS,
     GENERATION_ANNOTATION,
     KubernetesWorkloadDriver,
     Workload,
     WorkloadTemplate,
     profile_configmap_name,
 )
+from miragen.daemon.spoke.loop import _LATE_POD_SECONDS
 
 NS = "agents-sandbox"
 
@@ -54,6 +57,7 @@ class FakeKubernetes:
         self.objects: dict[str, dict[str, dict]] = {kind: {} for kind in self.KINDS}
         self.calls: list[tuple[str, str]] = []
         self.created = 0
+        self.versions = 0
         # The pods of a deleted Job stay, as they do in a cluster until their
         # containers have ended. Otherwise they go with it. The cluster marks
         # them as going a moment after the Job is gone.
@@ -61,6 +65,17 @@ class FakeKubernetes:
         self.pods_marked = True
         # Whether the StatefulSets' controller has seen a changed spec yet.
         self.controller_sees = True
+
+    def _write(self, store: dict[str, dict], name: str, body: dict) -> dict:
+        """A write that changes nothing leaves the version as it is."""
+        old = store.get(name)
+        version = old and old["metadata"].get("resourceVersion")
+        body["metadata"]["resourceVersion"] = version
+        if old is None or body != old:
+            self.versions += 1
+            body["metadata"]["resourceVersion"] = str(self.versions)
+        store[name] = body
+        return body
 
     def _parse(self, path: str) -> tuple[str, str]:
         for kind, group in self.KINDS.items():
@@ -84,8 +99,7 @@ class FakeKubernetes:
                 return httpx.Response(409, json={"reason": "AlreadyExists"})
             self.created += 1
             body["metadata"]["uid"] = f"{kind}-uid-{self.created}"
-            store[key] = body
-            return httpx.Response(201, json=body)
+            return httpx.Response(201, json=self._write(store, key, body))
         if request.method == "GET" and not name:
             selector = parse_qs(request.url.query.decode()).get("labelSelector", [""])[0]
             label, _, value = selector.partition("=")
@@ -103,27 +117,29 @@ class FakeKubernetes:
             if name not in store:
                 return httpx.Response(404, json={"reason": "NotFound"})
             uid = store[name]["metadata"]["uid"]
-            if body["metadata"].setdefault("uid", uid) != uid:
+            version = store[name]["metadata"].get("resourceVersion")
+            if body["metadata"].setdefault("uid", uid) != uid or (
+                    body["metadata"].setdefault("resourceVersion", version) != version):
                 return httpx.Response(409, json={"reason": "Conflict"})
-            store[name] = body
-            return httpx.Response(200, json=store[name])
+            return httpx.Response(200, json=self._write(store, name, body))
         if request.method == "PATCH":
             if name not in store:
                 return httpx.Response(404, json={})
             patch = json.loads(request.content)
-            obj = store[name]
+            obj = json.loads(json.dumps(store[name]))
             if request.headers["Content-Type"] == "application/json-patch+json":
-                first, *patch = patch
-                assert (first["op"], first["path"]) == ("test", "/metadata/uid")
-                if first["value"] != obj["metadata"]["uid"]:
-                    return httpx.Response(422, json={"reason": "Invalid"})
+                assert (patch[0]["op"], patch[0]["path"]) == ("test", "/metadata/uid")
                 for op in patch:
-                    assert op["op"] == "add"
-                    *parents, last = op["path"].strip("/").split("/")
+                    *parents, last = (part.replace("~1", "/")
+                                      for part in op["path"].strip("/").split("/"))
                     target = obj
                     for part in parents:
                         target = target[part]
-                    target[last] = op["value"]
+                    if op["op"] == "add":
+                        target[last] = op["value"]
+                    elif last not in target or target[last] != op["value"]:
+                        assert op["op"] == "test"
+                        return httpx.Response(422, json={"reason": "Invalid"})
             else:
                 assert request.headers["Content-Type"] == "application/merge-patch+json"
                 _merge(obj, patch)
@@ -132,13 +148,15 @@ class FakeKubernetes:
                 obj["metadata"]["generation"] = generation
                 if self.controller_sees:
                     obj.setdefault("status", {})["observedGeneration"] = generation
-            return httpx.Response(200, json=obj)
+            return httpx.Response(200, json=self._write(store, name, obj))
         if request.method == "DELETE":
             # With a body the API server reads no query parameters.
             options = json.loads(request.content)
             assert options["propagationPolicy"] == "Background"
-            uid = (options.get("preconditions") or {}).get("uid")
-            if uid is not None and name in store and uid != store[name]["metadata"]["uid"]:
+            expected = options.get("preconditions") or {}
+            assert expected.keys() <= {"uid", "resourceVersion"}
+            if name in store and any(store[name]["metadata"].get(key) != value
+                                     for key, value in expected.items()):
                 return httpx.Response(409, json={"reason": "Conflict"})
             gone = store.pop(name, None)
             if kind == "jobs" and gone is not None:
@@ -313,6 +331,42 @@ def test_a_job_that_came_after_the_look_is_not_replaced(there_before):
     assert fake.objects["jobs"] == jobs
 
 
+@pytest.mark.parametrize("write,kind", [
+    ("stop", "statefulsets"), ("stop as it is", "statefulsets"), ("start", "statefulsets"),
+    ("start", "configmaps"), ("delete", "configmaps")])
+def test_what_was_written_since_the_look_is_not_undone(write, kind):
+    """The spoke gave up on a request, and it is carried out after the next
+    order's. The objects are the same ones, so their uids do not tell."""
+    fake = FakeKubernetes()
+    driver, workload = _driver(fake), _workload(workload_class="persistent")
+    driver.apply(workload)
+    found = driver.look(NS, workload.name, "persistent")
+    driver.apply(_workload(workload_class="persistent", generation=3))
+    if kind == "statefulsets":
+        found = replace(found, profile=driver.look(NS, workload.name, "persistent").profile)
+    now = json.loads(json.dumps(fake.objects[kind]))
+    with pytest.raises(SpawnOperationFailed, match="422" if kind == "statefulsets" else "409"):
+        if write == "stop as it is":
+            driver.stop_as_it_is(NS, found, 2, {})
+        elif write == "delete":
+            driver.delete(NS, workload.name, "persistent", replace(found, unit=None))
+        else:
+            driver.apply(_workload(workload_class="persistent", generation=2,
+                                   running=write == "start"), found)
+    assert fake.objects[kind] == now
+
+
+def test_a_statefulset_whose_generation_was_removed_can_still_be_stopped():
+    fake = FakeKubernetes()
+    driver, workload = _driver(fake), _workload(workload_class="persistent")
+    driver.apply(workload)
+    (unit,) = fake.objects["statefulsets"].values()
+    del unit["metadata"]["annotations"]
+    driver.stop_as_it_is(NS, driver.look(NS, workload.name, "persistent"), 2, {})
+    (unit,) = fake.objects["statefulsets"].values()
+    assert unit["spec"]["replicas"] == 0
+
+
 def _taken_by_another(fake: FakeKubernetes, kind: str) -> dict:
     """Another object of the name, in place of the one that was there."""
     (thing,) = fake.objects[kind].values()
@@ -352,6 +406,26 @@ def test_a_profile_that_came_after_the_look_is_not_overwritten(workload_class):
         driver.apply(_workload(workload_class=workload_class, profile_yaml="name: b\n"), found)
     driver.delete(NS, workload.name, workload_class, found, volumes=True)
     assert fake.objects == others
+
+
+@pytest.mark.parametrize("workload_class", ["ephemeral", "persistent"])
+def test_the_api_server_gives_up_on_a_create_before_anyone_else_does(workload_class):
+    fake, creates = FakeKubernetes(), []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            creates.append((request.url.path.rpartition("/")[2], request.url.query,
+                            request.extensions["timeout"]["read"]))
+        return fake.handler(request)
+
+    KubernetesWorkloadDriver(
+        base_url="https://k8s.invalid", token="t", transport=httpx.MockTransport(handler)
+    ).apply(_workload(workload_class=workload_class))
+    unit = "jobs" if workload_class == "ephemeral" else "statefulsets"
+    assert creates == [(kind, b"timeout=20s", 30.0) for kind in ("configmaps", unit)]
+    assert CREATE_SECONDS + 7 < _LATE_POD_SECONDS  # etcd's time comes on top
+    with pytest.raises(ValueError, match="longer than 20 s"):
+        KubernetesWorkloadDriver(base_url="https://k8s.invalid", token="t", timeout=20)
 
 
 @pytest.mark.parametrize("workload_class", ["ephemeral", "persistent"])
@@ -435,9 +509,9 @@ def test_endpoint_and_internal_token_are_read_back():
     driver = _driver(fake)
     name = "mw-" + "1" * 32
     driver.apply(_workload())
-    assert driver.endpoint(NS, name) is None
+    assert driver.pod(NS, name) is None
     fake.add_pod(name, phase="Running", state={"running": {"startedAt": "x"}})
-    assert driver.endpoint(NS, name) == "http://10.0.0.7:8000"
+    assert driver.pod(NS, name)["status"]["podIP"] == "10.0.0.7"
     assert driver.token_of(driver.unit(NS, name, "ephemeral")) == "internal-1"
 
 
@@ -453,7 +527,7 @@ def test_the_pod_of_an_earlier_job_is_not_this_ones(earlier_first):
     status = driver.status(NS, name, "ephemeral")
     assert (status.phase, status.pod_uid) == ("pending", None)
     assert status.earlier_pods == (f"{name}-pod-uid-1",)
-    assert driver.endpoint(NS, name) is None
+    assert driver.pod(NS, name) is None
     fake.add_pod(name, phase="Running", state={"running": {"startedAt": "y"}},
                  uid="new", ip="10.0.0.8")
     if not earlier_first:
@@ -461,12 +535,12 @@ def test_the_pod_of_an_earlier_job_is_not_this_ones(earlier_first):
     status = driver.status(NS, name, "ephemeral")
     assert (status.phase, status.pod_uid, status.pod_ip) == ("running", "new", "10.0.0.8")
     assert status.earlier_pods == (f"{name}-pod-uid-1",)
-    assert driver.endpoint(NS, name) == "http://10.0.0.8:8000"
+    assert driver.pod(NS, name)["status"]["podIP"] == "10.0.0.8"
     driver.delete(NS, name, "ephemeral", driver.look(NS, name, "ephemeral"))
     status = driver.status(NS, name, "ephemeral")
     assert status.phase == "absent"
     assert set(status.earlier_pods) == {f"{name}-pod-uid-1", f"{name}-new"}
-    assert driver.endpoint(NS, name) is None
+    assert driver.pod(NS, name) is None
 
 
 def test_a_persistent_agent_is_reached_at_its_pod():
@@ -475,7 +549,7 @@ def test_a_persistent_agent_is_reached_at_its_pod():
     name = "mw-" + "1" * 32
     driver.apply(_workload(workload_class="persistent", deadline_seconds=None))
     fake.add_pod(name, phase="Running")
-    assert driver.endpoint(NS, name) == "http://10.0.0.7:8000"
+    assert driver.pod(NS, name)["status"]["podIP"] == "10.0.0.7"
     driver.delete(NS, name, "persistent", driver.look(NS, name, "persistent"))
     assert driver.status(NS, name, "persistent").earlier_pods == ()
 

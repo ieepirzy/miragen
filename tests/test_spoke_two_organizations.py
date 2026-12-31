@@ -13,7 +13,11 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 
-from miragen.daemon.spoke.loop import ORGANIZATION_ANNOTATION, ORGANIZATION_LABEL
+from miragen.daemon.spoke.loop import (
+    _LATE_POD_SECONDS,
+    ORGANIZATION_ANNOTATION,
+    ORGANIZATION_LABEL,
+)
 from miragen.daemon.spoke.resolve import source_sha256
 from tests.test_kubernetes_workloads import NS
 from tests.test_spoke_earlier_pod import (
@@ -23,10 +27,11 @@ from tests.test_spoke_earlier_pod import (
     _acked,
     _offer,
     _reports,
+    _later,
     _restart,
     _tick,
 )
-from tests.test_spoke_ending import _serve
+from tests.test_spoke_ending import ANOTHERS, _serve
 from tests.test_spoke_pull_mode import OTHER, TENANT, World, _config
 
 CLASSES = ["ephemeral", "persistent"]
@@ -141,19 +146,32 @@ def test_a_turns_record_is_not_asked_of_another_organizations_agent():
     assert (_at_the_agent(world), world.spoke.pending_results) == (before, {})
 
 
+def test_a_turn_that_its_agent_forgot_takes_no_other_organizations_along():
+    world, intent = _world("persistent")
+    world.deliver(intent, "turn")
+    world.spoke.tick()
+    (pending,) = world.spoke.pending_results.values()
+    others = replace(pending, organization_id=OTHER)
+    world.spoke.pending_results[OTHER, pending.delivery_id] = others
+    world.spoke.agents.get_turn = lambda *args, **kwargs: None
+    world.spoke._post_result(pending)
+    assert world.spoke.pending_results == {(OTHER, pending.delivery_id): others}
+
+
 # -- what the agent is given -----------------------------------------------------
 
 
+@pytest.mark.parametrize("where", ["unit", "pod"])
 @pytest.mark.parametrize("workload_class", CLASSES)
-def test_nothing_is_sent_to_a_unit_that_carries_another_organizations_label(workload_class):
+def test_nothing_is_sent_to_a_unit_or_pod_with_another_organizations_label(workload_class, where):
     world, intent = _world(workload_class)
     launch = world.deliver(intent, "launch", credentials={"secret_env": {}, "model": {
         "env": "MODEL_TOKEN", "token": "t",
         "expires_at": (world.hub.now + timedelta(minutes=15)).isoformat()}})
     world.spoke.tick()
     assert world.hub.settled[launch["delivery_id"]]["status"] == "accepted"
-    (unit,) = world.k8s.objects[KINDS[workload_class]].values()
-    unit["metadata"]["labels"][ORGANIZATION_LABEL] = OTHER.hex
+    (item,) = world.k8s.objects["pods" if where == "pod" else KINDS[workload_class]].values()
+    item["metadata"]["labels"][ORGANIZATION_LABEL] = OTHER.hex
     world.agent.events = [{"seq": 1, "type": "e"}]
     before = _at_the_agent(world)
     world.hub.now += timedelta(minutes=14)
@@ -161,7 +179,7 @@ def test_nothing_is_sent_to_a_unit_that_carries_another_organizations_label(work
     world.spoke.tick()
     assert _at_the_agent(world) == before and world.agent.model_tokens == []
     assert world.hub.settled[abandon["delivery_id"]]["status"] == "rejected"
-    del unit["metadata"]["labels"][ORGANIZATION_LABEL]  # as for an order: nobody else's
+    del item["metadata"]["labels"][ORGANIZATION_LABEL]  # as for an order: nobody else's
     world.hub.now += timedelta(minutes=2)
     world.spoke.tick()
     assert len(world.agent.model_tokens) == 1
@@ -169,11 +187,15 @@ def test_nothing_is_sent_to_a_unit_that_carries_another_organizations_label(work
 
 @pytest.mark.parametrize("kind", ["launch", "turn", "answer", "resume", "abandon", "discard"])
 @pytest.mark.parametrize("workload_class", CLASSES)
-@pytest.mark.parametrize("label", ["", "team-a", str(TENANT), OTHER.hex])
-def test_a_delivery_for_a_mislabelled_unit_is_answered_and_logged_once(
-        kind, workload_class, label, caplog):
+@pytest.mark.parametrize("where,label", [
+    ("unit", ""), ("unit", "team-a"), ("unit", str(TENANT)), ("unit", OTHER.hex),
+    ("pod", ""), ("pod", OTHER.hex)])
+def test_a_delivery_for_a_mislabelled_unit_or_pod_is_answered_and_logged_once(
+        kind, workload_class, where, label, caplog):
     world, intent = _world(workload_class)
     (name, unit), = world.k8s.objects[KINDS[workload_class]].items()
+    if where == "pod":
+        (unit,) = world.k8s.objects["pods"].values()
     unit["metadata"]["labels"][ORGANIZATION_LABEL] = label
     for _ in range(3):
         delivery = world.deliver(intent, kind)
@@ -182,7 +204,8 @@ def test_a_delivery_for_a_mislabelled_unit_is_answered_and_logged_once(
         assert (settled["status"], settled["detail"]) == (
             "rejected", "not forwarded: the workload does not carry its organization's label")
     assert _at_the_agent(world) == []
-    said = f"{NS}/{name} while its {unit['kind']} has the label {ORGANIZATION_LABEL} '{label}'"
+    said = (f"{NS}/{name} while its {unit.get('kind', 'pod')} has the label"
+            f" {ORGANIZATION_LABEL} '{label}'")
     assert caplog.text.count(said) == caplog.text.count("nothing is sent to") == 1
     unit["metadata"]["labels"][ORGANIZATION_LABEL] = TENANT.hex
     delivery = world.deliver(intent, kind)
@@ -194,9 +217,44 @@ def test_a_delivery_for_a_mislabelled_unit_is_answered_and_logged_once(
     assert caplog.text.count(said) == 2
 
 
+@pytest.mark.parametrize("kind", ["launch", "turn", "answer", "resume", "abandon", "discard"])
+@pytest.mark.parametrize("workload_class", CLASSES)
+def test_a_delivery_for_a_mislabelled_unit_without_a_pod_is_answered_too(kind, workload_class):
+    world, intent = _world(workload_class)
+    (unit,) = world.k8s.objects[KINDS[workload_class]].values()
+    unit["metadata"]["labels"][ORGANIZATION_LABEL] = OTHER.hex
+    world.k8s.objects["pods"].clear()
+    delivery = world.deliver(intent, kind)
+    world.spoke.tick()
+    settled = world.hub.settled[delivery["delivery_id"]]
+    assert (settled["status"], settled["detail"]) == (
+        "rejected", "not forwarded: the workload does not carry its organization's label")
+
+
+@pytest.mark.parametrize("gone", ["unit", "work_pod", "pod"])
+@pytest.mark.parametrize("kind", ["launch", "turn", "answer", "discard"])
+@pytest.mark.parametrize("workload_class", CLASSES)
+def test_what_is_gone_for_a_moment_has_no_wrong_label(workload_class, kind, gone, caplog):
+    """The delivery waits for the next offer and is not rejected."""
+    if (gone == "pod") != (kind == "discard") and gone != "unit":
+        pytest.skip("not what this kind asks for")
+    world, intent = _world(workload_class)
+    look = getattr(world.spoke.driver, gone)
+    setattr(world.spoke.driver, gone, lambda *args: None)
+    delivery = world.deliver(intent, kind)
+    world.spoke.tick()
+    assert (world.hub.settled, _at_the_agent(world)) == ({}, [])
+    assert "nothing is sent to" not in caplog.text
+    setattr(world.spoke.driver, gone, look)
+    world.hub.deliveries.append(delivery)
+    world.spoke.tick()
+    assert world.hub.settled[delivery["delivery_id"]]["status"] == "accepted"
+
+
 @pytest.mark.parametrize("label", ["", OTHER.hex])
+@pytest.mark.parametrize("where", ["statefulsets", "pods"])
 @pytest.mark.parametrize("reads", ["a turn's record", "a run's events", "a model token"])
-def test_nothing_is_asked_of_the_agent_of_a_mislabelled_unit(reads, label, caplog):
+def test_nothing_is_asked_of_the_agent_of_a_mislabelled_unit_or_pod(reads, where, label, caplog):
     """What waits for it goes on when the label is right again."""
     world, intent = _world("persistent")
     if reads == "a model token":
@@ -204,7 +262,7 @@ def test_nothing_is_asked_of_the_agent_of_a_mislabelled_unit(reads, label, caplo
             "env": "MODEL_TOKEN", "token": "t", "expires_at": world.hub.now.isoformat()}})
     else:
         world.deliver(intent, "turn" if reads == "a turn's record" else "launch")
-    (unit,) = world.k8s.objects["statefulsets"].values()
+    (unit,) = world.k8s.objects[where].values()
     refresh, world.spoke.refresh_model_tokens = world.spoke.refresh_model_tokens, lambda: None
     relay, world.spoke.relay = world.spoke.relay, lambda: None
     world.spoke.tick()
@@ -222,6 +280,27 @@ def test_nothing_is_asked_of_the_agent_of_a_mislabelled_unit(reads, label, caplo
     unit["metadata"]["labels"][ORGANIZATION_LABEL] = TENANT.hex
     world.spoke.tick()
     assert len(_at_the_agent(world)) > len(before)
+
+
+@pytest.mark.parametrize("label", ["", OTHER.hex])
+def test_another_organizations_statefulset_is_not_reported_as_ones_own(label, caplog):
+    """A Job is known by its uid, a StatefulSet by its label."""
+    world, _ = _world("persistent")
+    (unit,) = world.k8s.objects["statefulsets"].values()
+    (pod,) = world.k8s.objects["pods"].values()
+    unit["metadata"].update(uid="another", labels={ORGANIZATION_LABEL: label})
+    pod["metadata"]["uid"] = "another-pod"
+    before = len(world.hub.reports)
+    for phase in ("Pending", "Running"):
+        pod["status"].update(phase=phase, conditions=[
+            {"type": "Ready", "status": str(phase == "Running")}])
+        world.spoke.tick()
+        world.spoke.tick()
+    assert len(world.hub.reports) == before and caplog.text.count("nothing is sent to") == 1
+    unit["metadata"]["labels"][ORGANIZATION_LABEL] = TENANT.hex
+    pod["status"].update(phase="Pending", conditions=[])
+    world.spoke.tick()
+    assert _reports(world, 1)[-1] == ("pending", "another-pod")
 
 
 # -- deliveries of one id --------------------------------------------------------
@@ -296,15 +375,100 @@ def test_an_order_does_not_touch_what_the_spoke_runs_for_another_organization(
     assert world.spoke.workloads == {(TENANT, UUID(intent["intent_id"])): kept}
 
 
-def test_an_order_does_not_end_another_organizations_deletion():
-    """Its last pod is still there, which a start does not look at."""
+@pytest.mark.parametrize("workload_class", CLASSES)
+@pytest.mark.parametrize("desired", [NEXT, STOPPED, DELETED])
+def test_one_object_with_the_right_label_does_not_speak_for_one_without(workload_class, desired):
+    """TENANT's unit lost its label, and OTHER's ConfigMap is there."""
+    world, intent = _world(workload_class)
+    (unit,) = world.k8s.objects[KINDS[workload_class]].values()
+    (profile,) = world.k8s.objects["configmaps"].values()
+    del unit["metadata"]["labels"][ORGANIZATION_LABEL]
+    profile["metadata"]["labels"][ORGANIZATION_LABEL] = OTHER.hex
+    world.k8s.objects["pods"].clear()
+    before = len(world.timeline)
+    world.spoke.handle_intent(_claimed(world, intent, 2, desired))
+    assert _reports(world, 2) == [("refused", None)] and _reason(world) == KEPT
+    assert not [what for who, what in list(world.timeline)[before:] if who == "k8s"]
+
+
+@pytest.mark.parametrize("desired", [STOPPED, DELETED])
+def test_an_end_leaves_what_the_spoke_keeps_of_another_organizations(desired):
+    """Each has the intent in a namespace of its own."""
     world, intent = _world()
+    intent_id = UUID(intent["intent_id"])
+    others = replace(world.spoke.workloads[TENANT, intent_id], organization_id=OTHER,
+                     namespace="agents-elsewhere")
+    world.spoke.workloads[OTHER, intent_id] = others
+    world.spoke.handle_intent(_claimed(world, intent, 2, desired, organization=TENANT))
+    assert ("refused", None) not in _reports(world, 2)
+    assert world.spoke.workloads == {(OTHER, intent_id): others}
+
+
+@pytest.mark.parametrize("other_class", CLASSES)
+def test_a_refused_order_does_not_end_the_wait_for_a_job_whose_delete_failed(other_class):
+    """The cluster deletes that Job later than the 30 seconds."""
+    world, intent = _world()
+    intent_id = UUID(intent["intent_id"])
+    world.spoke.workloads[TENANT, intent_id].pod_seen = False
+    world.k8s.objects["pods"].clear()
+    world.k8s_fail.add("DELETE /apis/batch")
+    _offer(world, intent, 2, STOPPED)
+    world.k8s_fail.clear()
+    going = dict(world.spoke.going)
+    assert list(going.values()) == [(NS, "ephemeral", intent_id)]
+    if other_class == "ephemeral":
+        world.spoke.driver.look = lambda *args, look=world.spoke.driver.look, **kwargs: replace(
+            look(*args, **kwargs), unit=None)
+    world.spoke.handle_intent(replace(
+        _claimed(world, intent, 1, STOPPED), workload_class=other_class))
+    assert _reports(world, 1)[-1] == ("refused", None) and world.spoke.going == going
+
+
+@pytest.mark.parametrize("workload_class,namespace,of", [
+    ("persistent", NS, None), ("ephemeral", "agents-elsewhere", None), ("ephemeral", NS, uuid4())])
+@pytest.mark.parametrize("desired", [STOPPED, DELETED])
+def test_an_order_says_nothing_about_a_job_that_it_did_not_look_for(
+        workload_class, namespace, of, desired):
+    world, intent = _world(workload_class)
+    going = {"a job": (namespace, "ephemeral", of or UUID(intent["intent_id"]))}
+    world.spoke.going.update(going)
+    _offer(world, intent, 2, desired)
+    assert _reports(world, 2) != [("refused", None)] and world.spoke.going == going
+
+
+def test_two_jobs_of_one_intent_have_each_their_time():
+    """Otherwise each would start the other one's anew, and none would end."""
+    world, intent = _world()
+    (own,) = world.spoke.workloads.values()
+    own.pod_seen = False
+    world.spoke.workloads[OTHER, own.intent_id] = replace(
+        own, organization_id=OTHER, job_uid="another")
+    for kind in ("jobs", "pods"):
+        world.k8s.objects[kind].clear()
+    world.spoke.tick()
+    _later(world, _LATE_POD_SECONDS / 2)
+    world.spoke.tick()
+    assert _reports(world, 1)[-1][0] == "running" and len(world.spoke.workloads) == 2
+    _later(world, _LATE_POD_SECONDS)
+    world.spoke.tick()
+    assert [phase for phase, _ in _reports(world, 1)[-2:]] == ["absent", "absent"]
+    assert world.spoke.workloads == {}
+
+
+@pytest.mark.parametrize("pod", ["is there", "may still come"])
+def test_an_order_does_not_end_another_organizations_deletion(pod):
+    world, intent = _world()
+    if pod != "is there":
+        world.spoke._pod_may_come(UUID(intent["intent_id"]), None)
+        world.k8s.objects["pods"].clear()
     _offer(world, intent, 2, DELETED)
     assert _reports(world, 2) == [("deleting", None)]
     _offer(world, intent, 3, NEXT, organization_id=str(OTHER))
-    assert _reports(world, 3) == [("refused", None)] and _reason(world) == KEPT
+    assert _reports(world, 3) == [("refused", None)]
+    assert _reason(world) == (ANOTHERS if pod == "is there" else KEPT)
     assert world.k8s.objects["jobs"] == {}
     world.k8s.objects["pods"].clear()
+    _later(world, _LATE_POD_SECONDS)
     world.spoke.tick()
     assert _reports(world, 2)[-1] == ("deleted", None) and _acked(world)[-1] == (2, 1)
     assert world.spoke.deletions == {}
@@ -331,14 +495,24 @@ def test_an_end_waits_only_for_the_runs_of_its_own_organization():
     assert _at_the_agent(world) == before and len(world.spoke.runs) == 1
 
 
-def test_a_start_waits_for_a_stop_of_another_organization():
-    """Its pod is still there, which a start does not look at."""
+@pytest.mark.parametrize("pod", ["is there", "may still come"])
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_start_waits_for_a_stop_of_another_organization(pod, restarted):
+    if pod != "is there" and restarted:
+        pytest.skip("nothing says so any more")
     world, intent = _world()
+    if pod != "is there":
+        world.spoke._pod_may_come(UUID(intent["intent_id"]), None)
+        world.k8s.objects["pods"].clear()
     _offer(world, intent, 2, STOPPED)
+    if restarted:
+        _restart(world)
     _offer(world, intent, 2, NEXT, organization_id=str(OTHER))
-    assert _reports(world, 2) == [("refused", None)] and _reason(world) == KEPT
+    assert _reports(world, 2) == [("refused", None)]
+    assert _reason(world) == (ANOTHERS if pod == "is there" else KEPT)
     assert world.k8s.objects["jobs"] == {}
     world.k8s.objects["pods"].clear()
+    _later(world, _LATE_POD_SECONDS)
     _offer(world, intent, 2, STOPPED, attempt=2)
     assert _reports(world, 2)[1:] == [("stopped", None)] and _acked(world)[-1] == (2, 2)
     _offer(world, intent, 3, NEXT, organization_id=str(OTHER))
@@ -351,6 +525,7 @@ def test_an_organization_that_was_taken_off_does_not_end_what_another_one_runs_n
     _serve(world, OTHER)
     _offer(world, intent, 2, DELETED)
     world.k8s.objects["pods"].clear()
+    _later(world, _LATE_POD_SECONDS)
     world.spoke.tick()
     assert _reports(world, 2)[-1] == ("deleted", None)
     _offer(world, intent, 3, NEXT, organization_id=str(OTHER))
@@ -377,6 +552,8 @@ def test_an_organization_ends_its_own_whatever_the_spoke_keeps_for_another(
     assert ("refused", None) not in _reports(world, 3)
     for _ in range(2):
         world.spoke.tick()
+        _later(world, _LATE_POD_SECONDS)
+    world.spoke.tick()
     left = world.k8s.objects[KINDS[workload_class]]
     if workload_class == "persistent" and desired is STOPPED:
         (unit,) = left.values()
@@ -463,9 +640,10 @@ def test_a_wait_counts_only_for_its_own_organization():
     assert (_acked(world)[-1][0], _reports(world, 2)) == (1, [])
 
 
-def _claimed(world: World, intent: dict, generation: int, desired: dict):
+def _claimed(world: World, intent: dict, generation: int, desired: dict,
+             organization: UUID = OTHER):
     world.hub.intents.append({**intent, "generation": generation, **desired,
-                              "organization_id": str(OTHER)})
+                              "organization_id": str(organization)})
     world.hub.fail.clear()
     (claimed,) = world.spoke.hub.claim_intents(1, wait_seconds=0)
     return claimed

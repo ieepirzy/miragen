@@ -362,8 +362,7 @@ def test_an_event_too_large_to_send_is_not_kept_whole():
     agents = Agents(world, hosts, lambda path, text: text)
     run = next(iter(world.spoke.runs.values()))
     agents.events[agents.bad] = [{"seq": 1, "type": "e", "text": "x" * 1_000_000}]
-    token = world.spoke._token(world.spoke.workloads[run.organization_id, run.intent_id])
-    assert world.spoke._relay_step(f"http://{agents.bad}", token, "k", run)
+    assert world.spoke._relay_step(f"http://{agents.bad}", "internal-1", "k", run)
     assert run.page["events"] == [{"seq": 1, "type": "e", "truncated": True}]
 
 
