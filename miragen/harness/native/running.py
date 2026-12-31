@@ -70,7 +70,9 @@ async def call_plugin(fn: Callable[..., Any], *args: Any, timeout_s: float | Non
     that comes too late, because the function blocked everything, is none."""
     began = time.monotonic()
     with tracked_threads() as threads:  # its own: nobody else waits for them
-        task = asyncio.create_task(_called(fn, args))
+        # Its first step is made at once, so nothing comes between the last check of a
+        # call (calls.py, `_starts`) and its tool.
+        task = asyncio.Task(_called(fn, args), loop=asyncio.get_running_loop(), eager_start=True)
     try:
         await asyncio.wait({task}, timeout=timeout_s)
     except asyncio.CancelledError:

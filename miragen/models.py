@@ -61,7 +61,8 @@ class ToolCallRecord(BaseModel):
     # `unknown`, on any run: the server had the call, and it is not known how
     # that ended (the connection broke, say).
     # `not_run` with a `reason`, on any run: asking for the call's approval
-    # failed, so it was refused without anybody's decision.
+    # failed, so it was refused without anybody's decision. Or its arguments
+    # had changed when it was about to start.
     outcome: Literal["unknown", "not_run"] | None = None
     # What kind of failure stopped the call, or that it goes on although it was
     # told to stop, in miragen's own words: never the failure's own text, which

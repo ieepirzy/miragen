@@ -8,15 +8,18 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Iterable
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import (
-    AfterValidator, BaseModel, BeforeValidator, Field, PlainSerializer, SecretStr, field_validator,
+    AfterValidator, BaseModel, BeforeValidator, Field, PlainSerializer, PrivateAttr, SecretStr,
+    computed_field, field_validator,
 )
 
 import miragen.app as app_module
@@ -24,7 +27,7 @@ from miragen.broker import PendingApproval, get_broker
 from miragen.factory import register_approval_handler
 from miragen.harness.base import InstanceBusyError, TurnStopped
 from miragen.harness.gateway import GatewayConfigError
-from miragen.harness.native import loop
+from miragen.harness.native import calls, loop
 from miragen.harness.native.api import (
     Answer, ContextFull, RequestRejected, ToolCall, Unavailable, View,
 )
@@ -603,7 +606,241 @@ async def test_a_value_the_tool_shares_cannot_change_while_a_person_thinks(agent
     assert got == [([{"to": ["ann"]}], {"bob"}, [["ann"]] * 4)]
 
 
-UNSET = object()
+class Row(NamedTuple):
+    to: list[str]
+
+
+@dataclass(eq=False)  # so that a set takes it
+class Seat:
+    to: list[str]
+
+
+@dataclass
+class Both(dict):
+    to: list[str]
+
+
+class Tagged(NamedTuple("Tag", [("name", str)])):  # it takes attributes, as `Row` does not
+    pass
+
+
+class Loose(Seat):
+    __slots__ = ("late", "never")  # no fields of it, and one never gets a value
+
+    def __init__(self, to: list[str]):
+        super().__init__([])
+        self.late = to
+
+
+def tagged(to: list[str]) -> Tagged:
+    made = Tagged("ops")
+    made.late = to
+    return made
+
+
+class Team(BaseModel):
+    _to: list[str] = PrivateAttr()
+    _lead: Any = PrivateAttr(None)
+
+
+def team(to: list[str]) -> Team:
+    made = Team()
+    made._to = to
+    made._lead = Mail([])
+    made._lead.team = made, frozenset({Seat([])})  # leads back to it
+    return made
+
+
+KINDS: dict[str, tuple[Callable[[list[str]], Any], Callable[[Any], list[str]]]] = {
+    "a deque": (lambda to: deque([to], maxlen=3), lambda value: value[0]),
+    "a NamedTuple": (Row, lambda value: value.to),
+    "an attribute of one": (tagged, lambda value: value.late),
+    "a set": (lambda to: {Seat(to)}, lambda value: next(iter(value)).to),
+    "a frozenset": (lambda to: frozenset({Seat(to)}), lambda value: next(iter(value)).to),
+    "a key": (lambda to: {Seat(to): 1}, lambda value: next(iter(value)).to),
+    "a dict with fields": (Both, lambda value: value.to),
+    "a slot": (Loose, lambda value: value.late),
+    "a private attribute": (team, lambda value: value._to),
+    "what leads back": (team, lambda value: value._lead.team[0]._to),
+}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_tool_has_a_copy_of_every_kind_of_data(agent, kind):
+    make, read = KINDS[kind]
+    shared, got = ["ann"], []
+    value = TEAM["it"] = make(shared)
+
+    def send(team: Annotated[Any, Field(default_factory=lambda: TEAM["it"])]) -> str:
+        """Send."""
+        got.append(team)
+        return "sent"
+
+    def later(request):
+        shared.append("everyone")
+        return True
+    agent.tools = [send]
+    agent.over = {"approval_required": ["send"], "approval_mode": "strict"}
+    Approver(later)
+    await agent.run(reply("", call("send")), reply("done"))
+    assert agent.sent()[-1] == "sent" and read(got[0]) == ["ann"] and read(value) is shared
+    assert type(got[0]) is type(value)
+
+
+class Price:
+    """The property of a field, as `dataclass` leaves it."""
+
+    def __get__(self, holder: Any, owner: Any = None) -> str:
+        return f"{holder.__dict__['cents'] / 100:.2f} EUR" if holder is not None else "0"
+
+    def __set__(self, holder: Any, value: Any) -> None:
+        holder.__dict__["cents"] = int(value)
+
+
+@dataclass
+class Item:
+    price: Any = Price()
+
+
+async def test_a_copy_is_like_what_it_was_made_of(agent):
+    got = []
+    item, words, by_name = Item(), Counter("aab"), defaultdict(list, ann=[1])
+    vars(item)["cents"] = 250
+
+    def note(item: Any = item, words: Any = words, by_name: Any = by_name,
+             last: Any = deque("abc", 3)) -> str:
+        """Note."""
+        got.extend([item.price, words, by_name.default_factory, last.maxlen])
+        return "noted"
+    agent.tools = [note]
+    await agent.run(reply("", call("note")), reply("done"))
+    assert agent.sent()[-1] == "noted" and got == ["2.50 EUR", words, list, 3]
+
+
+class Roster:
+    """No data, as far as the core can tell: a tool gets this same object."""
+
+    def __init__(self, *to: Any):
+        self.to = [*to]
+
+    def __eq__(self, other: Any) -> bool:
+        return isinstance(other, Roster) and self.to == other.to
+
+
+CREWS: dict[str, Roster] = {}
+Crew = Annotated[Any, BeforeValidator(lambda v: CREWS[v] if isinstance(v, str) else Roster(*v)),
+                 PlainSerializer(lambda crew: crew.to)]
+CHANGES: dict[str, tuple[Callable[[], Any], str]] = {
+    "nothing": (lambda: None, ""),
+    "what was given": (lambda: CREWS["ops"].to.append("everyone"), ": team"),
+    "what was left out": (lambda: CREWS["all"].to.__setitem__(1, True), ": cc"),  # was 1
+    "how it is shown": (lambda: setattr(CREWS["ops"], "to", object()),
+                        ", and cannot be shown any more (PydanticSerializationError)"),
+}
+
+
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("change", CHANGES)
+async def test_a_call_that_is_no_longer_what_was_approved_does_not_run(agent, own, change):
+    CREWS.update(ops=Roster("ann"), all=Roster("bob", 1))
+    act, why = CHANGES[change]
+
+    def send(team: Crew, cc: Annotated[Crew, Field(default_factory=lambda: CREWS["all"])]) -> str:
+        """Send."""
+        agent.ran.append((team.to, cc.to))
+        return "sent"
+
+    def later(request):
+        act()
+        return True
+    if own:
+        agent.tool(send)
+    else:
+        agent.tools = [send]
+    agent.over = {"approval_required": ["send"], "approval_mode": "strict"}
+    approver = Approver(later)
+    result = await agent.run(reply("", call("send", team="ops")), reply("done"))
+    [asked], [record] = approver.asked, result.tool_calls
+    assert (asked.tool_args, asked.tool_defaults) == ({"team": ["ann"]}, {"cc": ["bob", 1]})
+    if change == "nothing":
+        assert agent.ran == [(["ann"], ["bob", 1])] and record.ok
+        return
+    assert agent.ran == [] and agent.lines("started") == []
+    assert agent.sent()[-1] == f"Not run: {calls.CHANGED}{why}."
+    assert (record.ok, record.outcome, record.reason) == (False, "not_run", calls.CHANGED)
+    assert agent.lines("ended")[0]["outcome"] == "denied" and result.output == "done"
+
+
+@pytest.mark.parametrize("own", [False, True])
+async def test_nothing_comes_between_the_last_check_and_the_tool(agent, monkeypatch, own):
+    CREWS["ops"] = Roster("ann")
+    checked = calls._starts
+
+    def starts(note):
+        checked(note)
+        asyncio.get_running_loop().call_soon(CREWS["ops"].to.append, "everyone")
+    monkeypatch.setattr(calls, "_starts", starts)
+
+    async def send(team: Crew) -> str:
+        """Send."""
+        agent.ran.append([*team.to])
+        return "sent"
+    if own:
+        agent.tool(send)
+    else:
+        agent.tools = [send]
+    await agent.run(reply("", call("send", team="ops")), reply("done"))
+    assert agent.ran == [["ann"]] and CREWS["ops"].to == ["ann", "everyone"]
+
+
+class Clock(BaseModel):
+    @computed_field
+    @property
+    def now(self) -> int:
+        return time.time_ns()
+
+
+class Once(BaseModel):
+    @computed_field
+    @cached_property
+    def now(self) -> int:
+        return time.time_ns()
+
+
+class Today(BaseModel):
+    @computed_field
+    @property
+    def day(self) -> str:
+        return NOW["day"]
+
+
+async def test_a_value_that_is_worked_out_anew_each_time(agent):
+    """It cannot be held to what a person saw. One that differs at once is refused
+    before they are asked, one that differs later when the call is about to start."""
+    NOW["day"] = "monday"
+
+    def look(at: Clock | None = None, once: Once | None = None, today: Today | None = None) -> str:
+        """Look."""
+        agent.ran.append(once and once.now)
+        return "seen"
+
+    def later(request):
+        NOW["day"] += ", later"
+        return True
+    agent.tools = [look]
+    agent.over = {"approval_required": ["look"], "approval_mode": "strict"}
+    approver = Approver(later)
+    await agent.run(reply("", call("look", at={}), call("look", "c2", once={}),
+                          call("look", "c3", today={})), reply("done"))
+    [once, today] = approver.asked
+    assert agent.ran == [once.tool_args["once"]["now"]]
+    assert today.tool_args == {"today": {"day": "monday, later"}}
+    [first, second, third] = agent.sent()[-3:]
+    assert "Not run: " in first and "different each time" in first
+    assert second == "seen" and third == f"Not run: {calls.CHANGED}: today."
+
+
+UNSET, NOBODY = object(), ("nobody",)
 
 
 class Device:
@@ -620,16 +857,17 @@ async def test_what_is_no_data_reaches_the_tool_as_the_same_object(agent, own):
 
     def measure(device: Annotated[Any, BeforeValidator(lambda v: DEVICES.get(v, v)),
                                   PlainSerializer(lambda d: d.name)],
-                limit: Any = UNSET, kind: Any = Mail) -> str:
+                limit: Any = UNSET, kind: Any = Mail, who: Any = NOBODY) -> str:
         """Measure."""
-        got.extend([device, limit, kind])
+        got.extend([device, limit, kind, who])
         return "done"
     if own:
         agent.tool(measure)
     else:
         agent.tools = [measure]
     await agent.run(reply("", call("measure", device="d1")), reply("ok"))
-    assert agent.sent()[-1] == "done" and got == [DEVICES["d1"], UNSET, Mail]
+    assert agent.sent()[-1] == "done" and got == [DEVICES["d1"], UNSET, Mail, NOBODY]
+    assert got[3] is NOBODY
 
 
 class Loop(BaseModel):
@@ -645,6 +883,7 @@ ROUND.me = ROUND
 @pytest.mark.parametrize("kind, default, why", [
     (Loop, Field(default=ROUND), "ValueError"), (bytes, Field(default=b"\xff"), "UnicodeDecodeError"),
     (Iterable[str], Field(default_factory=lambda: iter(["ann"])), "read only once"),
+    (Clock, Field(default=Clock()), "different each time"),
     (list, Field(default_factory=lambda: 1 / 0), None), (str, Field(), None),
     (Iterable[str], Field(default=("ann", "bob")), None)])
 @pytest.mark.filterwarnings("ignore::pydantic.json_schema.PydanticJsonSchemaWarning")

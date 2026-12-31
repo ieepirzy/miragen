@@ -268,8 +268,8 @@ class Turn:
             # The gateway records the calls it knows the end of, and some of the others.
             if len(self.served.calls) == recorded:
                 self.record(call.name, args, "unknown" if serving.started else "not_run")
-            if serving.was_left:
-                self.served.calls[-1].reason = calls.STILL_THERE
+            if serving.reason:
+                self.served.calls[-1].reason = serving.reason
         if self.served.calls[-1].outcome == "unknown":  # also when a server never answered
             outcome = "unknown"
         ok, seen, notes = await self._ended(call, args, outcome, text, self.served.calls[-1])

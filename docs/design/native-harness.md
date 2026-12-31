@@ -137,8 +137,9 @@ folder in the session, and
 | `<plugin>.<name>` | what the plugin says | | | `deny` |
 
 An `outcome` is `ok`, `failed`, `denied` (it never ran: a hook or the gate refused
-it, or a hook's change made its arguments unfit), `cancelled` (called off before
-it ran) or `unknown` (called off while it ran, or its result was lost on the way).
+it, a hook's change made its arguments unfit, or they [changed](#changing-and-removing) after
+they had been judged), `cancelled` (called off before it ran) or `unknown` (called
+off while it ran, or its result was lost on the way).
 
 ### Writing one
 
@@ -496,11 +497,29 @@ logged and given to the hooks like any other**; give it the type `SecretStr` to 
 it masked. A tool with a default that cannot be shown, such as bytes that are not
 text or an iterator, is refused when the agent starts.
 
-**The tool gets a copy of the data that was judged**: of lists, dicts, sets, models and
-dataclasses, so that nobody can change them while a person thinks. All else, such as
-a device that a validator found by its name, is the same object. **A tool that is to
-change something shared must look it up itself.** If it changes what a default or a
-validator gave it, only its copy changes, and the call still reports success.
+**The tool gets a copy of the data that was judged**: of lists, deques, dicts, sets,
+plain and named tuples, models and dataclasses, with their attributes, so that nobody
+can change them while a person thinks. All else, such as a device that a validator
+found by its name, is the same object. **A tool that is to change something shared
+must look it up itself.** If it changes what a default or a validator gave it, only
+its copy changes, and the call still reports success.
+
+**What was shown is worked out once more right before the tool starts.** If it is not
+the same, the call does not run: something the tool shares has changed since then. Its
+outcome is `denied`, the text names the arguments, and the run record has it as
+`not_run` with the reason. Nothing else gets a turn on the event loop between this and
+the tool's start. It covers what was shown and no more: an object with no form in JSON
+is shown as its type only, and a private attribute not at all. And it does not see what
+changes while the tool runs, which a plain function of a plugin does in a thread,
+beside everything else.
+
+**A value that is worked out anew each time somebody looks at it**, such as a computed
+field that reads the clock, cannot be held to what a person saw. If two looks at once
+differ, the call is refused before any hook or person is asked, and a tool with such a
+default when the agent starts. **One that changes more slowly is found only by the last
+look, after a person has said yes**: a time in whole seconds nearly always, today's date
+at midnight. So make such a value once, with a `default_factory` or as a
+`cached_property`.
 
 For a tool of an MCP server the core cannot do any of this: only the server knows how
 it reads what it is sent.

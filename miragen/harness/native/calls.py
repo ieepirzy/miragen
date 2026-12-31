@@ -4,6 +4,7 @@ tool can do while it runs."""
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import contextvars
 import copy
@@ -11,8 +12,9 @@ import functools
 import inspect
 import json
 import logging
+import operator
 from collections.abc import Callable, Iterator
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -35,10 +37,15 @@ logger = logging.getLogger("miragen.native")
 
 LISTING_S = 30.0  # for all servers together; each has a shorter limit in the gateway
 STILL_THERE = "it did not stop when it was told to, and may still be running"
+CHANGED = "its arguments changed after they had been checked"
 
 # The call being served, for the gateway's "it starts" and for a plugin's tool:
 # the gateway runs a call in a task of its own, which inherits this.
 _serving: contextvars.ContextVar[ServedCall] = contextvars.ContextVar("miragen_native_call")
+
+
+class Changed(Exception):
+    """A call would run with something else than what was judged. The text is ours."""
 
 
 def sound(reply: ModelReply, model: str) -> ModelReply:
@@ -76,40 +83,82 @@ def as_read(gateway: ToolGateway, name: str,
     def read(given: dict[str, Any]) -> Any:
         return reader.arg_model.model_validate(reader.pre_parse_json(given))
     try:
-        got = _apart(read(copy.deepcopy(args)))  # the tool may change what is in it
-        plain = json.loads(dumps(got.model_dump(mode="json", by_alias=True, exclude_unset=True)))
-        if _same(read(plain), got):
-            return plain, _left_out(_whole(got), plain) or {}, got
+        got = _apart(read(copy.deepcopy(args)), {})  # the tool may change what is in it
+        plain, left_out = shown = _shown(got)
+        if not _same(read(plain), got):
+            why = "they do not mean the same when they are read again"
+        elif _changed(_shown(got), shown):  # a field that reads the clock, say
+            why = "they come out different each time somebody looks at them"
+        else:
+            return plain, left_out, got
     except ValidationError as exc:  # without the values: a hook may have put in a secret
         raise ValueError("; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors(
             include_url=False, include_context=False, include_input=False))) from None
     except BaseException as exc:  # nothing is awaited here, so it is a validator's: sys.exit, say
         raise ValueError(fault(exc)) from None
-    raise ValueError("they do not mean the same when they are read again")
+    raise ValueError(why)
 
 
-def _apart(value: Any) -> Any:
+def _shown(model: BaseModel) -> tuple[dict[str, Any], dict[str, Any]]:
+    """What the hooks, a person and the log see of it: what was given, and the rest."""
+    plain = json.loads(dumps(model.model_dump(mode="json", by_alias=True, exclude_unset=True)))
+    return plain, _left_out(_whole(model), plain) or {}
+
+
+def _changed(now: Any, before: Any) -> bool:
+    """As JSON: `==` takes 1 for the same as True."""
+    return json.dumps(now, sort_keys=True) != json.dumps(before, sort_keys=True)
+
+
+def _apart(value: Any, done: dict[int, tuple[Any, Any]]) -> Any:
     """A copy of the data in it, so of lists, dicts, sets, models and dataclasses: a
     default, or what a validator gave, can be a list that others have too, and change
     while a person thinks. All else stays the same object: a mark such as `UNSET =
-    object()`, a device looked up by its name."""
-    if type(value) is tuple:
-        return tuple(map(_apart, value))
-    record = is_dataclass(value) and not isinstance(value, type)
-    if not record and not isinstance(value, (BaseModel, list, dict, set)):
+    object()`, a device looked up by its name. `_starts` finds what this misses.
+
+    `done` has what was copied already, by id: a thing can lead back to itself."""
+    if id(value) in done:
+        return done[id(value)][1]
+    if isinstance(value, (tuple, frozenset)):  # cannot be filled later
+        items = [_apart(item, done) for item in value]
+        same = all(map(operator.is_, items, value)) and not getattr(value, "__dict__", None)
+        if same or type(value) not in (tuple, frozenset) and not hasattr(value, "_make"):
+            return value
+        fresh = getattr(value, "_make", type(value))(items)  # that of a NamedTuple
+    elif is_dataclass(value) or isinstance(
+            value, (BaseModel, dict, list, collections.deque, set)):
+        fresh = copy.copy(value)
+    else:
         return value
-    fresh = copy.copy(value)
-    if isinstance(value, list):
-        fresh[:] = map(_apart, value)
-    elif record:  # one with slots has no `__dict__`, and a frozen one lets nobody set
-        for name in {*(field.name for field in fields(value)), *getattr(value, "__dict__", ())}:
-            if hasattr(value, name):
-                object.__setattr__(fresh, name, _apart(getattr(value, name)))
-    elif not isinstance(value, set):
-        model = isinstance(value, BaseModel)
-        for inside in (vars(fresh), fresh.model_extra or {}) if model else (fresh,):
-            inside.update({key: _apart(item) for key, item in inside.items()})
+    if fresh is value:  # there is only one of it: a class, or a member of an Enum
+        return value
+    done[id(value)] = value, fresh  # with `value`, or something new could get its id
+    if isinstance(value, dict):
+        pairs = {_apart(key, done): _apart(item, done) for key, item in value.items()}
+        fresh.clear()  # a Counter would add to what it has
+        fresh.update(pairs)
+    elif isinstance(value, (list, collections.deque, set)):
+        items = [_apart(item, done) for item in value]
+        fresh.clear()
+        (fresh.update if isinstance(value, set) else fresh.extend)(items)
+    # Its attributes, but not by name: a property can have the name of a field.
+    for name, item in getattr(value, "__dict__", {}).items():
+        vars(fresh)[name] = _apart(item, done)
+    for slot in _slots(type(value)):
+        try:
+            item = slot.__get__(value)
+        except AttributeError:  # it has no value
+            continue
+        slot.__set__(fresh, _apart(item, done))
     return fresh
+
+
+@functools.lru_cache(256)
+def _slots(kind: type) -> list[Any]:
+    """What an object of this class keeps outside its `__dict__`, as a model does with
+    its private attributes."""
+    return [slot for cls in kind.__mro__ for slot in vars(cls).values()
+            if inspect.ismemberdescriptor(slot)]
 
 
 def check_defaults(gateway: ToolGateway) -> None:
@@ -123,7 +172,8 @@ def check_defaults(gateway: ToolGateway) -> None:
         try:
             if any(isinstance(value, Iterator) for _, value in made):
                 raise Junk("an iterator can be read only once")
-            _whole(made)
+            if _changed(_whole(made), _whole(made)):
+                raise Junk("it comes out different each time somebody looks at it")
         except Exception as exc:
             raise GatewayConfigError(f"tool '{name}' has a default that cannot be shown to the "
                                      f"person who approves a call: {fault(exc)}") from None
@@ -189,6 +239,9 @@ async def through_gateway(serving: ServedCall) -> tuple[str, str]:
         text = _text(answer)
     except Stopped:
         raise
+    except Changed as exc:
+        serving.reason = CHANGED
+        return "denied", f"Not run: {exc}."
     except (Exception, asyncio.CancelledError) as exc:
         task = asyncio.current_task()
         if isinstance(exc, asyncio.CancelledError) and task is not None and task.cancelling():
@@ -222,14 +275,31 @@ def _text(answer: types.CallToolResult) -> str:
 
 
 def _starts(approver_note: str | None) -> None:
-    """The call this task serves has passed the gate and is about to run."""
+    """The call this task serves has passed the gate and is about to run. Nothing is
+    awaited between this and the start of the tool."""
     not_stopped()  # an approval handler may have caught the stop, and approved
     serving = _serving.get()
+    if serving.model is not None:  # else a server's tool, which gets just what was shown
+        _still_as_shown(serving.model, serving.args, serving.defaults)
     serving._turn.log.append("started", id=serving.id, tool=serving.name, args=serving.args,
                              defaults=serving.defaults or None)
     serving.started = True
     if approver_note:
         serving.notes.append(("approver", approver_note))
+
+
+def _still_as_shown(model: BaseModel, args: dict[str, Any], defaults: dict[str, Any]) -> None:
+    """Raises Changed when the tool would not get what the hooks, and a person if one
+    was asked, have agreed to: something that `_apart` takes for no data can be shared
+    all the same, and change in the meantime."""
+    try:
+        now = _shown(model)
+    except BaseException as exc:  # nothing is awaited here, so it is a plugin's
+        raise Changed(f"{CHANGED}, and cannot be shown any more ({fault(exc)})") from None
+    if _changed(now, (args, defaults)):
+        names = {name for new, old in zip(now, (args, defaults)) for name in new | old
+                 if _changed(new.get(name), old.get(name))}
+        raise Changed(f"{CHANGED}: {', '.join(sorted(names))}")
 
 
 class ServedCall(Call):
@@ -239,7 +309,7 @@ class ServedCall(Call):
         self._turn = turn
         self.started = False
         self.over = False
-        self.was_left = False
+        self.reason: str | None = None  # for the run record: why it did not run or end
         self.notes: Notes = []  # for the model, after the result
         self.tool: PluginTool | None = None  # set while a plugin's tool runs
         self.read(args)
@@ -261,7 +331,7 @@ class ServedCall(Call):
 
     def left(self) -> None:
         """It was told to stop, and did not in time."""
-        self.was_left = True
+        self.reason = STILL_THERE
         with contextlib.suppress(Stopped):  # then the turn ends for that
             self._turn.log.append("left", id=self.id, tool=self.name)
 
