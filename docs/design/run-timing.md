@@ -27,6 +27,9 @@ reading one run.
   again within a turn is two requests, because both took time.
 - **Totals are computed from every interval**, not from the capped
   `timings.spans` or `usage.calls`.
+- **`RunRecord.active_s` is null.** It was the elapsed time less the time
+  suspended between turns, which measures nothing. Read `model_active_ms` and
+  `tool_active_ms`.
 
 ## Fields
 

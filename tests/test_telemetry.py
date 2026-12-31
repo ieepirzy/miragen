@@ -38,16 +38,22 @@ def test_sum_usage_accumulates_cached_tokens_and_preserves_null():
 # ── Interval formulas: wall / blocked / active / setup, resume counts ────────
 
 
-def test_finish_computes_active_as_wall_minus_blocked(tmp_path):
+@pytest.mark.parametrize("blocked_s", [None, 40.0])
+@pytest.mark.parametrize(("status", "exit_reason"), [
+    ("succeeded", None), ("failed", "timeout"), ("abandoned", "cancelled")])
+def test_the_elapsed_time_is_not_active_time(tmp_path, status, exit_reason, blocked_s):
+    """Nothing measured it: null, also for a run that hung until someone
+    stopped it, and for one whose record has a number from before."""
     store = RunStore(root=tmp_path / "runs")
     record = store.start(agent_name="a", trigger="http", prompt="p")
     record = record.model_copy(update={
         "started_at": datetime.now(timezone.utc) - timedelta(seconds=100),
-        "blocked_s": 40.0,
+        "blocked_s": blocked_s, "active_s": 7.0,
     })
-    finished = store.finish(record, status="succeeded")
+    finished = store.finish(record, status=status, exit_reason=exit_reason)
     assert 99 < finished.duration_s < 102  # wall clock includes blocked time
-    assert 59 < finished.active_s < 62    # active = wall - blocked
+    served = store.get(record.run_id).model_dump(mode="json")
+    assert served["active_s"] is None and served["blocked_s"] == blocked_s
 
 
 def test_finish_keeps_unreported_telemetry_null(tmp_path):

@@ -152,10 +152,9 @@ class RunStore:
             "error": error,
             "finished_at": finished_at,
             "duration_s": duration_s,
-            # active = wall clock minus time spent suspended awaiting a human
-            # (blocked_s: only executor-tier records resumed before the
-            # retirement have any).
-            "active_s": duration_s - (record.blocked_s or 0),
+            # Not measured, so not the elapsed time either: `timing` has what
+            # is (docs/design/run-timing.md).
+            "active_s": None,
             "usage": usage,
             "tool_calls": list(tool_calls),
             "exit_reason": exit_reason,

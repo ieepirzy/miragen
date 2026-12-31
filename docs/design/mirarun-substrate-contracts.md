@@ -251,7 +251,7 @@ Formulas, all persisted on the run record:
 ```
 wall clock   duration_s = finished_at - started_at        (includes blocked)
 blocked_s    Σ (resume time - previous finished_at)       (accumulated in reopen)
-active_s     duration_s - blocked_s                       (computed at finish)
+active_s     null: nothing measures it                    (see below)
 setup_s      Σ per-turn workspace-preparation time
 resume_count number of reopen transitions
 ```
@@ -259,7 +259,15 @@ resume_count number of reopen transitions
 `timing` on the run record holds the measurements that compare across
 harnesses (model request time summed and as a union, provider-reported API
 time, tool, approval and queue waits). It is additive and null on older records;
-see [run-timing.md](run-timing.md). Its `model_active_ms` is not `active_s`.
+see [run-timing.md](run-timing.md).
+
+`active_s` stays in the record and is null in every run that ends from now on.
+It was `duration_s - blocked_s`, so for almost every run the elapsed time, with
+the waits inside a turn and however long the run hung.
+A consumer that wants to know how long a run worked reads
+`timing.model_active_ms` and `timing.tool_active_ms`. They overlap, so they are
+not to be added up, and null means not measured. Older records keep the number
+they were written with.
 
 `RunUsage` gains `cached_input_tokens` (normalized flat key or OpenAI-style
 `input_tokens_details.cached_tokens`), summed across turns like the other
@@ -276,7 +284,7 @@ fields are subsets of `input_tokens`:
 | `cached_input_tokens` | cache reads |
 | `cache_write_tokens` | cache writes; null = not reported |
 | `cache_write_1h_tokens` | the part of the writes at the 1-hour TTL (the rest are 5-minute); null = split unknown |
-| `calls` | one `CallUsage` per model request, in order, when the adapter sees individual requests; null otherwise |
+| `calls` | one `CallUsage` per model request, in order, when the adapter sees all of them; null otherwise |
 | `calls_truncated` | `calls` was capped at 1000 entries; the totals are still the whole run |
 
 `CallUsage` = `at` (UTC), `model`, `input_tokens` (inclusive),
@@ -288,9 +296,14 @@ breakdown.
 
 Which adapters fill `calls`: the pydantic-ai model tier (one entry per
 `ModelResponse` of the run) and the Claude Code harness (one per streamed
-API message, kept only when it reconciles with the result totals; its
-per-call `output_tokens` is null because the stream's figure is provisional).
-The executor tier and the Codex/Grok harnesses report totals only.
+API message and per helper's last answer, kept only when they add up to the
+turn's totals; its per-call `output_tokens` is null because the stream's figure
+is provisional). The executor tier and the Codex/Grok harnesses report totals
+only.
+
+With Claude Code the totals are every request of the turn: the main agent's,
+its helpers' (subagents) and those that compact the conversation. See
+[harnesses.md](harnesses.md), "Usage".
 
 Tool-call summaries (`tool_call_count` / `tool_call_failures`)
 come from normalized `item.completed` events: an adapter that emits no item

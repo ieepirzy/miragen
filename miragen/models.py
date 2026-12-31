@@ -686,7 +686,9 @@ class RunRecord(BaseModel):
     # Timing/telemetry intervals (issue #33 Phase E). Formulas:
     #   wall clock  = duration_s = finished_at - started_at (includes blocked)
     #   blocked_s   = Σ (resume time - previous finished_at) across reopens
-    #   active_s    = duration_s - blocked_s
+    #   active_s    = not measured: None. In a record from before this rule,
+    #                 duration_s - blocked_s, which is no working time. What is
+    #                 measured is in `timing`.
     #   setup_s     = Σ per-turn workspace-preparation time
     # resume_count counts reopen transitions. Tool-call summaries come from
     # normalized item events; all stay None where an executor can't report.
