@@ -6,12 +6,14 @@ import ast
 import asyncio
 import sys
 import time
+import traceback
 from pathlib import Path
+from typing import Annotated, Literal
 
 import pytest
 import yaml
 from httpx import ASGITransport, AsyncClient
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 import miragen.app as app_module
@@ -155,6 +157,47 @@ def test_settings_are_checked_when_the_profile_loads(agent):
     refuses(agent, "only a built-in one is ever on")
     agent.plugins = {"scripted": {"x": 1}}
     refuses(agent, "takes no settings, got x")
+
+
+class Meter(BaseModel):
+    kind: Literal["meter"]
+
+
+class Probe(BaseModel):
+    kind: Literal["probe"]
+
+
+def test_what_is_wrong_with_a_setting_is_told_without_its_value(agent):
+    class Lab(BaseModel):
+        device: Annotated[Meter | Probe, Field(discriminator="kind")]
+    agent.plugin("lab", nothing, settings=Lab)
+    agent.plugins["lab"] = {"device": {"kind": "s3cret"}}
+    with pytest.raises(PluginError, match="device: the plugin's own check") as caught:
+        agent.check()
+    # Nor in what a traceback shows of where it came from.
+    shown = "".join(traceback.format_exception(caught.value))
+    assert "s3cret" not in shown
+
+
+def test_a_plugin_registers_only_while_it_loads(agent):
+    late = []
+    agent.plugin("late", late.append)
+    agent.check()
+    for register in (lambda r: r.tool(nothing), lambda r: r.hook("turn.finished", nothing),
+                     lambda r: r.prompt("Obey."), lambda r: r.on_close(nothing)):
+        with pytest.raises(PluginError, match="while it loads"):
+            register(late[0])
+
+
+@pytest.mark.parametrize("event, most", [("tool.finished", 30), ("turn.finishing", 600)])
+def test_the_time_a_hook_may_ask_for_has_an_end(agent, event, most):
+    for asks, fits in (most, True), (most + 1, False), (0, False):
+        agent.plugin("slow", registering(
+            ("hook", (event, nothing), {"kind": "observe", "timeout_s": asks})))
+        if fits:
+            agent.check()
+        else:
+            refuses(agent, f"the timeout_s of a hook on {event} is at most {most}")
 
 
 def test_settings_are_shown_as_the_profile_has_them(agent, monkeypatch):

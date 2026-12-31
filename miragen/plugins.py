@@ -35,7 +35,8 @@ API = 1
 # How long importing a plugin and calling its `register` may take.
 LOAD_TIMEOUT_S = 10.0
 # The kinds of finding that pydantic words itself, without the value.
-_PYDANTIC_SAYS = {*get_args(core_schema.ErrorType)} - {"value_error", "assertion_error"}
+_PYDANTIC_SAYS = {*get_args(core_schema.ErrorType)} - {"value_error", "assertion_error",
+                                                       "union_tag_invalid"}
 
 
 class PluginError(ValueError):

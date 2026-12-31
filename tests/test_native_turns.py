@@ -689,6 +689,15 @@ async def test_a_gate_that_crashes_denies(gated):
     assert "abc" not in "".join(gated.sent())
 
 
+async def test_a_gate_that_breaks_denies_too(gated, monkeypatch):
+    """Not the person's handler, but what is around it."""
+    monkeypatch.setattr("miragen.harness.gateway.decide_approval", None)
+    gated.tools = [shout]
+    await gated.run(reply("", call("shout", text="a")), reply("done"))
+    assert gated.lines("ended")[0]["outcome"] == "denied" and not gated.lines("started")
+    assert gated.sent()[-1] == "Not run: the approval check failed (TypeError)."
+
+
 # ── cancelling ───────────────────────────────────────────────────────────────
 
 async def cancelled(agent: Agent, *script, until: asyncio.Event) -> object:
