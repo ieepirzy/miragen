@@ -16,7 +16,7 @@ import shutil
 import signal
 import sys
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,10 @@ CLOSE_GRACE_S = 5.0
 # How long to wait for a process that SIGKILL does not end.
 GIVE_UP_S = 15.0
 _POLL_S = 0.1
+# How often to look whether a silent CLI has exited, and how long its last
+# lines may then take to arrive.
+_EXIT_POLL_S = 0.5
+LAST_LINES_S = 1.0
 
 
 async def ended(task: asyncio.Future) -> None:
@@ -56,6 +60,39 @@ async def uncancelled(coro: Coroutine[Any, Any, Any]) -> Any:
             logger.warning("a clean-up failed while its caller was cancelled: %r", task.exception())
         raise
     return task.result()
+
+
+async def exited(process: Any) -> None:
+    """Return once a child process (asyncio's or anyio's) has exited. Its own
+    wait() waits for its pipes too, which a command it started can hold open
+    for as long as it runs."""
+    while process.returncode is None:
+        await asyncio.sleep(_EXIT_POLL_S)
+
+
+async def read_lines(process: asyncio.subprocess.Process) -> AsyncIterator[bytes]:
+    """The lines a CLI writes, until its output ends or it has exited.
+
+    Its output alone doesn't tell (exited()). Everything the CLI wrote is in
+    the pipe when it exits, so what has arrived by LAST_LINES_S later is all of
+    it, however long the caller takes to read it. The same as in
+    grok_build_client.util, which is a package of its own."""
+    assert process.stdout is not None
+    loop = asyncio.get_running_loop()
+    end: float | None = None
+    while True:
+        if end is None and process.returncode is not None:
+            end = loop.time() + LAST_LINES_S
+        try:  # a line that is there already comes even when the time is up
+            async with asyncio.timeout_at(loop.time() + _EXIT_POLL_S if end is None else end):
+                line = await process.stdout.readline()
+        except TimeoutError:
+            if end is not None:
+                return
+            continue
+        if not line:
+            return
+        yield line
 
 
 def _stat(pid: int) -> tuple[int, str, str] | None:

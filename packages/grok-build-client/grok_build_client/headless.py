@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from grok_build_client.normalize import normalize_headless_event
-from grok_build_client.util import resolve_grok_bin
+from grok_build_client.util import read_lines, resolve_grok_bin
 
 _DEFAULT_STREAM_LIMIT = 16 * 1024 * 1024
 
@@ -174,10 +174,7 @@ class HeadlessSession:
 
         try:
             assert proc.stdout is not None
-            while True:
-                raw = await proc.stdout.readline()
-                if not raw:
-                    break
+            async for raw in read_lines(proc.stdout, proc):
                 text = raw.decode(errors="replace").rstrip("\n")
                 if not text:
                     continue

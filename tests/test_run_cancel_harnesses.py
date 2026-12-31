@@ -74,6 +74,7 @@ for line in sys.stdin:
                   "is_error": False, "num_turns": 1, "session_id": "s", "result": "ok",
                   "usage": {"input_tokens": 7, "cache_read_input_tokens": 100,
                             "output_tokens": 30}})
+        if MODE == "dies with a command running": os._exit(3)
         if MODE == "quits":
             for line in sys.stdin:
                 if json.loads(line).get("request", {}).get("subtype") == "interrupt":

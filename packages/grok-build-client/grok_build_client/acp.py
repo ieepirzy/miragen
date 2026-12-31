@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from grok_build_client.normalize import normalize_acp_update
-from grok_build_client.util import resolve_grok_bin
+from grok_build_client.util import read_lines, resolve_grok_bin
 
 PermissionDecision = Literal["allow", "deny"]
 
@@ -482,10 +482,7 @@ class AcpSession:
     async def _read_loop(self) -> None:
         assert self._reader is not None
         try:
-            while True:
-                raw = await self._reader.readline()
-                if not raw:
-                    break
+            async for raw in read_lines(self._reader, self._proc):
                 line = raw.decode(errors="replace").strip()
                 if not line:
                     continue
@@ -516,7 +513,7 @@ class AcpSession:
                 self._updates.put_nowait(None)
 
     async def _death_reason(self) -> str:
-        # stdout hit EOF; the stderr drain and the exit status trail it a little.
+        # stdout has ended; the stderr drain and the exit status trail it a little.
         if self._stderr_task is not None:
             await asyncio.wait({self._stderr_task}, timeout=_DEATH_GRACE_S)
         code = None

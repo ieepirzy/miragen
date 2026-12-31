@@ -114,9 +114,9 @@ def run_turn(tid, turn, text):
         log({"late_call": out})
         message(tid, turn, "late done")
     elif prompt.startswith("SPAWN "):
-        # SPAWN <pid file> [DONE]: start a command that outlives this process
-        # in a session of its own, holding its pipes, and one that is detached
-        # altogether. Then finish the turn, or never answer again.
+        # SPAWN <pid file> [DONE|QUIT|DIE]: start a command that outlives this
+        # process in a session of its own, holding its pipes, and one that is
+        # detached altogether. Then finish the turn, exit, or never answer again.
         spawn(prompt.split()[1])
         if prompt.endswith(" DONE"):
             message(tid, turn, "all done")
@@ -124,6 +124,9 @@ def run_turn(tid, turn, text):
             for line in sys.stdin:
                 if json.loads(line).get("method") == "turn/interrupt":
                     os._exit(0)
+        elif prompt.endswith(" DIE"):
+            message(tid, turn, "last words", phase="commentary")
+            os._exit(3)
         else:
             time.sleep(600)
     elif prompt == "DIE":
