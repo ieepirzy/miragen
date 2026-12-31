@@ -36,6 +36,7 @@ GROUP = "miragen.native"
 _BUILTIN = "miragen.harness.native.builtin"
 # name -> where it is. They are on unless the profile switches them off.
 BUILTINS = {
+    "pydantic-ai": f"{_BUILTIN}.pydantic_ai_model:plugin",
     "basics": f"{_BUILTIN}.prompts:basics",
     "memory-packet": f"{_BUILTIN}.memory_packet:plugin",
 }
@@ -251,7 +252,8 @@ class _Registrar(Registrar):
     def model(self, fn: Callable[..., Any]) -> None:
         self._add("model", fn)
         if self._parts.model is not None:
-            raise self._error("another enabled plugin already provides the `model`")
+            raise self._error("another enabled plugin already provides the `model`; switch one "
+                              "off (`pydantic-ai: false` for the built-in one)")
         self._parts.model = fn
 
     def tool(self, fn: Callable[..., Any], *, name: str | None = None) -> None:

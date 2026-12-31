@@ -440,7 +440,7 @@ spec:
 
 miragend reads both lists from its own environment and forwards them into every agent it creates, so its `/validate` and the spawned container apply the same lists. **Narrowing a list does not reach agents that already exist** until they are re-checked: miragend checks against its current lists on create, config update and import, and a container keeps the lists it was created with until its service is regenerated (delete and re-create, import, or a config update that recreates the container). A plain restart re-checks the profile only against the container's own, older lists. After narrowing, re-create or re-import your external/hybrid agents.
 
-Declaring `agent_type` at all implies profile contract v3 ([miragen/profile_contract.py](miragen/profile_contract.py)): a control plane can tell a runtime enforces it when `/health` → `profile_contracts`, the image label `io.miragen.profile-contracts`, or `miragen contract` include `3`, and miragend refuses to spawn such a profile onto an older image. Serialized profiles (`model_dump`, an EDF's `resolved_profile`) omit `agent_type: internal`, so a profile that never declared a public type dumps back to its original contract. Declaring `spec.harness` (the Claude Code harness posture, [docs/design/harnesses.md](docs/design/harnesses.md#engineer-posture)) implies contract v4 the same way. `spec.harness.subagent_model: pin` implies v5; the default `inherit` is omitted from serialized profiles, so it never raises a profile above v4. Declaring `credentials` (per-profile credential grants, [docs/credential-grants.md](docs/credential-grants.md)) implies v6; an empty list is omitted from serialized profiles. Declaring `spec.skills` (catalog skills pinned into the profile) implies v7. Setting `spec.harness.turn_timeout_s` (a per-agent Claude Code turn timeout) implies v8; unset, it is omitted from serialized profiles.
+Declaring `agent_type` at all implies profile contract v3 ([miragen/profile_contract.py](miragen/profile_contract.py)): a control plane can tell a runtime enforces it when `/health` → `profile_contracts`, the image label `io.miragen.profile-contracts`, or `miragen contract` include `3`, and miragend refuses to spawn such a profile onto an older image. Serialized profiles (`model_dump`, an EDF's `resolved_profile`) omit `agent_type: internal`, so a profile that never declared a public type dumps back to its original contract. Declaring `spec.harness` (the Claude Code harness posture, [docs/design/harnesses.md](docs/design/harnesses.md#engineer-posture)) implies contract v4 the same way. `spec.harness.subagent_model: pin` implies v5; the default `inherit` is omitted from serialized profiles, so it never raises a profile above v4. Declaring `credentials` (per-profile credential grants, [docs/credential-grants.md](docs/credential-grants.md)) implies v6; an empty list is omitted from serialized profiles. Declaring `spec.skills` (catalog skills pinned into the profile) implies v7. Setting `spec.harness.turn_timeout_s` (a per-agent Claude Code turn timeout) implies v8; unset, it is omitted from serialized profiles. A `native:` model, or `spec.native` (miragen's own harness, [docs/design/native-harness.md](docs/design/native-harness.md)), implies v9.
 
 ### Environment interpolation
 
@@ -784,7 +784,7 @@ from miragen import register_approval_handler, ApprovalRequest, ApprovalResponse
 
 @register_approval_handler
 async def _(request: ApprovalRequest) -> ApprovalResponse:
-    # request.agent_name, .tool_name, .tool_args, .request_id
+    # request.agent_name, .tool_name, .tool_args, .request_id, .tool_defaults
     msg = f"Approve {request.tool_name}({request.tool_args})?"
     approved = await send_telegram_and_wait(msg)
     return ApprovalResponse(approved=approved)
@@ -813,6 +813,8 @@ approval_webhook: https://my-approval-service.com/review
 { "approved": true }
 { "approved": false, "prompt": "That file is read-only, try another path." }
 ```
+
+On the native harness, a call that leaves out arguments with a default also has `tool_defaults`: what the tool will use for them (`{"recursive": true}`). Show it to whoever approves. In all other cases the field is not there.
 
 If `prompt` is set in the response, it is folded back into the agent's context before execution resumes (approved) or is included in the denial message (denied). A registered handler always takes precedence over `approval_webhook`.
 

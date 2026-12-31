@@ -16,6 +16,11 @@ const note = ref('')
 const expanded = ref(false)
 const name = computed(() => bareName(props.approval.tool_name))
 const args = computed(() => JSON.stringify(props.approval.tool_args ?? {}, null, 2))
+// What the call leaves out and the tool fills in, when the agent's harness says it.
+const defaults = computed(() => {
+  const given = (props.approval as Approval & { tool_defaults?: Record<string, unknown> | null }).tool_defaults
+  return given && Object.keys(given).length ? JSON.stringify(given, null, 2) : null
+})
 const shown = computed(() => (expanded.value ? args.value : clip(args.value, 360)))
 
 async function decide(approved: boolean) {
@@ -46,6 +51,7 @@ async function decide(approved: boolean) {
     <button v-if="args.length > 360" type="button" class="more caption" @click="expanded = !expanded">
       {{ expanded ? 'Show less' : 'Show all arguments' }}
     </button>
+    <pre v-if="defaults" class="args mono">Left out, so the tool uses: {{ defaults }}</pre>
     <input v-if="!dense" v-model="note" class="note" maxlength="2000" placeholder="Add a note for the agent (optional)" />
     <footer>
       <span v-if="error" class="error caption">{{ error }}</span>

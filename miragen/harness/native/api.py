@@ -46,17 +46,16 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel
 
+from miragen.memory.selection import SelectorError, resolve_api_key
 from miragen.models import CallUsage
 from miragen.plugins import API, Plugin, PluginError
 
 __all__ = [
     "API", "Answer", "BaseModel", "Call", "CallUsage", "ContextFull", "Entry", "Event",
     "Facts", "InputReceived", "Kind", "Message", "ModelError", "ModelReply",
-    "ModelRequest",
-    "Outcome",
-    "Plugin", "PluginError", "Registrar", "RequestRejected", "Scope",
+    "ModelRequest", "Outcome", "Plugin", "PluginError", "Registrar", "RequestRejected", "Scope",
     "StepCall", "StepFinished", "ToolCall", "ToolFinished", "ToolSpec", "ToolStarting",
-    "TurnFinished", "TurnFinishing", "UNCHANGED", "Unavailable", "View", "cut_middle",
+    "TurnFinished", "TurnFinishing", "UNCHANGED", "Unavailable", "View", "api_key", "cut_middle",
 ]
 
 # "turn": empty at each new message, in memory only. "session": as long as the
@@ -177,8 +176,10 @@ class ToolFinished(Event):
     tool: str
     args: dict[str, Any]
     # "denied" never ran: a hook or the gate refused it, or its arguments no longer
-    # fitted after a hook had changed them. "cancelled" never ran: it was called off
-    # before. "unknown" was called off while it ran, and may have taken effect.
+    # fitted after a hook had changed them, or were no longer those that were judged
+    # when it was about to start. "cancelled" never ran: it was called off before.
+    # "unknown" was called off while it ran, or its result was lost on the way: it
+    # may have taken effect.
     outcome: Outcome
     text: str  # in full, as the hooks before this one left it
     # Where `keep` puts the text, for the model to find. Empty when the event comes
@@ -318,6 +319,16 @@ class ModelError(Exception):
     """The request failed, and asking again would not help: a wrong key, say. The
     text of this and of the three below is written down and shown to people: no key
     may be in it."""
+
+
+def api_key(variable: str | None) -> str:
+    """The key in `variable`, whose name is in a setting of the plugin. A setting
+    called `..._env` is also what gives the agent that key. Ask for it with the
+    first request: a profile is checked where there are no keys."""
+    try:
+        return resolve_api_key(variable)
+    except SelectorError as exc:
+        raise ModelError(str(exc)) from None
 
 
 class Unavailable(ModelError):

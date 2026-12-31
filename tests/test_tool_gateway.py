@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import anyio
 import httpx
 import pytest
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.shared.memory import create_client_server_memory_streams
 
 from miragen.approval import ApprovalDenied  # noqa: F401  (import path is public)
@@ -208,6 +208,29 @@ async def test_a_tool_that_changes_its_arguments_does_not_change_the_record():
     with gw.turn("a", None) as log:
         await gw.call_tool("order", {"lines": [{"n": 1}]}, instance="a")
     assert log.calls[0].args == '{"lines": [{"n": 1}]}'
+
+
+@pytest.mark.parametrize("plain", [True, False])
+async def test_a_tool_gets_the_arguments_that_its_caller_has_read(plain):
+    """And neither its context nor its errors are different for it."""
+    seen = []
+
+    def pay(to: str, ctx: Context, amount: int = 5) -> str:
+        """Pay."""
+        seen.append((to, amount, ctx))
+        raise ValueError("no money")
+
+    async def pay_later(to: str, ctx: Context, amount: int = 5) -> str:
+        """Pay."""
+        return pay(to, ctx, amount)
+    tool = pay if plain else pay_later
+    gw = ToolGateway(profile(), runtime_tools=[tool])
+    read = gw._local[tool.__name__].fn_tool.fn_metadata.arg_model(to="me", amount=7)
+    with gw.turn("a", None):
+        answers = [text(await gw.call_tool(tool.__name__, {"to": "x"}, instance="a", **how))
+                   for how in ({}, {"read": read})]
+    assert seen == [("x", 5, None), ("me", 7, None)]
+    assert answers[0] == answers[1] and "no money" in answers[0]
 
 
 async def test_approval_handler_approves_with_note(seen):

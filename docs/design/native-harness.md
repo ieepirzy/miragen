@@ -137,8 +137,9 @@ folder in the session, and
 | `<plugin>.<name>` | what the plugin says | | | `deny` |
 
 An `outcome` is `ok`, `failed`, `denied` (it never ran: a hook or the gate refused
-it, or a hook's change made its arguments unfit), `cancelled` (called off before
-it ran) or `unknown` (called off while it ran, or its result was lost on the way).
+it, a hook's change made its arguments unfit, or they [changed](#changing-and-removing) after
+they had been judged), `cancelled` (called off before it ran) or `unknown` (called
+off while it ran, or its result was lost on the way).
 
 ### Writing one
 
@@ -274,15 +275,39 @@ secret, and quote it. Three kinds are for saying something, and their text stays
 tool raises, which is the call's result and goes through the hooks like any
 other.
 
-**`SystemExit` and a cancellation nobody asked for are failures like any other.** A
-tool that wraps a command-line parser calls `sys.exit()` when the model gives it a
-wrong argument, and that must not end the process with every other instance in it.
+**`SystemExit`, a panic in a compiled library and a cancellation nobody asked for are
+failures like any other.** A tool that wraps a command-line parser calls `sys.exit()`
+when the model gives it a wrong argument, and that must not end the process with
+every other instance in it.
 
-A plugin that blocks a thread for ever keeps that thread: containment in one
-process ends there. Running plugins in their own process is the answer to that,
-and it is left to #250. **A tool written as a plain function runs in a thread, and
-neither the turn's time limit nor a cancellation can end it**: the turn waits
-until it returns. A tool that can hang should be an async function.
+**Nothing a plugin provides holds a turn against its time limit or a person who stops
+it.** Each of its functions runs apart from the turn: an async one in a task of its
+own, a plain one in a thread of its own, which is none of a pool that others need.
+When its time is over it is told to stop. A plain function cannot be told, and an
+async one can catch the cancellation and go on. So:
+
+- a tool has 5 seconds to end. Then it is **left behind**: the turn goes on to its own
+  end, the call's outcome is `unknown`, and the log and the run record say that it may
+  still be running.
+  These seconds are not cut short by a second stop, because in them the tool can
+  still say how it ended. The model and the hooks read the same when it did not;
+- a hook, a view and the model part are left at once: nothing they could still say is
+  used;
+- an answer that comes after the time is up counts as none.
+
+What was left behind has no way back into the session: the turn it belonged to is
+over, so it cannot change a state or call a tool. But it is still there, and may do
+what it does outside. That is what containment in one process can give. Running
+plugins in their own process is the answer to the rest, and it is left to #250.
+
+**The profile's own tools are not a plugin's.** They run in the tool gateway, as under
+every harness of MiraGen. One that catches the stop and returns cannot make the turn
+go on. One that catches it and never ends does hold the turn, and so does an approval
+handler that does that.
+
+**One thing no limit can stop is an async function that blocks**, with `time.sleep` or a
+long calculation. It holds up every other instance in the process, and also whoever
+wants to stop it. Such work belongs in a plain function, or in `asyncio.to_thread`.
 
 ### Limits
 
@@ -293,7 +318,8 @@ until it returns. A tool that can hang should be an async function.
 | a view | 5 s | 5 s |
 | importing and registering a plugin | 10 s each | |
 | a command | 120 s | the `timeout_max_s` of `shell` (3,600 s), and what is left of the turn |
-| any other tool, if it is async | what is left of the turn | |
+| any other tool | what is left of the turn | |
+| ending, for a tool that is told to stop | 5 s, then it is [left behind](#when-a-plugin-fails) | |
 | all hooks after a turn has ended | 15 s together | |
 | a result, for the model | 8,000 or 40,000 characters (`output-cap`) | 100,000 |
 | a result, for the tool that dispatched it | | 1,000,000 characters |
@@ -463,9 +489,40 @@ once more after each hook that has changed it, before the next one is asked. Wha
 does not fit is refused before anybody is asked. An argument the model left out is
 not in it, so a rule can tell "left out" from "given". What the tool will use for it
 is in the event's `defaults`, so a guard on `delete(path, recursive=True)` sees that
-`recursive` is on, and so does the person who approves. A default that is made anew
-for each call has no value yet, and is shown as that. For a tool of an MCP server the core cannot do this: only the
-server knows how it reads what it is sent.
+`recursive` is on, and so does the person who approves. **What was judged is what the
+tool gets**: a default such as a new id or the time is made once, when the call is
+read, and not again when a person approves it an hour later. **So a
+default that is made anew for each call, a generated password for example, is shown,
+logged and given to the hooks like any other**; give it the type `SecretStr` to have
+it masked. A tool with a default that cannot be shown, such as bytes that are not
+text or an iterator, is refused when the agent starts.
+
+**The tool gets a copy of the data that was judged**: of lists, deques, dicts, sets,
+plain and named tuples, models and dataclasses, with their attributes, so that nobody
+can change them while a person thinks. All else, such as a device that a validator
+found by its name, is the same object. **A tool that is to change something shared
+must look it up itself.** If it changes what a default or a validator gave it, only
+its copy changes, and the call still reports success.
+
+**What was shown is worked out once more right before the tool starts.** If it is not
+the same, the call does not run: something the tool shares has changed since then. Its
+outcome is `denied`, the text names the arguments, and the run record has it as
+`not_run` with the reason. Nothing else gets a turn on the event loop between this and
+the tool's start. It covers what was shown and no more: an object with no form in JSON
+is shown as its type only, and a private attribute not at all. And it does not see what
+changes while the tool runs, which a plain function of a plugin does in a thread,
+beside everything else.
+
+**A value that is worked out anew each time somebody looks at it**, such as a computed
+field that reads the clock, cannot be held to what a person saw. If two looks at once
+differ, the call is refused before any hook or person is asked, and a tool with such a
+default when the agent starts. **One that changes more slowly is found only by the last
+look, after a person has said yes**: a time in whole seconds nearly always, today's date
+at midnight. So make such a value once, with a `default_factory` or as a
+`cached_property`.
+
+For a tool of an MCP server the core cannot do any of this: only the server knows how
+it reads what it is sent.
 
 **Structured content goes the same way as text.** A tool can give both, and a hook
 that cleans only the text would leave a secret in the other. So the event
@@ -753,6 +810,7 @@ needs to hear how it ended. So the log has a line at each stage of a call:
 |---|---|
 | `asked` | before any hook sees it; with the arguments as the tool will read them |
 | `started` | after the gate said yes, right before it runs; with the arguments as they are then. Synced to disk |
+| `left` | when it did not end after it was told to; the turn goes on without it |
 | `ended` | with its outcome, before the `tool.finished` hooks |
 | a hook's answer, or its failure | after each hook that said something |
 | the result | after them |
@@ -810,9 +868,16 @@ after a move (#177).
 
 **When the log was changed by something else**, the turn ends as `log_changed`,
 and the session refuses turns from then on, also after a restart: a file
-`changed` in the directory says so. A rotation is the way out; it keeps the old
+`log-0001.changed` beside it says so. A rotation is the way out; it keeps the old
 log for a look. The harness compares the file's size and place at each line and
-its hash between turns, as long as it runs. That finds accidents. **It does not
+its hash between turns, as long as it runs. That finds accidents.
+
+**A log that was emptied or deleted was changed too**: a guard that counts for the
+session would start at zero, and nobody would be told. Only when the whole directory
+is gone has somebody deleted the session, and the next message starts a new one; a
+turn that is running then ends as `log_changed` with the next line it writes. All
+this holds as long as the process runs: after a restart, an empty log cannot be told
+from a session whose first process died before it wrote a line. **It does not
 protect against a hostile command**: that runs as the same user, and could
 rewrite the log, hook state included, and make the process restart. The answer
 to that is a second user in the container. For this version, finding accidents is

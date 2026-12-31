@@ -55,6 +55,7 @@ import httpx
 import mcp.types as types
 from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamablehttp_client
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.fastmcp.tools.base import Tool as FnTool
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -135,6 +136,7 @@ class _Listing:
     listed: bool = False
     fresh_until: float = 0.0
     failed_until: float = 0.0
+    refused: bool = False  # the server has said 401 or 403, and nothing better since
     asked_at: float = 0.0  # when list_again was last done
     asking: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)  # list_again
 
@@ -174,6 +176,19 @@ class _LocalTool:
     fn_tool: FnTool
     runtime: bool
 
+    async def run(self, arguments: dict, read: Any) -> Any:
+        if read is None:
+            # A copy: a tool that changes it in place would change the record.
+            return await self.fn_tool.run(copy.deepcopy(arguments))
+        given = read.model_dump_one_level()
+        if self.fn_tool.context_kwarg is not None:
+            given[self.fn_tool.context_kwarg] = None  # as `run` does without a request
+        try:
+            value = self.fn_tool.fn(**given)
+            return await value if self.fn_tool.is_async else value
+        except Exception as exc:
+            raise ToolError(f"Error executing tool {self.name}: {exc}") from exc
+
 
 @dataclass(eq=False)
 class _InFlight:
@@ -182,6 +197,8 @@ class _InFlight:
     log: "TurnLog"
     name: str
     arguments: dict
+    defaults: dict | None = None  # what they leave out, for the person who approves
+    read: Any = None  # see call_tool
     running: bool = False
     task: "asyncio.Task | None" = None
 
@@ -207,6 +224,11 @@ class TurnLog:
     # name. In memory only, never in repr, cleared when the turn ends.
     secret_env: dict[str, str] | None = field(default=None, repr=False)
     stopped: bool = False  # the run was stopped: no call may start
+    # Set by a harness that runs its loop in this process: told, in the task of
+    # the call, that the call is about to run, with the approver's note. Raising
+    # keeps it from running. Such a harness tells the model the note and the time
+    # itself, so its results come back as the tool gave them.
+    on_start: Callable[[str | None], None] | None = None
 
 
 def _capability_entries(profile: AgentProfile) -> list[tuple[str, dict]]:
@@ -519,12 +541,14 @@ class ToolGateway:
                                       _OPTIONAL_LISTING_S if up.optional else _LISTING_S)).tools
         except Exception as exc:
             listing.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
+            listing.refused = listing.refused or any(
+                _status(cause) in (401, 403) for cause in _causes(exc))
             # That the server is slow says nothing about the sign-in.
             if up.auth is not None and not isinstance(exc, TimeoutError):
                 up.auth.invalidate()
             raise
         tools = [t for t in listed if up.allowed is None or t.name in up.allowed]
-        listing.tools, listing.listed = tools, True
+        listing.tools, listing.listed, listing.refused = tools, True, False
         listing.fresh_until = time.monotonic() + _UPSTREAM_TOOLS_TTL_S
         self._show(up, listing)
         return tools
@@ -563,6 +587,15 @@ class ToolGateway:
                 if not answer.done():
                     task.cancel()
                 loop.call_later(_GOODBYE_S, task.cancel)
+
+    def kept_tools(self, upstream: str, instance: str) -> list[types.Tool]:
+        """What this server listed the last time for the credential of the instance's
+        turn. Nothing once it has refused that credential."""
+        up = self._upstreams[upstream]
+        with self._listing_for(instance):
+            listing = self._listing(up)
+        return [] if listing.refused else [
+            t.model_copy(update={"name": f"{up.name}_{t.name}"}) for t in listing.tools]
 
     def _show(self, up: _Upstream, listing: _Listing) -> None:
         """Remember which tools the calling instance gets, for _resolve."""
@@ -631,6 +664,13 @@ class ToolGateway:
                 _remember(self._lacked, caller,
                           (failed, time.monotonic() + _UPSTREAM_BACKOFF_S))
             return tools
+
+    async def tools_for(self, instance: str | None) -> tuple[list[types.Tool], frozenset[str]]:
+        """The tools this instance's turn gets, listed with its credential, and the
+        servers that did not answer. A harness in this process asks here, because it
+        makes no MCP request."""
+        with self._listing_for(instance):
+            return await self._list_tools_for(instance)
 
     async def _list_tools_for(self, caller: str | None) -> tuple[list[types.Tool], frozenset[str]]:
         out: list[types.Tool] = []
@@ -719,7 +759,12 @@ class ToolGateway:
         token = header[7:] if header.lower().startswith("bearer ") else None
         return await self.call_tool(name, arguments, instance=self.instance_for(token))
 
-    async def call_tool(self, name: str, arguments: dict, *, instance: str | None) -> types.CallToolResult:
+    async def call_tool(self, name: str, arguments: dict, *, instance: str | None,
+                        defaults: dict | None = None, read: Any = None) -> types.CallToolResult:
+        """`read`: the arguments of a local tool as its own model, when the caller has
+        read them already. The tool then gets just those: read once more, a default or
+        a validator could give another value than a person was shown. `defaults`: what
+        that person is shown of what they leave out."""
         if instance is None:
             return _error("unknown gateway credential")
         log = self._active.get(instance)
@@ -730,7 +775,7 @@ class ToolGateway:
             return _error(f"this run was stopped; '{name}' was not run")
         # Its own task, so that stopping the run can end the call without
         # touching the MCP request (or codex reader) that carries it.
-        call = _InFlight(log, name, arguments)
+        call = _InFlight(log, name, arguments, defaults, read)
         call.task = asyncio.create_task(self._serve_call(log, call, instance))
         self._in_flight.add(call)
         try:
@@ -760,8 +805,9 @@ class ToolGateway:
             wait: dict = {"tool": name, "start": time.monotonic()}
             log.approval_waits.append(wait)
             try:
-                # A copy: a handler may mask a value in it before it shows it.
-                response = await decide_approval(self.profile, name, copy.deepcopy(arguments))
+                # Copies: a handler may mask a value in them before it shows them.
+                response = await decide_approval(
+                    self.profile, name, *copy.deepcopy((arguments, call.defaults)))
             except ApprovalFailed as exc:
                 return self._record(log, name, arguments, ok=False, result=_error(str(exc)),
                                     gate_failure=exc.reason)
@@ -775,6 +821,8 @@ class ToolGateway:
                 logger.warning("gateway: %s approved after its turn ended; not executed", name)
                 return self._record(log, name, arguments, ok=False, result=_error(
                     f"'{name}' was approved only after this turn had ended; it was not run"))
+        if log.on_start is not None:
+            log.on_start(response.prompt if response is not None else None)
         call.running = True
         timing: dict = {"tool": name, "upstream": target.name if kind == "upstream" else None,
                         "start": time.monotonic()}
@@ -783,7 +831,7 @@ class ToolGateway:
             with tracked_threads() as threads:
                 try:
                     result = await self._execute(kind, target, raw, arguments, log.run_id,
-                                                 instance, timing=timing)
+                                                 instance, timing=timing, read=call.read)
                 except asyncio.CancelledError:
                     await threads.idle()  # a thread it started works on until it is done
                     raise
@@ -793,7 +841,7 @@ class ToolGateway:
             return self._record(log, name, arguments, ok=False, result=_error(_failure(exc)),
                                 unknown=isinstance(exc, UpstreamCallError) and exc.how == "unknown")
         timing.update(end=time.monotonic(), ok=not result.isError)
-        if response is not None and response.prompt:
+        if response is not None and response.prompt and log.on_start is None:
             result = result.model_copy(update={"content": [
                 types.TextContent(type="text", text=with_approver_note(response, "").rstrip())
             ] + list(result.content)})
@@ -801,13 +849,12 @@ class ToolGateway:
 
     async def _execute(self, kind: str, target: Any, raw: str, arguments: dict,
                        run_id: str | None, instance: str | None, *,
-                       timing: dict | None = None) -> types.CallToolResult:
+                       timing: dict | None = None, read: Any = None) -> types.CallToolResult:
         token = _CURRENT.set((run_id, instance))
         try:
             with self._bind(run_id, instance):
                 if kind == "local":
-                    # A copy: a tool that changes it in place would change the record.
-                    return _text_result(await target.fn_tool.run(copy.deepcopy(arguments)))
+                    return _text_result(await target.run(arguments, read))
                 return await self._call_upstream(target, raw, arguments, timing)
         except asyncio.CancelledError as exc:
             if asyncio.current_task().cancelling():
@@ -942,7 +989,7 @@ class ToolGateway:
                 result_status=_result_status(result),
                 outcome="not_run" if gate_failure else "unknown" if unknown else None,
                 reason=gate_failure))
-        if self._tz is not None:
+        if self._tz is not None and log.on_start is None:
             result = with_local_time(result, datetime.now(self._tz))
         return result
 

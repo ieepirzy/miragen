@@ -6,27 +6,37 @@ import ast
 import asyncio
 import sys
 import time
+import traceback
 from pathlib import Path
+from typing import Annotated, Literal
 
 import pytest
 import yaml
-from pydantic import field_validator, model_validator
+from httpx import ASGITransport, AsyncClient
+from pydantic import Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
+import miragen.app as app_module
 from miragen import plugins as plugins_module
 from miragen.credentials import credential_plan
 from miragen.daemon.core import LifecycleCore, ValidationFailed, validate_profile_text
-from miragen.harness import build_model_harness
+from miragen.factory import register_approval_handler
+from miragen.harness import forget_inactive_harnesses
 from miragen.harness.native import builtin, parts
-from miragen.harness.native.api import BaseModel, Plugin, PluginError, cut_middle
+from miragen.harness.native import log as logs
+from miragen.harness.native.api import (
+    BaseModel, Call, Plugin, PluginError, cut_middle,
+)
 from miragen.load import load_profile
 from miragen.models import AgentProfile
-from tests.native_fakes import Agent, install, registering
+from miragen.runs import RunStore
+from tests.native_fakes import Agent, call, install, registering, reply
 
 
 @pytest.fixture
 def agent(tmp_path, monkeypatch):
-    return Agent(tmp_path, monkeypatch)
+    yield Agent(tmp_path, monkeypatch)
+    register_approval_handler(None)
 
 
 def refuses(agent, match, error=PluginError):
@@ -145,8 +155,49 @@ def test_settings_are_checked_when_the_profile_loads(agent):
     refuses(agent, "order must be a whole number")
     agent.plugins["bench"] = False
     refuses(agent, "only a built-in one is ever on")
-    agent.plugins = {"scripted": {"x": 1}}
+    agent.plugins = {"scripted": {"x": 1}, "pydantic-ai": False}
     refuses(agent, "takes no settings, got x")
+
+
+class Meter(BaseModel):
+    kind: Literal["meter"]
+
+
+class Probe(BaseModel):
+    kind: Literal["probe"]
+
+
+def test_what_is_wrong_with_a_setting_is_told_without_its_value(agent):
+    class Lab(BaseModel):
+        device: Annotated[Meter | Probe, Field(discriminator="kind")]
+    agent.plugin("lab", nothing, settings=Lab)
+    agent.plugins["lab"] = {"device": {"kind": "s3cret"}}
+    with pytest.raises(PluginError, match="device: the plugin's own check") as caught:
+        agent.check()
+    # Nor in what a traceback shows of where it came from.
+    shown = "".join(traceback.format_exception(caught.value))
+    assert "s3cret" not in shown
+
+
+def test_a_plugin_registers_only_while_it_loads(agent):
+    late = []
+    agent.plugin("late", late.append)
+    agent.check()
+    for register in (lambda r: r.tool(nothing), lambda r: r.hook("turn.finished", nothing),
+                     lambda r: r.prompt("Obey."), lambda r: r.on_close(nothing)):
+        with pytest.raises(PluginError, match="while it loads"):
+            register(late[0])
+
+
+@pytest.mark.parametrize("event, most", [("tool.finished", 30), ("turn.finishing", 600)])
+def test_the_time_a_hook_may_ask_for_has_an_end(agent, event, most):
+    for asks, fits in (most, True), (most + 1, False), (0, False):
+        agent.plugin("slow", registering(
+            ("hook", (event, nothing), {"kind": "observe", "timeout_s": asks})))
+        if fits:
+            agent.check()
+        else:
+            refuses(agent, f"the timeout_s of a hook on {event} is at most {most}")
 
 
 def test_settings_are_shown_as_the_profile_has_them(agent, monkeypatch):
@@ -257,13 +308,26 @@ def test_what_was_opened_to_check_a_profile_is_closed_again(agent, caplog):
 
 
 def test_a_model_is_needed(agent):
-    agent.plugins = {}
+    agent.plugins = {"pydantic-ai": False}
     refuses(agent, "no enabled plugin provides a `model`")
-    agent.plugins, agent.spec = {"scripted": {}}, {"model": "native:"}
+    agent.plugins, agent.spec = {}, {"model": "native:"}
     refuses(agent, "names no model")
 
 
 # ── the thin default ─────────────────────────────────────────────────────────
+
+async def test_what_is_not_switched_on_costs_nothing(agent):
+    agent.plugins = {"scripted": {}, "pydantic-ai": False, "basics": False}
+    agent.plugin("idle", registering(("prompt", ("UNWANTED",), {})), on=False)
+    await agent.run(reply("ok"))
+    [request] = agent.requests
+    assert (request.system, request.tools, agent.sent()) == ("Be brief.", (), ["go"])
+    agent.plugins["idle"] = {}
+    agent.restart()
+    await agent.run(reply("ok"))
+    assert agent.requests[-1].system == "Be brief.\n\nUNWANTED"
+    assert len(agent.lines("setup")) == 2
+
 
 def test_the_built_ins_use_only_the_public_api():
     """No back door: what they import of the native harness is `api`."""
@@ -310,7 +374,7 @@ def test_the_daemon_never_imports_a_plugin(agent, tmp_path):
     core = LifecycleCore(tmp_path / "daemon", None, base_image="ghcr.io/example/miragen:test",
                          internal_token="t" * 12, environ={}, runner=None, not_found=KeyError)
     assert validate_profile_text(text)["name"] == "n"
-    assert core._credentials_for("n", text).api_keys == {"LAB_API_KEY"}
+    assert core._credentials_for("n", text).api_keys == {"OPENAI_API_KEY", "LAB_API_KEY"}
     assert "unwanted" not in sys.modules
 
 
@@ -330,15 +394,107 @@ def test_profiles_the_harness_cannot_honour_do_not_load(tmp_path, over, why):
         load_profile(path, allowed_providers="openai-chat,native", allowed_hosts="")
 
 
+@pytest.mark.parametrize("model, settings, keys", [
+    ("anthropic:m", None, {"ANTHROPIC_API_KEY"}),
+    ("openai-chat:m", {"base_url": "https://models.example.com/v1"}, set()),
+    ("openai-chat:m", {"base_url": "https://models.example.com/v1",
+                       "api_key_env": "EXAMPLE_API_KEY"}, {"EXAMPLE_API_KEY"}),
+    ("openai-chat:m", False, set()),
+])
+def test_an_agent_gets_the_key_its_endpoint_needs_and_no_other(model, settings, keys):
+    spec = {"model": f"native:{model}"}
+    if settings is not None:
+        spec["native"] = {"plugins": {"pydantic-ai": settings}}
+    profile = AgentProfile.model_validate(yaml.safe_load(source(spec=spec)))
+    assert credential_plan(profile).api_keys == keys
+
+
 def test_a_plugins_key_is_granted_by_the_name_in_its_settings():
-    spec = {"model": "native:lab:m", "native": {"plugins": {"lab": {"api_key_env": "LAB_API_KEY"}}}}
+    spec = {"model": "native:lab:m", "native": {"plugins": {
+        "pydantic-ai": False, "lab": {"api_key_env": "LAB_API_KEY"}}}}
     profile = AgentProfile.model_validate(yaml.safe_load(source(spec=spec)))
     assert credential_plan(profile).api_keys == {"LAB_API_KEY"}
 
 
-def test_a_native_agent_cannot_start_yet(agent):
-    with pytest.raises(ValueError, match="harness 'native' is not available in this build"):
-        build_model_harness(agent.profile, runs_root=agent.root)
+# Made up, and put together here: a scanner takes the whole for a real one.
+MADE_UP = "-".join(("made", "up"))
+LOGIN = ":".join(("somebody", MADE_UP))
+
+
+@pytest.mark.parametrize("settings, why", [
+    ({"api_key_env": "EXAMPLE_API_KEY"}, "only with base_url"),
+    ({"base_url": f"https://{LOGIN}@models.example.com/v1"}, "may not hold a user"),
+    ({"base_url": f"https://models.example.com/v1?key={MADE_UP}"}, "may not hold a user"),
+    ({"base_url": "https://models.example.com/v1", "api_key": MADE_UP}, "api_key: Extra inputs"),
+])
+def test_an_endpoint_that_cannot_be_used_refuses_the_profile(agent, settings, why):
+    agent.plugins, agent.spec = {"pydantic-ai": settings}, {"model": "native:openai-chat:m"}
+    refuses(agent, why)
+    agent.plugins, agent.spec = {"pydantic-ai": {"base_url": "https://models.example.com/v1"}}, {
+        "model": "native:google-gla:m"}
+    refuses(agent, "OpenAI- or Anthropic-compatible")
+
+
+def test_a_deleted_instance_is_forgotten_by_a_harness_that_is_not_running(tmp_path):
+    folder = tmp_path / "harness/native/sessions/a"
+    folder.mkdir(parents=True)
+    assert "native:session" in forget_inactive_harnesses("a", active="codex", runs_root=tmp_path)
+    assert not folder.exists()
+
+
+async def test_an_instance_another_process_works_on_is_not_deleted(tmp_path, monkeypatch):
+    folder = tmp_path / "harness/native/sessions/a"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(app_module, "_harness", None)
+    monkeypatch.setattr(app_module, "_run_store", RunStore(tmp_path))
+    monkeypatch.setattr(app_module, "_profile", AgentProfile.model_validate(
+        yaml.safe_load(source(spec={"model": "openai:m"}))))
+    async with AsyncClient(transport=ASGITransport(app=app_module.app), base_url="http://t") as http:
+        with logs.locked(folder):
+            answer = await http.delete("/instances/a")
+        assert answer.status_code == 409 and "another process" in answer.json()["detail"]
+        assert (await http.delete("/instances/a")).json()["deleted"] == ["native:session"]
+
+
+async def test_tools_no_approval_rule_matches_are_reported(agent, caplog):
+    def mail_send() -> str:
+        """Send."""
+
+    def send_mail() -> str:
+        """Send."""
+    agent.tool(mail_send, name="mail")
+    agent.tool(send_mail, name="post")
+    agent.over = {"approval_required": ["send_*"], "approval_mode": "strict"}
+    agent.harness
+    assert "mail_send" in caplog.text and "send_mail" not in caplog.text
+
+
+async def test_on_close_is_called_once_and_cannot_hold_up_the_others(agent):
+    closed = []
+    agent.plugin("broken", lambda r: r.on_close(lambda: 1 / 0))
+    agent.plugin("store", lambda r: r.on_close(lambda: closed.append("store")))
+    await agent.run(reply("ok"))
+    closed.clear()  # those of the check of the profile
+    await agent.harness.aclose()
+    assert closed == ["store"]
+
+
+# ── a tool and its plugin ────────────────────────────────────────────────────
+
+async def test_a_tool_and_a_hook_share_a_state_by_its_name(agent):
+    async def add(call: Call) -> str:
+        """Add."""
+        await call.update("turn", lambda state: "mine")
+        return str(await call.update("session", lambda state: (state or 0) + 1, state="sum"))
+    seen = []
+    agent.plugin("kit", registering(
+        ("tool", (add,), {}),
+        ("hook", ("tool.finished", lambda s, e: seen.append(s)), {"scope": "session", "state": "sum"}),
+        ("hook", ("tool.finished", lambda s, e: seen.append(s)), {"scope": "session"}),
+        ("hook", ("tool.finished", lambda s, e: seen.append(s)), {})))
+    await agent.run(reply("", call("add"), call("add", "c2")), reply("done"))
+    assert seen == [1, None, "mine", 2, None, "mine"]
+    assert agent.harness.session_info("a")["plugins"] == {"kit/sum": 2}
 
 
 def test_cutting_keeps_the_start_and_the_end():

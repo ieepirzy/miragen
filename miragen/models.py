@@ -30,6 +30,9 @@ class ApprovalRequest(BaseModel):
     tool_name: str
     tool_args: dict
     request_id: str  # uuid4
+    # What the call leaves out, with the values the tool will take for it. Only when
+    # there is any and the harness knows it.
+    tool_defaults: dict | None = Field(default=None, exclude_if=lambda v: not v)
 
 
 class ApprovalResponse(BaseModel):
@@ -58,10 +61,12 @@ class ToolCallRecord(BaseModel):
     # `unknown`, on any run: the server had the call, and it is not known how
     # that ended (the connection broke, say).
     # `not_run` with a `reason`, on any run: asking for the call's approval
-    # failed, so it was refused without anybody's decision.
+    # failed, so it was refused without anybody's decision. Or its arguments
+    # had changed when it was about to start.
     outcome: Literal["unknown", "not_run"] | None = None
-    # What kind of failure stopped the call, in miragen's own words: never the
-    # failure's own text, which can hold a secret.
+    # What kind of failure stopped the call, or that it goes on although it was
+    # told to stop, in miragen's own words: never the failure's own text, which
+    # can hold a secret.
     reason: str | None = None
 
 
@@ -1489,6 +1494,7 @@ class AgentSpec(_ProfileModel):
     )
     native: Optional[NativeSpec] = Field(
         default=None,
+        # Implies profile contract v9, like a native: model.
         exclude_if=lambda v: v is None,
         description=(
             "Configuration of miragen's own harness (native: models only, "
@@ -1795,6 +1801,9 @@ class AgentProfile(_ProfileModel):
         drops the default (exclude_if on the field), so a profile that
         never declared it, or declared `internal`, dumps back to contract 1."""
         harness = self.spec.harness if self.spec is not None else None
+        if self.spec is not None and (self.spec.native is not None
+                                      or self.spec.model.startswith("native:")):
+            return 9
         if harness is not None and harness.turn_timeout_s is not None:
             # By value: an unset timeout never reaches a dump (exclude_if).
             return 8
@@ -1850,7 +1859,8 @@ class AgentProfile(_ProfileModel):
                 "(agent_type is a v3 surface, "
                 "spec.harness a v4 one, spec.harness.subagent_model: pin a v5 one, "
                 "credentials a v6 one, spec.skills a v7 one, "
-                "spec.harness.turn_timeout_s a v8 one) — "
+                "spec.harness.turn_timeout_s a v8 one, "
+                "a native: model and spec.native a v9 one) — "
                 "a profile must not understate its runtime requirement"
             )
         return self

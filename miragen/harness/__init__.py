@@ -10,8 +10,11 @@ from miragen.harness.base import (
     PYDANTIC_AI, Effort, Harness, HarnessResult, HarnessStream, HarnessTurn, InstanceBusyError,
     TaskStream, parse_harness_model,
 )
+from miragen.harness.gateway import ToolGateway
+from miragen.harness.native import harness as native
 from miragen.harness.native import parts
 from miragen.harness.pydantic_ai import PydanticAIHarness
+from miragen.harness.served import ServedLedger
 from miragen.models import AgentProfile
 
 __all__ = [
@@ -59,15 +62,20 @@ def build_model_harness(
     gateway_url: str | None = None,
     system_guidance: str | None = None,
     session_key_for=None,
+    profile_dir: Path | None = None,
 ):
     """A long-lived non-PydanticAI harness for this profile, plus the tool
     gateway it acts through: (harness, gateway)."""
     name = profile_harness(profile)
+    if name == parts.NAME:
+        gateway = ToolGateway(profile, runtime_tools=runtime_tools, registered_tools=registered_tools,
+                              bind_context=bind_context, session_key_for=session_key_for)
+        return native.NativeHarness(
+            profile, gateway, native.NativeSettings.from_env(runs_root=runs_root),
+            profile_dir=profile_dir, system_guidance=system_guidance,
+            served=ServedLedger(runs_root / "harness" / "served.json")), gateway
     if name not in ("grok-build", "claude-code", "codex"):
         raise ValueError(f"harness '{name}' is not available in this build")
-    from miragen.harness.gateway import ToolGateway
-    from miragen.harness.served import ServedLedger
-
     if name == "grok-build":
         from miragen.harness.grok import GrokHarness as cls, GrokSettings as settings_cls
     elif name == "claude-code":
@@ -127,9 +135,11 @@ def forget_inactive_harnesses(instance: str, *, active: str | None, runs_root: P
     instance from the shared served-by ledger, so nothing reports a switch
     from a conversation that no longer exists."""
     from miragen.harness import claude_code
-    from miragen.harness.served import ServedLedger
 
     removed: list[str] = []
+    if active != parts.NAME:
+        removed += [f"{parts.NAME}:{item}" for item in native.purge_instance(
+            native.NativeSettings.from_env(runs_root=runs_root), instance)]
     if active != claude_code.NAME:
         removed += [f"{claude_code.NAME}:{item}" for item in claude_code.purge_instance(
             claude_code.ClaudeCodeSettings.from_env(gateway_url=""), instance)]

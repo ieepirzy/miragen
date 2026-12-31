@@ -89,7 +89,8 @@ PROVIDER_CREDENTIAL_ENV: dict[str, tuple[str, ...]] = {
 CLAUDE_CODE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 CLAUDE_CODE_MODEL_PREFIX = "claude-code:"
 
-# Model strings that name a harness, not a pydantic-ai provider.
+# Model strings that name a subscription harness, not a pydantic-ai provider.
+# A `native:` one gets here only when no default provider key belongs to it.
 _HARNESS_MODEL_PREFIXES = ("claude-code:", "codex:", "grok-build:", "native:")
 
 # Same grammar as the loader's ${VAR} / ${VAR:-default}; $${ is an escape.
@@ -116,10 +117,24 @@ def runs_claude_code(profile: AgentProfile) -> bool:
     return any(m.startswith(CLAUDE_CODE_MODEL_PREFIX) for m in _model_strings(profile))
 
 
+def _native_provider_model(profile: AgentProfile) -> str | None:
+    """The provider:model behind a `native:` one, when miragen's own model
+    plugin asks that provider. With a `base_url` (or another plugin) the key is
+    the one its settings name, a `*_env` field."""
+    assert profile.spec is not None
+    if not profile.spec.model.startswith("native:"):
+        return None
+    plugins = profile.spec.native.plugins if profile.spec.native is not None else {}
+    given = plugins.get("pydantic-ai", {})
+    if given is False or given.get("base_url"):
+        return None
+    return profile.spec.model.removeprefix("native:")
+
+
 def _model_strings(profile: AgentProfile) -> list[str]:
     models: list[str] = []
     if profile.spec is not None:
-        models.append(profile.spec.model)
+        models.append(_native_provider_model(profile) or profile.spec.model)
         for entry in profile.spec.capabilities or []:
             if isinstance(entry, dict) and len(entry) == 1:
                 cfg = next(iter(entry.values()))
