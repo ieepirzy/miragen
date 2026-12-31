@@ -12,6 +12,9 @@ on:
       - plugins/miragen-memory/**
       - .claude-plugin/marketplace.json
       - .github/workflows/engineer-image.yml
+      - miragen/harness/claude_code.py
+      - miragen/harness/shell_env.py
+      - tests/test_shell_env.py
 
 permissions:
   contents: read
@@ -36,6 +39,19 @@ jobs:
           # Pinned by digest (review round 1): bump deliberately.
           build-args: |
             MIRAGEN_IMAGE=ghcr.io/ieepirzy/miragen@sha256:823d44f31b57127621e9048dcd832010bace97a0970a33aa9fc8d68b1570bfa8
+
+      # The image pins its own Claude Code, not the one the test suite runs.
+      # MiraGen comes from this checkout, not from the base image.
+      - name: The variables reach the shell only, with this image's Claude Code
+        run: |
+          set -eu
+          site=$(mktemp -d); chmod 777 "$site"
+          docker run --rm -v "$site:/site" --entrypoint python miragen-engineer:check \
+            -m pip install --quiet --no-cache-dir --target /site "pytest>=9.0" "pytest-asyncio>=1.0"
+          docker run --rm --network none -v "$PWD:/src:ro" -v "$site:/site:ro" -w /src \
+            -e PYTHONPATH=/src:/site -e PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint python miragen-engineer:check \
+            -m pytest -q -p no:cacheprovider -rs tests/test_shell_env.py
 
       - name: Smoke-test the image
         run: |
