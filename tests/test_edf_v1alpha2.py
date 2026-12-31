@@ -22,8 +22,8 @@ from miragen.edf_v1alpha2 import (
 
 VECTORS_FILE = Path(__file__).parent / "contracts" / "edf-v1alpha2-vectors.json"
 # The same constant is in MiraRun's tests/unit/test_edf_v1alpha2.py. Change the
-# file in both repositories, and only by adding to it.
-VECTORS_SHA256 = "1e26a6719dcd0b84a6e53e75c29494b737b1b593064f090feb1e5932a8ee2535"
+# file in both repositories; a valid document keeps its hash.
+VECTORS_SHA256 = "73ab962498391b22ee09288196c51c168761f497887a2d1dfa4b770040f7349b"
 VECTORS = json.loads(VECTORS_FILE.read_text(encoding="utf-8"))
 SMALLEST = VECTORS["valid"][0]["document"]
 
@@ -42,6 +42,27 @@ def _errors(document) -> list[dict[str, str]]:
 
 def test_the_vectors_are_the_ones_mirarun_has() -> None:
     assert hashlib.sha256(VECTORS_FILE.read_bytes()).hexdigest() == VECTORS_SHA256
+
+
+def _patterns_sha256() -> str:
+    """Every pattern both repositories must have alike: credential shapes (kind,
+    pattern, flags, group) and the names."""
+    patterns = [[kind, p.pattern, int(p.flags), group] for kind, p, group in edf_v1alpha2._SHAPES]
+    patterns += [["name", edf_v1alpha2.REFUSED_NAME_PATTERN], ["name", edf_v1alpha2.CREDENTIAL_NAME_PATTERN]]
+    return hashlib.sha256(json.dumps(patterns).encode()).hexdigest()
+
+
+def test_the_patterns_are_the_same_in_both_repositories() -> None:
+    """A change on one side alone fails here: make it in both, then write the
+    new checksum into both copies of the vectors."""
+    assert _patterns_sha256() == VECTORS["patterns_sha256"]
+
+
+@pytest.mark.parametrize("parts", VECTORS["names"]["not_repeated"], ids=lambda parts: parts[0])
+def test_a_credential_typed_as_a_name_is_not_repeated(parts) -> None:
+    name = "".join(parts)
+    for document in (_with({name: "x"}), {**SMALLEST, name: "x"}):
+        assert name not in json.dumps(_errors(document))
 
 
 @pytest.mark.parametrize("case", VECTORS["valid"], ids=lambda case: case["name"])

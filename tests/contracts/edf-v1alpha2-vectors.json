@@ -1,5 +1,6 @@
 {
-  "about": "Vectors of mirarun.io/v1alpha2 (ADR-066). The same file, byte for byte, is in ieepirzy/miragen (tests/contracts/edf-v1alpha2-vectors.json) and ieepirzy/mirarun (docs/contracts/edf/v1alpha2.vectors.json). The hash of a valid document never changes: a changed one needs a new apiVersion. 'at' is where the error is reported. A name or a value is tried as one variable. The credentials are made up, and in parts so that no scanner takes them for real ones: join the parts.",
+  "about": "Vectors of mirarun.io/v1alpha2 (ADR-066). The same file, byte for byte, is in ieepirzy/miragen (tests/contracts/edf-v1alpha2-vectors.json) and ieepirzy/mirarun (docs/contracts/edf/v1alpha2.vectors.json). The hash of a valid document never changes: a changed one needs a new apiVersion. 'at' is where the error is reported. A name or a value is tried as one variable. The credentials are made up, and in parts so that no scanner takes them for real ones: join the parts. 'patterns_sha256' is made from the patterns by the tests of both repositories.",
+  "patterns_sha256": "4a171542fa14fb811acaedb8b3492b063471bf46c52c81a0aa1adb59fa03f078",
   "limits": {
     "variables": 64,
     "value_bytes": 4096,
@@ -553,7 +554,10 @@
       "",
       "A\n",
       "\u00c5",
-      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "PAGER",
+      "EDITOR",
+      "VISUAL"
     ],
     "allowed": [
       "REPORT_REGION",
@@ -586,7 +590,35 @@
       "LANG",
       "KEY_COUNT",
       "PASS",
-      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "PIP_INDEX_URL",
+      "UV_INDEX_URL",
+      "NPM_CONFIG_REGISTRY",
+      "GOPROXY",
+      "PAGERS",
+      "EDITOR_X"
+    ],
+    "not_repeated": [
+      [
+        "gh",
+        "p_gh",
+        "p_",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      [
+        "h",
+        "f_",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      [
+        "np",
+        "m_",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      [
+        "unknown_kind_",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ]
     ]
   },
   "values": {
@@ -754,6 +786,30 @@
           "p_",
           "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           " end"
+        ]
+      },
+      {
+        "kind": "hugging_face_token",
+        "parts": [
+          "h",
+          "f_",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "npm_token",
+        "parts": [
+          "np",
+          "m_",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "a URL with a password and no user",
+        "parts": [
+          "redis://:",
+          "pass",
+          "@cache/0"
         ]
       }
     ],

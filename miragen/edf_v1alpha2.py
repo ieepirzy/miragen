@@ -59,20 +59,25 @@ REFUSED_NAME_PATTERN = (
     r"|.*_PROXY"
     r"|VIRTUAL_ENV|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|NODE_PATH"
     r"|PATH|HOME|USER|SHELL|PWD|TMPDIR|IFS|ENV|SHELLOPTS|PS4|PROMPT_COMMAND"
-    r"|JAVA_TOOL_OPTIONS|JDK_JAVA_OPTIONS)$"
+    r"|JAVA_TOOL_OPTIONS|JDK_JAVA_OPTIONS"
+    # programs that git starts, with the platform's credential at hand
+    r"|PAGER|EDITOR|VISUAL)$"
 )
+# Allowed on purpose: where packages come from (PIP_INDEX_URL, UV_INDEX_URL,
+# NPM_CONFIG_REGISTRY, GOPROXY). Another source is a real need, and the network
+# level is what limits it.
 # The same check the spoke has for a pod's variables.
 CREDENTIAL_NAME_PATTERN = r"(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|CREDENTIAL)"
 
 _NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _REFUSED_NAME = re.compile(REFUSED_NAME_PATTERN)
 _CREDENTIAL_NAME = re.compile(CREDENTIAL_NAME_PATTERN)
-_SHOWN = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
+_SHOWN = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,31}")
 
 # Credential shapes: a copy of mirarun.redaction's, so that a document the hub
 # saved is not refused here for its shape. miragen.observability's list is for
 # log lines: it knows fewer kinds, and takes "token <any word>" for one. The
-# vectors hold one example of each kind.
+# vectors hold a checksum of the patterns, so a change on one side alone fails.
 _SHAPES: tuple[tuple[str, re.Pattern[str], int | str], ...] = (
     (
         "private_key_block",
@@ -99,6 +104,8 @@ _SHAPES: tuple[tuple[str, re.Pattern[str], int | str], ...] = (
     ("gitlab_token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), 0),
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), 0),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}"), 0),
+    ("hugging_face_token", re.compile(r"\bhf_[A-Za-z0-9]{30,}"), 0),
+    ("npm_token", re.compile(r"\bnpm_[A-Za-z0-9]{30,}"), 0),
     (
         "slack_webhook",
         re.compile(r"https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+"),
@@ -123,14 +130,15 @@ _SHAPES: tuple[tuple[str, re.Pattern[str], int | str], ...] = (
     # and a spoke token (domain/workloads.py), each 43 URL-safe characters.
     ("mirarun_broker_credential", re.compile(r"\bmrbk_[A-Za-z0-9_-]{43}"), 0),
     ("mirarun_spoke_token", re.compile(r"\bmrsp_[A-Za-z0-9_-]{43}"), 0),
-    # user:password in a URL; the scheme and host stay readable.
+    # user:password in a URL, or a password alone ("redis://:secret@host"); the
+    # scheme and host stay readable.
     (
         "url_credentials",
         # The lookbehind starts a scheme only where one can start: without
         # it, text like "a.a.a." retried the scan at every position
         # (quadratic; 26 s on 200,000 characters).
         re.compile(
-            r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://(?P<secret>[^\s/:@\[\]]+:[^\s/@\[\]]+)@"
+            r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://(?P<secret>[^\s/:@\[\]]*:[^\s/@\[\]]+)@"
         ),
         "secret",
     ),
@@ -158,7 +166,8 @@ def _holds_credential(text: str) -> bool:
 
 def _shown(key: Any) -> str:
     """A key as a message may repeat it. Anything can be typed where a name
-    belongs, a credential too, and an answer never repeats one."""
+    belongs, a credential too, and an answer never repeats one. The known
+    shapes are not all there are, so a long key is not repeated either."""
     if isinstance(key, str) and _SHOWN.fullmatch(key) and not _holds_credential(key):
         return key
     return "<name>"
