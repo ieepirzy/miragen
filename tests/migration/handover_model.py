@@ -184,7 +184,8 @@ class Process:
         elif rec is None or not self.locks:
             yield self.go("start: nothing to do", IDLE)
         elif self.rules.kept_never_overwritten and self.finds_stray():
-            yield self.go("start gives a stray conversation a place of its own", ("recover", 0),
+            # A write of its own, and it can be the last one before the process dies.
+            yield self.go("start gives a stray conversation a place of its own", ("recover", 1),
                           files=None, stray=host.files)
         elif rec.state == "importing":
             lock = self.p if self.rules.every_change_locked else host.lock
@@ -638,7 +639,7 @@ class Result(NamedTuple):
     states: int
     broken: dict[str, list[str]]  # question -> the shortest way there
     complete: bool
-    records: set[tuple[str, str, int]]  # every (host, state, epoch) that came up
+    every: list[State]
 
 
 def explore(rules: Rules, *, until: str | None = None, limit: int = 2_000_000) -> Result:
@@ -677,9 +678,7 @@ def explore(rules: Rules, *, until: str | None = None, limit: int = 2_000_000) -
             out.append(label)
         return out[::-1]
 
-    records = {(NAMES[h], host.record.state, host.record.epoch) for state in states
-               for h, host in enumerate(state.hosts) if host.record is not None}
-    return Result(len(states), {q: way(i) for q, i in sorted(found.items())}, complete, records)
+    return Result(len(states), {q: way(i) for q, i in sorted(found.items())}, complete, states)
 
 
 def _broken(state: State, rules: Rules) -> Iterator[str]:
