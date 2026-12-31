@@ -183,9 +183,10 @@ def ephemeral(driver: KubernetesWorkloadDriver) -> None:
         and agent.status().pod_uid)
     expect("without its file nothing in it has started", agent.status().phase == "pending"
            and agent.status().started_at is None)
+    waiting = agent.status().pod_uid
     driver.apply(agent.workload(1, given))
-    until("the next offer writes it, and the same pod starts",
-          lambda: agent.runs(1, sha(given)))
+    status = until("the next offer writes it", lambda: agent.runs(1, sha(given)))
+    expect("and the pod that waited is the one that starts", status.pod_uid == waiting)
     agent.in_pod(given)
     kubectl("delete", "job", agent.name, "--wait=false")
     until("deleting the Job alone leaves no file", lambda: not agent.files())
