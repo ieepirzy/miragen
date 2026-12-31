@@ -136,6 +136,15 @@ async def test_output_past_the_limit_is_dropped_and_the_command_goes_on(tmp_path
     result = await procs.run([sys.executable, "-c", endless], cwd=tmp_path, env=dict(os.environ),
                              keep=50_000)
     assert len(result.out) == 50_000 and result.cut
+    # What looks through it as it comes says when it has seen enough. Nothing is kept then.
+    seen = []
+
+    def sink(piece: bytes) -> bool:
+        seen.append(len(piece))
+        return sum(seen) < 500_000
+    result = await asyncio.wait_for(procs.run([sys.executable, "-c", endless], cwd=tmp_path, env=dict(os.environ),
+                                              keep=0, sink=sink), 60)
+    assert (result.out, result.cut) == ("", True) and sum(seen) - seen[-1] < 500_000 <= sum(seen)
 
 
 def test_the_file(tmp_path):

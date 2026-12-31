@@ -58,10 +58,12 @@ class Place:
 def real(path: str | os.PathLike[str]) -> Path:
     """Where `path`, an absolute one, leads with all links followed, whether it
     exists or not. `os.path.realpath` does the same, but takes a path of any
-    length through any number of links, and that can take hours."""
+    length through any number of links, and that can take hours. Here the path is
+    never longer than the kernel's, on the way either, nor is all that the links
+    say, together."""
     if len(text := os.fspath(path)) > MAX_PATH:
         raise Wrong(f"that path is longer than {MAX_PATH} characters")
-    at, links = "/", 0
+    at, links, followed = "/", 0, 0
     left = [*reversed(text.split("/"))]
     while left:
         if (part := left.pop()) in ("", "."):
@@ -69,7 +71,8 @@ def real(path: str | os.PathLike[str]) -> Path:
         if part == "..":
             at = os.path.dirname(at)
             continue
-        step = os.path.join(at, part)
+        if len(step := os.path.join(at, part)) > MAX_PATH:
+            raise Wrong(f"that path is longer than {MAX_PATH} characters with its links followed")
         try:
             target = os.readlink(step)
         except OSError:  # it is no link, or not there
@@ -77,10 +80,19 @@ def real(path: str | os.PathLike[str]) -> Path:
             continue
         if (links := links + 1) > MAX_LINKS:
             raise Wrong(f"that path leads through more than {MAX_LINKS} links")
+        if (followed := followed + len(target)) > MAX_PATH:
+            raise Wrong(f"the links on that path have more than {MAX_PATH} characters together")
         if target.startswith("/"):
             at = "/"
         left += reversed(target.split("/"))
     return Path(at)
+
+
+def below(path: Path, folder: Path) -> tuple[str, ...] | None:
+    """The parts of `path` below `folder`, or None if it is not in there. What `Path`
+    has for this goes up one step at a time: a second for a path of 2,000 folders."""
+    start = folder.parts
+    return path.parts[len(start):] if path.parts[:len(start)] == start else None
 
 
 def _folded(name: str) -> str:
@@ -150,12 +162,10 @@ class Paths:
         if kept_outputs and self.also_read is not None:
             roots.append(self.also_read)
         for root in roots:
-            if found.is_relative_to(root):
-                parts = found.relative_to(root).parts
+            if (parts := below(found, root)) is not None:
                 self.check(text, parts)
                 # The name of a link counts too, not only what it leads to.
-                if Path(plain).is_relative_to(root):
-                    self.check(text, Path(plain).relative_to(root).parts)
+                self.check(text, below(Path(plain), root) or ())
                 return Place(root, parts)
         raise Refused(f"{text} is outside the folders this server reads: "
                       + ", ".join(map(str, self.roots)))
@@ -181,9 +191,8 @@ class Paths:
     def show(self, path: Path) -> str:
         """As the model can use it again: relative to the first root if it is
         in there."""
-        if path.is_relative_to(self.home):
-            return str(path.relative_to(self.home))
-        return str(path)
+        parts = below(path, self.home)
+        return str(path if parts is None else Path(*parts))
 
 
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC

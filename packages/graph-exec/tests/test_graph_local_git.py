@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -482,7 +483,8 @@ async def test_changes_in_a_submodule_are_not_looked_for_and_it_says_so(repo, tm
     for args in (["status", "-s"], ["diff"], ["diff", "HEAD"], ["diff", "--stat", "--", "."]):
         assert await ok(tools, *args) == note("lib/other, sub"), args
     assert await ok(tools, "status", "-s", cwd="sub") == " M a.py\n"
-    for args, names in ((["diff", "--", "sub"], "sub"), (["status", "-s", "lib"], "lib/other")):
+    for args, names in ((["diff", "--", "sub"], "sub"), (["status", "-s", "lib"], "lib/other"),
+                        (["diff", "--", "sub/a.py", "docs"], "sub"), (["status", "-s", "lib/other/docs/x.md"], "lib/other")):
         assert await ok(tools, *args) == note(names), args
     for args in (["diff", "HEAD~1", "HEAD"], ["diff", "HEAD~1.."], ["diff", "--cached"], ["status", "-s", "docs"],
                  ["log"], ["ls-files"], ["blame", "a.py"], ["show"]):
@@ -918,14 +920,43 @@ async def test_git_gets_only_so_much_memory(either, repo, monkeypatch):
 
 
 async def test_all_parts_of_an_index_have_one_limit(tools, repo, monkeypatch, temporary):
-    monkeypatch.setattr(git_tool, "MAX_INDEX", 10_000)
-    for number in range(3):
+    sh(repo, "update-index", "--split-index")
+    [part] = (repo / ".git").glob("sharedindex.*")
+    size = (repo / ".git/index").stat().st_size + part.stat().st_size
+    for number in range(3):  # older ones, that git has not removed yet
         with open(repo / f".git/sharedindex.{number:040x}", "wb") as file:
-            file.truncate(4_000)
+            file.truncate(size)
+    monkeypatch.setattr(git_tool, "MAX_INDEX", size)
+    assert await ok(tools, "status", "-s") == "" and "docs/x.md" in await ok(tools, "ls-files")
+    monkeypatch.setattr(git_tool, "MAX_INDEX", size - 1)
     result = await git(tools, "status")
-    assert result.status == "denied" and "is too large" in result.reason
-    next((repo / ".git").glob("sharedindex.*")).unlink()
-    await ok(tools, "status")
+    assert result.status == "denied" and "sharedindex" in result.reason and "is too large" in result.reason
+
+
+@pytest.mark.parametrize("kind", ["sha1", "sha256"])
+def test_the_part_that_an_index_names_is_found_wherever_it_stands(repo, tmp_path, kind):
+    """The index is read a part at a time, and a name in it can end in "link"."""
+    size = {"sha1": 20, "sha256": 32}[kind]
+    ids = [bytes([number]) * size for number in (1, 2, 3)]
+    for one in ids:
+        (repo / f".git/sharedindex.{one.hex()}").write_text("")
+    folders, stop = git_tool._Folders(LocalTools(Config(roots=(repo,))).paths), threading.Event()
+    try:
+        folder = folders.open(repo / ".git")
+        for before in (0, *range((1 << 20) - 60, (1 << 20) + 5)):
+            index = b"x" * before + b"a/link\0link\0\0\0\x40" + ids[1] + b"y" * 30
+            (repo / ".git/index").write_bytes(index)
+            (private := tmp_path / f"{kind}{before}").mkdir()
+            git_tool._copy_index(folder, private, stop)
+            assert sorted(one.name for one in private.iterdir()) == ["index", f"sharedindex.{ids[1].hex()}"], before
+            assert (private / "index").read_bytes() == index
+            shutil.rmtree(private)
+        (repo / ".git/index").write_bytes(index + b"link\0\0\0\x40" + ids[2])
+        (private := tmp_path / kind).mkdir()
+        with pytest.raises(git_tool.Refused, match="too many parts"):
+            git_tool._copy_index(folder, private, stop)
+    finally:
+        folders.close()
 
 
 async def test_settings_and_branches_are_not_read_on_the_loop_nor_for_long(tools, repo, monkeypatch):
@@ -980,7 +1011,9 @@ async def test_only_where_there_is_no_landlock_git_runs_without_it(repo, monkeyp
     git_tool.starts.cache_clear()
     try:
         for ends, needs, no_wall, no_git in (
-                ([slow, slow], False, "", "git does not start behind Landlock (TimeoutExpired). "),
+                ([slow, slow], False, "", "git does not start behind Landlock (TimeoutExpired). If the git on the PATH is a "
+                 "script, or has its libraries in a folder of its own, put another one first. If this is a container, its "
+                 "seccomp profile has to allow the landlock_* calls"),
                 ([1, 1], True, "", "git does not start behind Landlock (it said 1). "),
                 ([1, slow], False, "", "git does not start behind Landlock (TimeoutExpired). "),
                 ([slow, 0], False, "", ""), ([1, 0], True, "", ""), ([0], False, "", ""),
@@ -1030,6 +1063,13 @@ async def test_a_merge_that_is_not_finished(tools, repo):
     text = await ok(tools, "status")
     assert "You have unmerged paths" in text and "git add" not in text  # no advice for what it cannot do
     assert "only the secret" in await ok(tools, "log", "-1", "MERGE_HEAD")
+    sh(repo, "merge", "--abort")
+    subprocess.run(["git", "rebase", "main"], cwd=repo, env=ENV, capture_output=True, check=False)
+    assert (await ok(tools, "status", "-s")).splitlines() == ["[under way in this repository: a rebase]", "UU a.py"]
+    assert "under way" not in await ok(tools, "log") + await ok(tools, "diff")
+    sh(repo, "rebase", "--abort")
+    sh(repo, "bisect", "start")
+    assert (await ok(tools, "status", "-sb")).splitlines() == ["[under way in this repository: a bisect]", "## side"]
 
 
 async def test_branches_in_one_file_and_beside_it(tools, repo):
@@ -1041,19 +1081,76 @@ async def test_branches_in_one_file_and_beside_it(tools, repo):
     sh(repo, "branch", 'say-"hi"', "HEAD")
     assert "start" in await ok(tools, "log", "-1", "old") and "start" in await ok(tools, "log", "-1", "v1")
     names = ["feature/deep/one", "*", "main", "old", 'say-"hi"']
+    (repo / ".git/refs/heads/new.lock").write_text("")  # no branch, for git neither
     assert (await ok(tools, "branch")).split() == names
     (repo / ".git/refs/heads/link").symlink_to("main")
     os.mkfifo(repo / ".git/refs/heads/pipe")
     (repo / ".git/refs/heads/odd").write_text("no id\n")
     for name in ("bad..name", "two\nlines"):
         (repo / ".git/refs/heads" / name).write_text(sh(repo, "rev-parse", "main") + "\n")
-    assert (await ok(tools, "branch")).split() == names
+    note, _, rest = (await ok(tools, "branch")).partition("\n")
+    assert note == "[branches and tags that cannot be read: 5]" and rest.split() == names
+    assert (await ok(tools, "log", "-1", "--format=%s")).splitlines() == [note, "only the secret"]
+    assert await ok(tools, "diff") == ""
+
+
+async def test_a_long_branch_name(tools, repo):
+    long, longer = "/".join(["n" * 240] * 4), "/".join(["m" * 240] * 5)
+    sh(repo, "checkout", "-q", "-b", long)
+    sh(repo, "branch", longer)
+    sh(repo, "branch", "--set-upstream-to", "main")
+    sh(repo, "commit", "-q", "--allow-empty", "-m", "on it")
+    note = "[branches and tags that cannot be read: 1]\n"
+    for _ in range(2):
+        assert await ok(tools, "branch") == f"{note}  main\n* {long}\n"
+        assert await ok(tools, "log", "--format=%s", f"main..{long}") == f"{note}on it\n"
+        assert await ok(tools, "status", "-sb") == f"{note}## {long}...main [ahead 1]\n"
+        assert (await git(tools, "log", longer)).status == "failed"
+        sh(repo, "pack-refs", "--all")
+
+
+@pytest.mark.parametrize("damage", ["", "not an id\n", "ref: refs/heads/two words\n"])
+async def test_a_damaged_branch_is_not_answered_with_an_older_commit(tools, repo, damage):
+    """git leaves an empty file if the machine stops at the wrong moment."""
+    sh(repo, "branch", "x")
+    sh(repo, "pack-refs", "--all")
+    (repo / ".git/refs/heads/x").write_text(damage)
+    result = await git(tools, "log", "x")
+    assert result.status == "failed" and "'x' is not a commit, branch or tag (1 here cannot be read)" in result.reason
+    assert (await ok(tools, "branch")).splitlines()[1:] == ["* main"]
+    assert "only the secret" in await ok(tools, "log", "-1", "main")
+    # The same for the branch it is on. git fails there too, only `status` says that nothing was committed yet.
+    (repo / ".git/refs/heads/main").write_text(damage)
+    for args in (["log"], ["log", "HEAD"], ["diff", "HEAD"], ["branch"], ["log", "--all"]):
+        assert (await git(tools, *args)).status == "failed", args
+    assert (await ok(tools, "status")).startswith("[branches and tags that cannot be read: 2]\n")
+
+
+async def test_branches_in_a_folder_that_cannot_be_read(tools, repo):
+    (repo / ".git/elsewhere").mkdir()
+    (repo / ".git/refs/remotes").symlink_to("../elsewhere")
+    assert "cannot be read: 1]" in await ok(tools, "branch", "-a")
+    shutil.rmtree(repo / ".git/refs")
+    (repo / ".git/refs").symlink_to("elsewhere")
+    result = await git(tools, "branch")
+    assert (result.status, result.reason) == ("denied", "the repository's refs cannot be read as a folder")
+
+
+async def test_after_a_fetch_of_many_branches(tools, repo):
+    """There is a line for each. git takes the first, so nothing else is read."""
+    old, new = sh(repo, "rev-parse", "HEAD~1"), sh(repo, "rev-parse", "HEAD")
+    line = "{}\tnot-for-merge\tbranch 'feature/{:06}' of https://example.com/somebody/project\n"
+    text = line.format(old, 0) + "".join(line.format(new, number) for number in range(1, 15_000))
+    assert len(text) > git_tool.MAX_SMALL
+    (repo / ".git/FETCH_HEAD").write_text(text)
+    assert await ok(tools, "log", "-1", "--format=%s") == "only the secret\n"
+    assert await ok(tools, "log", "-1", "--format=%s", "FETCH_HEAD") == "both\n"
 
 
 @pytest.mark.parametrize("name, most, args, says", [
     ("MAX_REFS", 5, ["log", "-1"], "branches and tags"), ("MAX_INDEX", 10, ["status"], "index is too large"),
     ("MAX_OBJECT_FILES", 5, ["log", "-1"], "git gc"), ("MAX_ALTERNATES", 1, ["log", "-1"], "in too many places"),
-    ("MAX_POINTERS", 5, ["log", "-1"], "point to another"), ("MAX_INDEX_PARTS", 0, ["status"], "too many parts"),
+    ("MAX_POINTERS", 5, ["log", "-1"], "point to another"), ("MAX_NAMES", 50, ["status"], "index is too large"),
     ("MAX_ENTRIES", 3, ["log", "-1"], "too many files in one folder"), ("MAX_FILE", 60, ["log", "-1"], "logs/HEAD is too large"),
     ("MAX_SMALL", 50, ["log", "-1"], "config is too large"), ("MAX_SMALL", 10, ["log", "-1"], "HEAD is too large")])
 async def test_too_much_to_copy(tools, repo, monkeypatch, temporary, name, most, args, says):
@@ -1061,7 +1158,7 @@ async def test_too_much_to_copy(tools, repo, monkeypatch, temporary, name, most,
         sh(repo, "branch", branch)
     for remote in ("one", "two"):
         sh(repo, "symbolic-ref", f"refs/remotes/{remote}/HEAD", "refs/heads/main")
-    (repo / ".git/objects/info/alternates").write_text("# twice the same\n\n../objects\n../objects\n")
+    (repo / ".git/objects/info/alternates").write_text("# a/../../../../..\n\n../objects\n../objects\n")
     assert (await git(tools, *args)).status == "ok"
     monkeypatch.setattr(git_tool, name, most)
     result = await git(tools, *args)
@@ -1098,6 +1195,37 @@ async def test_a_path_without_an_end_is_not_followed(tools, repo, where, path, s
     assert result.status == "failed" and result.reason in (
         f"that path is {says}" if "longer" in says else f"that path leads through {says}", ".git does not lead to a repository")
     assert (result.reason[:4] == ".git") == (where == "commondir")
+
+
+async def test_links_with_long_targets_do_not_hold_up_the_others(repo, tmp_path):
+    """A clone brings such links along. This is how much the process works between two
+    turns of the event loop, in seconds of its own: about 0.1 s, and the limit is wide."""
+    deep = "x/" * 2_000
+    for number in range(39):
+        (repo / f"l{number}").symlink_to(f"l{number + 1}/{deep}")
+    (repo / "l39").mkdir()
+    stops = [0.0]
+
+    async def tick():
+        last = time.process_time()
+        while True:
+            await asyncio.sleep(0.005)
+            stops.append((now := time.process_time()) - last)
+            last = now
+    tools = LocalTools(Config(roots=(repo, make(tmp_path / "other"))))
+    ticking = asyncio.create_task(tick())
+    try:
+        for tool, args in (("read", {"path": "l0"}), ("list", {"path": "l0"}), ("search", {"pattern": "x", "path": "l0"}),
+                           ("git", {"args": ["blame", "a.py"], "cwd": "l0"})):
+            result = await tools.call(ToolCall(tool, args, "g", "n", None, ""))
+            assert result.status != "ok" and ("characters" in result.reason or tool not in tools.names), result
+        (repo / ".git/objects/info/alternates").write_text(f"{repo}/l0\n")
+        assert "characters" in (await git(tools, "log")).reason
+        (repo / "docs/.git").write_text(f"gitdir: {repo}/l0\n")
+        assert (await git(tools, "log", cwd="docs")).status == "failed"
+    finally:
+        ticking.cancel()
+    assert max(stops) < 1, stops
 
 
 class After(threading.Event):
@@ -1144,10 +1272,51 @@ def test_what_can_be_long_looks_at_stop_each_time(repo, tmp_path, monkeypatch):
         assert [len([*found.common.lines("packed-refs", After(looks))]) for looks in (0, 5, 90)] == [0, 5, 50]
     finally:
         folders.close()
-    listed = f"100644 {'a' * 40} 0\tsome/name\0" * 30_000 + f"100644 {'a' * 40} 0\t../name\0"
-    assert git_tool._submodules(listed, repo, After(1)) == []
-    with pytest.raises(git_tool.Refused):
-        git_tool._submodules(listed, repo, threading.Event())
+
+
+async def test_a_large_index_does_not_need_its_size_in_memory(tools, repo, monkeypatch):
+    """Eight calls at once would each have all of its names, more than once."""
+    monkeypatch.setattr(git_tool, "MAX_FILE", 1_000_000)  # as much is set aside for any long file
+    blob = sh(repo, "rev-parse", "HEAD:a.py")
+    entries = "".join(f"100644 {blob} 0\tfolder/{'x' * 100}/{number:05}\n" for number in range(60_000))
+    subprocess.run(["git", "update-index", "--index-info"], cwd=repo, env=ENV, input=entries, text=True, check=True)
+    tracemalloc.start()
+    try:
+        assert await ok(tools, "ls-files", "docs") == "docs/x.md\n"
+        _, most = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert most < 5_000_000 < len(entries)
+
+
+@pytest.mark.parametrize("size", [1, 7, 1_000])
+def test_the_names_in_an_index_are_looked_through_as_they_come(tmp_path, monkeypatch, size):
+    """However the pieces are cut, and none of it is kept."""
+    def look(listed: bytes) -> tuple[git_tool._Names, int]:
+        names, more = git_tool._Names(), True
+        for at in range(0, len(listed), size):
+            assert more or names.refused
+            if not (more := names(listed[at:at + size])):
+                return names, at
+        return names, len(listed)
+    plain, module = f"100644 {'a' * 40} 0\tsome/name\0".encode(), f"160000 {'b' * 40} 0\tlib/s\xf6b\0".encode("latin-1")
+    names, _ = look(plain * 20 + module + plain + module.replace(b"lib", b"gone"))
+    assert names.refused == "" and names.submodules == [os.fsdecode(b"lib/s\xf6b"), os.fsdecode(b"gone/s\xf6b")]
+    (tmp_path / names.submodules[0]).mkdir(parents=True)
+    (tmp_path / names.submodules[0] / ".git").write_text("")
+    assert names.there(tmp_path, threading.Event()) == names.submodules[:1] and names.there(tmp_path, After(0)) == []
+    for bad in (b"../name", b"a/../b", b"/a", b"a/.GIT/b", b"a//b", b"a/."):
+        names, at = look(plain * 20 + plain.replace(b"some/name", bad) + plain * 200)
+        assert "is no path inside it" in names.refused and at < len(plain) * 21 + size, bad
+    monkeypatch.setattr(git_tool, "MAX_LINE", 2_000)
+    names, at = look(plain + plain.replace(b"name", b"n" * 9_000) + plain)
+    assert "too long for a path" in names.refused and at < 4_000
+    monkeypatch.setattr(git_tool, "MAX_NAMES", 3_000)
+    names, at = look(plain * 200)
+    assert names.refused == "the repository's index is too large" and at < 4_000
+    monkeypatch.setattr(git_tool, "MAX_SUBMODULES", 2)
+    names, at = look(module * 200)
+    assert names.refused == "this repository has more than 2 submodules" and at < 1_100
 
 
 def test_lines_as_long_as_one_likes(repo):

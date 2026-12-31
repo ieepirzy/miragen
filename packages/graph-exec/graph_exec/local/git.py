@@ -27,13 +27,13 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from graph_exec.local import confine, procs
 from graph_exec.local.files import in_thread
-from graph_exec.local.paths import Paths, Place, Refused, Wrong, open_in, open_place, real
+from graph_exec.local.paths import Paths, Place, Refused, Wrong, below, open_in, open_place, real
 from graph_exec.protocol import ToolResult
 
 SCHEMA = {"type": "object", "required": ["args"], "properties": {
@@ -46,14 +46,14 @@ MAX_POINTERS = 3_000  # folders for branches that point to another; HEAD of a re
 MAX_OBJECT_FILES = 500_000  # `git gc` leaves a handful
 MAX_ENTRIES = 1_000_000  # of one folder
 MAX_ALTERNATES = 100
-MAX_INDEX = 100_000_000  # bytes, about a million files
-MAX_INDEX_PARTS = 1_000
+MAX_INDEX = 100_000_000  # bytes; 500,000 files take about 70 MB
 MAX_LINE = 65_536  # bytes, that are looked at
 MAX_FILE = 32_000_000  # bytes, of what can be long: packed-refs, a log, a list of ignored files
 MAX_SMALL = 1_000_000  # bytes, of any other file of the repository's
 MAX_NAMES = 100_000_000  # bytes, of all names in the index, with 50 more for each
+MAX_SUBMODULES = 10_000
 MAX_ONE_BY_ONE = 100  # refused files that no pattern of git's fits
-MEMORY = 1_000_000_000  # bytes, for one git
+MEMORY = 1_000_000_000  # bytes, for one git. What is long is read in pieces, or this process needs as much.
 
 _ANY = r"[^\0\n]{1,500}"
 # Not \\1: with it git's search can need any amount of memory, and what it has no
@@ -132,7 +132,7 @@ COMMANDS = {
                       revisions=False),
 }
 _DASHES = 'Put paths after "--"'
-_REVISION = re.compile(r"\^?[A-Za-z0-9_@][A-Za-z0-9_./@{}^~+-]{0,250}")
+_REVISION = re.compile(r"\^?[A-Za-z0-9_@][A-Za-z0-9_./@{}^~+-]{0,1050}")
 # git's own words can quote any file it stumbled over. These are ours.
 _SAYS = (
     (r"has only (\d+) lines?", "the file has only {} lines"),
@@ -154,8 +154,8 @@ _SAYS = (
 # In what `ls-files -s -z` says, "mode id stage\tpath\0" for each file: a part of a
 # path that cannot be in an index (none, ".", ".." or ".git"), and a submodule. Both
 # begin with what is rare, or a long list takes a second. A tab can be in a name, too.
-_ODD_PART = re.compile(r"[\t/](?:(?<=/)|(?<=[0-9a-f]{8} \d\t))(?:\.{0,2}|\.[gG][iI][tT])[/\0]")
-_SUBMODULE = re.compile(r"\x00160000 [0-9a-f]+ \d\t([^\0]*)")
+_ODD_PART = re.compile(rb"[\t/](?:(?<=/)|(?<=[0-9a-f]{8} \d\t))(?:\.{0,2}|\.[gG][iI][tT])[/\0]")
+_SUBMODULE = re.compile(rb"\x00160000 [0-9a-f]+ \d\t([^\0]*)")
 
 
 @dataclass
@@ -244,7 +244,8 @@ def starts(program: str) -> str:
         return ""
     else:
         raise Wrong(f"git does not start behind Landlock ({tried[1]}). If the git on the PATH is a script, or has its "
-                    "libraries in a folder of its own, put another one first")
+                    "libraries in a folder of its own, put another one first. If this is a container, its seccomp "
+                    "profile has to allow the landlock_* calls")
     if (tried := _try(program, wall=False))[0] != 0:
         raise Wrong(f"git does not start ({tried[1]})")
     return no_wall
@@ -295,14 +296,15 @@ async def git(paths: Paths, program: str, args: Sequence[str], cwd: str, keep: i
 
 async def _answer(paths: Paths, repo: _Repository, name: str, asked: Asked, here: Path,
                   submodules: Sequence[str]) -> ToolResult:
-    command = COMMANDS[name]
-    at = here.relative_to(repo.top)
+    command, unread = COMMANDS[name], repo.found.unread
+    at = Path(*below(here, repo.top) or ())
     for index, revision in enumerate(asked.revisions):
         # Only a commit: a blob would show a file without its name.
         if all([await repo.has_commit(end.removeprefix("^")) for end in _ends(revision)]):
             continue
         if asked.dashes or ":" in revision or not os.path.lexists(here / revision):
-            raise Wrong(f"git {name}: {revision!r} is not a commit, branch or tag. {_DASHES}")
+            more = f" ({unread} here cannot be read)" if unread else ""
+            raise Wrong(f"git {name}: {revision!r} is not a commit, branch or tag{more}. {_DASHES}")
         asked.revisions, asked.paths = asked.revisions[:index], asked.revisions[index:]
         break
     wanted = [_inside(paths, at, path) for path in asked.paths]
@@ -311,9 +313,11 @@ async def _answer(paths: Paths, repo: _Repository, name: str, asked: Asked, here
         return await repo.run([name, *asked.flags, *contents, *asked.revisions, "--", *wanted])
     limit = [f":(top,literal){path}" for path in wanted]
     unseen = [one for one in submodules if _compares_files(name, asked) and (
-        not wanted or any(f"{one}/".startswith(f"{path}/".lstrip("/")) for path in wanted))]
+        not wanted or any(f"{one}/".startswith(f"{path}/".lstrip("/")) or path.startswith(f"{one}/") for path in wanted))]
     if not command.contents:
-        return _noted(await repo.run([name, *command.fixed, *asked.flags, *asked.revisions, "--", *limit]), [], unseen)
+        return _noted(await repo.run([name, *command.fixed, *asked.flags, *asked.revisions, "--", *limit]), {
+            _UNSEEN: unseen, _UNREAD: [str(unread)] if unread and name in ("branch", "log", "status") else [],
+            _UNDER_WAY: repo.found.under_way if name == "status" else []})
     if any(":" in revision for revision in asked.revisions):
         if len(asked.revisions) > 1 or wanted:
             raise Wrong("git show takes one commit:path, and nothing else with it")
@@ -334,7 +338,7 @@ async def _answer(paths: Paths, repo: _Repository, name: str, asked: Asked, here
     if still:
         raise Refused(f"git {name}: this server does not read {still[0]!r}, and cannot leave it out")
     return _noted(await repo.run([name, *command.fixed, *asked.flags, *asked.revisions, "--", *limit, *allowed]),
-                  left_out, unseen)
+                  {_LEFT_OUT: left_out, _UNSEEN: unseen})
 
 
 def _compares_files(name: str, asked: Asked) -> bool:
@@ -343,13 +347,17 @@ def _compares_files(name: str, asked: Asked) -> bool:
         {"--cached", "--staged"} & set(asked.flags) or any(".." in one for one in asked.revisions))
 
 
-def _noted(result: ToolResult, left_out: Sequence[str], unseen: Sequence[str]) -> ToolResult:
-    """With a line before it for what is not in it."""
-    notes = "".join(f"[{says}: {', '.join(names[:5])}{' ...' if len(names) > 5 else ''}]\n" for says, names in (
-        ("not shown, this server does not read them", left_out),
-        ("changed files in a submodule are not shown here; ask again with it as cwd",
-         unseen if result.status == "ok" else ())) if names)
-    return replace(result, text=notes + result.text)
+_LEFT_OUT = "not shown, this server does not read them"
+_UNSEEN = "changed files in a submodule are not shown here; ask again with it as cwd"
+_UNREAD = "branches and tags that cannot be read"
+_UNDER_WAY = "under way in this repository"
+
+
+def _noted(result: ToolResult, notes: Mapping[str, Sequence[str]]) -> ToolResult:
+    """With a line before it for what git does not say here."""
+    said = "".join(f"[{says}: {', '.join(names[:5])}{' ...' if len(names) > 5 else ''}]\n"
+                   for says, names in notes.items() if names and (result.status == "ok" or says == _LEFT_OUT))
+    return replace(result, text=said + result.text)
 
 
 async def _refused(paths: Paths, repo: _Repository, listing: Sequence[str]) -> list[str]:
@@ -376,12 +384,14 @@ def _inside(paths: Paths, at: Path, text: str) -> str:
 # The private copy
 
 _ID = r"[0-9a-f]{40}(?:[0-9a-f]{24})?"
-_REF = r"refs/(?!.*(?:\.\.|//|/\.|@\{|\.lock(?:/|\s|\Z)))[^\0-\x20\x7f~^:?*\[\\]{1,250}(?<![/.])"
+_REF = r"refs/(?!.*(?:\.\.|//|/\.|@\{|\.lock(?:/|\s|\Z)))[^\0-\x20\x7f~^:?*\[\\]{1,1000}(?<![/.])"
 _POINTS = re.compile(rf"(?:ref: *({_REF})|({_ID}))[ \t\r\n]*")
 _PACKED = re.compile(rf"({_ID}) ({_REF})")
 _LOGGED = re.compile(rf"({_ID}) ({_ID}) .*> (\d{{1,12}} [+-]\d{{4}})(?:\t|\Z)")
 # Beside HEAD, while something is under way.
 _HEADS = ("ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")
+# What git's `status` cannot see here, because it is not copied.
+_STATES = {"rebase-merge": "a rebase", "rebase-apply": "a rebase or git am", "BISECT_LOG": "a bisect"}
 
 _BOOL = r"(?i:true|false|yes|no|on|off|1|0)"
 _SETTINGS = {
@@ -394,7 +404,7 @@ _SETTINGS = {
 _EXTENSIONS = {f"extensions.{name}" for name in (
     "objectformat", "refstorage", "worktreeconfig", "partialclone", "noop", "noop-v1", "preciousobjects",
     "relativeworktrees")}
-_REMOTE = r"[\w.@+-][\w./@+-]{0,200}"
+_REMOTE = r"[\w.@+-][\w./@+-]{0,1000}"
 # Which branch follows which: for `status -b`, `branch -vv` and `@{u}`.
 _FOLLOWS = {"branch.remote": _REMOTE, "branch.merge": _REF,
             "remote.fetch": rf"\+?{_REF}(?:/\*)?:{_REF}(?:/\*)?"}
@@ -421,12 +431,15 @@ class _Folder:
             raise Refused(f"the repository's {name} is too large")
         return fd
 
-    def text(self, name: str, most: int = 0) -> str | None:
+    def data(self, name: str, most: int = 0) -> bytes | None:
         most = most or MAX_SMALL
         if (fd := self.file(name, most)) is None:
             return None
         with os.fdopen(fd, "rb") as file:
-            return os.fsdecode(file.read(most))
+            return file.read(most)
+
+    def text(self, name: str) -> str | None:
+        return None if (data := self.data(name)) is None else os.fsdecode(data)
 
     def lines(self, name: str, stop: threading.Event) -> Iterator[str]:
         """The lines of a long file, or as much of each as git's can have. One
@@ -467,7 +480,7 @@ class _Folders:
     def open(self, path: Path) -> _Folder:
         """Step by step and without links, from the root it lies in."""
         root = self._root(path) or Path("/")
-        fd = open_place(Place(root, path.relative_to(root).parts), folder=True)
+        fd = open_place(Place(root, below(path, root) or ()), folder=True)
         self.fds.append(fd)
         return _Folder(path, fd)
 
@@ -475,13 +488,13 @@ class _Folders:
         """Whether git may read there. `also`: a folder outside the roots that
         may be read as well."""
         if (root := self._root(path)) is not None:
-            inside = path.relative_to(root)
-            self.paths.check(str(inside), [part for part in inside.parts if not part.lower().endswith(".git")])
-        elif also is None or not path.is_relative_to(also):
+            inside = below(path, root) or ()
+            self.paths.check("/".join(inside), [part for part in inside if not part.lower().endswith(".git")])
+        elif also is None or below(path, also) is None:
             raise Refused(f"this repository's {what} leads outside the folders this server reads")
 
     def _root(self, path: Path) -> Path | None:
-        return next((root for root in self.paths.roots if path.is_relative_to(root)), None)
+        return next((root for root in self.paths.roots if below(path, root) is not None), None)
 
     def close(self) -> None:
         while self.fds:
@@ -496,6 +509,8 @@ class _Found:
     linked: bool
     objects: list[_Folder] = field(default_factory=list)
     config: int | None = None
+    unread: int = 0  # branches and tags that nobody can be told more of
+    under_way: list[str] = field(default_factory=list)
 
 
 def _copy(folders: _Folders, place: Place, private: Path, index: bool, stop: threading.Event) -> _Found:
@@ -508,11 +523,13 @@ def _copy(folders: _Folders, place: Place, private: Path, index: bool, stop: thr
     objects = _objects(folders, found, stop)
     (private / "HEAD").write_text(f"ref: {head[1]}\n" if head[1] else f"{head[2]}\n", "utf-8", "surrogateescape")
     for name in _HEADS:
-        if ids := re.findall(rf"^{_ID}\b", found.git.text(name) or "", re.MULTILINE):
-            (private / name).write_text("\n".join(ids[:1] if name == "FETCH_HEAD" else ids) + "\n")
+        # That one has a line for each branch that was fetched, and git takes the first.
+        text = next(found.git.lines(name, stop), "") if name == "FETCH_HEAD" else found.git.text(name) or ""
+        if ids := re.findall(rf"^{_ID}\b", text, re.MULTILINE):
+            (private / name).write_text("\n".join(ids) + "\n")
     if shallow := [line for line in found.common.lines("shallow", stop) if re.fullmatch(_ID, line)]:
         (private / "shallow").write_text("\n".join(shallow) + "\n")
-    _copy_refs(found.common, private, stop)
+    unread = _copy_refs(found.common, private, stop)
     for folder, name in ((found.git, "HEAD"), (found.common, "refs/stash")):
         # Who, and what was done, is not needed to find the commit.
         lines = ["{} {} x <x> {}\t\n".format(*logged.groups())
@@ -521,13 +538,13 @@ def _copy(folders: _Folders, place: Place, private: Path, index: bool, stop: thr
             (private / "logs" / name).parent.mkdir(parents=True, exist_ok=True)
             (private / "logs" / name).write_text("".join(lines))
     (private / "info").mkdir()
-    (private / "info/exclude").write_text(found.common.text("info/exclude", MAX_FILE) or "", "utf-8",
-                                          "surrogateescape")
+    (private / "info/exclude").write_bytes(found.common.data("info/exclude", MAX_FILE) or b"")
     if index:
         _copy_index(found.git, private, stop)
     if (config := found.common.file("config", MAX_SMALL)) is not None:
         folders.fds.append(config)
-    return replace(found, objects=objects, config=config)
+    under_way = [_STATES[name] for name, _ in found.git.entries() if name in _STATES]
+    return replace(found, objects=objects, config=config, unread=unread, under_way=under_way)
 
 
 def _find(folders: _Folders, place: Place) -> _Found:
@@ -566,61 +583,90 @@ def _leads(start: Path, text: str) -> Path:
 
 
 def _copy_index(git: _Folder, private: Path, stop: threading.Event) -> None:
-    """With the parts it can be split into: whoever made the repository says
-    how many there are."""
-    left = MAX_INDEX
-    parts = [name for name, _ in git.entries() if re.fullmatch(rf"index|sharedindex\.{_ID}", name)]
-    if len(parts) > MAX_INDEX_PARTS:
-        raise Refused("the repository's index is in too many parts")
-    for name in parts:
+    """With the other part of it, if it is split. git leaves the older ones there
+    for two weeks, so only the one that the index names."""
+    left, names = MAX_INDEX, ["index"]
+    parts = {bytes.fromhex(name.partition(".")[2]): name for name, _ in git.entries()
+             if re.fullmatch(rf"sharedindex\.{_ID}", name)}
+    for name in names:  # it grows
         if stop.is_set() or (fd := git.file(name, left)) is None:
             continue
+        end = b""  # of the piece before
         with os.fdopen(fd, "rb") as source, open(private / name, "wb") as copy:
             while left and (piece := source.read(min(left, 1 << 20))) and not stop.is_set():
                 left -= copy.write(piece)
+                if name == "index" and parts:
+                    names += _named(end + piece, parts) - {*names}
+                    end = piece[-_LINK:]
+                if len(names) > 2:
+                    raise Refused("the repository's index is in too many parts")
             times = os.fstat(source.fileno())
         # git looks into a file that is as new as the index.
         os.utime(private / name, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
-def _copy_refs(common: _Folder, private: Path, stop: threading.Event) -> None:
-    """All of them in one file. The loose ones are read first: git moves refs
-    from there into packed-refs, so none is missed."""
+_LINK = 39  # one byte less than a "link", its length (of four bytes, the first a 0) and an id
+
+
+def _named(piece: bytes, parts: Mapping[bytes, str]) -> set[str]:
+    """Those `parts` that this piece of an index says it goes with."""
+    at, found = -1, set()
+    while (at := piece.find(b"link\0", at + 1)) >= 0:
+        found |= {parts.get(piece[at + 8:at + 8 + size], "") for size in (20, 32)} - {""}
+    return found
+
+
+def _copy_refs(common: _Folder, private: Path, stop: threading.Event) -> int:
+    """All of them in one file, and how many cannot be read. The loose ones are read
+    first: git moves refs from there into packed-refs, so none is missed."""
     loose: dict[str, str] = {}
-    points: dict[str, str] = {}
-    left, folders = ["refs"], 0
+    beside: dict[str, str] = {}  # those that have to stay files
+    left, folders, unread = ["refs"], 0, 0
     while left and not stop.is_set():
         at = left.pop()
         try:
             inside = common.entries(at)
-        except OSError:
+        except FileNotFoundError:  # git removes the empty ones
             continue
+        except OSError:
+            raise Refused(f"the repository's {at} cannot be read as a folder") from None
         for one, kind in inside:
             if stop.is_set():
                 break
             name = f"{at}/{one}"
             if kind == "folder":
                 left.append(name)
-            elif kind == "file" and re.fullmatch(_REF, name) and (
-                    value := _POINTS.fullmatch(common.text(name) or "")):
-                (points if value[1] else loose)[name] = value[1] or value[2]
-                folders += name.count("/") if value[1] else 0
-            if len(loose) + len(points) + len(left) > MAX_REFS:
+            elif one.startswith(".") or one.endswith(".lock"):
+                continue  # no branch for git either
+            elif kind != "file" or not re.fullmatch(_REF, name):
+                unread += 1
+            elif (text := common.text(name)) is None:
+                continue  # git has just moved or deleted it
+            elif (value := _POINTS.fullmatch(text)) and value[2]:
+                loose[name] = value[2]
+            else:  # it points to another, or is damaged: git fails with that one, and so it should here
+                beside[name] = f"ref: {value[1]}\n" if value else ""
+                unread += not value
+                folders += name.count("/")
+            if len(loose) + len(beside) + len(left) + unread > MAX_REFS:
                 raise Refused(f"this repository has more than {MAX_REFS} branches and tags")
             if folders > MAX_POINTERS:
-                raise Refused("this repository has too many branches that point to another one")
+                raise Refused("this repository has too many branches that point to another one, or are damaged")
     packed: dict[str, str] = {}
     for line in common.lines("packed-refs", stop):
         if found := _PACKED.fullmatch(line):
             packed[found[2]] = found[1]
+        elif line and line[0] not in "#^":
+            unread += 1
         if len(packed) > MAX_REFS:
             raise Refused(f"this repository has more than {MAX_REFS} branches and tags")
     lines = [os.fsencode(f"{value} {name}\n") for name, value in (packed | loose).items()]
     (private / "packed-refs").write_bytes(b"".join(lines))
     (private / "refs").mkdir()
-    for name, value in points.items():
+    for name, text in beside.items():
         (private / name).parent.mkdir(parents=True, exist_ok=True)
-        (private / name).write_bytes(os.fsencode(f"ref: {value}\n"))
+        (private / name).write_bytes(os.fsencode(text))
+    return unread
 
 
 def _objects(folders: _Folders, found: _Found, stop: threading.Event) -> list[_Folder]:
@@ -659,23 +705,39 @@ def _objects(folders: _Folders, found: _Found, stop: threading.Event) -> list[_F
     return opened
 
 
-def _submodules(listed: str, top: Path, stop: threading.Event) -> list[str]:
-    """Those that are checked out, of all that `ls-files -s -z` lists. No name
-    may lead out."""
-    at, found = 0, []
-    while at < len(listed) and not stop.is_set():  # a part at a time, as in `lines`
-        end = listed.find("\0", at + 1_000_000) + 1 or len(listed)
-        if _ODD_PART.search(part := "\0" + listed[at:end]):
-            raise Refused("a name in this repository's index is no path inside it")
-        found += _SUBMODULE.findall(part)
-        at = end
-    return [one for one in found if not stop.is_set() and os.path.lexists(top / one / ".git")]
+class _Names:
+    """Looks through all that `ls-files -s -z` lists, as it comes: a large index has
+    100 MB of it. No name may lead out."""
+
+    def __init__(self) -> None:
+        self.refused = ""  # why, if it is
+        self.submodules: list[str] = []
+        self._size, self._rest = 0, b""
+
+    def __call__(self, piece: bytes) -> bool:
+        whole, end, self._rest = (self._rest + piece).rpartition(b"\0")
+        self._size += len(piece)
+        names = b"\0" + whole + end
+        self.submodules += [os.fsdecode(name) for name in _SUBMODULE.findall(names)]
+        if _ODD_PART.search(names):
+            self.refused = "a name in this repository's index is no path inside it"
+        elif len(self._rest) > MAX_LINE:
+            self.refused = "a name in this repository's index is too long for a path"
+        elif self._size > MAX_NAMES:  # a short index can stand for long names
+            self.refused = "the repository's index is too large"
+        elif len(self.submodules) > MAX_SUBMODULES:
+            self.refused = f"this repository has more than {MAX_SUBMODULES} submodules"
+        return not self.refused
+
+    def there(self, top: Path, stop: threading.Event) -> list[str]:
+        """The submodules that are checked out."""
+        return [one for one in self.submodules if not stop.is_set() and os.path.lexists(top / one / ".git")]
 
 
 class _Repository:
     def __init__(self, program: str, private: Path, found: _Found, keep: int, wall: bool) -> None:
         self.private, self.top, self.keep = private, found.top.path, keep
-        self._found = found
+        self.found = found
         # What git may read. Of the common folder only the objects: the rest was copied.
         self._fds = [found.top.fd, *(folder.fd for folder in found.objects)]
         self._start = _confined(program, self._fds, str(private), wall=wall)
@@ -691,7 +753,7 @@ class _Repository:
         taken over, each one held against the values it can have."""
         # What comes in on stdin may include other files, if one does not say so.
         listed = await self._run(["config", "--file", "-", "--no-includes", "-z", "--list"], 2 * MAX_SMALL,
-                                 stdin=self._found.config)
+                                 stdin=self.found.config)
         if listed.code != 0 or listed.cut:
             raise Wrong(_said(listed.err) or "the repository's config cannot be read")
         ours = await in_thread(lambda _: self._ours(listed.out))
@@ -708,10 +770,10 @@ class _Repository:
         if last.get("extensions.refstorage", "files") != "files":
             raise Refused("this repository keeps its branches in a format that this server does not read "
                           f"({last['extensions.refstorage'][:20]!r})")
-        if not self._found.linked:
+        if not self.found.linked:
             if last.get("core.bare", "false").lower() in ("true", "yes", "on", "1"):
                 raise Wrong("this is a bare repository, without files: work in one of its worktrees")
-            if "core.worktree" in last and _leads(self._found.git.path, last["core.worktree"]) != self.top:
+            if "core.worktree" in last and _leads(self.found.git.path, last["core.worktree"]) != self.top:
                 raise Refused("this repository's files are in another folder (core.worktree)")
         ours = ["[core]\n\tbare = false\n\tquotePath = false\n\trepositoryformatversion = "
                 + ("1" if "extensions.objectformat" in last else "0"),
@@ -736,10 +798,13 @@ class _Repository:
     async def look_at_names(self) -> list[str]:
         """git takes the names in an index as they are, and opens
         "../../somewhere" if one says so. Returns the submodules that are there."""
-        listed = await self._run(["ls-files", "-s", "-z"], MAX_NAMES)
-        if listed.code != 0 or listed.cut:
+        names = _Names()
+        listed = await self._run(["ls-files", "-s", "-z"], 0, sink=names)
+        if names.refused:
+            raise Refused(names.refused)
+        if listed.code != 0:
             raise Wrong(_said(listed.err) or "the repository's index cannot be read")
-        return await in_thread(lambda stop: _submodules(listed.out, self.top, stop))
+        return await in_thread(lambda stop: names.there(self.top, stop))
 
     async def has_commit(self, name: str) -> bool:
         found = await self.run(["rev-parse", "--verify", "--quiet", "--end-of-options",
@@ -749,10 +814,10 @@ class _Repository:
     async def take(self, path: str) -> Path:
         """A copy of a file in the work tree, reached without a link."""
         def work(stop: threading.Event) -> Path:
-            if (text := self._found.top.text(path, MAX_FILE)) is None:
+            if (data := self.found.top.data(path, MAX_FILE)) is None:
                 raise Wrong(f"there is no {path}. If it was deleted, say in which commit it still is")
             to = self.private / "contents"
-            to.write_bytes(os.fsencode(text))
+            to.write_bytes(data)
             return to
 
         return await in_thread(work)
@@ -765,9 +830,10 @@ class _Repository:
         return ToolResult("failed", done.out, reason=f"git {args[0]}: {said}" if said else
                           f"git {args[0]} ended with exit {done.code}")
 
-    async def _run(self, args: Sequence[str], keep: int, stdin: int | None = None) -> procs.Done:
+    async def _run(self, args: Sequence[str], keep: int, *, stdin: int | None = None,
+                   sink: Callable[[bytes], bool] | None = None) -> procs.Done:
         return await procs.run([*self._start, *args], cwd=self.top, env=self._env, keep=keep, fds=self._fds,
-                               stdin=subprocess.DEVNULL if stdin is None else stdin)
+                               stdin=subprocess.DEVNULL if stdin is None else stdin, sink=sink)
 
 
 def _said(err: str) -> str:

@@ -229,7 +229,8 @@ read `secrets/`" does not reach them. What is allowed is decided here:
   it. What is known to lead git out is refused then as well, but see "Known limits". With
   `git_needs_landlock = true` there is no git then. If git does not start behind Landlock
   for any other reason, there is no git either, and the server says why: a `git` that is
-  a script, or that has its libraries in a folder of its own, does not.
+  a script, or that has its libraries in a folder of its own, does not, nor does any in a
+  container that forbids the `landlock_*` calls.
 - A command runs only if you put it in the configuration file. That file, the log
   and the cache (see below) cannot be in the folders, nor lead through one by a
   link: the server does not start then.
@@ -305,15 +306,23 @@ Known limits:
   `log --name-only` and `status`, also if it is in a refused folder that `list` does
   not show.
 - A second name for a refused file (a hard link) is not recognised.
-- A path that is longer than 4,096 characters, or that leads through more than 40 links,
-  is not followed.
+- A path is not followed if it is longer than 4,096 characters, also after its links were
+  followed, if it leads through more than 40 links, or if what these say has more than
+  4,096 characters together.
 - Because git does not run filters here, a file that Git LFS or another filter keeps
   in another form can appear as changed. Your own list of ignored files
   (`core.excludesFile`) does not count either. A named pipe called `.gitignore`,
   `.gitattributes` or `.mailmap` holds git up until the time limit.
-- git gets 1 GB of memory (not on macOS, which cannot limit it), and an index of 100 MB
-  at most. Its own error messages are not passed on, because they can quote any file:
-  the model gets a short reason, sometimes only the exit code.
+- Each git gets 1 GB of memory (not on macOS, which cannot limit it), and up to eight run
+  at the same time.
+- A repository is refused, with the reason, if there is more in it than this: an index of
+  100 MB (500,000 files take about 70), 10,000 submodules, 100,000 branches and tags,
+  500,000 loose objects, 1 MB of `config` (more than 5,000 followed branches), or 32 MB of
+  `packed-refs`, `FETCH_HEAD`, `info/exclude` or a log (about 200,000 entries).
+- A branch or tag is left out if its name has more than 1,000 characters, or if it is
+  damaged. `branch`, `log` and `status` say how many there are.
+- git's own error messages are not passed on, because they can quote any file: the model
+  gets a short reason, sometimes only the exit code.
 - `search` leaves out what `.gitignore` and `.ignore` name, binary files, and names with
   a line break. `list` shows them. For `search`, a `?` in `refuse` is up to six
   characters: `id?.txt` also hides `id123.txt` from it.

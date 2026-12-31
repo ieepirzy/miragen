@@ -7,7 +7,7 @@ import contextlib
 import os
 import signal
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,17 +25,18 @@ class Done:
 
 async def run(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], keep: int,
               merge: bool = False, stop_when_full: bool = True, stdin: int = asyncio.subprocess.DEVNULL,
-              fds: Sequence[int] = ()) -> Done:
+              fds: Sequence[int] = (), sink: Callable[[bytes], bool] | None = None) -> Done:
     """Run `argv` without a shell, and without input unless `stdin` is an open
     file. However this ends, by itself or cancelled, the program and what it
     started have ended too. `fds`: open files that it gets as well.
 
     `keep`: how many bytes of output. After that the program is stopped, or
     with `stop_when_full=False` the rest is dropped. `merge`: stderr goes into
-    `out`."""
+    `out`. `sink`: gets the output instead, as it comes, and says whether it
+    wants more."""
     mark = uuid.uuid4().hex
     full = asyncio.Event()
-    async with _Pipe(keep, full) as out, _Pipe(20_000) as err:
+    async with _Pipe(keep, full, sink) as out, _Pipe(20_000) as err:
         # Pipes of our own: asyncio's `wait()` would wait for its pipes too,
         # and a program left in the background holds them open.
         process = await asyncio.create_subprocess_exec(
@@ -65,11 +66,12 @@ async def run(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], keep: i
 class _Pipe(asyncio.Protocol):
     """A pipe a program writes into. Keeps the first `most` bytes."""
 
-    def __init__(self, most: int, full: asyncio.Event | None = None) -> None:
+    def __init__(self, most: int, full: asyncio.Event | None = None,
+                 sink: Callable[[bytes], bool] | None = None) -> None:
         self.kept = bytearray()
         self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self.end = -1  # the program's side
-        self._most, self._full = most, full
+        self._most, self._full, self._sink = most, full, sink
         self._transport: asyncio.BaseTransport | None = None
 
     async def __aenter__(self) -> _Pipe:
@@ -94,6 +96,10 @@ class _Pipe(asyncio.Protocol):
             self.end = -1
 
     def data_received(self, data: bytes) -> None:
+        if self._full is not None and self._sink is not None:
+            if not self._full.is_set() and not self._sink(data):
+                self._full.set()
+            return
         if len(self.kept) + len(data) > self._most and self._full is not None:
             self._full.set()
         self.kept += data[:self._most - len(self.kept)]
