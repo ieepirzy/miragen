@@ -14,10 +14,18 @@ import pytest
 
 from miragen.daemon.spoke import agents as agents_module
 from miragen.daemon.spoke import loop as loop_module
-from miragen.daemon.spoke.agents import AgentAnswerTooLarge, AgentClient
+from miragen.daemon.spoke.agents import (
+    AgentAnswerTooLarge,
+    AgentClient,
+    AgentRejected,
+)
 from miragen.daemon.spoke.hub import HubClient, HubRefused, HubUnavailable
 from miragen.daemon.spoke.loop import _UNFORESEEN_TICKS, Deletion, PendingTurnResult
 from miragen.daemon.spoke.wire import Unsendable, encode
+from miragen.migration import disk, gate
+from miragen.migration.errors import HandedOver
+from miragen.migration.volume import Volume
+from tests.migration import moves
 from tests.test_spoke_deadline import HEAD, _server
 from tests.test_spoke_pull_mode import World, _fleet
 
@@ -457,3 +465,28 @@ def test_what_no_cleaning_helps_is_refused_for_that_request_alone():
     with pytest.raises(HubRefused) as refused:
         hub.push_events(UUID(int=1), {"x": deep}, {})
     assert refused.value.status_code == 422
+
+
+def test_the_hub_hears_where_an_instance_went_and_what_to_do(tmp_path):
+    """The agent's own words, not cut before they say something."""
+    volume = Volume(tmp_path / "histories")
+    there = volume.write(moves.record("handed_over"))
+    disk.write(volume.kept("alpha")["conversation/history.json"], b"[]")
+    with pytest.raises(HandedOver) as refused:
+        gate.enter(volume, "alpha")
+    answer = httpx.Response(409, json={"detail": refused.value.answer})
+    client = AgentClient(transport=httpx.MockTransport(lambda _: answer))
+    with pytest.raises(AgentRejected) as told:
+        client.start_turn("http://a", "t", instance="alpha", prompt="hi", idempotency_key="k")
+    said = str(told.value)
+    assert f"has moved to runtime {there.move.accepted.target_runtime_id[:12]}..." in said
+    assert "send it there" in said and "That is a fork" in said and len(said) < 1000
+
+
+def test_what_an_agent_says_is_still_cut_and_cleaned():
+    for detail in ({"message": "x " * 5000 + "ab" * 40}, {"message": "ab" * 40}, {"other": "ab" * 40}, "ab" * 40):
+        answer = httpx.Response(409, json={"detail": detail})
+        client = AgentClient(transport=httpx.MockTransport(lambda _, answer=answer: answer))
+        with pytest.raises(AgentRejected) as told:
+            client.start_turn("http://a", "t", instance="alpha", prompt="hi", idempotency_key="k")
+        assert "ab" * 16 not in str(told.value) and len(str(told.value)) < 920

@@ -852,7 +852,7 @@ class ToolGateway:
                     "result_text": text[:_OUTCOME_MAX], "truncated": len(text) > _OUTCOME_MAX}
 
         get_broker().submit_async(request, self.profile.approval_timeout_s, execute,
-                                  run_id=run_id)
+                                  run_id=run_id, instance=instance)
         logger.info("gateway: %s waits for approval %s (async)", name, code)
         return self._record(log, name, arguments, ok=True, result=_text_result({
             "status": "approval_pending", "code": code,
