@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from miragen.broker import get_broker
 from miragen.factory import register_approval_handler
 from miragen.harness.base import TurnStopped
 from miragen.harness.native import calls, clock
@@ -199,6 +200,23 @@ async def test_an_approval_that_comes_after_the_stop_runs_nothing(agent, how):
     await stop(agent, how, reply("", call("note", text="a")))
     assert agent.ran == [] and not agent.lines("started")
     assert [c.outcome for c in agent.result.tool_calls] == ["not_run"]
+
+
+@pytest.mark.parametrize("how", HOW)
+async def test_a_stopped_turn_leaves_nothing_in_the_queue(agent, how):
+    """A person would be asked about a call that can no longer run."""
+    agent.over = {"approval_required": ["note"], "approval_mode": "queue"}
+    asked = []
+
+    async def watch():
+        while not (waiting := get_broker().pending()):
+            await asyncio.sleep(0.005)
+        asked.extend(p.request.tool_name for p in waiting)
+        agent.started.set()
+    watching = asyncio.create_task(watch())
+    await stop(agent, how, reply("", call("note", text="a")))
+    await watching
+    assert asked == ["note"] and get_broker().pending() == [] and agent.ran == []
 
 
 async def test_a_stop_that_was_caught_before_the_first_request_asks_no_model(agent, monkeypatch):
