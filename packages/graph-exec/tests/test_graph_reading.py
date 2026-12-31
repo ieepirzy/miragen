@@ -227,7 +227,7 @@ async def test_a_failure_anywhere_names_the_changes_that_were_made():
             assert (await first_line(node("bad", "break"), *nodes)).startswith("do not run again, already done: undo, late")
     many = [node(f"u{i}", "change", needs=["bad"], when="always") for i in range(12)]
     assert (await first_line(node("deploy", "change"), node("bad", "break"), *many)).endswith(
-        "; " + ", ".join(f"u{i}" for i in range(10)) + ", and 2 more" + advice)
+        ", u8, and 3 more; u0, u1, u2, and 9 more" + advice)
     for nothing in (node("no", "refuse", needs=["bad"], when="failed"), node("look", needs=["bad"], when="failed"),
                     node("no", "refuse", each=[1, 2, 3], args={"q": "{{item}}"}, needs=["bad"], when="failed"),
                     node("undo", "change", needs=["read"], when="failed")):
@@ -384,6 +384,65 @@ async def test_what_a_change_said_leaves_out_nothing_of_the_others(most):
         assert await shown(count, length) == await shown(count, length, show=False) != [], (count, length)
     if most == 2_000:  # next to nothing of each would be left, so a few are shown whole
         assert len(await shown(23, 3)) == 3
+
+
+@pytest.mark.parametrize("most", [2_000, 3_000, 4_000])
+async def test_not_only_the_names_of_files_are_left_of_many_short_errors(most):
+    async def wrong(call):
+        return ToolResult("failed", f"ERROR of {call.node_id}: " + "x" * call.args["q"], reason="exit 1")
+    world, kept = World(), []
+    world.add("said", fixed("row of it\n" * 200))
+    world.add("wrong", wrong)
+
+    def spill(text):
+        kept.append(f"/home/somebody/.cache/graph-exec/0123456789abcdef/{len(kept):016x}.txt")
+        return kept[-1]
+    for count in range(3, 28):
+        for length in range(80, 400, 40):
+            kept.clear()
+            result = await run_graph({"nodes": [
+                node("e", "said"), *(node(f"b{i}", "wrong", args={"q": length}) for i in range(count)),
+                node("t", args={"q": "{{e}}"}, needs=["b0"])]}, world, Limits(result_chars=most), spill=spill)
+            assert "ERROR of b" in result.text and len(result.text) <= most, (count, length)
+            assert all(path in result.text for path in result.spilled.values()), (count, length)
+
+
+@pytest.mark.parametrize("most, short, long", [(4_000, 20, 2_500), (4_000, 24, 2_200), (2_000, 5, 1_500)])
+async def test_a_long_error_leaves_out_none_of_the_short_ones(most, short, long):
+    """Only the long one is cut, so only that one has to have enough left."""
+    async def wrong(call):
+        return ToolResult("failed", call.args["q"], reason="exit 1")
+    world, kept = World(), []
+    world.add("said", fixed("row of it\n" * 200))
+    world.add("wrong", wrong)
+
+    def spill(text):
+        kept.append(text)
+        return f"/kept/{len(kept)}.txt"
+    result = await run_graph({"nodes": [
+        node("e", "said"), node("long", "wrong", args={"q": "THE LONG ONE " + "word " * (long // 5)}),
+        *(node(f"b{i}", "wrong", args={"q": f"ERROR {i}: " + "x" * (30 + i)}) for i in range(short)),
+        node("t", args={"q": "{{e}}"}, needs=["b0"])]}, world, Limits(result_chars=most), spill=spill)
+    assert all(f"ERROR {i}: " + "x" * (30 + i) in result.text for i in range(short))
+    assert "THE LONG ONE" in result.text and "more outputs do not fit" not in result.text
+    assert len(result.text) <= most and set(result.spilled) == {"long", "e"}
+
+
+async def test_the_first_line_leaves_room_for_an_error_however_long_the_names_are():
+    async def slow(call):
+        await asyncio.sleep(30)
+
+    async def wrong(call):
+        return ToolResult("failed", "THE ERROR", reason="exit 1")
+    world = World()
+    world.add("slow", slow)
+    world.add("wrong", wrong)
+    for made, cut in ((11, 20), (6, 25), (20, 11)):
+        bad = "b" * 32
+        nodes = [node(bad, "wrong"), *(node(f"d{i:02}".ljust(32, "x"), "change", show=False) for i in range(made)),
+                 *(node(f"s{i:02}".ljust(32, "x"), "slow", timeout_s=0.05, needs=[bad], when="always") for i in range(cut))]
+        result = await run_graph({"nodes": nodes}, world, Limits(result_chars=2_000))
+        assert "THE ERROR" in result.text and len(result.text) <= 2_000, (made, cut)
 
 
 async def test_what_a_change_said_keeps_a_little_room():

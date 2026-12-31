@@ -45,7 +45,9 @@ async def pids(folder: Path, count: int) -> list[int]:
 FAMILY = """
 import os, subprocess, sys, time
 folder = sys.argv[1]
-def note(name): open(f"{folder}/{name}.pid", "w").write(str(os.getpid()))
+def note(name):  # whole or not at all: it can be ended at any time
+    with open(f"{folder}/{name}", "w") as file: file.write(str(os.getpid()))
+    os.rename(f"{folder}/{name}", f"{folder}/{name}.pid")
 if len(sys.argv) == 2:
     subprocess.Popen([sys.executable, __file__, folder, "child"])
     subprocess.Popen([sys.executable, __file__, folder, "away"], start_new_session=True)
