@@ -138,7 +138,7 @@ folder in the session, and
 
 An `outcome` is `ok`, `failed`, `denied` (it never ran: a hook or the gate refused
 it, or a hook's change made its arguments unfit), `cancelled` (called off before
-it ran) or `unknown` (called off while it ran).
+it ran) or `unknown` (called off while it ran, or its result was lost on the way).
 
 ### Writing one
 
@@ -490,8 +490,8 @@ Nothing new in 6 steps. Try something else, or say what is missing and stop.
 ```
 
 The core writes the wrapper with the plugin's real name, and defuses the same
-mark in notes, in tool results and in the user's messages, so none of them can fake
-or close one. That is a
+mark in notes, in tool results, in the user's messages and in what a server says of
+its tools, so none of them can fake or close one. That is a
 label, not a wall: a model can still believe what a note says. A hook that puts
 the output of a test or a page into a note lifts it to a place the model trusts
 more, and should quote as little as it can.
@@ -692,8 +692,9 @@ looking at. A changed reply is sent without the provider's own form of it: that
 still says what the edit took out. Signed reasoning goes with it.
 
 The core checks an edit as a whole, whoever made it. It must use known entries,
-keep each call next to its results, and leave the user's words alone: they can
-be dropped, not rewritten, and the current task cannot be dropped. A summary is
+keep each call next to its results, and leave a person's words alone, the user's and
+an approver's: they can be dropped, not rewritten, and the current task cannot be
+dropped. A summary is
 sent [as a note](#notes), so it is labelled as one and not as the user's words.
 **An edit that fails is refused with the reason, and the previous view stays.**
 If the provider refuses the first request after an edit, the edit is undone and
@@ -710,7 +711,7 @@ broken many of them itself ([arXiv 2612.25352][frames]). So:
   and written to the log. At the start of the next turn they are compared: only
   if the profile, a plugin or a tool server's answer is different does the log
   say so, and the cache is rebuilt once. Tools are sorted by name. The tools of
-  a server that does not answer stay as they were.
+  a server that does not answer stay as they were, for the same credential.
 - What changes (notes, the memory packet) goes at the end, and once sent it
   stays as it was. For the memory packet this is an exception to its rule of
   being there for one run only: taking it out again would break the prefix at
@@ -753,11 +754,20 @@ is open. It runs nothing again:
 | `started` | it was running; whether it took effect is not known. Look before repeating it. For a tool that dispatched others: how each of those ended | `unknown` |
 | `ended` | how it ended, and that its result is lost | the same again, for the hooks without a line of their own for this call |
 
-Then it tells the hooks what they have missed ([the promise](#reserving)).
+Then it tells the hooks what they have missed ([the promise](#reserving)). A rotation
+does the same before it starts the new log: a reservation in a conversation that
+nobody goes on with would never be given back. It takes 15 seconds at most, and a log
+that cannot be read or worked on is rotated without it. **Hooks that hang can use
+those seconds up, and one that comes after them is then never told.** So a hook that
+gives something back should come early: `order` in the profile says when. A message
+that comes meanwhile waits, and is the first of the new session.
 
-**Once a call has started, nothing says that it did not run**, whatever goes wrong
-after it. If its result is lost on the way, its outcome is `unknown`, and a hook
-does not give a reservation back.
+**Once a call has started, no outcome says that it did not run**, whatever goes wrong
+after it. If its result is lost on the way, also between an MCP server and the
+gateway, its outcome is `unknown`, and a hook does not give a reservation back. When
+the gateway knows that an MCP server never had the call, because it could not be
+reached or refused the sign-in, the model reads that it was not run. The outcome is
+`failed` then, and the reservation stays too.
 
 A process that dies while it writes can leave half a line at the end. That line
 is dropped: nothing it says has taken effect. A line that cannot be written, on a
@@ -852,12 +862,26 @@ has the exact one, and the error message on the run record starts with it.
 | `context_full`, `model_error` | the provider did not take the request, or failed | the same |
 | `in_use`, `taken_over`, `closed`, `log_changed` | see [one writer](#one-writer-at-a-time) | the same |
 | `log_format`, `log_unwritable`, `log_full` | another version of MiraGen wrote the log; the disk is full; the log has reached its [limit](#limits) | the same |
+| `no_tools` | the profile has tools, and none of them is there; the model is not asked, and the message is not in the log | the same |
 | `no_usage` | there is a budget, and the model part does not say what it spent | the same |
 | `cancelled` | run-cancel/v1 | `abandoned`, `cancelled` |
 
 A hook that stops a turn gives a word of its own, like `out_of_samples`. The words
 of the harness are reserved: a hook that says `budget` has failed, so nobody
 reading the log takes its decision for the harness's.
+
+**A turn starts only when the agent has its tools.** A model without them answers all
+the same, and that would pass for a success. The servers are asked at the same time,
+and each has 10 seconds to list its tools, an `optional` one 5. When there are none,
+the servers that failed are asked once more.
+
+**When only some are missing, the turn runs, and says so**: a note tells the model
+which servers it is without, so that it does not report "nothing new in your mail";
+and the run's `tools.listed` event names them, beside the tools the turn has. A server
+that does not answer keeps the tools it showed before, and its calls fail and say why.
+But only those that it showed the same credential: a turn with fewer rights is not
+shown what another one may do. They are kept in memory, so not over a restart, and not
+once the server has answered 401 or 403.
 
 **An answer stays an answer.** Once it is accepted, a cancellation comes too late:
 the turn ends as a success, and the hooks hear so.
@@ -874,7 +898,8 @@ message continues the conversation.
 
 A stopped turn hands its usage, tool calls and last text back with the error, and
 they are on the record of the failed run. So a run that was stopped for `budget`
-counts against `tokens_per_day` with what it spent.
+counts against `tokens_per_day` with what it spent. A request whose model the model
+part does not name is weighed as the profile's.
 
 Every call that has an `asked` line is on the run record exactly once, wherever the
 turn is cut off: the gateway records the calls it knows the end of, and the core
@@ -900,6 +925,9 @@ Outside the loop. A prompt rule is a request, not a limit.
   acts while it says "deny" is a hole of its own ([arXiv 2612.22175][guard]).
 - **A refusal is on the record.** A call that a hook denied never reaches the
   gateway, so the core puts it on the run record itself, as `not_run`.
+- **It has no web tools of its own.** An agent reaches the web through a server or a
+  plugin that its profile names. An agent whose profile names `WebSearch` or
+  `WebFetch` does not start.
 - **Commands get a clean environment**: a short allowlist plus the names in
   `env_passthrough`. That field refuses names that look like a secret
   (`…_TOKEN`), and cannot know the others: `DATABASE_URL` passes. This stops
