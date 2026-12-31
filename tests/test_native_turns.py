@@ -8,18 +8,22 @@ import asyncio
 import json
 import time
 import uuid
-from dataclasses import replace
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, SecretStr, field_validator
+from pydantic import (
+    AfterValidator, BaseModel, BeforeValidator, Field, PlainSerializer, SecretStr, field_validator,
+)
 
 import miragen.app as app_module
 from miragen.broker import get_broker
 from miragen.factory import register_approval_handler
 from miragen.harness.base import InstanceBusyError, TurnStopped
+from miragen.harness.gateway import GatewayConfigError
 from miragen.harness.native import loop
 from miragen.harness.native.api import (
     Answer, ContextFull, RequestRejected, ToolCall, Unavailable, View,
@@ -540,6 +544,113 @@ async def test_the_tool_gets_what_a_person_saw_however_long_they_took(agent, own
     assert (asked.tool_args, asked.tool_defaults) == ({"path": "/x"}, {"day": "monday"})
     assert (started["args"], started["defaults"]) == (asked.tool_args, asked.tool_defaults)
     assert got == [("/x", "monday")] and agent.sent()[-1] == "cleared" and result.tool_calls[0].ok
+
+
+TEAM: dict[str, list[str]] = {}
+
+
+@dataclass
+class Mail:
+    to: list[str]
+
+
+class Box(BaseModel):
+    mails: tuple[Mail, ...]
+
+
+BOX = Box(mails=(Mail(["ann"]),))
+
+
+@pytest.mark.parametrize("own", [False, True])
+async def test_a_value_the_tool_shares_cannot_change_while_a_person_thinks(agent, own):
+    """A default and a validator can give out a list that others have too."""
+    TEAM.update(ops=["ann"], cc=["bob"])
+    BOX.mails[0].to[:] = ["ann"]
+    got = []
+
+    def send(team: Annotated[Any, BeforeValidator(lambda v: TEAM[v] if v == "ops" else v)],
+             cc: Annotated[list[str], Field(default_factory=lambda: TEAM["cc"])],
+             box: Annotated[Box, Field(default_factory=lambda: BOX)]) -> str:
+        """Send."""
+        got.append((team, cc, box.mails[0].to))
+        return "sent"
+
+    def later(request):
+        TEAM["ops"].append("everyone")
+        TEAM["cc"].append("everyone")
+        BOX.mails[0].to.append("everyone")
+        return True
+    if own:
+        agent.tool(send)
+    else:
+        agent.tools = [send]
+    agent.over = {"approval_required": ["send"], "approval_mode": "strict"}
+    approver = Approver(later)
+    await agent.run(reply("", call("send", team="ops")), reply("done"))
+    [asked] = approver.asked
+    assert (asked.tool_args, asked.tool_defaults) == (
+        {"team": ["ann"]}, {"cc": ["bob"], "box": {"mails": [{"to": ["ann"]}]}})
+    assert got == [(["ann"], ["bob"], ["ann"])]
+
+
+UNSET = object()
+
+
+class Device:
+    def __init__(self, name: str):
+        self.name = name
+
+
+DEVICES = {"d1": Device("d1")}
+
+
+@pytest.mark.parametrize("own", [False, True])
+async def test_what_is_no_data_reaches_the_tool_as_the_same_object(agent, own):
+    got = []
+
+    def measure(device: Annotated[Any, BeforeValidator(lambda v: DEVICES.get(v, v)),
+                                  PlainSerializer(lambda d: d.name)], limit: Any = UNSET) -> str:
+        """Measure."""
+        got.extend([device, limit])
+        return "done"
+    if own:
+        agent.tool(measure)
+    else:
+        agent.tools = [measure]
+    await agent.run(reply("", call("measure", device="d1")), reply("ok"))
+    assert agent.sent()[-1] == "done" and got[0] is DEVICES["d1"] and got[1] is UNSET
+
+
+class Loop(BaseModel):
+    name: str = "loop"
+    me: Any = None
+
+
+ROUND = Loop()
+ROUND.me = ROUND
+
+
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("kind, default, why", [
+    (Loop, Field(default=ROUND), "ValueError"), (bytes, Field(default=b"\xff"), "UnicodeDecodeError"),
+    (Iterable[str], Field(default_factory=lambda: iter(["ann"])), "read only once"),
+    (list, Field(default_factory=lambda: 1 / 0), None), (str, Field(), None),
+    (Iterable[str], Field(default=("ann", "bob")), None)])
+@pytest.mark.filterwarnings("ignore::pydantic.json_schema.PydanticJsonSchemaWarning")
+def test_a_tool_whose_default_nobody_can_be_shown_is_refused(agent, own, kind, default, why):
+    """One that fails to be made says nothing: it may work when the tool is called."""
+    def send(text: str, more: kind = default) -> str:
+        """Send."""
+    send.__annotations__["more"] = kind
+    if own:
+        agent.tool(send)
+    else:
+        agent.tools = [send]
+    if why is None:
+        assert agent.harness
+    else:
+        with pytest.raises(GatewayConfigError, match=f"tool 'send' has a default .*{why}"):
+            agent.harness
 
 
 async def test_the_queue_shows_what_a_call_leaves_out_and_only_then(agent):

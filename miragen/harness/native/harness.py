@@ -24,7 +24,7 @@ from miragen.harness.base import (
 from miragen.harness.gateway import ToolGateway, TurnLog
 from miragen.harness.native import log as logs
 from miragen.harness.native import parts
-from miragen.harness.native.calls import serve
+from miragen.harness.native.calls import check_defaults, serve
 from miragen.harness.native.clock import Limits
 from miragen.harness.native.log import Log, Stopped, Story
 from miragen.harness.native.loop import ENDING_S, Turn
@@ -91,6 +91,7 @@ class NativeHarness:
         self.parts = parts.load(profile, profile_dir or Path.cwd())
         for tool in self.parts.tools.values():
             gateway._add_local(tool.name, serve(tool), runtime=True)
+        check_defaults(gateway)
         if open_tools := parts.ungated(profile, self.parts):
             logger.warning("no approval_required rule matches these tools of plugins: %s",
                            ", ".join(open_tools))

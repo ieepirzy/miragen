@@ -490,7 +490,11 @@ not in it, so a rule can tell "left out" from "given". What the tool will use fo
 is in the event's `defaults`, so a guard on `delete(path, recursive=True)` sees that
 `recursive` is on, and so does the person who approves. **What was judged is what the
 tool gets**, the same object: a default such as a new id or the time is made once,
-when the call is read, and not again when a person approves it an hour later. For a
+when the call is read, and not again when a person approves it an hour later. **So a
+default that is made anew for each call, a generated password for example, is shown,
+logged and given to the hooks like any other**; give it the type `SecretStr` to have
+it masked. A tool with a default that cannot be shown, such as bytes that are not
+text or an iterator, is refused when the agent starts. For a
 tool of an MCP server the core cannot do any of this: only the server knows how it
 reads what it is sent.
 
