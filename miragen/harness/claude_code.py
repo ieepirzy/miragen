@@ -1040,8 +1040,12 @@ class ClaudeCodeHarness(MiraRunEnv):
         """Remove what an earlier process of this session left to run before
         each command. SessionStart hooks may add variables of their own there,
         and Claude Code runs those files after ours, also when the session is
-        resumed: a command could leave one for the next run. The hooks run
-        again at each start."""
+        resumed: a command could leave one for the next run. Hooks that run on
+        a resume write theirs again; one with the matcher `startup` does not.
+
+        This keeps the platform's values from being replaced by accident or by
+        a file left behind. It is not a lock: an agent with a persistent home
+        can still influence its own later runs (docs/design/harnesses.md)."""
         root = self.settings.claude_home / "session-env"
         try:
             # From the state file, which a session can rewrite: never a path.

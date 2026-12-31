@@ -23,7 +23,7 @@ from miragen.edf_v1alpha2 import (
 VECTORS_FILE = Path(__file__).parent / "contracts" / "edf-v1alpha2-vectors.json"
 # The same constant is in MiraRun's tests/unit/test_edf_v1alpha2.py. Change the
 # file in both repositories; a valid document keeps its hash.
-VECTORS_SHA256 = "3fe6161734acd8f7c7cae41d815f9f74cbd3d79747416bf77e9f2719c4243d57"
+VECTORS_SHA256 = "efb7182872a4353f5295aeffa363b39c0960e6622361d9fe08db6ca958765cf3"
 VECTORS = json.loads(VECTORS_FILE.read_text(encoding="utf-8"))
 SMALLEST = VECTORS["valid"][0]["document"]
 
@@ -108,17 +108,24 @@ def test_an_ordinary_value(value: str) -> None:
 
 def test_the_limits() -> None:
     limits = VECTORS["limits"]
-    count, size, total = limits["variables"], limits["value_bytes"], limits["total_bytes"]
+    count, size = limits["variables"], limits["value_bytes"]
     validate_environment(_with({f"V{i}": "" for i in range(count)}))
     assert _errors(_with({f"V{i}": "" for i in range(count + 1)}))[0]["loc"] == "spec.variables"
     # Bytes, not characters: "\xe4" is two.
     validate_environment(_with({"A": "\xe4" * (size // 2)}))
     assert _errors(_with({"A": "\xe4" * (size // 2) + "a"}))[0]["loc"] == "spec.variables.A"
-    # Names count too.
-    each = size - 2
-    full = {f"V{i}": "a" * each for i in range(total // size)}
-    validate_environment(_with(full))
-    assert _errors(_with({**full, "A": ""}))[0]["loc"] == "spec.variables"
+
+
+@pytest.mark.parametrize("case", VECTORS["written"], ids=lambda case: case["name"])
+def test_the_size_is_counted_as_written_for_a_shell(case) -> None:
+    variables = {name: text * times for name, text, times in case["variables"]}
+    written = "".join(edf_v1alpha2.shell_line(*variable) for variable in variables.items())
+    assert len(written.encode()) == case["bytes"]
+    assert (case["bytes"] <= VECTORS["limits"]["total_bytes"]) is case["fits"]
+    if case["fits"]:
+        validate_environment(_with(variables))
+    else:
+        assert [error["loc"] for error in _errors(_with(variables))] == ["spec.variables"]
 
 
 def test_every_wrong_variable_is_reported_at_once() -> None:

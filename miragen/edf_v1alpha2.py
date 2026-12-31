@@ -39,7 +39,9 @@ RESOLVER_VERSION = "v1alpha2/1"
 
 MAX_VARIABLES = 64
 MAX_VALUE_BYTES = 4 * 1024
-MAX_TOTAL_BYTES = 32 * 1024  # names and values, in UTF-8
+# All variables as shell_line writes them. Claude Code puts them and the agent's
+# command into one argument, and Linux takes 128 KiB there.
+MAX_TOTAL_BYTES = 32 * 1024
 
 # Names a variable may not have. Not the main protection (variables reach only
 # the setup script and the agent's own shell commands), a second one: those
@@ -59,7 +61,17 @@ REFUSED_NAME_PATTERN = (
     r"|.*_PROXY"
     # whose certificates are trusted, and the file TLS keys are written to
     r"|.*_(?:CA_BUNDLE|CA_CERTS?|CA_FILE|CAFILE|CAINFO)|NPM_CONFIG_CA|PIP_CERT|DENO_CERT"
+    r"|(?:.*_)?CACERTS?|.*_(?:CA_PATH|CAPATH|CA_DIR)|DENO_TLS_.*"
     r"|GNUTLS_.*|P11_.*|SSLKEYLOGFILE"
+    # a certificate or integrity check turned off, for any tool
+    r"|.*(?:INSECURE|TRUSTED_HOST|REJECT_UNAUTHORIZED|STRICT_SSL|SKIP_(?:SSL_|TLS_)?VERIFY|NO_VERIFY"
+    r"|(?:SSL|TLS|HTTPS|CERT|CERTIFICATE)_?VERIF(?:Y|ICATION)"
+    r"|VERIFY_?(?:SSL|TLS|HTTPS|CERT|PEER|HOST)).*"
+    r"|POETRY_CERTIFICATES_.*|GOFLAGS|GOENV|GOSUMDB|GONOSUMDB|GONOSUMCHECK"
+    # a settings file that can turn the check off, or holds logins
+    r"|WGETRC|SYSTEM_WGETRC|NETRC|GNUPGHOME|PIP_CONFIG_FILE|UV_CONFIG_FILE|YARN_RC_FILENAME"
+    r"|BUNDLE_CONFIG|CONDARC|HGRCPATH"
+    r"|NPM_CONFIG_(?:USERCONFIG|GLOBALCONFIG|NODE_OPTIONS|SCRIPT_SHELL|GIT)"
     # how glibc finds hosts and its own files
     r"|HOSTALIASES|LOCALDOMAIN|RES_OPTIONS|RESOLV_HOST_CONF|NIS_PATH"
     r"|LOCPATH|NLSPATH|GETCONF_DIR|TZDIR"
@@ -71,6 +83,8 @@ REFUSED_NAME_PATTERN = (
     # bash: changes how every command runs
     r"|CDPATH|EXECIGNORE|FUNCNEST|GLOBIGNORE|GLOBSORT|INPUTRC|POSIXLY_CORRECT|TMOUT"
     r"|JAVA_TOOL_OPTIONS|JDK_JAVA_OPTIONS"
+    # code that an interpreter loads at start, like NODE_OPTIONS
+    r"|BUN_OPTIONS|NODE_REPL_EXTERNAL_MODULE|PHPRC|PHP_INI_SCAN_DIR|LUA_INIT.*|DOTNET_STARTUP_HOOKS"
     # programs that git and gh start, with the platform's credential at hand,
     # and what those start
     r"|PAGER|MANPAGER|EDITOR|VISUAL|BROWSER|LV|LESS|LESSOPEN|LESSCLOSE|LESSKEY.*)$"
@@ -78,6 +92,10 @@ REFUSED_NAME_PATTERN = (
 # Allowed on purpose: where packages come from (PIP_INDEX_URL, UV_INDEX_URL,
 # NPM_CONFIG_REGISTRY, GOPROXY). Another source is a real need, and the network
 # level is what limits it.
+# Also allowed: GOPRIVATE, which skips Go's checksum database, but only for the
+# modules it names, and private ones need it; MAVEN_OPTS, GRADLE_OPTS and
+# JAVA_OPTS, which set memory (a flag in them can still turn a check off); LANG
+# and LC_*.
 # The same check the spoke has for a pod's variables.
 CREDENTIAL_NAME_PATTERN = r"(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|CREDENTIAL)"
 
@@ -210,6 +228,12 @@ def _value_problem(value: Any) -> str | None:
     return None
 
 
+def shell_line(name: str, value: str) -> str:
+    """The line that sets a variable in a shell. Inside single quotes the shell
+    takes everything as it is, newlines too; a ' takes four characters."""
+    return f"export {name}='" + value.replace("'", "'\\''") + "'\n"
+
+
 def _variable_problems(variables: dict[Any, Any]) -> list[tuple[str, str]]:
     """(name as shown, why) for each variable that is refused; "" for the
     whole set. Never a value."""
@@ -221,9 +245,9 @@ def _variable_problems(variables: dict[Any, Any]) -> list[tuple[str, str]]:
         if (problem := _name_problem(name) or _value_problem(value)) is not None
     ]
     if not problems:
-        size = sum(len(name) + len(value.encode("utf-8")) for name, value in variables.items())
+        size = sum(len(shell_line(*variable).encode("utf-8")) for variable in variables.items())
         if size > MAX_TOTAL_BYTES:
-            problems.append(("", f"names and values together are larger than {MAX_TOTAL_BYTES} bytes"))
+            problems.append(("", f"larger than {MAX_TOTAL_BYTES} bytes together, as written for a shell"))
     return problems
 
 
@@ -304,5 +328,6 @@ __all__ = [
     "canonical_environment",
     "canonical_json",
     "environment_sha256",
+    "shell_line",
     "validate_environment",
 ]

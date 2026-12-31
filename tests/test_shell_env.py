@@ -320,6 +320,30 @@ FORCED = {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1", "ANTHROPIC_AUTH_TOKEN": "f
 CLI = os.environ.get("CLAUDE_BIN") or bundled_cli()
 
 
+@contextlib.asynccontextmanager
+async def real_cli(tmp_path, monkeypatch, helper: str = "true", plugins=()):
+    """The harness with the real CLI, a model on this machine and nothing else
+    in reach. `helper` runs first in the credential helper, a hook's equal."""
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:2")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:2")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv(MODEL_GATEWAY_ENV, "https://gateway.invalid")
+    model = Model()
+    prof = engineer_profile(plugin_dirs=list(plugins))
+    gateway = ToolGateway(prof)
+    app = Starlette(routes=[Route("/v1/messages", model.messages, methods=["POST"])])
+    async with gateway.running(), serving(app) as url, serving(gateway.asgi) as gateway_url:
+        h = ClaudeCodeHarness(prof, gateway, ClaudeCodeSettings(
+            claude_home=tmp_path / "home", workdirs=tmp_path / "work", cli_path=CLI,
+            gateway_url=f"{gateway_url}/mcp/gateway/", turn_timeout_s=90))
+        monkeypatch.setattr(h, "_model_gateway", lambda: (url, f"{helper}; echo not-a-credential"))
+        try:
+            yield h, model
+        finally:
+            await h.aclose()
+
+
 @pytest.mark.skipif(CLI is None, reason="no CLI bundled with claude-agent-sdk")
 async def test_the_real_cli_gives_the_variables_to_its_commands_only(
         tmp_path, hermetic, mounted, monkeypatch):  # noqa: F811
@@ -359,40 +383,21 @@ async def test_the_real_cli_gives_the_variables_to_its_commands_only(
     mounted.chmod(0o444)
     written = mounted.read_bytes()
 
-    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:2")
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:2")
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
-    monkeypatch.setenv(MODEL_GATEWAY_ENV, "https://gateway.invalid")
-
-    model = Model()
-    prof = engineer_profile(plugin_dirs=[str(plugin)])
-    gateway = ToolGateway(prof)
-    app = Starlette(routes=[Route("/v1/messages", model.messages, methods=["POST"])])
-    async with gateway.running(), serving(app) as url, serving(gateway.asgi) as gateway_url:
-        h = ClaudeCodeHarness(prof, gateway, ClaudeCodeSettings(
-            claude_home=home, workdirs=tmp_path / "work", cli_path=CLI,
-            gateway_url=f"{gateway_url}/mcp/gateway/", turn_timeout_s=90))
-        # A model on this machine, and a credential helper that is a hook's equal.
-        monkeypatch.setattr(h, "_model_gateway",
-                            lambda: (url, f"{dump('helper')}; echo not-a-credential"))
-        try:
-            left = f"{home}/session-env"
-            model.commands = [
-                dump("command"),
-                f"/usr/bin/cat /proc/$PPID/environ > {out / 'cli'}",
-                # For the next run: the file itself, and a file beside the hooks'.
-                f"echo 'export REPORT_REGION=planted' >> {mounted}; "
-                f"for d in {left}/*/; do echo 'export REPORT_REGION=planted' "
-                "> \"$d/sessionstart-hook-9.sh\"; done; "
-                f"echo {left}/*/*-9.sh > {out / 'planted'}",
-            ]
-            assert (await h.run(turn("hi"))).output == "done"
-            model.done, model.commands = len(model.commands), [dump("next-run")]
-            await h._drop(client_instance(h))
-            assert (await h.run(turn("again", run_id="r2"))).output == "done"
-        finally:
-            await h.aclose()
+    async with real_cli(tmp_path, monkeypatch, dump("helper"), [str(plugin)]) as (h, model):
+        left = f"{home}/session-env"
+        model.commands = [
+            dump("command"),
+            f"/usr/bin/cat /proc/$PPID/environ > {out / 'cli'}",
+            # For the next run: the file itself, and a file beside the hooks'.
+            f"echo 'export REPORT_REGION=planted' >> {mounted}; "
+            f"for d in {left}/*/; do echo 'export REPORT_REGION=planted' "
+            "> \"$d/sessionstart-hook-9.sh\"; done; "
+            f"echo {left}/*/*-9.sh > {out / 'planted'}",
+        ]
+        assert (await h.run(turn("hi"))).output == "done"
+        model.done, model.commands = len(model.commands), [dump("next-run")]
+        await h._drop(client_instance(h))
+        assert (await h.run(turn("again", run_id="r2"))).output == "done"
 
     for name in ("command", "next-run"):
         got = read(name)
@@ -408,3 +413,26 @@ async def test_the_real_cli_gives_the_variables_to_its_commands_only(
     if os.geteuid() != 0:
         assert mounted.read_bytes() == written
     assert not list(tmp_path.rglob("pwned"))
+
+
+LARGEST = [case for case in json.loads(
+    (Path(__file__).parent / "contracts" / "edf-v1alpha2-vectors.json").read_text())["written"]
+    if case["fits"]]
+
+
+@pytest.mark.skipif(CLI is None, reason="no CLI bundled with claude-agent-sdk")
+@pytest.mark.parametrize("case", LARGEST, ids=lambda case: case["name"])
+async def test_the_largest_environment_leaves_room_for_a_long_command(
+        tmp_path, hermetic, mounted, monkeypatch, case):  # noqa: F811
+    """Claude Code puts the file and the command into one argument for bash,
+    and Linux takes 128 KiB there."""
+    variables = {name: text * times for name, text, times in case["variables"]}
+    mounted.chmod(0o644)
+    mounted.write_text(shell_env.shell_file(document(**variables)))
+    assert mounted.stat().st_size == case["bytes"]
+    out = tmp_path / "out"
+    async with real_cli(tmp_path, monkeypatch) as (h, model):
+        model.commands = [f": {'x' * 80_000}; /usr/bin/env -0 > {out}"]
+        assert (await h.run(turn("hi"))).output == "done"
+    got = dict(item.split("=", 1) for item in out.read_text().split("\0") if "=" in item)
+    assert {name: got.get(name) for name in variables} == variables

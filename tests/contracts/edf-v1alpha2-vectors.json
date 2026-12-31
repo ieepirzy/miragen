@@ -1,6 +1,6 @@
 {
-  "about": "Vectors of mirarun.io/v1alpha2 (ADR-066). The same file, byte for byte, is in ieepirzy/miragen (tests/contracts/edf-v1alpha2-vectors.json) and ieepirzy/mirarun (docs/contracts/edf/v1alpha2.vectors.json). The hash of a valid document never changes: a changed one needs a new apiVersion. 'at' is where the error is reported. A name or a value is tried as one variable. The credentials are made up, and in parts so that no scanner takes them for real ones: join the parts. 'patterns_sha256' is made from the patterns by the tests of both repositories.",
-  "patterns_sha256": "7c6671e3202175fd01bbbc6b8bc384d87ae4c2706cccff387d249c7aecd85851",
+  "about": "Vectors of mirarun.io/v1alpha2 (ADR-066). The same file, byte for byte, is in ieepirzy/miragen (tests/contracts/edf-v1alpha2-vectors.json) and ieepirzy/mirarun (docs/contracts/edf/v1alpha2.vectors.json). The hash of a valid document never changes: a changed one needs a new apiVersion. 'at' is where the error is reported. A name or a value is tried as one variable. The credentials are made up, and in parts so that no scanner takes them for real ones: join the parts. 'patterns_sha256' is made from the patterns by the tests of both repositories. 'written' is about the size of all variables as they are written for a shell; a variable there is its name, a text and how often the text is repeated.",
+  "patterns_sha256": "283236745a72bbc2e49d98fc01166571e323f0c67bf9fcb5424a6c7a5297f1e4",
   "limits": {
     "variables": 64,
     "value_bytes": 4096,
@@ -612,7 +612,57 @@
       "LESS",
       "LESSOPEN",
       "LESSCLOSE",
-      "LESSKEYIN"
+      "LESSKEYIN",
+      "PIP_TRUSTED_HOST",
+      "UV_INSECURE_HOST",
+      "GOINSECURE",
+      "CARGO_INSECURE_X",
+      "NPM_CONFIG_REJECT_UNAUTHORIZED",
+      "NPM_CONFIG_STRICT_SSL",
+      "X_SKIP_VERIFY",
+      "X_SKIP_TLS_VERIFY",
+      "VAULT_SKIP_SSL_VERIFY",
+      "X_NO_VERIFY",
+      "PGX_SSL_VERIFY",
+      "HTTPSVERIFY",
+      "X_CERT_VERIFICATION",
+      "VERIFY_SSL",
+      "X_VERIFYPEER",
+      "X_VERIFY_HOST",
+      "POETRY_CERTIFICATES_X_CERT",
+      "GOFLAGS",
+      "GOENV",
+      "GOSUMDB",
+      "GONOSUMDB",
+      "GONOSUMCHECK",
+      "CACERT",
+      "X_CACERTS",
+      "X_CA_PATH",
+      "X_CAPATH",
+      "X_CA_DIR",
+      "DENO_TLS_CA_STORE",
+      "WGETRC",
+      "SYSTEM_WGETRC",
+      "NETRC",
+      "GNUPGHOME",
+      "PIP_CONFIG_FILE",
+      "UV_CONFIG_FILE",
+      "YARN_RC_FILENAME",
+      "BUNDLE_CONFIG",
+      "CONDARC",
+      "HGRCPATH",
+      "NPM_CONFIG_USERCONFIG",
+      "NPM_CONFIG_GLOBALCONFIG",
+      "NPM_CONFIG_NODE_OPTIONS",
+      "NPM_CONFIG_SCRIPT_SHELL",
+      "NPM_CONFIG_GIT",
+      "BUN_OPTIONS",
+      "NODE_REPL_EXTERNAL_MODULE",
+      "PHPRC",
+      "PHP_INI_SCAN_DIR",
+      "LUA_INIT",
+      "LUA_INIT_5_4",
+      "DOTNET_STARTUP_HOOKS"
     ],
     "allowed": [
       "REPORT_REGION",
@@ -664,7 +714,16 @@
       "LESSONS",
       "LESSONS_URL",
       "BROWSERS",
-      "LEVEL"
+      "LEVEL",
+      "GOPRIVATE",
+      "CARGO_HOME",
+      "PGSSLMODE",
+      "MAVEN_OPTS",
+      "GRADLE_OPTS",
+      "JAVA_OPTS",
+      "ALLOWED_HOSTS",
+      "VERIFY_EMAILS",
+      "NPM_CONFIG_LOGLEVEL"
     ],
     "not_repeated": [
       [
@@ -909,5 +968,299 @@
       "SG.1.2",
       "SG.Helsinki.Tampere"
     ]
-  }
+  },
+  "written": [
+    {
+      "name": "quotes, at the limit",
+      "variables": [
+        [
+          "Q1",
+          "'",
+          1020
+        ],
+        [
+          "Q2",
+          "'",
+          1020
+        ],
+        [
+          "Q3",
+          "'",
+          1020
+        ],
+        [
+          "Q4",
+          "'",
+          1020
+        ],
+        [
+          "Q5",
+          "'",
+          1020
+        ],
+        [
+          "Q6",
+          "'",
+          1020
+        ],
+        [
+          "Q7",
+          "'",
+          1020
+        ],
+        [
+          "Q8",
+          "'",
+          1020
+        ],
+        [
+          "Q9",
+          "a",
+          11
+        ]
+      ],
+      "bytes": 32768,
+      "fits": true
+    },
+    {
+      "name": "quotes, one byte over",
+      "variables": [
+        [
+          "Q1",
+          "'",
+          1020
+        ],
+        [
+          "Q2",
+          "'",
+          1020
+        ],
+        [
+          "Q3",
+          "'",
+          1020
+        ],
+        [
+          "Q4",
+          "'",
+          1020
+        ],
+        [
+          "Q5",
+          "'",
+          1020
+        ],
+        [
+          "Q6",
+          "'",
+          1020
+        ],
+        [
+          "Q7",
+          "'",
+          1020
+        ],
+        [
+          "Q8",
+          "'",
+          1020
+        ],
+        [
+          "Q9",
+          "a",
+          12
+        ]
+      ],
+      "bytes": 32769,
+      "fits": false
+    },
+    {
+      "name": "letters, at the limit",
+      "variables": [
+        [
+          "P1",
+          "a",
+          4096
+        ],
+        [
+          "P2",
+          "a",
+          4096
+        ],
+        [
+          "P3",
+          "a",
+          4096
+        ],
+        [
+          "P4",
+          "a",
+          4096
+        ],
+        [
+          "P5",
+          "a",
+          4096
+        ],
+        [
+          "P6",
+          "a",
+          4096
+        ],
+        [
+          "P7",
+          "a",
+          4096
+        ],
+        [
+          "P8",
+          "a",
+          3992
+        ]
+      ],
+      "bytes": 32768,
+      "fits": true
+    },
+    {
+      "name": "letters, one byte over",
+      "variables": [
+        [
+          "P1",
+          "a",
+          4096
+        ],
+        [
+          "P2",
+          "a",
+          4096
+        ],
+        [
+          "P3",
+          "a",
+          4096
+        ],
+        [
+          "P4",
+          "a",
+          4096
+        ],
+        [
+          "P5",
+          "a",
+          4096
+        ],
+        [
+          "P6",
+          "a",
+          4096
+        ],
+        [
+          "P7",
+          "a",
+          4096
+        ],
+        [
+          "P8",
+          "a",
+          3993
+        ]
+      ],
+      "bytes": 32769,
+      "fits": false
+    },
+    {
+      "name": "two-byte letters, at the limit",
+      "variables": [
+        [
+          "P1",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P2",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P3",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P4",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P5",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P6",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P7",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P8",
+          "\u00e4",
+          1996
+        ]
+      ],
+      "bytes": 32768,
+      "fits": true
+    },
+    {
+      "name": "two-byte letters, over",
+      "variables": [
+        [
+          "P1",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P2",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P3",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P4",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P5",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P6",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P7",
+          "\u00e4",
+          2048
+        ],
+        [
+          "P8",
+          "\u00e4",
+          1997
+        ]
+      ],
+      "bytes": 32770,
+      "fits": false
+    }
+  ]
 }
