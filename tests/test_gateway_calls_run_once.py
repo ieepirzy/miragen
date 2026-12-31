@@ -37,14 +37,14 @@ def events(message: dict) -> bytes:
 class Post(Loopback):
     """It has a sign-in, and counts how often it was told to run its tool."""
 
-    def __init__(self, capability=None, **over):
+    def __init__(self, capability=None, token="", **over):
         self.origo, self.ran = FakeOrigo(), 0
         # method: what it answers before it runs, and to which token (None: to any)
         self.refuses: dict[str, tuple[bytes, str | None]] = {}
         super().__init__(
             capability if capability is not None else {"oauth": {
                 "client_id": "m", "client_secret_env": "S", "redirect_uri": REDIRECT}},
-            env={"S": "s3cret", "T": "tok\n"},
+            env={"S": "s3cret", "T": "tok\n", "X": token},
             oauth_transport=httpx.MockTransport(self.origo.handler), **over)
         self.answers["tools/call"] = DONE
         self.instead["delete"] = status(200)
@@ -72,6 +72,8 @@ class Post(Loopback):
         return text(result), record.ok, record.outcome
 
 
+# The client can't pass on its answer to the server's question, and gives up.
+BREAKS_OFF = events({"jsonrpc": "2.0", "id": "q", "method": "ping"})
 NOT_KNOWN = "It is not known whether 'far_read' ran: "
 
 
@@ -80,10 +82,12 @@ NOT_KNOWN = "It is not known whether 'far_read' ran: "
     (PASSED_ON, "the server answered HTTP 401"),
     (status(502), "the server answered HTTP 502"),
     (status(403), "the server answered HTTP 403"),
+    (status(403, 'WWW-Authenticate: Bearer error="insufficient_scope"\r\n'),
+     "the server answered HTTP 403"),
     (status(404), "Session terminated"),
-    # The client can't pass on its answer to the server's question, and gives up.
-    (events({"jsonrpc": "2.0", "id": "q", "method": "ping"}), "Connection closed"),
-], ids=["it hangs up", "a 401 that it passes on", "502", "403", "404", "a session that breaks off"])
+    (BREAKS_OFF, "Connection closed"),
+], ids=["it hangs up", "a 401 that it passes on", "502", "403", "403 with a header", "404",
+        "a session that breaks off"])
 @pytest.mark.parametrize("signs_in", [True, False])
 async def test_a_call_that_may_have_run_is_not_repeated(after_it_ran, why, signs_in):
     async with Post(None if signs_in else {}) as far:
@@ -120,6 +124,19 @@ async def test_a_token_that_the_server_repeats_is_not_passed_on(method, capabili
         far.answers[method] = {"code": -32000, "message": f"what is {token}?"}
         said, _, _ = await far.call()
         assert said.endswith("its server answered with an error: what is [the token]?")
+
+
+@pytest.mark.parametrize(("token", "says"), [
+    ("", "its server answered with an error: closed on Sundays"),
+    ("closed", "its server answered with an error: [the token] on Sundays")])
+async def test_only_a_token_is_replaced_and_only_in_the_servers_words(token, says):
+    async with Post({"bearer_token_env": "X"}, token=token) as far:
+        far.answers["initialize"] = {"code": -32000, "message": "closed on Sundays"}
+        assert (await far.call())[0].endswith(says)
+    async with Post({"bearer_token_env": "X"}, token=token) as far:
+        far.instead.update({"tools/call": BREAKS_OFF, "post": status(500)})
+        said, ok, outcome = await far.call()
+        assert "Connection closed" in said and (ok, outcome) == (False, "unknown")
 
 
 @pytest.mark.parametrize("lists", [HANGS_UP, status(500), None])
