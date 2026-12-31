@@ -124,6 +124,12 @@ class FakeKubernetes:
                     obj.setdefault("status", {})["observedGeneration"] = generation
             return httpx.Response(200, json=obj)
         if request.method == "DELETE":
+            # With a body the API server reads no query parameters.
+            options = json.loads(request.content)
+            assert options["propagationPolicy"] == "Background"
+            uid = (options.get("preconditions") or {}).get("uid")
+            if uid is not None and name in store and uid != store[name]["metadata"]["uid"]:
+                return httpx.Response(409, json={"reason": "Conflict"})
             gone = store.pop(name, None)
             if kind == "jobs" and gone is not None:
                 for pod_name, pod in list(self.objects["pods"].items()):
@@ -145,7 +151,7 @@ class FakeKubernetes:
         template = owner["spec"]["template"]["metadata"]
         self.objects["pods"][name] = {
             "metadata": {"name": name, "uid": uid,
-                         "labels": {"miragen.io/workload": workload},
+                         "labels": dict(template["labels"]),
                          # As they are now: a later change is for the next pod.
                          "annotations": dict(template["annotations"]),
                          "ownerReferences": [{"kind": owner["kind"], "name": workload,
@@ -249,6 +255,51 @@ def test_a_new_generation_replaces_the_job():
     driver.apply(_workload(generation=2, profile_yaml="name: analyst2\n"))
     job = fake.objects["jobs"]["mw-" + "1" * 32]
     assert job["metadata"]["annotations"][GENERATION_ANNOTATION] == "2"
+
+
+@pytest.mark.parametrize("workload_class", ["ephemeral", "persistent"])
+def test_only_the_unit_that_was_looked_at_is_deleted(workload_class):
+    fake = FakeKubernetes()
+    driver = _driver(fake)
+    workload = _workload(workload_class=workload_class)
+    driver.apply(workload)
+    found = driver.look(NS, workload.name, workload_class)
+    units = fake.objects["jobs" if workload_class == "ephemeral" else "statefulsets"]
+    (unit,) = units.values()
+    unit["metadata"]["uid"] = "came since"
+    with pytest.raises(SpawnOperationFailed, match="409"):
+        driver.delete(NS, workload.name, workload_class, found=found, volumes=True)
+    assert units and fake.objects["configmaps"]
+    driver.delete(NS, workload.name, workload_class, volumes=True,
+                  found=driver.look(NS, workload.name, workload_class))
+    assert not units and not fake.objects["configmaps"]
+
+
+def test_an_agents_volume_is_only_deleted_when_that_is_asked_for():
+    fake = FakeKubernetes()
+    driver, workload = _driver(fake), _workload(workload_class="persistent")
+    driver.apply(workload)
+    volumes = fake.objects["persistentvolumeclaims"]
+    volumes[f"state-{workload.name}-0"] = {"metadata": {"name": f"state-{workload.name}-0"}}
+    driver.delete(NS, workload.name, "persistent")
+    assert volumes and not fake.objects["statefulsets"]
+    driver.delete(NS, workload.name, "persistent", volumes=True)
+    assert not volumes
+
+
+@pytest.mark.parametrize("there_before", [True, False])
+def test_a_job_that_came_after_the_look_is_not_replaced(there_before):
+    fake = FakeKubernetes()
+    driver, workload = _driver(fake), _workload()
+    if there_before:
+        driver.apply(workload)
+    found = driver.look(NS, workload.name, "ephemeral")
+    fake.objects["jobs"].clear()
+    driver.apply(workload)
+    jobs = dict(fake.objects["jobs"])
+    with pytest.raises(SpawnOperationFailed, match="409"):
+        driver.apply(_workload(generation=2), found)
+    assert fake.objects["jobs"] == jobs
 
 
 def test_ephemeral_not_running_is_deleted():

@@ -176,12 +176,45 @@ class WorkloadStatus:
 
 
 @dataclass(frozen=True)
+class Found:
+    """What the cluster has under a workload's name, whoever owns it. A pod
+    stays in the list while it shuts down, and for as long as its node does
+    not answer."""
+
+    kind: str
+    name: str
+    unit: dict | None = None     # the Job or StatefulSet
+    profile: dict | None = None  # the profile's ConfigMap, which is deleted last
+    pods: Sequence[dict] = ()
+
+    @property
+    def uid(self) -> str | None:
+        return self.unit["metadata"]["uid"] if self.unit is not None else None
+
+    @property
+    def left(self) -> str | None:
+        """What a deletion waits for, in words, None for nothing."""
+        if self.pods:
+            return _waiting_for(self.pods)
+        return f"waiting for {self.kind}/{self.name} to go" if self.unit is not None else None
+
+    def label(self, key: str) -> dict[str, str | None]:
+        """The label's value on each object that is there."""
+        found = {f"{self.kind}/{self.name}": self.unit,
+                 f"configmaps/{profile_configmap_name(self.name)}": self.profile,
+                 **{f"pods/{pod['metadata']['name']}": pod for pod in self.pods}}
+        return {what: (item["metadata"].get("labels") or {}).get(key)
+                for what, item in found.items() if item is not None}
+
+
+@dataclass(frozen=True)
 class ManagedWorkload:
     name: str
     namespace: str
     workload_class: str
     labels: Mapping[str, str]
     annotations: Mapping[str, str]
+    uid: str
 
 
 def profile_configmap_name(name: str) -> str:
@@ -293,16 +326,20 @@ class KubernetesWorkloadDriver:
             return None
         return self._expect(response, (200,), f"reading {kind}/{name}").json()
 
-    def _delete(self, namespace: str, kind: str, name: str) -> None:
-        response = self._request(
-            "DELETE", self._path(namespace, kind, name),
-            params={"propagationPolicy": "Background"},
-        )
+    def _delete(self, namespace: str, kind: str, name: str, uid: str | None = None) -> None:
+        """With a uid, only that very object: another one of the name is a 409."""
+        options: dict[str, Any] = {"apiVersion": "v1", "kind": "DeleteOptions",
+                                   "propagationPolicy": "Background"}
+        if uid is not None:
+            options["preconditions"] = {"uid": uid}
+        response = self._request("DELETE", self._path(namespace, kind, name), json=options)
         self._expect(response, (200, 202, 404), f"deleting {kind}/{name}")
 
-    def _create(self, namespace: str, kind: str, body: dict) -> None:
+    def _create(self, namespace: str, kind: str, body: dict) -> str:
+        """The uid of what was made."""
         response = self._request("POST", self._path(namespace, kind), json=body)
-        self._expect(response, (200, 201), f"creating {kind}/{body['metadata']['name']}")
+        what = f"creating {kind}/{body['metadata']['name']}"
+        return self._expect(response, (200, 201), what).json()["metadata"]["uid"]
 
     def _list(self, namespace: str, kind: str, selector: str) -> list[dict]:
         response = self._request(
@@ -500,33 +537,35 @@ class KubernetesWorkloadDriver:
             )
         self._expect(response, (200, 201), f"writing configmap/{name}")
 
-    def apply(self, workload: Workload) -> None:
+    def apply(self, workload: Workload, found: Found | None = None) -> str | None:
         """Make the cluster match this generation. Idempotent: applying the
         generation that is already there changes nothing, so a lease the hub
-        offers again is safe to apply again."""
+        offers again is safe to apply again. Only what was `found` is replaced:
+        if something came since, this fails. The uid of the Job that is there
+        now, if there is one."""
+        if found is None:
+            found = self.look(workload.namespace, workload.name, workload.workload_class)
         if workload.workload_class == "ephemeral":
-            self._apply_job(workload)
-        else:
-            self._apply_statefulset(workload)
+            return self._apply_job(workload, found.unit)
+        self._apply_statefulset(workload, found.unit)
+        return None
 
-    def _apply_job(self, workload: Workload) -> None:
-        existing = self._get(workload.namespace, "jobs", workload.name)
+    def _apply_job(self, workload: Workload, existing: dict | None) -> str | None:
         if not workload.running:
             self.delete(workload.namespace, workload.name, "ephemeral")
-            return
+            return None
         if existing is not None:
             annotations = (existing.get("metadata") or {}).get("annotations") or {}
             if annotations.get(GENERATION_ANNOTATION) == str(workload.generation):
-                return
+                return existing["metadata"]["uid"]
             # A Job's pod template is immutable: a new generation replaces it.
-            self._delete(workload.namespace, "jobs", workload.name)
+            self._delete(workload.namespace, "jobs", workload.name, existing["metadata"]["uid"])
         self._put_configmap(workload)
-        self._create(workload.namespace, "jobs", self.render_job(workload))
+        return self._create(workload.namespace, "jobs", self.render_job(workload))
 
-    def _apply_statefulset(self, workload: Workload) -> None:
+    def _apply_statefulset(self, workload: Workload, existing: dict | None) -> None:
         self._put_configmap(workload)
         body = self.render_statefulset(workload)
-        existing = self._get(workload.namespace, "statefulsets", workload.name)
         if existing is None:
             self._create(workload.namespace, "statefulsets", body)
             return
@@ -557,7 +596,7 @@ class KubernetesWorkloadDriver:
 
     def stop_as_it_is(self, namespace: str, name: str, generation: int,
                       annotations: Mapping[str, str]) -> None:
-        """Stop a persistent workload whose template is no longer known: no
+        """Stop a persistent workload that this spoke may no longer start: no
         pod, and everything else left as it was."""
         existing = self._get(namespace, "statefulsets", name)
         if existing is None:
@@ -569,35 +608,25 @@ class KubernetesWorkloadDriver:
             "/spec/replicas": 0,
         })
 
-    def delete(self, namespace: str, name: str, workload_class: str, *, volumes: bool = False) -> None:
-        if workload_class == "ephemeral":
-            self._delete(namespace, "jobs", name)
-        else:
-            self._delete(namespace, "statefulsets", name)
-            if volumes:
-                self._delete(namespace, "persistentvolumeclaims", f"state-{name}-0")
+    def delete(self, namespace: str, name: str, workload_class: str, *,
+               found: Found | None = None, volumes: bool = False) -> None:
+        """Of the Jobs and StatefulSets only what was `found`: one that came
+        since is left for the next look, which starts anew."""
+        if found is None or found.unit is not None:
+            self._delete(namespace, "jobs" if workload_class == "ephemeral" else "statefulsets",
+                         name, found and found.uid)
+        if volumes and workload_class != "ephemeral":
+            self._delete(namespace, "persistentvolumeclaims", f"state-{name}-0")
         self._delete(namespace, "configmaps", profile_configmap_name(name))
 
     def _pods(self, namespace: str, name: str) -> list[dict]:
         return self._list(namespace, "pods", f"{WORKLOAD_LABEL}={name}")
 
-    def left_of(self, namespace: str, name: str,
-                workload_class: str) -> tuple[str | None, str | None]:
-        """What a workload that was deleted still has in the cluster: its Job's
-        or StatefulSet's uid, and what to wait for, in words. (None, None) when
-        nothing is left.
-
-        Everything with the workload's name or label counts, whoever owns it: a
-        name that was deleted never comes back, so whatever has it is to go. A
-        pod stays in the list while it shuts down, and for as long as its node
-        does not answer."""
+    def look(self, namespace: str, name: str, workload_class: str, *, pods: bool = True) -> Found:
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
-        unit = self._get(namespace, kind, name)
-        pods = self._pods(namespace, name)
-        uid = unit["metadata"]["uid"] if unit is not None else None
-        if pods:
-            return uid, _waiting_for(pods)
-        return uid, f"waiting for {kind}/{name} to go" if unit is not None else None
+        return Found(kind, name, unit=self._get(namespace, kind, name),
+                     profile=self._get(namespace, "configmaps", profile_configmap_name(name)),
+                     pods=self._pods(namespace, name) if pods else ())
 
     def live_pods(self, namespace: str, name: str) -> tuple[str, ...]:
         """The workload's pods that have not ended, by name, whichever Job
@@ -696,7 +725,10 @@ class KubernetesWorkloadDriver:
         """The agent API guard the spoke set, read back from the unit's own
         spec, so a restarted spoke can still reach agents it started."""
         kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
-        unit = self._get(namespace, kind, name)
+        return self.token_of(self._get(namespace, kind, name))
+
+    @staticmethod
+    def token_of(unit: dict | None) -> str | None:
         if unit is None:
             return None
         spec = unit["spec"]["template"]["spec"]
@@ -730,6 +762,7 @@ class KubernetesWorkloadDriver:
                         workload_class=workload_class,
                         labels=dict(metadata.get("labels") or {}),
                         annotations=dict(metadata.get("annotations") or {}),
+                        uid=metadata["uid"],
                     )
                 )
         return found

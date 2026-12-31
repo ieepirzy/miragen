@@ -513,6 +513,12 @@ def _block(t, message_id, usage, parent=None):
                                 message_id=message_id, parent_tool_use_id=parent)
 
 
+def _tool_use(message_id, usage):
+    return sdk.AssistantMessage(
+        content=[sdk.ToolUseBlock(id="toolu_1", name="mcp__gw__speak", input={})], model="haiku",
+        usage=usage, message_id=message_id)
+
+
 def _final(session_id, usage):
     return sdk.ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
                              num_turns=1, session_id=session_id, result="ok", usage=usage)
@@ -555,6 +561,21 @@ async def test_usage_is_inclusive_with_one_call_per_response(env):
     # "not_available" / null are not values; reported ones pass through.
     assert (first.speed, first.inference_geo) == (None, None)
     assert (second.speed, second.inference_geo) == ("fast", "us")
+
+
+async def test_text_is_streamed_with_a_blank_line_after_a_tool_call(env):
+    def script(client, prompt):
+        yield _block("Let me look.", "msg_1", _CALL_1)
+        yield _tool_use("msg_1", _CALL_1)
+        yield _block("Two files.", "msg_2", _CALL_2)
+        yield _block(" Both small.", "msg_2", _CALL_2)
+        yield _final(client.session_id, _TOTAL)
+
+    env.script = script
+    async with env.harness().stream(turn("hi")) as stream:
+        told = [text async for text in stream]
+    assert told == ["Let me look.", "\n\nTwo files.", " Both small."]
+    assert stream.result.output == "".join(told)
 
 
 async def test_calls_dropped_when_they_do_not_add_up_to_the_result(env):

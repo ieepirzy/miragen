@@ -412,6 +412,17 @@ def test_a_change_while_it_is_open_is_found_with_the_next_line(folder, change):
     assert (folder / "log-0001.changed").exists()
 
 
+def test_a_session_that_is_deleted_while_it_is_open_ends_and_starts_again(folder):
+    log = Log(folder, 7)
+    shutil.rmtree(folder)
+    with stops("log_changed", "was deleted while a turn was running. The next message starts"):
+        log.append("turn")
+    digest = log.close()
+    log = Log(folder, 7, digest=digest)
+    assert log.turns == 0
+    log.close()
+
+
 def test_a_log_of_another_format_is_left_alone(folder, monkeypatch):
     with monkeypatch.context() as another_miragen:
         another_miragen.setattr(logs, "FORMAT", 2)

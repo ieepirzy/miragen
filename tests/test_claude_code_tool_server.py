@@ -104,7 +104,8 @@ async def test_a_status_that_cannot_be_read_ends_the_run(env, statuses):  # noqa
 
 @pytest.mark.parametrize("during", ["the pause", "a status request", "the second listing"])
 async def test_a_stop_during_the_wait(env, statuses, monkeypatch, during):  # noqa: F811
-    """At once, with nothing sent to the model, and the next turn runs."""
+    """At once, with nothing sent to the model, and the next turn runs in a new
+    process: this one would get its tools after the turn, without its credential."""
     monkeypatch.setattr(claude_code, "TOOL_SERVER_WAIT_S", 30.0)
     asked = statuses({**CONNECTED, "tools": []} if during == "the second listing" else PENDING)
     h, waiting = env.harness(profile(TOOLS)), asyncio.Event()
@@ -132,7 +133,7 @@ async def test_a_stop_during_the_wait(env, statuses, monkeypatch, during):  # no
     statuses(CONNECTED)
     async with asyncio.timeout(5):
         assert (await h.run(turn("again", run_id="r2"))).output == "echo: again"
-    assert [p for c in FakeClient.instances for p in c.prompts] == ["again"]
+    assert [c.prompts for c in FakeClient.instances] == [[], ["again"]]
 
 
 async def test_the_tools_of_a_turn_are_recorded_by_name_only(env, statuses, caplog):  # noqa: F811
@@ -153,8 +154,9 @@ async def test_the_tools_of_a_turn_are_recorded_by_name_only(env, statuses, capl
         "type": "tools.listed", "server": "gw", "count": claude_code.TOOLS_LISTED_MAX + 3,
         "tools": ["x" * claude_code.TOOL_NAME_MAX,
                   *(f"docs_{n}" for n in range(1, claude_code.TOOLS_LISTED_MAX))],
-        "omitted": 3,
+        "omitted": 3, "waited_s": event["waited_s"],
     }
+    assert 0.01 <= event["waited_s"] < 0.3  # the pause after PENDING; at most the limit
     logged = json.loads(line.split("tools listed ", 1)[1])
     assert logged == {"run_id": "r1", **{k: v for k, v in event.items() if k != "type"}}
     assert "SECRET" not in caplog.text + repr(events)
@@ -312,14 +314,48 @@ async def test_a_process_fetches_its_list_again_when_there_is_more(env, statuses
 
     async def lists_more(instance):
         assert instance == "chat" and "chat" in h.gateway._active
+        await asyncio.sleep(0.05)
         return more.pop(0)
 
     h.gateway.lists_more = lists_more
-    reconnects = []
+    reconnects, waited = [], []
+    h.on_run_event = lambda run_id, event: waited.append(event["waited_s"])
     for i in range(3):
         await h.run(turn(f"{i}", run_id=f"r{i}"))
         reconnects.append(list(FakeClient.instances[0].reconnects))
     assert reconnects == [[], ["gw"], ["gw"]] and len(FakeClient.instances) == 1
+    assert len(waited) == 3 and min(waited[1:]) >= 0.05
+
+
+@pytest.mark.parametrize("stopped_at", ["asking the servers", "reconnecting", "a status after it"])
+async def test_a_stop_while_the_list_is_fetched_again(env, statuses, monkeypatch, stopped_at):  # noqa: F811
+    """The process would fetch it after the turn, without the turn's credential."""
+    statuses(CONNECTED)
+    h, waiting = env.harness(profile(TOOLS)), asyncio.Event()
+
+    async def hang(*args):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    async def lists_more(instance):
+        return True
+
+    await h.run(turn("one"))
+    with monkeypatch.context() as patch:
+        patch.setattr(h.gateway, "lists_more", hang if stopped_at == "asking the servers" else lists_more)
+        if stopped_at == "reconnecting":
+            patch.setattr(FakeClient, "reconnect_mcp_server", hang)
+        elif stopped_at == "a status after it":
+            patch.setattr(FakeClient, "get_mcp_status", hang)
+        run = asyncio.create_task(h.run(turn("two", run_id="r2")))
+        async with asyncio.timeout(5):
+            await waiting.wait()
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+    assert (await h.run(turn("three", run_id="r3"))).output == "echo: three"
+    # While the servers are only being asked, the process still has its list.
+    assert len(FakeClient.instances) == (1 if stopped_at == "asking the servers" else 2)
 
 
 def test_a_server_can_be_asked_twice_within_the_wait_for_the_tools():

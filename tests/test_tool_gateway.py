@@ -535,6 +535,16 @@ class Servers:
                          "optional": n in optional}} for n in names]}),
             env={"T": "all"}, registered_tools={t.__name__: t for t in tools},
             upstream_client=self.client, **over)
+        ask = self.gateway._ask
+
+        async def limited(up, turn_token, what, limit_s=None):
+            # Only a silent server can reach the limit, however busy this
+            # machine is, and that one need not be waited for long.
+            if limit_s is not None and up.name in self.silent:
+                limit_s = 0.05
+            return await ask(up, turn_token, what, limit_s)
+
+        self.gateway._ask = limited
 
     @contextlib.asynccontextmanager
     async def client(self, url, headers=None):
@@ -560,14 +570,9 @@ class Servers:
             return [t.name for t in await self.gateway._list_tools()]
 
 
-@pytest.fixture
-def short_limit(monkeypatch):
-    monkeypatch.setattr("miragen.harness.gateway._LISTING_S", 0.2, raising=False)
-
-
 @pytest.mark.parametrize("names", [("silent", "good"), ("good", "silent"), ("silent",)])
 @pytest.mark.parametrize("own", [(), (speak,)])
-async def test_a_silent_server_costs_only_its_own_tools(short_limit, names, own):
+async def test_a_silent_server_costs_only_its_own_tools(names, own):
     servers = Servers(*names, tools=own)
     servers.silent.add("silent")
     expected = [t.__name__ for t in own] + ["good_t"] * ("good" in names)
@@ -580,7 +585,7 @@ async def test_a_silent_server_costs_only_its_own_tools(short_limit, names, own)
         (False, "TimeoutError", False), (False, "RuntimeError", True)]
 
 
-async def test_a_server_that_goes_silent_later_keeps_its_known_tools(short_limit):
+async def test_a_server_that_goes_silent_later_keeps_its_known_tools():
     servers = Servers("silent", "good")
     assert await servers.listed() == ["silent_t", "good_t"]
     servers.silent.add("silent")
@@ -607,7 +612,7 @@ async def test_the_servers_are_asked_at_the_same_time():
     assert await servers.listed() == ["a_t", "b_t", "c_t"]
 
 
-async def test_asking_a_silent_server_again_has_the_same_limit(short_limit):
+async def test_asking_a_silent_server_again_has_the_same_limit():
     servers = Servers("silent")
     servers.silent.add("silent")
     async with asyncio.timeout(5):
@@ -655,6 +660,58 @@ async def test_a_listing_that_fails_as_it_is_stopped_is_not_reported_by_the_loop
     assert said == []
 
 
+async def test_an_error_after_the_caller_has_left_is_not_reported_by_the_loop(short_goodbye):
+    servers, said, asks = Servers("a"), [], asyncio.Event()
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: said.append(context))
+
+    async def ask(session):
+        try:
+            asks.set()
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise ConnectionError("the line went dead") from None
+
+    asked = asyncio.create_task(servers.gateway._ask(servers.gateway._upstreams["a"], None, ask))
+    async with asyncio.timeout(5):
+        await asks.wait()
+        asked.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asked
+        while servers.asking:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.2)  # the goodbye is over, so nothing holds on to it
+    del asked
+    gc.collect()
+    assert said == []
+
+
+@pytest.mark.parametrize("error", [ConnectionError("nobody there"), asyncio.CancelledError()])
+async def test_a_call_at_a_server_that_is_down_says_why(error):
+    servers = Servers("a")
+
+    async def before(name):
+        raise error
+
+    servers.before = before
+    with servers.gateway.turn("inst", "r"):
+        result = await servers.gateway.call_tool("a_t", {}, instance="inst")
+    assert result.isError and text(result) == f"'a_t' was not run: {type(error).__name__}"
+
+
+async def test_the_limit_for_a_list_is_not_for_calls(monkeypatch):
+    monkeypatch.setattr("miragen.harness.gateway._LISTING_S", 0.01)
+    monkeypatch.setattr("miragen.harness.gateway._OPTIONAL_LISTING_S", 0.01)
+    servers = Servers("a")
+
+    async def before(name):
+        await asyncio.sleep(0.2)
+
+    servers.before = before
+    with servers.gateway.turn("inst", "r"):
+        result = await servers.gateway.call_tool("a_t", {}, instance="inst")
+    assert text(result) == "from a"
+
+
 @pytest.mark.parametrize("steps", range(5))
 async def test_a_turn_that_opens_during_a_listing_does_not_lend_it_its_credential(steps):
     """The list would be shown to every agent without one of its own."""
@@ -676,18 +733,19 @@ async def test_a_turn_that_opens_during_a_listing_does_not_lend_it_its_credentia
 
 
 @pytest.mark.parametrize(("silent", "signs_in_anew"), [(True, 0), (False, 1)])
-async def test_a_slow_server_does_not_cost_the_sign_in(short_limit, silent, signs_in_anew):
+async def test_a_slow_server_does_not_cost_the_sign_in(silent, signs_in_anew):
     servers, invalidated = Servers("a"), []
 
     async def token():
         return "t"
 
     async def before(name):
-        if silent:
-            await asyncio.Event().wait()
         raise ConnectionError("401")
 
-    servers.before = before
+    if silent:
+        servers.silent.add("a")
+    else:
+        servers.before = before
     servers.gateway._upstreams["a"].auth = SimpleNamespace(
         token=token, invalidate=lambda: invalidated.append(1))
     assert await servers.listed() == []
@@ -726,7 +784,7 @@ class Process:
 
 
 @pytest.mark.parametrize("own", [False, True], ids=["deployment's", "own credential"])
-async def test_a_process_gets_the_tools_of_a_server_that_is_back(short_limit, monkeypatch, own):
+async def test_a_process_gets_the_tools_of_a_server_that_is_back(monkeypatch, own):
     servers = Servers("slow", "good")
     process = Process(servers, monkeypatch)
     servers.silent.add("slow")
@@ -748,8 +806,7 @@ async def test_a_process_gets_the_tools_of_a_server_that_is_back(short_limit, mo
     assert {token.startswith("Bearer own-") for token in servers.tokens} == {own}
 
 
-async def test_a_process_does_not_lose_tools_for_those_of_a_server_that_is_back(
-        short_limit, monkeypatch):
+async def test_a_process_does_not_lose_tools_for_those_of_a_server_that_is_back(monkeypatch):
     servers = Servers("slow", "good")
     process = Process(servers, monkeypatch)
     servers.silent.add("slow")
@@ -765,8 +822,81 @@ async def test_a_process_does_not_lose_tools_for_those_of_a_server_that_is_back(
     assert process.has == ["slow_t", "good_t"]
 
 
-async def test_no_turn_waits_for_an_optional_server_again(short_limit, monkeypatch):
-    monkeypatch.setattr("miragen.harness.gateway._OPTIONAL_LISTING_S", 0.05)
+async def test_a_process_lacks_a_server_although_another_agent_reached_it(monkeypatch):
+    """One request is lost, and the one of a second agent is answered meanwhile."""
+    servers, answered = Servers("db", "good"), asyncio.Event()
+    process = Process(servers, monkeypatch)
+
+    async def before(name):
+        if name == "db" and servers.asked.count("db") == 1:
+            await answered.wait()
+            raise ConnectionError("lost")
+
+    servers.before = before
+    first = asyncio.create_task(process.turn())
+    async with asyncio.timeout(5):
+        while "db" not in servers.asked:
+            await asyncio.sleep(0.01)
+        with servers.gateway._listing_for("second"):
+            seen, _ = await servers.gateway._list_tools_for("second")
+        answered.set()
+        await first
+    assert [t.name for t in seen] == ["db_t", "good_t"] and process.has == ["good_t"]
+    process.later()
+    await process.turn()
+    assert process.has == ["db_t", "good_t"]
+
+
+async def test_a_process_has_a_server_whose_list_expired_while_it_waited(monkeypatch):
+    servers = Servers("web", "slow")
+    process = Process(servers, monkeypatch)
+    await servers.listed()
+    ups = servers.gateway._upstreams
+    ups["slow"].shared.fresh_until = 0.0
+    servers.silent = {"slow"}
+
+    async def before(name):
+        ups["web"].shared.fresh_until = 0.0  # `web` was first, and had not been asked again
+        await asyncio.Event().wait()
+
+    servers.before, normal = before, servers.before
+    await process.turn()
+    servers.before = normal
+    assert process.has == ["web_t"] and not ups["web"].shared.fresh
+    servers.silent = {"web"}
+    process.later()
+    await process.turn()  # `slow` is back, but a new list would lack `web`
+    assert process.has == ["web_t"] and process.fetched == 1
+
+
+async def test_a_process_gets_one_server_back_while_another_stays_down(monkeypatch):
+    servers = Servers("a", "b", "good")
+    process = Process(servers, monkeypatch)
+    servers.silent = {"a", "b"}
+    await process.turn()
+    servers.silent = {"b"}
+    process.later()
+    await process.turn()
+    assert process.has == ["a_t", "good_t"]
+
+
+async def test_what_a_process_lacks_is_what_its_own_list_lacked(monkeypatch):
+    """Not what is down at a later turn: that one it still has."""
+    servers = Servers("slow", "good")
+    process = Process(servers, monkeypatch)
+    servers.silent = {"slow"}
+    await process.turn()
+    servers.silent = {"slow", "good"}
+    servers.gateway._upstreams["good"].shared.fresh_until = 0.0
+    process.later()
+    await process.turn()
+    servers.silent = {"slow"}
+    process.later()
+    await process.turn()
+    assert process.has == ["good_t"] and process.fetched == 1
+
+
+async def test_no_turn_waits_for_an_optional_server_again(monkeypatch):
     servers = Servers("extra", "good", optional=["extra"])
     process = Process(servers, monkeypatch)
     servers.silent.add("extra")
@@ -776,48 +906,128 @@ async def test_no_turn_waits_for_an_optional_server_again(short_limit, monkeypat
     assert await process.turn() == []
 
 
-async def test_a_server_that_is_silent_after_hello_is_not_waited_for(monkeypatch):
-    """The real client says goodbye when it is cancelled, and waits up to five
-    minutes for the answer to that."""
-    monkeypatch.setattr("miragen.harness.gateway._LISTING_S", 1.5)  # time for the hello
-    monkeypatch.setattr("miragen.harness.gateway._GOODBYE_S", 0.1, raising=False)
-    heard, open_now = [], set()
+class Loopback:
+    """An MCP server on a real socket. It answers the methods in `answers`; to
+    everything else, the goodbye too, it says nothing. `instead` has the raw
+    bytes that a method gets in place of its answer; with none it hangs up."""
 
-    async def serve(reader, writer):
-        open_now.add(writer)
+    READ = {"name": "read", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}
+
+    def __init__(self, capability=None, **gateway):
+        self.capability = capability or {}
+        self.over = {"env": {}, "registered_tools": {"speak": speak}, **gateway}
+        self.heard, self.open_now, self.instead = [], set(), {}
+        self.answers = {
+            "initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                           "serverInfo": {"name": "s", "version": "1"}},
+            "tools/list": {"tools": [self.READ]}}
+
+    async def __aenter__(self):
+        self.server = await asyncio.start_server(self.serve, "127.0.0.1", 0)
+        port = self.server.sockets[0].getsockname()[1]
+        self.gateway = ToolGateway(profile(tools=["speak"], spec={
+            "model": "grok-build:x", "instructions": "i", "capabilities": [
+                {"MCP": {"name": "far", "url": f"http://127.0.0.1:{port}/mcp",
+                         **self.capability}}]}), **self.over)
+        return self
+
+    async def __aexit__(self, *exc):
+        self.server.close()
+        for writer in self.open_now:
+            writer.close()
+
+    async def serve(self, reader, writer):
+        self.open_now.add(writer)
         with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
             while True:
                 head = (await reader.readuntil(b"\r\n\r\n")).decode().lower()
                 size = head.partition("content-length: ")[2].split("\r\n")[0]
                 body = json.loads(await reader.readexactly(int(size))) if size else {}
-                heard.append(body.get("method") or head.split(" ")[0])
-                if body.get("method") != "initialize":
-                    continue  # and no answer
-                answer = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": {
-                    "protocolVersion": body["params"]["protocolVersion"],
-                    "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}})
+                method = body.get("method") or head.split(" ")[0]
+                self.heard.append(method)
+                raw = self.raw(method, head)
+                if raw is not None:
+                    writer.write(raw)
+                    if not raw:
+                        break
+                    continue
+                if method == "notifications/initialized":  # the end of the hello
+                    writer.write(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                    continue
+                if method not in self.answers:
+                    continue
+                said = self.answers[method]
+                answer = json.dumps({"jsonrpc": "2.0", "id": body["id"],
+                                     "error" if "code" in said else "result": said})
                 writer.write((f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                               f"Mcp-Session-Id: s1\r\nContent-Length: {len(answer)}\r\n\r\n"
                               f"{answer}").encode())
-        open_now.discard(writer)
+        self.open_now.discard(writer)
         writer.close()
 
-    server = await asyncio.start_server(serve, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    gw = ToolGateway(profile(tools=["speak"], spec={
-        "model": "grok-build:x", "instructions": "i", "capabilities": [
-            {"MCP": {"name": "silent", "url": f"http://127.0.0.1:{port}/mcp"}}]}),
-        env={}, registered_tools={"speak": speak})
-    try:
-        async with asyncio.timeout(10):
-            assert [t.name for t in await gw._list_tools()] == ["speak"]
-            while open_now:  # nothing is left behind
-                await asyncio.sleep(0.01)
-        assert heard[0] == "initialize" and heard[-1] == "delete"
-    finally:
-        server.close()
-        for writer in open_now:
-            writer.close()
+    def raw(self, method, head) -> bytes | None:
+        return self.instead.get(method)
+
+    async def until(self, true):
+        while not true():
+            await asyncio.sleep(0.01)
+
+
+@pytest.fixture
+def short_goodbye(monkeypatch):
+    """The real client says goodbye when it is done or cancelled, and waits up
+    to five minutes for the answer to that."""
+    monkeypatch.setattr("miragen.harness.gateway._GOODBYE_S", 0.1, raising=False)
+
+
+async def test_a_server_that_is_silent_after_hello_is_not_waited_for(short_goodbye, monkeypatch):
+    monkeypatch.setattr("miragen.harness.gateway._LISTING_S", 1.5)  # time for the hello
+    async with asyncio.timeout(10), Loopback() as far:
+        del far.answers["tools/list"]
+        assert [t.name for t in await far.gateway._list_tools()] == ["speak"]
+        await far.until(lambda: not far.open_now)  # nothing is left behind
+        assert far.heard[0] == "initialize" and far.heard[-1] == "delete"
+
+
+@pytest.mark.parametrize("silent_at, last", [("initialize", "initialize"), ("tools/call", "delete")])
+async def test_a_stopped_call_at_a_silent_server_ends_at_once(short_goodbye, silent_at, last):
+    async with asyncio.timeout(10), Loopback() as far:
+        far.answers.pop(silent_at, None)
+        with far.gateway.turn("inst", "r") as log:
+            call = asyncio.create_task(far.gateway.call_tool("far_read", {}, instance="inst"))
+            await far.until(lambda: silent_at in far.heard)
+            far.gateway.cut_run("r")
+            await far.gateway.drained("r")
+            assert "was stopped" in text(await call)
+            assert [(c.ok, c.outcome) for c in log.calls] == [(False, "unknown")]
+        await far.until(lambda: not far.open_now)  # nothing is left behind
+        assert far.heard[-1] == last
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_a_result_does_not_wait_for_the_servers_goodbye(short_goodbye, read_only):
+    async with asyncio.timeout(10), Loopback() as far:
+        far.answers["tools/call"] = {"content": [{"type": "text", "text": "done"}]}
+        if read_only:
+            result = await far.gateway.read_tool("far_read", {})
+        else:
+            with far.gateway.turn("inst", "r") as log:
+                result = await far.gateway.call_tool("far_read", {}, instance="inst")
+            assert log.timings[0]["ok"] and log.timings[0]["call_ms"] >= 0
+        assert text(result) == "done"
+        await far.until(lambda: not far.open_now)
+        assert far.heard[-1] == "delete"
+
+
+async def test_an_error_does_not_wait_for_the_servers_goodbye(short_goodbye):
+    async with asyncio.timeout(10), Loopback() as far:
+        far.answers["tools/call"] = {"code": -32000, "message": "the disk is full"}
+        with far.gateway.turn("inst", "r") as log:
+            result = await far.gateway.call_tool("far_read", {}, instance="inst")
+        assert result.isError and "the disk is full" in text(result)
+        assert [(c.ok, c.outcome) for c in log.calls] == [(False, None)]
+        await far.until(lambda: not far.open_now)
+        assert far.heard[-1] == "delete"
 
 
 async def test_tool_calls_are_timed_with_the_upstream_connect_apart(seen):

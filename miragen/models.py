@@ -58,6 +58,8 @@ class ToolCallRecord(BaseModel):
     # (run-cancel/v1) or failed. `unknown`: it was running, so it may or may
     # not have taken effect; nothing was undone. `not_run`: it was still
     # waiting for approval and never ran.
+    # `unknown`, on any run: the server had the call, and it is not known how
+    # that ended (the connection broke, say).
     # `not_run` with a `reason`, on any run: asking for the call's approval
     # failed, so it was refused without anybody's decision.
     outcome: Literal["unknown", "not_run"] | None = None

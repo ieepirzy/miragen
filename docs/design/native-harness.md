@@ -138,7 +138,7 @@ folder in the session, and
 
 An `outcome` is `ok`, `failed`, `denied` (it never ran: a hook or the gate refused
 it, or a hook's change made its arguments unfit), `cancelled` (called off before
-it ran) or `unknown` (called off while it ran).
+it ran) or `unknown` (called off while it ran, or its result was lost on the way).
 
 ### Writing one
 
@@ -490,7 +490,11 @@ not in it, so a rule can tell "left out" from "given". What the tool will use fo
 is in the event's `defaults`, so a guard on `delete(path, recursive=True)` sees that
 `recursive` is on, and so does the person who approves. **What was judged is what the
 tool gets**, the same object: a default such as a new id or the time is made once,
-when the call is read, and not again when a person approves it an hour later. For a
+when the call is read, and not again when a person approves it an hour later. **So a
+default that is made anew for each call, a generated password for example, is shown,
+logged and given to the hooks like any other**; give it the type `SecretStr` to have
+it masked. A tool with a default that cannot be shown, such as bytes that are not
+text or an iterator, is refused when the agent starts. For a
 tool of an MCP server the core cannot do any of this: only the server knows how it
 reads what it is sent.
 
@@ -798,12 +802,17 @@ is open. It runs nothing again:
 Then it tells the hooks what they have missed ([the promise](#reserving)). A rotation
 does the same before it starts the new log: a reservation in a conversation that
 nobody goes on with would never be given back. It takes 15 seconds at most, and a log
-that cannot be read is rotated without it. A message that comes meanwhile waits, and
-is the first of the new session.
+that cannot be read or worked on is rotated without it. **Hooks that hang can use
+those seconds up, and one that comes after them is then never told.** So a hook that
+gives something back should come early: `order` in the profile says when. A message
+that comes meanwhile waits, and is the first of the new session.
 
-**Once a call has started, nothing says that it did not run**, whatever goes wrong
-after it. If its result is lost on the way, its outcome is `unknown`, and a hook
-does not give a reservation back.
+**Once a call has started, no outcome says that it did not run**, whatever goes wrong
+after it. If its result is lost on the way, also between an MCP server and the
+gateway, its outcome is `unknown`, and a hook does not give a reservation back. When
+the gateway knows that an MCP server never had the call, because it could not be
+reached or refused the sign-in, the model reads that it was not run. The outcome is
+`failed` then, and the reservation stays too.
 
 A process that dies while it writes can leave half a line at the end. That line
 is dropped: nothing it says has taken effect. A line that cannot be written, on a
@@ -839,7 +848,8 @@ its hash between turns, as long as it runs. That finds accidents.
 
 **A log that was emptied or deleted was changed too**: a guard that counts for the
 session would start at zero, and nobody would be told. Only when the whole directory
-is gone has somebody deleted the session, and the next message starts a new one. All
+is gone has somebody deleted the session, and the next message starts a new one; a
+turn that is running then ends as `log_changed` with the next line it writes. All
 this holds as long as the process runs: after a restart, an empty log cannot be told
 from a session whose first process died before it wrote a line. **It does not
 protect against a hostile command**: that runs as the same user, and could

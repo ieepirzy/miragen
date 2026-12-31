@@ -24,7 +24,7 @@ from miragen.harness.base import (
 from miragen.harness.gateway import ToolGateway, TurnLog
 from miragen.harness.native import log as logs
 from miragen.harness.native import parts
-from miragen.harness.native.calls import serve
+from miragen.harness.native.calls import check_defaults, serve
 from miragen.harness.native.clock import Limits
 from miragen.harness.native.log import Log, Stopped, Story
 from miragen.harness.native.loop import ENDING_S, Turn
@@ -91,6 +91,7 @@ class NativeHarness:
         self.parts = parts.load(profile, profile_dir or Path.cwd())
         for tool in self.parts.tools.values():
             gateway._add_local(tool.name, serve(tool), runtime=True)
+        check_defaults(gateway)
         if open_tools := parts.ungated(profile, self.parts):
             logger.warning("no approval_required rule matches these tools of plugins: %s",
                            ", ".join(open_tools))
@@ -288,11 +289,14 @@ class NativeHarness:
         self._busy.add(instance)
         self._rotating[instance] = over = asyncio.Event()
         try:
-            with contextlib.suppress(Stopped):  # what cannot be read or worked on is left as it is
+            try:
                 async with self._session(instance, folder, keep=False) as log:
                     if log.open or log.running or log.owed:
                         await self._work(instance, log, TurnLog(run_id=None), TurnTimer(NAME)
                                          ).catch_up(time.monotonic() + ENDING_S)
+            except Exception as exc:  # what cannot be read or worked on is left as it is
+                logger.warning("rotating a session: what its log left open stays so: %s",
+                               exc if isinstance(exc, Stopped) else fault(exc))
             await asyncio.to_thread(logs.rotate, folder, self._start)
         except Stopped as exc:
             raise InstanceBusyError(str(exc)) from exc

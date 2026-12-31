@@ -34,6 +34,10 @@ venv
 build
 dist
 
+# The console UI: installed and built inside Dockerfile.console.
+console/node_modules
+miragen/console/static
+
 # Editor/OS cruft.
 .vscode
 .idea

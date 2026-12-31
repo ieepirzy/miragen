@@ -12,6 +12,8 @@ develop-eggs/
 dist/
 eggs/
 lib/
+# ...but not the console UI's own source folder of that name.
+!console/src/lib/
 lib64/
 parts/
 sdist/

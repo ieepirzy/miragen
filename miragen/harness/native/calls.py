@@ -11,22 +11,21 @@ import functools
 import inspect
 import json
 import logging
-import time
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Callable, Iterator
+from dataclasses import is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mcp import types
 from pydantic import BaseModel, ValidationError
 
-from miragen.harness.gateway import ToolGateway
+from miragen.harness.gateway import GatewayConfigError, ToolGateway
 from miragen.harness.native.api import Call, ModelReply, Scope, ToolCall
 from miragen.harness.native.clock import STOP_S, not_stopped
 from miragen.harness.native.hooks import Notes, plugin_dir, state_name
 from miragen.harness.native.log import DEPTH_MAX, Stopped, dumps
 from miragen.harness.native.parts import PluginTool, exposed
-from miragen.harness.native.running import Escaped, call_plugin, fault
+from miragen.harness.native.running import Escaped, Junk, call_plugin, fault
 from miragen.harness.native.view import defused
 
 if TYPE_CHECKING:
@@ -77,7 +76,7 @@ def as_read(gateway: ToolGateway, name: str,
     def read(given: dict[str, Any]) -> Any:
         return reader.arg_model.model_validate(reader.pre_parse_json(given))
     try:
-        got = read(copy.deepcopy(args))  # the tool may change what is in it
+        got = _apart(read(copy.deepcopy(args)))  # the tool may change what is in it
         plain = json.loads(dumps(got.model_dump(mode="json", by_alias=True, exclude_unset=True)))
         if _same(read(plain), got):
             return plain, _left_out(_whole(got), plain) or {}, got
@@ -87,6 +86,43 @@ def as_read(gateway: ToolGateway, name: str,
     except BaseException as exc:  # nothing is awaited here, so it is a validator's: sys.exit, say
         raise ValueError(fault(exc)) from None
     raise ValueError("they do not mean the same when they are read again")
+
+
+def _apart(value: Any) -> Any:
+    """A copy of the data in it, so of lists, dicts, sets, models and dataclasses: a
+    default, or what a validator gave, can be a list that others have too, and change
+    while a person thinks. All else stays the same object: a mark such as `UNSET =
+    object()`, a device looked up by its name."""
+    if type(value) is tuple:
+        return tuple(map(_apart, value))
+    model = isinstance(value, BaseModel) or (
+        is_dataclass(value) and not isinstance(value, type) and hasattr(value, "__dict__"))
+    if not model and not isinstance(value, (list, dict, set)):
+        return value
+    fresh = copy.copy(value)
+    if isinstance(value, list):
+        fresh[:] = map(_apart, value)
+    elif model or isinstance(value, dict):
+        inside = vars(fresh) if model else fresh
+        inside.update({key: _apart(item) for key, item in inside.items()})
+    return fresh
+
+
+def check_defaults(gateway: ToolGateway) -> None:
+    """Refuse a tool with a default that nobody can be shown: each call that leaves
+    it out would fail, or get what the showing has left of an iterator."""
+    for name, local in gateway._local.items():
+        try:
+            made = local.fn_tool.fn_metadata.arg_model.model_construct()
+        except Exception:
+            continue  # it is made from the other arguments, say
+        try:
+            if any(isinstance(value, Iterator) for _, value in made):
+                raise Junk("an iterator can be read only once")
+            _whole(made)
+        except Exception as exc:
+            raise GatewayConfigError(f"tool '{name}' has a default that cannot be shown to the "
+                                     f"person who approves a call: {fault(exc)}") from None
 
 
 def _same(one: Any, other: Any) -> bool:
@@ -271,26 +307,27 @@ async def list_tools(gateway: ToolGateway,
 
     An agent that should have tools and has none now gets no turn: the model
     would answer without them, and that would pass for a success."""
-    asked, tools = time.monotonic(), {}
+    tools: dict[str, dict[str, Any]] = {}
+    failed = frozenset(gateway._upstreams)  # as long as nobody has answered
     with contextlib.suppress(TimeoutError):
         async with asyncio.timeout(LISTING_S):
-            tools = await _listed(gateway, instance)
+            tools, failed = await _listed(gateway, instance)
             if not tools and gateway.needs_tools and await gateway.list_again(instance):
-                tools = await _listed(gateway, instance)
+                tools, failed = await _listed(gateway, instance)
     if not tools and gateway.needs_tools:
         without = ", ".join(gateway.upstreams_without_tools(instance))
         raise Stopped("no_tools", "the agent has none of its tools, so no turn was started"
                                   + (f" (none from: {without})" if without else ""))
-    last = {entry["upstream"]: entry["ok"] for entry in gateway.listings
-            if entry["start"] >= asked and entry["instance"] == instance}
-    silent = sorted(name for name, ok in last.items() if not ok)
+    silent = sorted(failed)
     for name in silent:
         tools = _specs(gateway.kept_tools(name, instance)) | tools
     return [tools[name] for name in sorted(tools)], silent
 
 
-async def _listed(gateway: ToolGateway, instance: str) -> dict[str, dict[str, Any]]:
-    return _specs(await gateway.tools_for(instance))
+async def _listed(gateway: ToolGateway,
+                  instance: str) -> tuple[dict[str, dict[str, Any]], frozenset[str]]:
+    listed, failed = await gateway.tools_for(instance)
+    return _specs(listed), failed
 
 
 def _specs(listed: list[types.Tool]) -> dict[str, dict[str, Any]]:

@@ -340,7 +340,9 @@ run workspace). An agent without the capability in `/health` answers 400.
   leaves `/approvals`, and so do the run's queued async approvals.
   (On any run, stopped or not, `not_run` with a `reason` is a call whose
   approval failed: the handler crashed or the webhook was down. The run may
-  still end `succeeded`, as after a refusal.)
+  still end `succeeded`, as after a refusal. And on any run of a CLI harness,
+  `unknown` is also a call that its MCP server took, but never answered: the
+  connection broke, or an HTTP error came instead.)
 - **Events:** `run.cancel_requested` when asked; at the end one
   `item.completed` per tool call (with `outcome` when cut), the partial reply
   as an `agent_message` with `partial: true`, then `turn.cancelled` with

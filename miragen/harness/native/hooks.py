@@ -148,6 +148,8 @@ class Hooks:
         answer then. If one fails again it is not tried a third time."""
         notes: Notes = []
         for hook in self._hooks:
+            if until is not None and time.monotonic() >= until:
+                break  # nobody else can be asked, so nobody else has heard it
             if hook.label in hooks and hook.minds(event) and hook.label not in self.hung:
                 out = Outcome(event)
                 await self._one(hook, out, until, late=line)

@@ -324,7 +324,11 @@ class Log(Story):
         except OSError:
             there = None
         if there is None or (there.st_ino, there.st_size) != (here.st_ino, self.size):
-            self._mark.touch()
+            try:
+                self._mark.touch()
+            except FileNotFoundError:
+                raise Stopped("log_changed", "the session was deleted while a turn was running. "
+                                             "The next message starts a new one") from None
             raise _changed("while a turn was running")
         line = (dumps({"n": self.n + 1, "at": round(time.time(), 3), "k": kind, **{
             k: v for k, v in fields.items() if v is not None or k == "value"}}) + "\n").encode(

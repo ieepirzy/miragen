@@ -357,6 +357,29 @@ async def test_a_log_changed_during_a_turn_stops_it(agent):
     await refused(agent, "log_changed")
 
 
+@pytest.mark.parametrize("when", ["a tool runs", "a step ends"])
+async def test_a_session_deleted_during_a_turn_ends_it(agent, when):
+    def gone(*about) -> None:
+        shutil.rmtree(agent.folder, ignore_errors=True)
+    if when == "a tool runs":
+        def remove() -> str:
+            """Remove it all."""
+            gone()
+            return "ok"
+        agent.tools = [remove]
+    else:  # and the next to touch the folder is a view
+        agent.hook("step.finished", gone, name="zz")
+        agent.plugin("shorter", lambda r: r.view(lambda view: None))
+        agent.ran.clear()
+    with pytest.raises(TurnStopped, match="deleted while a turn was running") as stopped:
+        await agent.run(reply("", call("remove" if when == "a tool runs" else "pay",
+                                       **({} if when == "a tool runs" else {"amount": 5}))),
+                        reply("never"))
+    assert stopped.value.reason == "log_changed" and not agent.folder.exists()
+    await agent.run(reply("fresh"))
+    assert agent.sent() == ["go"]
+
+
 async def test_a_log_of_another_format_is_left_alone(agent):
     with pytest.MonkeyPatch.context() as another_miragen:
         another_miragen.setattr(logs, "FORMAT", 2)
@@ -602,6 +625,45 @@ async def test_a_rotation_waits_only_so_long_for_the_hooks(agent, monkeypatch):
     agent.harness
     async with asyncio.timeout(1.5):
         assert (await agent.harness.rotate("a"))["seq"] == 2
+
+
+@pytest.mark.parametrize("line, field, value", [
+    ("ended", "id", 0), ("hook", "state", 5), ("view", "ids", [1])])
+async def test_a_log_that_nobody_can_work_on_is_rotated_all_the_same(agent, line, field, value, caplog):
+    """It can be read, and only what is done with it fails."""
+    agent.hook("tool.starting", lambda s, e: Answer(state=1), name="held", kind="decide",
+               scope="session")
+    agent.plugin("shorter", lambda r: r.view(lambda view: [{"id": view.entries[0].id}]))
+    await agent.run(reply("", call("pay", amount=5)), reply("ok"))
+    path = cut_after(agent, lambda r: r["k"] == "ended" if line != "view" else r["k"] == "view")
+    records = [json.loads(text) for text in path.read_text().splitlines()]
+    [*_, damaged] = [r for r in records if r["k"] == line and field in r]
+    damaged[field] = value
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    agent.restart()
+    assert (await agent.harness.rotate("a"))["seq"] == 2
+    assert "what its log left open stays so" in caplog.text
+    assert (await agent.run(reply("fresh"))).output == "fresh"
+
+
+async def test_a_hook_that_was_never_asked_has_not_heard(agent, monkeypatch):
+    """The log would say of a reservation that it was given back."""
+    monkeypatch.setattr(harness_module, "ENDING_S", 1.0)
+    fails = [True]
+
+    def later(state, event):
+        if fails:
+            raise RuntimeError
+        time.sleep(3)
+    agent.hook("tool.finished", later, name="aa")
+    agent.hook("tool.finished", later, name="bb")
+    await agent.run(reply("", call("pay", amount=5)), reply("ok"))
+    assert {r["plugin"] for r in agent.lines("failed")} == {"aa", "bb"}
+    fails.clear()
+    agent.restart()
+    await agent.harness.rotate("a")
+    old = (agent.folder / "log-0001.jsonl").read_text().splitlines()
+    assert [r["hook"] for r in map(json.loads, old) if r["k"] == "heard"] == ["aa"]
 
 
 async def test_a_message_during_a_rotation_waits_for_its_end(agent):

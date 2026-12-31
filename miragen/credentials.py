@@ -200,24 +200,25 @@ def _env_field_names(value: Any) -> list[str]:
     return out
 
 
-def _env_references(document: Any) -> list[str]:
+def env_references(document: Any) -> list[str]:
     """${NAME} references in the profile as written (before interpolation)."""
     out: list[str] = []
     if isinstance(document, dict):
         for v in document.values():
-            out.extend(_env_references(v))
+            out.extend(env_references(v))
     elif isinstance(document, list):
         for v in document:
-            out.extend(_env_references(v))
+            out.extend(env_references(v))
     elif isinstance(document, str):
         out.extend(m.group(1) for m in _ENV_REF_RE.finditer(document) if m.group(1))
     return out
 
 
-def credential_plan(profile: AgentProfile, raw_document: Any = None) -> CredentialPlan:
-    """The credentials `profile` may receive. `raw_document`: the profile
-    as written (parsed YAML, before ${VAR} expansion) — the only place its
-    env references are still visible."""
+def variable_names(profile: AgentProfile, raw_document: Any = None) -> set[str]:
+    """Every environment variable `profile` names: its credentials, those of
+    its providers, its `*_env` fields and its ${VAR} references.
+    `raw_document`: the profile as written (parsed YAML, before ${VAR}
+    expansion) — the only place its env references are still visible."""
     names: set[str] = set(profile.credentials)
     for model in _model_strings(profile):
         names.update(provider_credentials(model))
@@ -228,7 +229,14 @@ def credential_plan(profile: AgentProfile, raw_document: Any = None) -> Credenti
             names.add("OPENAI_API_KEY")
     names.update(_env_field_names(profile.model_dump(mode="json")))
     if raw_document is not None:
-        names.update(_env_references(raw_document))
+        names.update(env_references(raw_document))
+    return names
+
+
+def credential_plan(profile: AgentProfile, raw_document: Any = None) -> CredentialPlan:
+    """The credentials `profile` may receive. `raw_document` as for
+    `variable_names`."""
+    names = variable_names(profile, raw_document)
     tokens = {CLAUDE_CODE_TOKEN_ENV} if runs_claude_code(profile) else set()
     return CredentialPlan(
         api_keys=frozenset(n for n in names if GRANTABLE_RE.fullmatch(n)),

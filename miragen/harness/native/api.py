@@ -177,7 +177,8 @@ class ToolFinished(Event):
     args: dict[str, Any]
     # "denied" never ran: a hook or the gate refused it, or its arguments no longer
     # fitted after a hook had changed them. "cancelled" never ran: it was called off
-    # before. "unknown" was called off while it ran, and may have taken effect.
+    # before. "unknown" was called off while it ran, or its result was lost on the
+    # way: it may have taken effect.
     outcome: Outcome
     text: str  # in full, as the hooks before this one left it
     # Where `keep` puts the text, for the model to find. Empty when the event comes
