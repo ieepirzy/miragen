@@ -9,7 +9,11 @@ on:
       - .github/workflows/spoke-environment.yml
       - scripts/ci/spoke_environment_live.py
       - tests/test_environment_mounted.py
+      - tests/test_shell_env.py
       - miragen/daemon/spawn/kubernetes_workloads.py
+      - miragen/daemon/spoke/resolve.py
+      - miragen/edf_v1alpha2.py
+      - miragen/harness/claude_code.py
       - miragen/harness/shell_env.py
   workflow_dispatch:
 
