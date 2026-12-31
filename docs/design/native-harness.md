@@ -489,14 +489,21 @@ does not fit is refused before anybody is asked. An argument the model left out 
 not in it, so a rule can tell "left out" from "given". What the tool will use for it
 is in the event's `defaults`, so a guard on `delete(path, recursive=True)` sees that
 `recursive` is on, and so does the person who approves. **What was judged is what the
-tool gets**, the same object: a default such as a new id or the time is made once,
-when the call is read, and not again when a person approves it an hour later. **So a
+tool gets**: a default such as a new id or the time is made once, when the call is
+read, and not again when a person approves it an hour later. **So a
 default that is made anew for each call, a generated password for example, is shown,
 logged and given to the hooks like any other**; give it the type `SecretStr` to have
 it masked. A tool with a default that cannot be shown, such as bytes that are not
-text or an iterator, is refused when the agent starts. For a
-tool of an MCP server the core cannot do any of this: only the server knows how it
-reads what it is sent.
+text or an iterator, is refused when the agent starts.
+
+**The tool gets a copy of the data that was judged**: of lists, dicts, sets, models and
+dataclasses, so that nobody can change them while a person thinks. All else, such as
+a device that a validator found by its name, is the same object. **A tool that is to
+change something shared must look it up itself.** If it changes what a default or a
+validator gave it, only its copy changes, and the call still reports success.
+
+For a tool of an MCP server the core cannot do any of this: only the server knows how
+it reads what it is sent.
 
 **Structured content goes the same way as text.** A tool can give both, and a hook
 that cleans only the text would leave a secret in the other. So the event

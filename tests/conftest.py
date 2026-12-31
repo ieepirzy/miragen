@@ -3,6 +3,7 @@ import os
 import pytest
 
 import miragen.app as app_module
+from miragen import broker
 from miragen.harness import procs
 
 
@@ -24,6 +25,12 @@ def _histories_of_its_own(monkeypatch, tmp_path_factory):
     """Every run of a named instance takes a lock file under HISTORIES_DIR: never under
     the real /agent. A test that wants another place still sets its own."""
     monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path_factory.mktemp("agent") / "histories")
+
+
+@pytest.fixture(autouse=True)
+def _approval_queue_of_its_own(monkeypatch):
+    """The process has one queue, and a request can stay in it on purpose."""
+    monkeypatch.setattr(broker, "_broker", broker.ApprovalBroker())
 
 
 @pytest.fixture(autouse=True)

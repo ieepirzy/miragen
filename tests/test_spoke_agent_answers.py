@@ -27,7 +27,7 @@ from miragen.migration.errors import HandedOver
 from miragen.migration.volume import Volume
 from tests.migration import moves
 from tests.test_spoke_deadline import HEAD, _server
-from tests.test_spoke_pull_mode import World, _fleet
+from tests.test_spoke_pull_mode import TENANT, World, _fleet
 
 DEEP = "[" * 200_000 + "]" * 200_000
 
@@ -200,8 +200,8 @@ def test_an_agents_refusal_with_any_text_is_settled():
 def _finished_turn(world: World) -> PendingTurnResult:
     """A finished turn of the first agent, whose record the hub has not got."""
     run = next(iter(world.spoke.runs.values()))
-    pending = PendingTurnResult(UUID(int=7), run.intent_id, "i", "t")
-    world.spoke.pending_results = {pending.delivery_id: pending}
+    pending = PendingTurnResult(run.organization_id, UUID(int=7), run.intent_id, "i", "t")
+    world.spoke.pending_results = {(run.organization_id, pending.delivery_id): pending}
     world.spoke.agents.get_turn = lambda *a, **k: {"status": "succeeded"}
     return pending
 
@@ -220,7 +220,7 @@ def test_a_result_the_hub_refuses_is_sent_less_and_less_often(status):
     world.spoke.hub.post_turn_result = refuse
     _run(world, agents, ticks=20)
     assert 3 <= len(tried) <= 7
-    assert pending.delivery_id in world.spoke.pending_results
+    assert list(world.spoke.pending_results.values()) == [pending]
     assert _relayed(world, agents.good)
 
 
@@ -275,7 +275,7 @@ def test_a_deletion_that_fails_is_tried_less_and_less_often():
     world, _, hosts = _fleet(2)
     agents = Agents(world, hosts, lambda path, text: text)
     deletion = Deletion(intent=type("Intent", (), {"intent_id": UUID(int=9)})())
-    world.spoke.deletions[UUID(int=9)] = deletion
+    world.spoke.deletions[TENANT, UUID(int=9)] = deletion
     calls = _failing_now_and_then(world, agents, "_carry_on", deletion, [True] * 100)
     _run(world, agents, ticks=20)
     assert 3 <= len(calls) <= 7
@@ -362,9 +362,7 @@ def test_an_event_too_large_to_send_is_not_kept_whole():
     agents = Agents(world, hosts, lambda path, text: text)
     run = next(iter(world.spoke.runs.values()))
     agents.events[agents.bad] = [{"seq": 1, "type": "e", "text": "x" * 1_000_000}]
-    tracked = world.spoke.workloads[run.intent_id]
-    token = world.spoke.driver.internal_token(tracked.namespace, tracked.name,
-                                              tracked.workload_class)
+    token = world.spoke._token(world.spoke.workloads[run.organization_id, run.intent_id])
     assert world.spoke._relay_step(f"http://{agents.bad}", token, "k", run)
     assert run.page["events"] == [{"seq": 1, "type": "e", "truncated": True}]
 

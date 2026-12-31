@@ -43,12 +43,23 @@ listed in §6, which the spoke's own driver does not have.
      reads what is there under the workload's name: the Job or StatefulSet and
      the profile's ConfigMap, and the pods too before a stop or a delete. If
      one of them carries another organization's label, the order is refused and
-     nothing is changed. If the cluster does not answer, the order is not
-     acknowledged but reported with the reason (as `apply_failed`, or as
-     `deleting` once a deletion has begun), and the next offer looks again.
+     nothing is changed. If nothing there carries the intent's own label, the
+     spoke also looks at what it keeps itself: an order is refused while the
+     spoke runs or deletes the intent's workload for another organization, and a
+     start also while another one's stop waits for its pod. If the cluster does
+     not answer, the order is not acknowledged but reported with the reason (as
+     `apply_failed`, or as `deleting` once a deletion has begun), and the next
+     offer looks again.
      This guards against a mistake of the hub. It does not guard against a hub
      that someone else has taken over: that one can name the right
      organization.
+   - **Change only what was looked at.** A Job, StatefulSet or ConfigMap is
+     replaced, changed or deleted by its uid, and made only if there was none.
+     If something else has its name by then, the API server refuses, and the
+     next offer looks again.
+   - **The volume is the exception.** It is deleted by its name, and the spoke
+     does not look whose it is: its role may delete volumes but not read them
+     (§4).
    - **What the allowlist no longer lets run can still be ended.** A stop or a
      delete needs a namespace that is served. If the namespace no longer serves
      the intent's organization, everything found under the workload's name must
@@ -73,7 +84,10 @@ listed in §6, which the spoke's own driver does not have.
    there was nothing to delete.
    - Everything with the workload's name or label counts, whoever owns it. A
      deleted name never comes back, so a Job or StatefulSet that someone makes
-     again under it is deleted too.
+     again under it is deleted too. But if anything there then carries another
+     organization's label, nothing more is deleted. The generation stays
+     `deleting`, with that as the reason, for as long as it is there. (After a
+     restart of the spoke it is an order like any other, and refused.)
    - There is no time limit. A pod on a node that does not answer stays in the
      API, and an API error says nothing about the pod: both stay `deleting`.
      If it is still there when the hub offers the generation again, `deleting`
@@ -101,15 +115,30 @@ listed in §6, which the spoke's own driver does not have.
    - **A pod that nobody has seen may still come** after its Job has gone: the
      Job's controller works from what it knew before. So the spoke remembers,
      for each intent, until when that may be: 30 seconds from when a Job whose
-     pod it has not seen was deleted, replaced or found gone, or from when the
-     creation of a Job was not answered. Until then the generation waits as if
-     the pod were there, and `absent` is not reported. Only time ends this. An
-     acknowledgement, a refusal or a later generation's pod does not.
-   - For the first 30 seconds after its start the spoke treats every generation
-     above 1 like that, because it does not know what was deleted just before.
-     So a spoke that never runs for 30 seconds at a time acknowledges no stop.
+     pod it has not seen was deleted, replaced or found gone, or from when a
+     start failed. Until then the generation waits as if the pod were there, and
+     `absent` is not reported. Only time ends this. An acknowledgement, a
+     refusal or a later generation's pod does not. What counts is when the spoke
+     asked the cluster what is there, not when the answer came.
+   - The cluster may still delete a Job after the spoke's request has failed. So
+     the spoke remembers the Job's uid, and the 30 seconds begin when it first
+     finds that Job gone.
+   - At its start the spoke lists what is there. For the first 30 seconds after
+     that it treats every generation above 1 like that, because it does not know
+     what was deleted just before. It decides about a stop only when that is
+     offered, about once a minute. So after a restart it needs an offer that
+     comes later than those 30 seconds, and a spoke that restarts every 36, 40
+     or 60 seconds may never get one. Once nothing of the workload is left, 90
+     seconds without a restart are enough.
    - The 30 seconds are an assumption about the cluster, not a proof. A pod
      that comes later than that is not waited for.
+   - After a start that failed, the 30 seconds must also be enough for the
+     cluster to make the Job all the same. A Job that a later order finds is
+     deleted or replaced like any other. One that is made only after a stop was
+     confirmed runs on after `stopped`. By default the API server works on a
+     request for up to 34 seconds, after up to 15 in its queue, and the spoke
+     gives up on one after 30. So the 30 seconds are enough after a request that
+     timed out. They may not be after a connection that broke at once.
    - A generation that is refused is acknowledged at once. `refused` says
      nothing about the pods of the earlier ones: they run on.
    - If the pod is still there when the generation is offered again, one
@@ -163,7 +192,14 @@ listed in §6, which the spoke's own driver does not have.
      deadline (`activeDeadlineSeconds`).
 3. **Deliveries.** `POST /api/spoke/v1/deliveries/claim`. Each delivery is
    forwarded to its agent in-cluster (pod IP, `X-Miragen-Token`) and then
-   settled:
+   settled. It counts only for a workload of its own organization. If there is
+   none, it is `rejected` (`resolve` needs no agent).
+
+   **Nothing is sent to an agent whose Job or StatefulSet has another label**
+   than its organization's. An empty label is another one, a missing one is not.
+   A delivery is then `rejected` with that reason. The events of its runs, the
+   results of its turns and its model token wait until the label is right. The
+   spoke's log names the object once, and again if it happens again.
 
    | Kind | Agent call | On an unknown outcome |
    |---|---|---|
@@ -412,12 +448,19 @@ an ephemeral workload that the spoke has acknowledged:
 
 "Left" is what the API lists, with the limit named in §2. "None can still come"
 means one of two things. Either the spoke has seen the pod of each Job that has
-gone, and a Job here makes only one. Or 30 seconds have passed since then, which
-is the assumption named in §2.
+gone. That a Job here makes only one is an assumption: Kubernetes says that it
+may sometimes start the same program twice. Or 30 seconds have passed since
+then, which is the assumption named in §2.
 
 The promise needs **one spoke at a time** for a hub credential: a spoke does not
-know what another one has just deleted. A rollout must therefore stop the old
-one before it starts the new one (a Deployment with `strategy: Recreate`).
+know what another one has just deleted. So run it as a **StatefulSet with one
+replica**, which starts a new pod only when the old one is gone. A Deployment
+with `strategy: Recreate` waits for the old pod only in a rollout. When the pod
+is deleted, or evicted as when its node is drained, a Deployment starts the next
+one at once, while the old one is still ending. On a lost node, a StatefulSet
+starts no new pod until the node is back or its Node object is deleted. Do not
+delete the old pod by force before the node is known to be off: that can leave
+two spokes running.
 
 The file is mounted by the cluster's GitOps. Nothing in it comes from the
 hub.
@@ -577,7 +620,8 @@ hub.
   carries one is refused.
 - **Resuming after a restart.** `GET runs/open` returns the spoke's
   unfinished runs and the hub's cursor for each, and pushed pages are
-  idempotent. A restarted spoke resumes relaying from the hub's position.
+  idempotent. A restarted spoke resumes relaying from the hub's position, and
+  only from the agent of the organization that the hub names with the run.
 
 - **Credentials minted at claim are forwarded into the turn.** A claimed
   `launch` may carry the run's credentials. The spoke forwards them as the

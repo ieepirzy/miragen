@@ -104,7 +104,10 @@ async def _delete(runtime):
     return await runtime.client.delete("/instances/alpha")
 
 
-async def _approve(runtime, *, instance="alpha", run_id="run-1"):
+async def _approve(runtime, *, instance="alpha", run_id=None):
+    if run_id is None:
+        run_id = app_module._run_store.start(agent_name="a", trigger="http", prompt="asks", instance=instance).run_id
+
     def book() -> str:
         """Book."""
         return runtime.work()
@@ -312,7 +315,8 @@ async def test_nothing_runs_for_an_instance_that_may_not_run_here(way, state, st
             "prepared": "instance_waiting", "suspended": "instance_suspended"}[state]
 
     done = await WAYS[way](runtime)
-    assert runtime.worked == 0 and list(app_module._run_store._iter_records()) == []
+    began = [run.prompt for run in app_module._run_store._iter_records()]
+    assert runtime.worked == 0 and began == (["asks"] if way == "approved call" else [])
     assert app_module._active_runs == 0 and not app_module._busy_instances
     if way == "trigger of the profile":
         assert done is app_module.SkippedRun.NOT_HERE
@@ -324,7 +328,7 @@ async def test_nothing_runs_for_an_instance_that_may_not_run_here(way, state, st
         assert detail.get("runtime_id") == (OTHER_RUNTIME if state == "handed_over" else None)
     assert "instance 'alpha'" in caplog.text  # also for whoever reads only the log
     after = {path: path.read_bytes() for path in runtime.root.rglob("*") if path.is_file()}
-    assert {path for path in after if after[path] != before.get(path)} <= {
+    assert {path for path in after if after[path] != before.get(path)} - set(runtime.root.glob("runs/*")) <= {
         runtime.root / "schedules/nightly.json", runtime.volume.lock_path("alpha")}
     with runtime.volume.exclusive("alpha"):  # it let go of the lock
         pass
@@ -368,6 +372,23 @@ async def test_a_call_of_a_run_without_history_is_one_of_the_instance_that_ran(s
     assert (await _approve(runtime, instance=f"run-{other.run_id}", run_id=other.run_id)).status_code == 200
     assert runtime.worked == 1
     assert [path.name for path in (runtime.volume.root / "locks").iterdir()] == ["alpha.lock"]
+
+
+@pytest.mark.parametrize("instance", ["alpha", "run-gone", "../x"])
+async def test_a_call_of_a_run_that_nobody_remembers_runs_only_where_nothing_has_moved(start, instance):
+    runtime = start()
+    gate.enter(runtime.volume, "other")()
+    assert (await _approve(runtime, instance=instance, run_id="gone")).status_code == 200 and runtime.worked == 1
+    # A name that no instance can have gets no lock, and no file outside of `locks` either.
+    locks = {path.name for path in runtime.root.rglob("*.lock")} - {"other.lock"}
+    assert locks == (set() if instance == "../x" else {f"{instance}.lock"})
+
+    runtime.volume.write(record("active", "beta"))
+    refused = await _approve(runtime, instance=instance, run_id="gone")
+    assert refused.status_code == 409 and runtime.worked == 1
+    detail = refused.json()["detail"]
+    assert detail["error"] == "instance_unclear" and "the record of run gone is gone" in detail["message"]
+    assert (await runtime.post(f"/approvals/{runtime.asked}", approved=False)).status_code == 200
 
 
 async def test_an_instance_that_came_back_runs(start):

@@ -220,9 +220,11 @@ def _unanswered(world: World) -> None:
     """The cluster makes the next Job, and its answer is lost."""
     driver, create = world.spoke.driver, world.spoke.driver._create
 
-    def lost(*args):
+    def lost(namespace, kind, body):
+        uid = create(namespace, kind, body)
+        if kind != "jobs":
+            return uid
         driver._create = create
-        create(*args)
         raise SpawnOperationFailed("timed out")
 
     driver._create = lost
@@ -352,7 +354,7 @@ def test_a_start_still_looks_for_the_first_ones_pod_when_the_job_is_gone(second)
     intent = world.offer()
     world.spoke.tick()
     if second == "failed to start":
-        world.k8s_fail.add(f"POST /api/v1/namespaces/{NS}/configmaps")
+        world.k8s_fail.add(f"PUT /api/v1/namespaces/{NS}/configmaps")
     _offer(world, intent, 2, NEXT if second == "failed to start" else STOPPED)
     world.k8s_fail.clear()
     assert world.k8s.objects["jobs"] == {} and _acked(world) == [(1, 1)]

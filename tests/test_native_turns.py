@@ -20,7 +20,7 @@ from pydantic import (
 )
 
 import miragen.app as app_module
-from miragen.broker import get_broker
+from miragen.broker import PendingApproval, get_broker
 from miragen.factory import register_approval_handler
 from miragen.harness.base import InstanceBusyError, TurnStopped
 from miragen.harness.gateway import GatewayConfigError
@@ -546,7 +546,7 @@ async def test_the_tool_gets_what_a_person_saw_however_long_they_took(agent, own
     assert got == [("/x", "monday")] and agent.sent()[-1] == "cleared" and result.tool_calls[0].ok
 
 
-TEAM: dict[str, list[Any]] = {}
+TEAM: dict[str, Any] = {}
 
 
 @dataclass
@@ -554,31 +554,40 @@ class Mail:
     to: list[str]
 
 
-class Box(BaseModel):
-    mails: tuple[Mail, ...]
+@dataclass(frozen=True, slots=True)
+class Slim:
+    to: list[str]
 
 
-BOX = Box(mails=(Mail(["ann"]),))
+class Box(BaseModel, extra="allow"):
+    mails: tuple[Mail | Slim, ...]
+
+
+BOX = Box(mails=(Mail(["ann"]), Slim(["ann"])), more=["ann"])
+BOX.mails[0].seen = ["ann"]  # no field of it
 
 
 @pytest.mark.parametrize("own", [False, True])
 async def test_a_value_the_tool_shares_cannot_change_while_a_person_thinks(agent, own):
     """A default and a validator can give out a list that others have too."""
-    TEAM.update(ops=[{"to": ["ann"]}], cc=["bob"])
-    BOX.mails[0].to[:] = ["ann"]
+    TEAM.update(ops=[{"to": ["ann"]}], cc={"bob"})
+    shared = [BOX.mails[0].to, BOX.mails[0].seen, BOX.mails[1].to, BOX.more]
+    for value in shared:
+        value[:] = ["ann"]
     got = []
 
     def send(team: Annotated[Any, BeforeValidator(lambda v: TEAM[v] if v == "ops" else v)],
-             cc: Annotated[list[str], Field(default_factory=lambda: TEAM["cc"])],
+             cc: Annotated[set[str], Field(default_factory=lambda: TEAM["cc"])],
              box: Annotated[Box, Field(default_factory=lambda: BOX)]) -> str:
         """Send."""
-        got.append((team, cc, box.mails[0].to))
+        got.append((team, cc, [box.mails[0].to, box.mails[0].seen, box.mails[1].to, box.more]))
         return "sent"
 
     def later(request):
         TEAM["ops"][0]["to"].append("everyone")
-        TEAM["cc"].append("everyone")
-        BOX.mails[0].to.append("everyone")
+        TEAM["cc"].add("everyone")
+        for value in shared:
+            value.append("everyone")
         return True
     if own:
         agent.tool(send)
@@ -589,8 +598,9 @@ async def test_a_value_the_tool_shares_cannot_change_while_a_person_thinks(agent
     await agent.run(reply("", call("send", team="ops")), reply("done"))
     [asked] = approver.asked
     assert (asked.tool_args, asked.tool_defaults) == (
-        {"team": [{"to": ["ann"]}]}, {"cc": ["bob"], "box": {"mails": [{"to": ["ann"]}]}})
-    assert got == [([{"to": ["ann"]}], ["bob"], ["ann"])]
+        {"team": [{"to": ["ann"]}]}, {"cc": ["bob"], "box": {
+            "mails": [{"to": ["ann"]}] * 2, "more": ["ann"]}})
+    assert got == [([{"to": ["ann"]}], {"bob"}, [["ann"]] * 4)]
 
 
 UNSET = object()
@@ -609,16 +619,17 @@ async def test_what_is_no_data_reaches_the_tool_as_the_same_object(agent, own):
     got = []
 
     def measure(device: Annotated[Any, BeforeValidator(lambda v: DEVICES.get(v, v)),
-                                  PlainSerializer(lambda d: d.name)], limit: Any = UNSET) -> str:
+                                  PlainSerializer(lambda d: d.name)],
+                limit: Any = UNSET, kind: Any = Mail) -> str:
         """Measure."""
-        got.extend([device, limit])
+        got.extend([device, limit, kind])
         return "done"
     if own:
         agent.tool(measure)
     else:
         agent.tools = [measure]
     await agent.run(reply("", call("measure", device="d1")), reply("ok"))
-    assert agent.sent()[-1] == "done" and got[0] is DEVICES["d1"] and got[1] is UNSET
+    assert agent.sent()[-1] == "done" and got == [DEVICES["d1"], UNSET, Mail]
 
 
 class Loop(BaseModel):
@@ -653,11 +664,16 @@ def test_a_tool_whose_default_nobody_can_be_shown_is_refused(agent, own, kind, d
             agent.harness
 
 
+def waiting(agent: Agent) -> list[PendingApproval]:
+    """Its own requests: the queue is one for the whole process."""
+    return [p for p in get_broker().pending() if p.request.agent_name == agent.over["name"]]
+
+
 async def test_the_queue_shows_what_a_call_leaves_out_and_only_then(agent):
     def remove(path: str, recursive: bool = True) -> str:
         """Remove."""
     agent.tools = [remove, shout]
-    agent.over = {"approval_required": ["*"], "approval_mode": "queue"}
+    agent.over = {"name": "leaves-out", "approval_required": ["*"], "approval_mode": "queue"}
     turn = asyncio.create_task(agent.run(
         reply("", call("remove", path="x"), call("remove", "c2", path="x", recursive=False),
               call("shout", "c3", text="a")), reply("done")))
@@ -665,8 +681,8 @@ async def test_the_queue_shows_what_a_call_leaves_out_and_only_then(agent):
     async with asyncio.timeout(5):
         while len(shown) < 3:
             await asyncio.sleep(0.01)
-            for waiting in get_broker().pending():
-                request = waiting.model_dump(mode="json")["request"]
+            for asked in waiting(agent):
+                request = asked.model_dump(mode="json")["request"]
                 shown.append(request.get("tool_defaults", "none"))
                 get_broker().resolve(request["request_id"], ApprovalResponse(approved=True))
         await turn
@@ -924,7 +940,7 @@ async def test_in_the_app_a_stopped_run_says_why(tmp_path, monkeypatch):
     """Through the HTTP surface: launch, record, approvals broker, cancel."""
     agent = Agent(tmp_path, monkeypatch)
     agent.tools = [shout]
-    agent.over = {"approval_required": ["shout"], "approval_mode": "queue",
+    agent.over = {"name": "says-why", "approval_required": ["shout"], "approval_mode": "queue",
                   "inject_timestamp": False}
     monkeypatch.setattr(app_module, "_profile", agent.profile)
     monkeypatch.setattr(app_module, "_harness", agent.harness)
@@ -955,11 +971,11 @@ async def test_in_the_app_a_stopped_run_says_why(tmp_path, monkeypatch):
         agent.script = [reply("", call("shout", text="a"))]
         run_id = await launch("k2")
         async with asyncio.timeout(10):
-            while not get_broker().pending():
+            while not waiting(agent):
                 await asyncio.sleep(0.01)
         record = (await client.post(f"/runs/{run_id}/abandon")).json()
         assert (record["status"], record["exit_reason"]) == ("abandoned", "cancelled")
-        assert [c["outcome"] for c in record["tool_calls"]] == ["not_run"]
+        assert [c["outcome"] for c in record["tool_calls"]] == ["not_run"] and not waiting(agent)
 
         agent.script = [reply("fine")]
         record = await ended(client, await launch("k3"))
