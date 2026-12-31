@@ -203,6 +203,19 @@ async def test_a_server_that_repeats_the_key_gets_it_nowhere(agent, server, monk
     assert key not in everything + printed
 
 
+@pytest.mark.parametrize("status", [401, 403])
+async def test_what_a_provider_says_of_a_key_it_refuses_is_not_quoted(agent, server, status):
+    """It can be a part of the key, which nobody could find to take it out."""
+    part = f"the***{DEFAULT_KEY[-6:]}"
+    use(agent, server, OPENAI)
+    with pytest.raises(TurnStopped) as stopped:
+        await run(agent, server, problem(status, f"Incorrect key provided: {part}"))
+    everything = "".join(p.read_text() for p in agent.folder.rglob("*") if p.is_file())
+    printed = "".join(traceback.format_exception(stopped.value))
+    assert f"the provider refused the key (HTTP {status})" in str(stopped.value)
+    assert part not in everything + printed
+
+
 @pytest.mark.parametrize("settings, says", [
     ({"api_key_env": "EXAMPLE_API_KEY"}, "api_key_env names EXAMPLE_API_KEY, but neither"),
     ({"base_url": None}, "OPENAI_API_KEY")])
