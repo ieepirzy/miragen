@@ -599,6 +599,29 @@ def test_a_job_that_ended_and_went_is_not_refused():
     assert place.unit is None
 
 
+def test_the_next_generation_of_a_job_that_ended_and_went_is_refused():
+    place = Place("ephemeral")
+    place.give(1, _given())
+    del place.k8s.objects["jobs"][place.name]
+    place.k8s.collect()
+    place.spoke.config = _config(namespaces=OFF)
+    place.give(2, _given())
+    assert [body["phase"] for body in place.reports(2)] == ["refused"]
+    assert place.unit is None
+
+
+@pytest.mark.parametrize("workload_class", CLASSES)
+def test_a_template_whose_hash_is_not_that_of_its_file_is_refused(workload_class):
+    """Changed by hand: which environment runs there can't be told."""
+    place = Place(workload_class)
+    place.give(1, _given())
+    template = place.unit["spec"]["template"]
+    template["metadata"]["annotations"][ENVIRONMENT_HASH_ANNOTATION] = "0" * 64
+    place.give(1, SAYS_NOTHING, attempt=2)
+    assert (place.reports(1)[-1]["phase"], place.reports(1)[-1]["reason"]) == (
+        "refused", "the hub did not say which environment")
+
+
 # -- changed, step by step --------------------------------------------------------
 
 def test_a_change_is_a_new_file_and_the_old_one_stays_while_a_pod_has_it():
