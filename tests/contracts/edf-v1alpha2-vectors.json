@@ -1,6 +1,6 @@
 {
   "about": "Vectors of mirarun.io/v1alpha2 (ADR-066). The same file, byte for byte, is in ieepirzy/miragen (tests/contracts/edf-v1alpha2-vectors.json) and ieepirzy/mirarun (docs/contracts/edf/v1alpha2.vectors.json). The hash of a valid document never changes: a changed one needs a new apiVersion. 'at' is where the error is reported. A name or a value is tried as one variable. The credentials are made up, and in parts so that no scanner takes them for real ones: join the parts. 'patterns_sha256' is made from the patterns by the tests of both repositories.",
-  "patterns_sha256": "4a171542fa14fb811acaedb8b3492b063471bf46c52c81a0aa1adb59fa03f078",
+  "patterns_sha256": "7c6671e3202175fd01bbbc6b8bc384d87ae4c2706cccff387d249c7aecd85851",
   "limits": {
     "variables": 64,
     "value_bytes": 4096,
@@ -557,7 +557,62 @@
       "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
       "PAGER",
       "EDITOR",
-      "VISUAL"
+      "VISUAL",
+      "UID",
+      "EUID",
+      "PPID",
+      "DIRSTACK",
+      "EPOCHREALTIME",
+      "EPOCHSECONDS",
+      "FUNCNAME",
+      "GROUPS",
+      "HISTCMD",
+      "LINENO",
+      "OLDPWD",
+      "OPTARG",
+      "OPTERR",
+      "OPTIND",
+      "PIPESTATUS",
+      "RANDOM",
+      "SRANDOM",
+      "SECONDS",
+      "SHLVL",
+      "BASHOPTS",
+      "CDPATH",
+      "EXECIGNORE",
+      "FUNCNEST",
+      "GLOBIGNORE",
+      "GLOBSORT",
+      "INPUTRC",
+      "POSIXLY_CORRECT",
+      "TMOUT",
+      "AWS_CA_BUNDLE",
+      "NPM_CONFIG_CA",
+      "NPM_CONFIG_CAFILE",
+      "CARGO_HTTP_CAINFO",
+      "X_CA_FILE",
+      "X_CA_CERT",
+      "PIP_CERT",
+      "DENO_CERT",
+      "GNUTLS_SYSTEM_PRIORITY_FILE",
+      "P11_KIT_STRICT",
+      "SSLKEYLOGFILE",
+      "HOSTALIASES",
+      "LOCALDOMAIN",
+      "RES_OPTIONS",
+      "RESOLV_HOST_CONF",
+      "NIS_PATH",
+      "LOCPATH",
+      "NLSPATH",
+      "GETCONF_DIR",
+      "TZDIR",
+      "MANPAGER",
+      "BROWSER",
+      "LV",
+      "LESS",
+      "LESSOPEN",
+      "LESSCLOSE",
+      "LESSKEYIN"
     ],
     "allowed": [
       "REPORT_REGION",
@@ -596,7 +651,20 @@
       "NPM_CONFIG_REGISTRY",
       "GOPROXY",
       "PAGERS",
-      "EDITOR_X"
+      "EDITOR_X",
+      "UIDS",
+      "USER_UID",
+      "GROUP",
+      "SECONDS_MAX",
+      "LC_ALL",
+      "HOSTNAME",
+      "TERM",
+      "CA_REGION",
+      "PIP_CERTS",
+      "LESSONS",
+      "LESSONS_URL",
+      "BROWSERS",
+      "LEVEL"
     ],
     "not_repeated": [
       [
@@ -811,6 +879,24 @@
           "pass",
           "@cache/0"
         ]
+      },
+      {
+        "kind": "gitlab_token of a runner",
+        "parts": [
+          "gl",
+          "rt-",
+          "aaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      {
+        "kind": "sendgrid_key",
+        "parts": [
+          "S",
+          "G.",
+          "aaaaaaaaaaaaaaaaaaaaaa",
+          ".",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ]
       }
     ],
     "allowed": [
@@ -819,7 +905,9 @@
       "1",
       "https://example.org/a?b=c",
       "token of our appreciation for you",
-      "sk-short"
+      "sk-short",
+      "SG.1.2",
+      "SG.Helsinki.Tampere"
     ]
   }
 }

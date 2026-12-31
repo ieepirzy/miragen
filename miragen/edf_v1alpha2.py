@@ -57,11 +57,23 @@ REFUSED_NAME_PATTERN = (
     # git and GitHub, and where they look for settings
     r"|GIT_|GH_|GITHUB_|SSH_|XDG_).*"
     r"|.*_PROXY"
-    r"|VIRTUAL_ENV|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS|NODE_OPTIONS|NODE_PATH"
+    # whose certificates are trusted, and the file TLS keys are written to
+    r"|.*_(?:CA_BUNDLE|CA_CERTS?|CA_FILE|CAFILE|CAINFO)|NPM_CONFIG_CA|PIP_CERT|DENO_CERT"
+    r"|GNUTLS_.*|P11_.*|SSLKEYLOGFILE"
+    # how glibc finds hosts and its own files
+    r"|HOSTALIASES|LOCALDOMAIN|RES_OPTIONS|RESOLV_HOST_CONF|NIS_PATH"
+    r"|LOCPATH|NLSPATH|GETCONF_DIR|TZDIR"
+    r"|VIRTUAL_ENV|NODE_OPTIONS|NODE_PATH"
     r"|PATH|HOME|USER|SHELL|PWD|TMPDIR|IFS|ENV|SHELLOPTS|PS4|PROMPT_COMMAND"
+    # bash: read-only (an error before every command), or it replaces the value
+    r"|UID|EUID|PPID|DIRSTACK|EPOCHREALTIME|EPOCHSECONDS|FUNCNAME|GROUPS|HISTCMD|LINENO"
+    r"|OLDPWD|OPTARG|OPTERR|OPTIND|PIPESTATUS|RANDOM|SRANDOM|SECONDS|SHLVL"
+    # bash: changes how every command runs
+    r"|CDPATH|EXECIGNORE|FUNCNEST|GLOBIGNORE|GLOBSORT|INPUTRC|POSIXLY_CORRECT|TMOUT"
     r"|JAVA_TOOL_OPTIONS|JDK_JAVA_OPTIONS"
-    # programs that git starts, with the platform's credential at hand
-    r"|PAGER|EDITOR|VISUAL)$"
+    # programs that git and gh start, with the platform's credential at hand,
+    # and what those start
+    r"|PAGER|MANPAGER|EDITOR|VISUAL|BROWSER|LV|LESS|LESSOPEN|LESSCLOSE|LESSKEY.*)$"
 )
 # Allowed on purpose: where packages come from (PIP_INDEX_URL, UV_INDEX_URL,
 # NPM_CONFIG_REGISTRY, GOPROXY). Another source is a real need, and the network
@@ -101,11 +113,12 @@ _SHAPES: tuple[tuple[str, re.Pattern[str], int | str], ...] = (
     ("stripe_live_key", re.compile(r"\b(?:sk|rk|pk)_live_[A-Za-z0-9]{10,}"), 0),
     ("stripe_test_key", re.compile(r"\b(?:sk|rk|pk)_test_[A-Za-z0-9]{10,}"), 0),
     ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"), 0),
-    ("gitlab_token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), 0),
+    ("gitlab_token", re.compile(r"\bgl(?:pat|rt)-[A-Za-z0-9_-]{20,}"), 0),
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), 0),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}"), 0),
     ("hugging_face_token", re.compile(r"\bhf_[A-Za-z0-9]{30,}"), 0),
     ("npm_token", re.compile(r"\bnpm_[A-Za-z0-9]{30,}"), 0),
+    ("sendgrid_key", re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}"), 0),
     (
         "slack_webhook",
         re.compile(r"https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+"),
