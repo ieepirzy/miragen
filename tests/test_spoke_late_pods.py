@@ -299,13 +299,16 @@ def test_a_delete_that_failed_may_have_deleted_the_job(fails, last):
 
 
 @pytest.mark.parametrize("last", [STOPPED, NEXT])
-@pytest.mark.parametrize("known", [True, False])
+@pytest.mark.parametrize("job", ["watched", "unknown", "unknown, in the watched one's place"])
 @pytest.mark.parametrize("order", [STOPPED, NEXT])
 @pytest.mark.parametrize("seconds", [2.0, 12.0, 28.0, 45.0])
-def test_a_delete_may_be_carried_out_long_after_it_failed(seconds, order, known, last):
-    """The Job is the one the spoke watches, or one it never heard of."""
+def test_a_delete_may_be_carried_out_long_after_it_failed(seconds, order, job, last):
+    """An unknown Job is one whose start got no answer."""
     timed = Timed()
-    if not known:
+    if job.endswith("place"):
+        timed.go(0)
+        timed.order(NEXT)
+    if job != "watched":
         timed.lose["POST " + JOBS] = 0.5
     timed.go(LEASE - 25)
     timed.order(order)
@@ -313,7 +316,7 @@ def test_a_delete_may_be_carried_out_long_after_it_failed(seconds, order, known,
     timed.go(seconds + 20)
     timed.order(last)
     timed.go(300)
-    assert timed.broken == [] and 3 in timed.acks
+    assert timed.broken == [] and timed.generation in timed.acks
 
 
 @pytest.mark.parametrize("order", [STOPPED, NEXT, DELETED])

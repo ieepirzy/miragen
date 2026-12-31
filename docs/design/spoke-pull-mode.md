@@ -453,8 +453,14 @@ may sometimes start the same program twice. Or 30 seconds have passed since
 then, which is the assumption named in §2.
 
 The promise needs **one spoke at a time** for a hub credential: a spoke does not
-know what another one has just deleted. A rollout must therefore stop the old
-one before it starts the new one (a Deployment with `strategy: Recreate`).
+know what another one has just deleted. So run it as a **StatefulSet with one
+replica**, which starts a new pod only when the old one is gone. A Deployment
+with `strategy: Recreate` waits for the old pod only in a rollout. When the pod
+is deleted, or evicted as when its node is drained, a Deployment starts the next
+one at once, while the old one is still ending. On a lost node, a StatefulSet
+starts no new pod until the node is back or its Node object is deleted. Do not
+delete the old pod by force before the node is known to be off: that can leave
+two spokes running.
 
 The file is mounted by the cluster's GitOps. Nothing in it comes from the
 hub.
