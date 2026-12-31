@@ -32,6 +32,11 @@ REFUSED = (
 )
 
 
+# As the kernel has it.
+MAX_PATH = 4_096
+MAX_LINKS = 40
+
+
 class Refused(Exception):
     """This server does not do that. Nothing was run."""
 
@@ -48,6 +53,34 @@ class Place:
     @property
     def path(self) -> Path:
         return self.root.joinpath(*self.parts)
+
+
+def real(path: str | os.PathLike[str]) -> Path:
+    """Where `path`, an absolute one, leads with all links followed, whether it
+    exists or not. `os.path.realpath` does the same, but takes a path of any
+    length through any number of links, and that can take hours."""
+    if len(text := os.fspath(path)) > MAX_PATH:
+        raise Wrong(f"that path is longer than {MAX_PATH} characters")
+    at, links = "/", 0
+    left = [*reversed(text.split("/"))]
+    while left:
+        if (part := left.pop()) in ("", "."):
+            continue
+        if part == "..":
+            at = os.path.dirname(at)
+            continue
+        step = os.path.join(at, part)
+        try:
+            target = os.readlink(step)
+        except OSError:  # it is no link, or not there
+            at = step
+            continue
+        if (links := links + 1) > MAX_LINKS:
+            raise Wrong(f"that path leads through more than {MAX_LINKS} links")
+        if target.startswith("/"):
+            at = "/"
+        left += reversed(target.split("/"))
+    return Path(at)
 
 
 def _folded(name: str) -> str:
@@ -112,13 +145,13 @@ class Paths:
         if not text or "\0" in text:
             raise Wrong("the path is empty")
         plain = os.path.normpath(self.home / text)
-        real = Path(os.path.realpath(plain))
+        found = real(plain)
         roots = [*self.roots]
         if kept_outputs and self.also_read is not None:
             roots.append(self.also_read)
         for root in roots:
-            if real.is_relative_to(root):
-                parts = real.relative_to(root).parts
+            if found.is_relative_to(root):
+                parts = found.relative_to(root).parts
                 self.check(text, parts)
                 # The name of a link counts too, not only what it leads to.
                 if Path(plain).is_relative_to(root):

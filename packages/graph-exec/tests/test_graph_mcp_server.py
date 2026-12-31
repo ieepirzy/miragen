@@ -368,13 +368,17 @@ def test_it_says_what_git_goes_without(project, monkeypatch, capsys):
         return None
 
     monkeypatch.setattr(mcp_server, "serve_stdio", serve)
-    monkeypatch.setattr(git, "does_not_start", lambda program, wall: "")
+    monkeypatch.setattr(git, "starts", lambda program: "")
     main(["--root", str(project)])
     assert "git" not in capsys.readouterr().err
-    monkeypatch.setattr(git, "does_not_start", lambda program, wall: "only Linux has it" if wall else "")
+    monkeypatch.setattr(git, "starts", lambda program: "only Linux has it")
     main(["--root", str(project)])
     said = capsys.readouterr().err
     assert "git runs without Landlock" in said and "README" in said and said.strip().endswith("only Linux has it")
+    (file := project.parent / "graph.toml").write_text(f"roots = [{str(project)!r}]\ngit_needs_landlock = true\n")
+    main(["--config", str(file)])
+    said = capsys.readouterr().err
+    assert "without git: git_needs_landlock is set" in said and "git runs without" not in said
     monkeypatch.setenv("PATH", str(project))
     main(["--root", str(project)])
     said = capsys.readouterr().err

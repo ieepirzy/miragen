@@ -17,6 +17,7 @@ What the model writes goes by lists: git has flags that write a file
 from __future__ import annotations
 
 import functools
+import itertools
 import json
 import os
 import re
@@ -26,24 +27,31 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from graph_exec.local import confine, procs
 from graph_exec.local.files import in_thread
-from graph_exec.local.paths import Paths, Place, Refused, Wrong, open_in, open_place
+from graph_exec.local.paths import Paths, Place, Refused, Wrong, open_in, open_place, real
 from graph_exec.protocol import ToolResult
 
 SCHEMA = {"type": "object", "required": ["args"], "properties": {
     "args": {"type": "array", "items": {"type": "string"}}, "cwd": {"type": "string"}}}
 
+# Whoever made the repository says how much there is of everything. So all of it
+# has an end, and what goes through it one by one looks at `stop` each time.
 MAX_REFS = 100_000
+MAX_POINTERS = 3_000  # folders for branches that point to another; HEAD of a remote takes three
 MAX_OBJECT_FILES = 500_000  # `git gc` leaves a handful
+MAX_ENTRIES = 1_000_000  # of one folder
+MAX_ALTERNATES = 100
 MAX_INDEX = 100_000_000  # bytes, about a million files
+MAX_INDEX_PARTS = 1_000
+MAX_LINE = 65_536  # bytes, that are looked at
 MAX_FILE = 32_000_000  # bytes, of what can be long: packed-refs, a log, a list of ignored files
 MAX_SMALL = 1_000_000  # bytes, of any other file of the repository's
-MAX_NAMES = 50_000_000  # bytes, of all names in the index
+MAX_NAMES = 100_000_000  # bytes, of all names in the index, with 50 more for each
 MAX_ONE_BY_ONE = 100  # refused files that no pattern of git's fits
 MEMORY = 1_000_000_000  # bytes, for one git
 
@@ -128,18 +136,26 @@ _REVISION = re.compile(r"\^?[A-Za-z0-9_@][A-Za-z0-9_./@{}^~+-]{0,250}")
 # git's own words can quote any file it stumbled over. These are ours.
 _SAYS = (
     (r"has only (\d+) lines?", "the file has only {} lines"),
-    (r"does not exist in|exists on disk, but not in|no such path", "there is no such file there"),
+    (r"does not exist in|exists on disk, but not in", "there is no such file there"),
+    (r"no such path", "there is no such file there, or this repository lacks its contents"),  # git blame does not tell
     (r"no merge base", "these commits have no common ancestor"),
     (r"--follow requires", "--follow takes exactly one path"),
-    (r"unable to read|[Cc]ould not read|bad object|missing (?:blob|tree|commit|object)",
+    (r"does not have any commits yet", "there are no commits yet"),
+    (r"-L invalid", "-L counts lines from 1"),
+    (r"(?m)^fatal: (?:command line|header), ", "a pattern in it is no regular expression that git takes"),
+    (r"(?m)^usage: |cannot be used together", "these arguments do not go together, or one is missing"),
+    (r"unable to read|[Cc]ould not read|[Cc]annot read blob|bad object|missing (?:blob|tree|commit|object)",
      "objects of this repository are missing (is it a partial clone?) or damaged"),
     (r"[Oo]ut of memory|mmap failed|Cannot allocate memory|memory exhausted",
      "that takes more memory than this server gives it"),
     (r"Landlock: ", "it could not be kept to this repository, so it was not started"),
     (r"Permission denied", "it needs something that cannot be read, or that lies outside this repository"),
 )
-# A part of a path that cannot be in an index: none, ".", ".." or ".git".
-_ODD_PART = re.compile(r"(?:\A|[/\0])(?:|\.{1,2}|\.[gG][iI][tT])(?=[/\0])")
+# In what `ls-files -s -z` says, "mode id stage\tpath\0" for each file: a part of a
+# path that cannot be in an index (none, ".", ".." or ".git"), and a submodule. Both
+# begin with what is rare, or a long list takes a second. A tab can be in a name, too.
+_ODD_PART = re.compile(r"[\t/](?:(?<=/)|(?<=[0-9a-f]{8} \d\t))(?:\.{0,2}|\.[gG][iI][tT])[/\0]")
+_SUBMODULE = re.compile(r"\x00160000 [0-9a-f]+ \d\t([^\0]*)")
 
 
 @dataclass
@@ -216,18 +232,41 @@ def _ends(revision: str) -> list[str]:
 
 
 @functools.cache
-def does_not_start(program: str, *, wall: bool) -> str:
-    """Why git does not start, or not behind the wall. Tried once, at the start."""
-    if wall and sys.platform != "linux":
-        return "only Linux has it"
-    with tempfile.TemporaryDirectory(prefix="graph-exec-git-") as private:
-        try:
-            done = subprocess.run([*_confined(program, (), private, wall=wall), "--version"], cwd=private, env={},
-                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return f"git does not start ({type(exc).__name__})"
-    said = [line for line in done.stderr.splitlines() if line.strip()] or [f"exit {done.returncode}"]
-    return "" if done.returncode == 0 else f"git does not start ({said[-1][:200]})"
+def starts(program: str) -> str:
+    """Try git once, when the server starts. "" if it starts behind the wall. If
+    this system has none, why, and git starts without it. `Wrong` if it does not
+    start: nobody would notice that a wall is not there because it failed once."""
+    if sys.platform != "linux":
+        no_wall = "only Linux has it"
+    elif (tried := _try(program, wall=True))[0] == confine.NO_LANDLOCK:
+        no_wall = tried[1]
+    elif tried[0] == 0:
+        return ""
+    else:
+        raise Wrong(f"git does not start behind Landlock ({tried[1]}). If the git on the PATH is a script, or has its "
+                    "libraries in a folder of its own, put another one first")
+    if (tried := _try(program, wall=False))[0] != 0:
+        raise Wrong(f"git does not start ({tried[1]})")
+    return no_wall
+
+
+def _try(program: str, *, wall: bool) -> tuple[int, str]:
+    """The exit code of `git --version`, and what was said last. If it fails,
+    once more: a machine can be slow while everything starts."""
+    code, said = -1, ""
+    for _ in range(2):
+        with tempfile.TemporaryDirectory(prefix="graph-exec-git-") as private:
+            try:
+                done = subprocess.run([*_confined(program, (), private, wall=wall), "--version"], cwd=private, env={},
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                code, said = -1, type(exc).__name__
+                continue
+        lines = [line for line in done.stderr.splitlines() if line.strip()] or [f"exit {done.returncode}"]
+        code, said = done.returncode, lines[-1][:200]
+        if code in (0, confine.NO_LANDLOCK):
+            break
+    return code, said
 
 
 def _confined(program: str, fds: Sequence[int], private: str, *, wall: bool) -> list[str]:
@@ -247,15 +286,15 @@ async def git(paths: Paths, program: str, args: Sequence[str], cwd: str, keep: i
         found = await in_thread(lambda stop: _copy(folders, place, private, COMMANDS[name].index, stop))
         repo = _Repository(program, private, found, keep, wall)
         await repo.settings()
-        if COMMANDS[name].index:
-            await repo.check_names()
-        return await _answer(paths, repo, name, asked, place.path)
+        submodules = await repo.look_at_names() if COMMANDS[name].index else []
+        return await _answer(paths, repo, name, asked, place.path, submodules)
     finally:
         folders.close()
         shutil.rmtree(private, ignore_errors=True)
 
 
-async def _answer(paths: Paths, repo: _Repository, name: str, asked: Asked, here: Path) -> ToolResult:
+async def _answer(paths: Paths, repo: _Repository, name: str, asked: Asked, here: Path,
+                  submodules: Sequence[str]) -> ToolResult:
     command = COMMANDS[name]
     at = here.relative_to(repo.top)
     for index, revision in enumerate(asked.revisions):
@@ -271,8 +310,10 @@ async def _answer(paths: Paths, repo: _Repository, name: str, asked: Asked, here
         contents = [] if asked.revisions else [f"--contents={await repo.take(wanted[0])}"]
         return await repo.run([name, *asked.flags, *contents, *asked.revisions, "--", *wanted])
     limit = [f":(top,literal){path}" for path in wanted]
+    unseen = [one for one in submodules if _compares_files(name, asked) and (
+        not wanted or any(f"{one}/".startswith(f"{path}/".lstrip("/")) for path in wanted))]
     if not command.contents:
-        return await repo.run([name, *command.fixed, *asked.flags, *asked.revisions, "--", *limit])
+        return _noted(await repo.run([name, *command.fixed, *asked.flags, *asked.revisions, "--", *limit]), [], unseen)
     if any(":" in revision for revision in asked.revisions):
         if len(asked.revisions) > 1 or wanted:
             raise Wrong("git show takes one commit:path, and nothing else with it")
@@ -292,12 +333,23 @@ async def _answer(paths: Paths, repo: _Repository, name: str, asked: Asked, here
         still = await _refused(paths, repo, [*listing, *allowed])
     if still:
         raise Refused(f"git {name}: this server does not read {still[0]!r}, and cannot leave it out")
-    result = await repo.run([name, *command.fixed, *asked.flags, *asked.revisions, "--", *limit, *allowed])
-    if left_out:
-        shown = ", ".join(left_out[:5]) + (" ..." if len(left_out) > 5 else "")
-        return ToolResult(result.status, f"[not shown, this server does not read them: {shown}]\n"
-                          + result.text, reason=result.reason, cut=result.cut)
-    return result
+    return _noted(await repo.run([name, *command.fixed, *asked.flags, *asked.revisions, "--", *limit, *allowed]),
+                  left_out, unseen)
+
+
+def _compares_files(name: str, asked: Asked) -> bool:
+    """Whether the files as they are now are in the answer, not only commits."""
+    return name == "status" or name == "diff" and len(asked.revisions) < 2 and not (
+        {"--cached", "--staged"} & set(asked.flags) or any(".." in one for one in asked.revisions))
+
+
+def _noted(result: ToolResult, left_out: Sequence[str], unseen: Sequence[str]) -> ToolResult:
+    """With a line before it for what is not in it."""
+    notes = "".join(f"[{says}: {', '.join(names[:5])}{' ...' if len(names) > 5 else ''}]\n" for says, names in (
+        ("not shown, this server does not read them", left_out),
+        ("changed files in a submodule are not shown here; ask again with it as cwd",
+         unseen if result.status == "ok" else ())) if names)
+    return replace(result, text=notes + result.text)
 
 
 async def _refused(paths: Paths, repo: _Repository, listing: Sequence[str]) -> list[str]:
@@ -326,8 +378,8 @@ def _inside(paths: Paths, at: Path, text: str) -> str:
 _ID = r"[0-9a-f]{40}(?:[0-9a-f]{24})?"
 _REF = r"refs/(?!.*(?:\.\.|//|/\.|@\{|\.lock(?:/|\s|\Z)))[^\0-\x20\x7f~^:?*\[\\]{1,250}(?<![/.])"
 _POINTS = re.compile(rf"(?:ref: *({_REF})|({_ID}))[ \t\r\n]*")
-_PACKED = re.compile(rf"^({_ID}) ({_REF})$", re.MULTILINE)
-_LOGGED = re.compile(rf"^({_ID}) ({_ID}) .*> (\d{{1,12}} [+-]\d{{4}})(?:\t|$)", re.MULTILINE)
+_PACKED = re.compile(rf"({_ID}) ({_REF})")
+_LOGGED = re.compile(rf"({_ID}) ({_ID}) .*> (\d{{1,12}} [+-]\d{{4}})(?:\t|\Z)")
 # Beside HEAD, while something is under way.
 _HEADS = ("ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")
 
@@ -376,15 +428,33 @@ class _Folder:
         with os.fdopen(fd, "rb") as file:
             return os.fsdecode(file.read(most))
 
+    def lines(self, name: str, stop: threading.Event) -> Iterator[str]:
+        """The lines of a long file, or as much of each as git's can have. One
+        at a time: a search through all of them holds up the whole server, and
+        cannot be stopped."""
+        if (fd := self.file(name, MAX_FILE)) is None:
+            return
+        with os.fdopen(fd, "rb") as file:
+            left, begins = MAX_FILE, True
+            while left > 0 and (piece := file.readline(MAX_LINE)) and not stop.is_set():
+                left -= len(piece)
+                if begins:
+                    yield os.fsdecode(piece.removesuffix(b"\n"))
+                begins = piece.endswith(b"\n")
+
     def entries(self, at: str = "") -> list[tuple[str, str]]:
         """What is in it: "folder", "file", or "" for links and the rest."""
         fd = open_in(self.fd, at.split("/") if at else (), folder=True)
         try:
             with os.scandir(fd) as entries:
-                return [(one.name, "folder" if one.is_dir(follow_symlinks=False) else
-                         "file" if one.is_file(follow_symlinks=False) else "") for one in entries]
+                found = [(one.name, "folder" if one.is_dir(follow_symlinks=False) else
+                          "file" if one.is_file(follow_symlinks=False) else "")
+                         for one in itertools.islice(entries, MAX_ENTRIES + 1)]
         finally:
             os.close(fd)
+        if len(found) > MAX_ENTRIES:
+            raise Refused(f"there are too many files in one folder of the repository ({at or 'its .git'})")
+        return found
 
 
 class _Folders:
@@ -440,13 +510,13 @@ def _copy(folders: _Folders, place: Place, private: Path, index: bool, stop: thr
     for name in _HEADS:
         if ids := re.findall(rf"^{_ID}\b", found.git.text(name) or "", re.MULTILINE):
             (private / name).write_text("\n".join(ids[:1] if name == "FETCH_HEAD" else ids) + "\n")
-    if shallow := re.findall(rf"^{_ID}$", found.common.text("shallow", MAX_FILE) or "", re.MULTILINE):
+    if shallow := [line for line in found.common.lines("shallow", stop) if re.fullmatch(_ID, line)]:
         (private / "shallow").write_text("\n".join(shallow) + "\n")
     _copy_refs(found.common, private, stop)
     for folder, name in ((found.git, "HEAD"), (found.common, "refs/stash")):
         # Who, and what was done, is not needed to find the commit.
-        lines = [f"{old} {new} x <x> {when}\t\n"
-                 for old, new, when in _LOGGED.findall(folder.text(f"logs/{name}", MAX_FILE) or "")]
+        lines = ["{} {} x <x> {}\t\n".format(*logged.groups())
+                 for line in folder.lines(f"logs/{name}", stop) if (logged := _LOGGED.match(line))]
         if lines:
             (private / "logs" / name).parent.mkdir(parents=True, exist_ok=True)
             (private / "logs" / name).write_text("".join(lines))
@@ -492,15 +562,18 @@ def _find(folders: _Folders, place: Place) -> _Found:
 def _leads(start: Path, text: str) -> Path:
     if "\0" in text:
         raise Refused("the repository's .git has a path in it that is none")
-    return Path(os.path.realpath(start / text.removesuffix("\n")))
+    return real(os.path.join(start, text.removesuffix("\n")))
 
 
 def _copy_index(git: _Folder, private: Path, stop: threading.Event) -> None:
     """With the parts it can be split into: whoever made the repository says
     how many there are."""
     left = MAX_INDEX
-    for name, _ in git.entries():
-        if not re.fullmatch(rf"index|sharedindex\.{_ID}", name) or (fd := git.file(name, left)) is None:
+    parts = [name for name, _ in git.entries() if re.fullmatch(rf"index|sharedindex\.{_ID}", name)]
+    if len(parts) > MAX_INDEX_PARTS:
+        raise Refused("the repository's index is in too many parts")
+    for name in parts:
+        if stop.is_set() or (fd := git.file(name, left)) is None:
             continue
         with os.fdopen(fd, "rb") as source, open(private / name, "wb") as copy:
             while left and (piece := source.read(min(left, 1 << 20))) and not stop.is_set():
@@ -515,7 +588,7 @@ def _copy_refs(common: _Folder, private: Path, stop: threading.Event) -> None:
     from there into packed-refs, so none is missed."""
     loose: dict[str, str] = {}
     points: dict[str, str] = {}
-    left = ["refs"]
+    left, folders = ["refs"], 0
     while left and not stop.is_set():
         at = left.pop()
         try:
@@ -523,17 +596,25 @@ def _copy_refs(common: _Folder, private: Path, stop: threading.Event) -> None:
         except OSError:
             continue
         for one, kind in inside:
+            if stop.is_set():
+                break
             name = f"{at}/{one}"
             if kind == "folder":
                 left.append(name)
             elif kind == "file" and re.fullmatch(_REF, name) and (
                     value := _POINTS.fullmatch(common.text(name) or "")):
                 (points if value[1] else loose)[name] = value[1] or value[2]
-        if len(loose) + len(points) + len(left) > MAX_REFS:
+                folders += name.count("/") if value[1] else 0
+            if len(loose) + len(points) + len(left) > MAX_REFS:
+                raise Refused(f"this repository has more than {MAX_REFS} branches and tags")
+            if folders > MAX_POINTERS:
+                raise Refused("this repository has too many branches that point to another one")
+    packed: dict[str, str] = {}
+    for line in common.lines("packed-refs", stop):
+        if found := _PACKED.fullmatch(line):
+            packed[found[2]] = found[1]
+        if len(packed) > MAX_REFS:
             raise Refused(f"this repository has more than {MAX_REFS} branches and tags")
-    packed = {name: value for value, name in _PACKED.findall(common.text("packed-refs", MAX_FILE) or "")}
-    if len(packed) > MAX_REFS:
-        raise Refused(f"this repository has more than {MAX_REFS} branches and tags")
     lines = [os.fsencode(f"{value} {name}\n") for name, value in (packed | loose).items()]
     (private / "packed-refs").write_bytes(b"".join(lines))
     (private / "refs").mkdir()
@@ -545,7 +626,7 @@ def _copy_refs(common: _Folder, private: Path, stop: threading.Event) -> None:
 def _objects(folders: _Folders, found: _Found, stop: threading.Event) -> list[_Folder]:
     """git reads the objects where they are, and more of them where
     `alternates` says. Neither may lead out."""
-    looked_at, seen = 0, [found.common.path / "objects"]
+    looked_at, named, seen = 0, 0, [found.common.path / "objects"]
     opened: list[_Folder] = []
     for path in seen:  # it grows
         try:
@@ -565,14 +646,30 @@ def _objects(folders: _Folders, found: _Found, stop: threading.Event) -> list[_F
             left += [f"{at}/{name}".removeprefix("/") for name, kind in inside if kind == "folder"]
             if looked_at > MAX_OBJECT_FILES:
                 raise Refused("this repository has too many loose objects (`git gc` packs them)")
-        for line in (folder.text("info/alternates") or "").split("\n"):  # as git does, at nothing else
+        for line in folder.lines("info/alternates", stop):  # they end with "\n" for git too, and with nothing else
+            if not line or line.startswith("#"):
+                continue
             if line.startswith('"'):
                 raise Refused("this repository's objects/info/alternates has a path in quotes")
-            other = _leads(path, line + "\n")
-            if line and not line.startswith("#") and other not in seen:
+            if (named := named + 1) > MAX_ALTERNATES:
+                raise Refused("this repository's objects are in too many places (objects/info/alternates)")
+            if (other := _leads(path, line)) not in seen:
                 folders.check(other, "objects/info/alternates", found.common.path if found.linked else None)
                 seen.append(other)
     return opened
+
+
+def _submodules(listed: str, top: Path, stop: threading.Event) -> list[str]:
+    """Those that are checked out, of all that `ls-files -s -z` lists. No name
+    may lead out."""
+    at, found = 0, []
+    while at < len(listed) and not stop.is_set():  # a part at a time, as in `lines`
+        end = listed.find("\0", at + 1_000_000) + 1 or len(listed)
+        if _ODD_PART.search(part := "\0" + listed[at:end]):
+            raise Refused("a name in this repository's index is no path inside it")
+        found += _SUBMODULE.findall(part)
+        at = end
+    return [one for one in found if not stop.is_set() and os.path.lexists(top / one / ".git")]
 
 
 class _Repository:
@@ -636,14 +733,13 @@ class _Repository:
                          for value in values if re.fullmatch(pattern, value)]
         return "\n".join(ours) + "\n"
 
-    async def check_names(self) -> None:
+    async def look_at_names(self) -> list[str]:
         """git takes the names in an index as they are, and opens
-        "../../somewhere" if one says so."""
-        listed = await self._run(["ls-files", "-z"], MAX_NAMES)
+        "../../somewhere" if one says so. Returns the submodules that are there."""
+        listed = await self._run(["ls-files", "-s", "-z"], MAX_NAMES)
         if listed.code != 0 or listed.cut:
             raise Wrong(_said(listed.err) or "the repository's index cannot be read")
-        if await in_thread(lambda _: _ODD_PART.search(listed.out)):
-            raise Refused("a name in this repository's index is no path inside it")
+        return await in_thread(lambda stop: _submodules(listed.out, self.top, stop))
 
     async def has_commit(self, name: str) -> bool:
         found = await self.run(["rev-parse", "--verify", "--quiet", "--end-of-options",

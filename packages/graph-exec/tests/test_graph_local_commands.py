@@ -145,6 +145,7 @@ def test_the_file(tmp_path):
         result_chars = 6000
         time_limit_s = 50
         log = "calls.jsonl"
+        git_needs_landlock = true
         [commands.tests]
         argv = ["pytest", "-q"]
         args = ["tests/.*"]
@@ -153,6 +154,7 @@ def test_the_file(tmp_path):
     """))
     assert config.roots == (tmp_path / "project",) and config.log == tmp_path / "calls.jsonl"
     assert (config.refuse, config.result_chars, config.time_limit_s) == (("*.sqlite",), 6000, 50.0)
+    assert config.git_needs_landlock and not load(write(tmp_path, "")).git_needs_landlock
     (tests,) = config.commands
     assert (tests.name, tests.argv, tests.read_only) == ("tests", ("pytest", "-q"), True)
     assert (tests.args, tests.flags) == (("tests/.*",), ("-k",))
@@ -175,6 +177,7 @@ async def test_a_pattern_that_takes_too_long_refuses(monkeypatch):
     ("roots = 'x'", "roots is a list of texts"),
     ("result_chars = 10", "from 2,000 to 100,000"),
     ("time_limit_s = 0", "time_limit_s is a number of seconds"),
+    ("git_needs_landlock = 1", "git_needs_landlock is true or false"),
     ("[commands.read]\nargv = ['x']", "choose another name"),
     ("[commands.x]", '"argv" is the command as a list'),
     ("[commands.x]\nargv = 'rm -r'", "argv is a list of texts"),

@@ -65,6 +65,7 @@ class Config:
     result_chars: int = DEFAULT.result_chars
     time_limit_s: float = DEFAULT.graph_timeout_s
     log: Path | None = None
+    git_needs_landlock: bool = False
     source: Path | None = None
 
 
@@ -74,7 +75,8 @@ def load(path: Path) -> Config:
     except (OSError, ValueError) as exc:
         raise ConfigError(f"{path}: {exc}") from None
     try:
-        known = {"roots", "refuse", "commands", "result_chars", "time_limit_s", "log"}
+        known = {"roots", "refuse", "commands", "result_chars", "time_limit_s", "log",
+                 "git_needs_landlock"}
         if unknown := sorted(raw.keys() - known):
             raise ConfigError(f"unknown setting {', '.join(unknown)}; there is: "
                               + ", ".join(sorted(known)))
@@ -85,11 +87,14 @@ def load(path: Path) -> Config:
         seconds = raw.get("time_limit_s", DEFAULT.graph_timeout_s)
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 1 <= seconds <= 86_400:
             raise ConfigError("time_limit_s is a number of seconds, 1 or more")
+        needs = raw.get("git_needs_landlock", False)
+        if not isinstance(needs, bool):
+            raise ConfigError("git_needs_landlock is true or false")
         log = raw.get("log")
         return Config(
             roots=tuple(base / os.path.expanduser(root) for root in _texts(raw, "roots")),
             refuse=_texts(raw, "refuse"), result_chars=chars, source=path,
-            time_limit_s=float(seconds),
+            time_limit_s=float(seconds), git_needs_landlock=needs,
             log=base / os.path.expanduser(log) if isinstance(log, str) else None,
             commands=tuple(_command(name, one) for name, one
                            in _table(raw.get("commands", {}), "commands").items()))

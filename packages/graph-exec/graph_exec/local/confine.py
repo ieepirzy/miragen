@@ -1,16 +1,23 @@
 """Start a program that gets only so much memory and, with "wall", can read only
-the files it is given, and start no other. That is Landlock, on Linux since 5.13. It is a program of
+the files it is given. That is Landlock, on Linux since 5.13. It is a program of
 its own, because neither can be taken back:
 
     python -I -S confine.py wall|open MEMORY FD,FD WRITABLE PROGRAM ARG...
 
 `FD`: the folders it may read. They are open already, so nothing that was put in
-their place since then can take their part. `WRITABLE`: a folder.
+their place since then can take their part. `WRITABLE`: a folder. If there is no
+Landlock here it exits with NO_LANDLOCK, and if anything else goes wrong with 1:
+the program is started behind the wall or not at all.
+
+What the wall does not do: the loader, which every program needs, can still be
+told to start one that may be read. And the first version of Landlock, the one
+that is asked for here, does not know the right to cut a file to a length.
 """
 
 from __future__ import annotations
 
 import ctypes
+import errno
 import glob
 import os
 import stat
@@ -30,6 +37,7 @@ _CREATE_RULESET, _ADD_RULE, _RESTRICT_SELF, _NO_NEW_PRIVILEGES = 444, 445, 446, 
 _SYSTEM = ("/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/share/locale", "/usr/share/zoneinfo",
            "/etc/ld.so.cache", "/etc/localtime")
 _LOADERS = "/lib*/ld-*.so*"  # the kernel starts it with every program
+NO_LANDLOCK = 75  # the exit code; git has none like it
 
 
 class _Rule(ctypes.Structure):
@@ -45,7 +53,13 @@ def _wall(readable: Sequence[int], writable: str, program: str) -> None:
             raise OSError(ctypes.get_errno(), f"Landlock: {os.strerror(ctypes.get_errno())}")
         return answer
 
-    rules = call(_CREATE_RULESET, ctypes.byref(ctypes.c_uint64(_ALL)), ctypes.c_size_t(8), 0)
+    try:
+        rules = call(_CREATE_RULESET, ctypes.byref(ctypes.c_uint64(_ALL)), ctypes.c_size_t(8), 0)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP):  # not in this kernel, or switched off
+            raise
+        print(exc, file=sys.stderr)
+        sys.exit(NO_LANDLOCK)
 
     def allow(fd: int, rights: int) -> None:
         folder = stat.S_ISDIR(os.fstat(fd).st_mode)
@@ -54,7 +68,7 @@ def _wall(readable: Sequence[int], writable: str, program: str) -> None:
 
     for fd in readable:
         allow(fd, _READ | _LIST)
-    # Nothing else can be started: some systems have all their programs in /usr/lib.
+    # No other can be started like this one: some systems have all their programs in /usr/lib.
     starts = (program, *glob.glob(_LOADERS))
     for path in (*_SYSTEM, *starts):
         if os.path.exists(path):

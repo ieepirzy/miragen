@@ -221,10 +221,15 @@ read `secrets/`" does not reach them. What is allowed is decided here:
   main repository names it.
 - **On Linux 5.13 or later, Landlock keeps git to the repository**: beside the system's
   libraries, the kernel lets it open only the folder with the files, the objects and its
-  private folder, and start no other program, whatever is in the repository or happens
-  to it meanwhile. If git does not start like that, the server says so when it starts,
-  and git runs without it. What is known to lead git out is refused then as well, but
-  see "Known limits".
+  private folder, whatever is in the repository or happens to it meanwhile. That is a
+  second line of defence, not a cage for any program: the loader, which every program
+  needs, could still start one that may be read, and cutting a file to a length is not
+  covered by the first version of Landlock, the one used here.
+- On a system without Landlock, the server says so when it starts, and git runs without
+  it. What is known to lead git out is refused then as well, but see "Known limits". With
+  `git_needs_landlock = true` there is no git then. If git does not start behind Landlock
+  for any other reason, there is no git either, and the server says why: a `git` that is
+  a script, or that has its libraries in a folder of its own, does not.
 - A command runs only if you put it in the configuration file. That file, the log
   and the cache (see below) cannot be in the folders, nor lead through one by a
   link: the server does not start then.
@@ -237,6 +242,7 @@ roots = ["/path/to/project"]
 refuse = ["*.sqlite", "customers"]     # names, on top of the built-in ones; * and ?
 log = "/path/to/graph-exec.jsonl"
 time_limit_s = 50                      # below what your harness gives an MCP call
+git_needs_landlock = true              # no git where the kernel cannot keep it in (default: false)
 result_chars = 8000
 
 [commands.tests]                       # now the tool may change things, and says so
@@ -289,10 +295,18 @@ Known limits:
 - Without Landlock (macOS, an older Linux, some containers) git can be led out too: if
   a file or a folder is swapped for a link at any time while it runs, the answer can
   come from another repository, and a submodule's `.git` file can point to one outside.
+- With Landlock too: if a file is swapped for a link to a refused one in the same
+  repository while `git diff` runs, the answer can hold what is in that one. The kernel
+  knows folders here, not refused names.
+- `status` and `diff` do not look for changed files inside a submodule: git would have to
+  go by the submodule's settings. They name the submodules this is true of, and can be
+  asked again with that folder as `cwd`.
 - Of a refused file only the contents are held back. Its name comes back in `ls-files`,
   `log --name-only` and `status`, also if it is in a refused folder that `list` does
   not show.
 - A second name for a refused file (a hard link) is not recognised.
+- A path that is longer than 4,096 characters, or that leads through more than 40 links,
+  is not followed.
 - Because git does not run filters here, a file that Git LFS or another filter keeps
   in another form can appear as changed. Your own list of ignored files
   (`core.excludesFile`) does not count either. A named pipe called `.gitignore`,
@@ -310,8 +324,9 @@ Known limits:
 - When the server is stopped or a call is cancelled, it ends what it started. It
   does not find a program that left both its process group and its environment
   behind (`env -i setsid ...`), nor, on a system without `/proc`, one that left its
-  group. If the server itself is killed (`kill -9`), a command can go on. A client
-  that only drops its HTTP connection does not cancel its graph; the time limit does.
+  group. If the server itself is killed (`kill -9`), a command can go on, and so can a
+  git that waits for a named pipe. A client that only drops its HTTP connection does not
+  cancel its graph; the time limit does.
 
 ### What it costs and saves
 

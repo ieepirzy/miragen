@@ -55,10 +55,14 @@ class LocalTools:
         if self._git and self.paths.holds(Path(tempfile.gettempdir()) / "x"):
             # Its private folder would not be private.
             self._git, self.no_git = "", "the temporary folder is in a folder this server reads"
-        # Why git runs without Landlock, or not at all.
-        self.no_wall = git.does_not_start(self._git, wall=True) if self._git else ""
-        if self.no_wall and (why := git.does_not_start(self._git, wall=False)):
-            self._git, self.no_git, self.no_wall = "", why, ""
+        self.no_wall = ""  # why git runs without Landlock
+        if self._git:
+            try:
+                self.no_wall = git.starts(self._git)
+                if self.no_wall and config.git_needs_landlock:
+                    raise Wrong(f"git_needs_landlock is set, and there is none: {self.no_wall}")
+            except Wrong as exc:
+                self._git, self.no_git, self.no_wall = "", str(exc), ""
         # Looked up once: later the agent could have put another one in its place.
         self._starts = {one.name: self._program(one) for one in config.commands}
         self._log = config.log

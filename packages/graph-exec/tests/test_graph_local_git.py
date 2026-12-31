@@ -10,6 +10,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,13 +19,14 @@ from pathlib import Path
 import pytest
 
 from graph_exec import ToolCall, run_graph
+from graph_exec.local import confine, procs
 from graph_exec.local import git as git_tool
-from graph_exec.local import procs
 from graph_exec.local.config import Config
 from graph_exec.local.git import COMMANDS
 from graph_exec.local.tools import LocalTools
 
-NO_WALL = git_tool.does_not_start(shutil.which("git") or "git", wall=True)
+_CODE, _SAID = git_tool._try(shutil.which("git") or "git", wall=True)
+NO_WALL = _SAID if _CODE else ""
 # In CI they fail without it: skipped tests of what may be read are noticed by nobody.
 needs_wall = pytest.mark.skipif(bool(NO_WALL) and not os.environ.get("CI"),
                                 reason=f"git runs without Landlock here: {NO_WALL}")
@@ -467,6 +469,33 @@ async def test_a_submodule(repo, tmp_path):
     assert result.status == "denied" and "core.worktree" in result.reason
 
 
+async def test_changes_in_a_submodule_are_not_looked_for_and_it_says_so(repo, tmp_path):
+    inner = make(tmp_path / "inner")
+    for name in ("sub", "lib/other"):
+        sh(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner), name)
+    sh(repo, "commit", "-qm", "submodules")
+    (repo / "sub/a.py").write_text("changed\n")
+    tools = LocalTools(Config(roots=(repo,)))
+
+    def note(names: str) -> str:
+        return f"[changed files in a submodule are not shown here; ask again with it as cwd: {names}]\n"
+    for args in (["status", "-s"], ["diff"], ["diff", "HEAD"], ["diff", "--stat", "--", "."]):
+        assert await ok(tools, *args) == note("lib/other, sub"), args
+    assert await ok(tools, "status", "-s", cwd="sub") == " M a.py\n"
+    for args, names in ((["diff", "--", "sub"], "sub"), (["status", "-s", "lib"], "lib/other")):
+        assert await ok(tools, *args) == note(names), args
+    for args in (["diff", "HEAD~1", "HEAD"], ["diff", "HEAD~1.."], ["diff", "--cached"], ["status", "-s", "docs"],
+                 ["log"], ["ls-files"], ["blame", "a.py"], ["show"]):
+        assert "ask again" not in await ok(tools, *args), args
+    assert (await git(tools, "diff", "--merge-base")).text == ""  # it failed: nothing to say about it
+    sh(repo, "submodule", "-q", "deinit", "-f", "lib/other")  # not checked out: nothing to see in it
+    assert await ok(tools, "status", "-s") == note("sub")
+    tree = sh(repo, "rev-parse", "HEAD^{tree}")
+    (repo / f".git/objects/{tree[:2]}/{tree[2:]}").unlink()
+    failed = await git(tools, "status")
+    assert (failed.status, failed.text) == ("failed", "")  # nothing to say about what is not there
+
+
 async def test_a_linked_worktree_with_relative_pointers(repo, tmp_path):
     tree = tmp_path / "tree"
     sh(repo, "worktree", "add", "-q", str(tree), "-b", "work")
@@ -675,8 +704,8 @@ async def test_an_index_with_a_name_that_leads_out(either, repo, outside, name):
 @needs_wall
 async def test_the_wall_holds_whatever_the_index_says(tools, repo, outside, monkeypatch):
     async def nothing(self):
-        return None
-    monkeypatch.setattr(git_tool._Repository, "check_names", nothing)
+        return []
+    monkeypatch.setattr(git_tool._Repository, "look_at_names", nothing)
     (repo / ".git/index").write_bytes(an_index("../outside/a.py", sh(repo, "hash-object", "-w", "--stdin")))
     result = await git(tools, "diff")
     assert SECRET not in result.text + result.reason
@@ -856,10 +885,26 @@ async def test_what_the_wall_lets_through(tmp_path):
         assert await said(f"read -r x < {path}; echo -n $x") == says, path
     for path, says in (("../private/new", "written"), ("new", "denied"), ("../out/new", "denied"), ("file", "denied")):
         assert await said(f"echo x > {path} && echo -n written") == says, path
-    for other in ("/usr/bin/env", "/usr/lib/git-core/git"):  # some have programs beside the libraries, some all
-        if os.path.exists(other):
+    for name in ("in", "private"):
+        shutil.copy("/usr/bin/env", tmp_path / name / "program")
+    # Some systems have programs beside the libraries, some all.
+    for other in ("/usr/bin/env", "/usr/lib/git-core/git", "./program", "../private/program"):
+        if other.startswith(".") or os.path.exists(other):
             assert await said(f"{other} --version") == "denied", other
     assert await said("ulimit -v") == f"{git_tool.MEMORY // 1024}\n"
+
+
+@needs_wall
+@pytest.mark.parametrize("what, instead, code", [
+    (" 444,", " 9444,", confine.NO_LANDLOCK), ("c_size_t(8)", "c_size_t(1)", 1), (" 445,", " 9445,", 1), (" 446,", " 9446,", 1)])
+def test_if_the_wall_cannot_be_put_up_nothing_is_started(tmp_path, what, instead, code):
+    """With calls that no kernel has, or takes. Only the first says that there is no Landlock."""
+    text = Path(confine.__file__).read_text()
+    assert text.count(what) == 1
+    (tmp_path / "confine.py").write_text(text.replace(what, instead))
+    done = subprocess.run([sys.executable, "-I", "-S", tmp_path / "confine.py", "wall", str(git_tool.MEMORY), "",
+                           tmp_path, shutil.which("git") or "", "--version"], capture_output=True, text=True, check=False)
+    assert (done.returncode, done.stdout) == (code, "") and "Landlock: " in done.stderr
 
 
 async def test_git_gets_only_so_much_memory(either, repo, monkeypatch):
@@ -902,17 +947,53 @@ async def test_settings_and_branches_are_not_read_on_the_loop_nor_for_long(tools
 
 async def test_where_there_is_no_wall(tools, repo, tmp_path, monkeypatch):
     monkeypatch.setattr(git_tool.sys, "platform", "darwin")
-    git_tool.does_not_start.cache_clear()
+    git_tool.starts.cache_clear()
     try:
         without = LocalTools(Config(roots=(repo,)))
+        none = LocalTools(Config(roots=(repo,), git_needs_landlock=True))
     finally:
-        git_tool.does_not_start.cache_clear()
+        git_tool.starts.cache_clear()
     assert without.no_wall == "only Linux has it" and "both" in await ok(without, "log")
+    assert "git" not in none.names and (await git(none, "log")).status == "denied"
+    assert (none.no_git, none.no_wall) == ("git_needs_landlock is set, and there is none: only Linux has it", "")
     # If it was there at the start and is not now, nothing is started.
     (tmp_path / "confine.py").write_text('raise OSError(38, "Landlock: Function not implemented")\n')
     monkeypatch.setattr(git_tool.confine, "__file__", str(tmp_path / "confine.py"))
     result = await git(tools, "log")
     assert (result.status, result.reason) == ("failed", "it could not be kept to this repository, so it was not started")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="there is only Landlock on Linux")
+async def test_only_where_there_is_no_landlock_git_runs_without_it(repo, monkeypatch):
+    """One failure can be a slow start; two are no reason to do without a wall."""
+    real, tries = subprocess.run, []
+
+    def run(argv, **more):
+        if "wall" not in argv:
+            return real(argv, **more)
+        if isinstance(end := tries.pop(0), Exception):
+            raise end
+        return subprocess.CompletedProcess(argv, end, "", f"it said {end}\n")
+    monkeypatch.setattr(git_tool.subprocess, "run", run)
+    none, slow = confine.NO_LANDLOCK, subprocess.TimeoutExpired("git", 30)
+    without = "git_needs_landlock is set, and there is none: "
+    git_tool.starts.cache_clear()
+    try:
+        for ends, needs, no_wall, no_git in (
+                ([slow, slow], False, "", "git does not start behind Landlock (TimeoutExpired). "),
+                ([1, 1], True, "", "git does not start behind Landlock (it said 1). "),
+                ([1, slow], False, "", "git does not start behind Landlock (TimeoutExpired). "),
+                ([slow, 0], False, "", ""), ([1, 0], True, "", ""), ([0], False, "", ""),
+                ([none], False, f"it said {none}", ""), ([none], True, "", f"{without}it said {none}"),
+                ([1, none], False, f"it said {none}", "")):
+            tries[:] = ends
+            tools = LocalTools(Config(roots=(repo,), git_needs_landlock=needs))
+            assert tries == [] and tools.no_wall == no_wall, ends
+            assert tools.no_git.startswith(no_git) and bool(tools.no_git) == bool(no_git) == ("git" not in tools.names), ends
+            if ends[-1] in (0, none):  # only what went wrong is not kept
+                git_tool.starts.cache_clear()
+    finally:
+        git_tool.starts.cache_clear()
 
 
 async def test_what_follows_what(repo, tmp_path):
@@ -971,11 +1052,16 @@ async def test_branches_in_one_file_and_beside_it(tools, repo):
 
 @pytest.mark.parametrize("name, most, args, says", [
     ("MAX_REFS", 5, ["log", "-1"], "branches and tags"), ("MAX_INDEX", 10, ["status"], "index is too large"),
-    ("MAX_OBJECT_FILES", 5, ["log", "-1"], "git gc"), ("MAX_FILE", 60, ["log", "-1"], "logs/HEAD is too large"),
+    ("MAX_OBJECT_FILES", 5, ["log", "-1"], "git gc"), ("MAX_ALTERNATES", 1, ["log", "-1"], "in too many places"),
+    ("MAX_POINTERS", 5, ["log", "-1"], "point to another"), ("MAX_INDEX_PARTS", 0, ["status"], "too many parts"),
+    ("MAX_ENTRIES", 3, ["log", "-1"], "too many files in one folder"), ("MAX_FILE", 60, ["log", "-1"], "logs/HEAD is too large"),
     ("MAX_SMALL", 50, ["log", "-1"], "config is too large"), ("MAX_SMALL", 10, ["log", "-1"], "HEAD is too large")])
 async def test_too_much_to_copy(tools, repo, monkeypatch, temporary, name, most, args, says):
     for branch in ("b", "c", "d", "e", "f"):
         sh(repo, "branch", branch)
+    for remote in ("one", "two"):
+        sh(repo, "symbolic-ref", f"refs/remotes/{remote}/HEAD", "refs/heads/main")
+    (repo / ".git/objects/info/alternates").write_text("# twice the same\n\n../objects\n../objects\n")
     assert (await git(tools, *args)).status == "ok"
     monkeypatch.setattr(git_tool, name, most)
     result = await git(tools, *args)
@@ -984,6 +1070,98 @@ async def test_too_much_to_copy(tools, repo, monkeypatch, temporary, name, most,
         sh(repo, "pack-refs", "--all")
         assert says in (await git(tools, *args)).reason
     assert list(temporary.iterdir()) == []
+
+
+async def test_a_long_list_of_objects_elsewhere_does_not_hold_up_the_others(repo, tmp_path):
+    tools = LocalTools(Config(roots=(repo, make(tmp_path / "other"))))
+    (repo / ".git/objects/info/alternates").write_text("".join(f"{i:05d}\n" for i in range(155_000)))
+    results = await asyncio.wait_for(asyncio.gather(*(git(tools, "log", "-1") for _ in range(10))), 60)
+    assert all("in too many places" in result.reason for result in results)
+    assert "only the secret" in await ok(tools, "log", "-1", cwd=str(tmp_path / "other"))
+
+
+@pytest.mark.parametrize("where", [".git", "commondir", "core.worktree", "alternates"])
+@pytest.mark.parametrize("path, says", [("a/" * 2_100, "longer than 4096 characters"), ("l0", "more than 40 links")])
+async def test_a_path_without_an_end_is_not_followed(tools, repo, where, path, says):
+    links = repo / "links"
+    links.mkdir()
+    for number in range(41):
+        (links / f"l{number}").symlink_to(f"l{number + 1}")
+    path = f"{links}/{path}"
+    if where == ".git":
+        (repo / "docs/.git").write_text(f"gitdir: {path}\n")
+    elif where == "core.worktree":
+        sh(repo, "config", "core.worktree", path)
+    else:
+        (repo / ".git" / ("objects/info/alternates" if where == "alternates" else where)).write_text(f"{path}\n")
+    result = await git(tools, "log", cwd="docs")
+    assert result.status == "failed" and result.reason in (
+        f"that path is {says}" if "longer" in says else f"that path leads through {says}", ".git does not lead to a repository")
+    assert (result.reason[:4] == ".git") == (where == "commondir")
+
+
+class After(threading.Event):
+    """Set once it was looked at `looks` times."""
+
+    def __init__(self, looks: int) -> None:
+        super().__init__()
+        self.left = looks
+
+    def is_set(self) -> bool:
+        self.left -= 1
+        return self.left < 0
+
+
+def test_what_can_be_long_looks_at_stop_each_time(repo, tmp_path, monkeypatch):
+    """A thread cannot be stopped from outside, and there are few of them.
+    Whenever the call is stopped, at most two more things are looked at."""
+    looked, most, stop = [], 0, threading.Event()
+    for name in ("text", "file", "entries"):
+        def spy(self, at="", *more, real=getattr(git_tool._Folder, name)):
+            looked.append(at)
+            if len(looked) == most:
+                stop.set()
+            return real(self, at, *more)
+        monkeypatch.setattr(git_tool._Folder, name, spy)
+    for number in range(50):
+        (repo / f".git/refs/heads/b{number}").write_text("a" * 40)
+        (repo / f".git/refs/x{number}").mkdir()
+        (repo / f".git/objects/x{number}").mkdir()
+        (repo / f".git/sharedindex.{number:040x}").write_text("")
+    (repo / ".git/packed-refs").write_text("".join(f"{'b' * 40} refs/tags/t{i}\n" for i in range(50)))
+    folders = git_tool._Folders(LocalTools(Config(roots=(repo,))).paths)
+    try:
+        found = git_tool._find(folders, folders.paths.find("."))
+        for work in (lambda private, stop: git_tool._copy_refs(found.common, private, stop),
+                     lambda private, stop: git_tool._copy_index(found.git, private, stop),
+                     lambda private, stop: git_tool._objects(folders, found, stop)):
+            for most in range(1, 110, 3):
+                looked.clear()
+                stop.clear()
+                (private := tmp_path / f"p{time.monotonic_ns()}").mkdir()
+                work(private, stop)
+                assert len(looked) <= most + 2, (most, looked)
+        assert [len([*found.common.lines("packed-refs", After(looks))]) for looks in (0, 5, 90)] == [0, 5, 50]
+    finally:
+        folders.close()
+    listed = f"100644 {'a' * 40} 0\tsome/name\0" * 30_000 + f"100644 {'a' * 40} 0\t../name\0"
+    assert git_tool._submodules(listed, repo, After(1)) == []
+    with pytest.raises(git_tool.Refused):
+        git_tool._submodules(listed, repo, threading.Event())
+
+
+def test_lines_as_long_as_one_likes(repo):
+    folders = git_tool._Folders(LocalTools(Config(roots=(repo,))).paths)
+    try:
+        folder, stop = folders.open(repo), threading.Event()
+        long = "x" * (git_tool.MAX_LINE + 5)
+        for text, lines in (("", []), ("a", ["a"]), ("a\n\nb\n", ["a", "", "b"]), ("a\r\u2028b\n", ["a\r\u2028b"]),
+                            (f"{long}\nb\n{long}", [long[:-5], "b", long[:-5]]), (long[:-6] + "\nb", [long[:-6], "b"])):
+            (repo / "long").write_text(text, newline="")
+            assert [*folder.lines("long", stop)] == lines
+        assert [*folder.lines("nothing", stop)] == []
+    finally:
+        folders.close()
 
 
 async def test_other_kinds_of_repository(repo, tmp_path):
@@ -1035,22 +1213,36 @@ async def test_a_few_settings_are_taken_over(tools, repo):
     assert "config cannot be read" in (await git(tools, "log")).reason
 
 
-async def test_its_own_words_for_what_went_wrong(tools, repo):
+async def test_its_own_words_for_what_went_wrong(tools, repo, tmp_path):
     sh(repo, "checkout", "-q", "--orphan", "alone")
     sh(repo, "commit", "-qm", "alone")
     for args, says in (
             (["show", "HEAD:nope"], "no such file"), (["blame", "-L", "50,60", "a.py"], "only 2 lines"),
             (["blame", "HEAD", "--", "nope"], "no such file"), (["diff", "main...alone"], "no common ancestor"),
-            (["log", "--follow"], "exactly one path")):
+            (["log", "--follow"], "exactly one path"), (["blame", "-L", "0,3", "a.py"], "from 1"),
+            (["log", "--grep=["], "no regular expression"), (["log", "--author=["], "no regular expression"),
+            (["diff", "--merge-base"], "do not go together"), (["log", "--graph", "--reverse"], "do not go together")):
         result = await git(tools, *args)
         assert result.status == "failed" and says in result.reason, (args, result)
-    blob = sh(repo, "rev-parse", "HEAD:a.py")
-    (repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
-    result = await git(tools, "show", "HEAD:a.py")
-    assert result.status == "failed" and "missing" in result.reason
+    for revision, args in (("main~2", ["blame", "main", "a.py"]), ("HEAD", ["show", "HEAD:a.py"])):
+        blob = sh(repo, "rev-parse", f"{revision}:a.py")
+        (repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        result = await git(tools, *args)
+        assert result.status == "failed" and "missing" in result.reason, args
+    assert "lacks its contents" in (await git(tools, "blame", "HEAD", "a.py")).reason
     (repo / ".git/index").write_text("something else\n")
     result = await git(tools, "status")
     assert (result.status, result.reason) == ("failed", "the repository's index cannot be read")
+    sh(tmp_path, "init", "-q", "new")
+    result = await git(LocalTools(Config(roots=(tmp_path / "new",))), "log")
+    assert (result.status, result.reason) == ("failed", "git log: there are no commits yet")
+
+
+async def test_words_of_gits_that_are_not_known_are_not_passed_on(tools, monkeypatch):
+    """They can quote any file."""
+    monkeypatch.setattr(git_tool, "_SAYS", ())
+    result = await git(tools, "show", "HEAD:nope")
+    assert (result.status, result.text, result.reason) == ("failed", "", "git show ended with exit 128")
 
 
 @pytest.mark.parametrize("args", [
@@ -1167,7 +1359,9 @@ async def test_when_there_is_no_git(repo, tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setenv("PATH", str(tmp_path))
         tools = LocalTools(Config(roots=(repo,)))
-        assert "git" not in tools.names and (tools.no_git, tools.no_wall) == ("git does not start (exit 1)", "")
+        assert "git" not in tools.names and tools.no_wall == ""
+        # A script needs a shell, and behind the wall only git can start.
+        assert tools.no_git == "git does not start (exit 1)" if NO_WALL else "put another one first" in tools.no_git
     (repo / "bin").mkdir()
     (repo / "bin/git").write_text("#!/bin/sh\n")
     (repo / "bin/git").chmod(0o755)
