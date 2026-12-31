@@ -289,11 +289,14 @@ class NativeHarness:
         self._busy.add(instance)
         self._rotating[instance] = over = asyncio.Event()
         try:
-            with contextlib.suppress(Stopped):  # what cannot be read or worked on is left as it is
+            try:
                 async with self._session(instance, folder, keep=False) as log:
                     if log.open or log.running or log.owed:
                         await self._work(instance, log, TurnLog(run_id=None), TurnTimer(NAME)
                                          ).catch_up(time.monotonic() + ENDING_S)
+            except Exception as exc:  # what cannot be read or worked on is left as it is
+                logger.warning("rotating a session: what its log left open stays so: %s",
+                               exc if isinstance(exc, Stopped) else fault(exc))
             await asyncio.to_thread(logs.rotate, folder, self._start)
         except Stopped as exc:
             raise InstanceBusyError(str(exc)) from exc
