@@ -174,6 +174,14 @@ async def test_a_call_that_is_always_refused_was_not_run(method, signs_in):
         assert (far.ran, far.sign_ins) == (0, 2 * signs_in)
 
 
+async def test_why_a_sign_in_failed_is_told():
+    async with Post() as far:
+        far.origo.secret = "another"
+        assert await far.call() == (
+            "'far_read' was not run: token endpoint refused authorization_code (http 401)", False, None)
+        assert far.heard == []
+
+
 @pytest.mark.parametrize("answer", [status(403), status(401)])
 async def test_a_token_that_may_be_why_a_call_failed_is_not_used_again(answer):
     """They don't say that nothing ran, so it is one failed call."""
@@ -248,7 +256,7 @@ async def test_an_approved_call_runs_once(after_it_ran):
     async with Post() as far:
         far.instead["tools/call"] = after_it_ran
         outcome = await approve(far)
-        assert outcome["executed"] and not outcome["ok"]
+        assert outcome["executed"] and not outcome["ok"] and outcome["outcome"] == "unknown"
         assert outcome["result_text"].startswith(NOT_KNOWN)
         assert (far.ran, far.sign_ins) == (1, 1)
 
@@ -261,7 +269,7 @@ async def test_an_approved_call_that_is_refused(token):
         outcome = await approve(far)
         ran = token == FIRST
         assert (outcome["executed"], outcome["ok"], far.ran) == (ran, ran, ran)
-        assert ran or "was not run" in outcome["result_text"]
+        assert outcome["outcome"] is None and (ran or "was not run" in outcome["result_text"])
 
 
 async def test_a_read_may_be_repeated():
