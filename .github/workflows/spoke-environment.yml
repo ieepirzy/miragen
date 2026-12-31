@@ -1,0 +1,142 @@
+name: Agent environment (live)
+
+# An agent's environment (MiraRun ADR-066) with a real API server, kubelet and
+# gVisor: what the unit tests' fakes can't show. The cluster lives in this job's
+# own throwaway machine and goes with it. No secret, nothing published.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/spoke-environment.yml
+      - scripts/ci/spoke_environment_live.py
+      - tests/test_environment_mounted.py
+      - miragen/daemon/spawn/kubernetes_workloads.py
+      - miragen/harness/shell_env.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spoke-environment-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  gvisor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # Pinned by checksum: bump the three together.
+      GVISOR: "20260810"
+      RUNSC_SHA512: 4463ce276e207f5a516a08ec627a768a19cf7bed0094d522b0810bee3424585caa8d344e093204012b974f5c508ab2362dcb0d7236f0c1992fccc426beeb7ffc
+      SHIM_SHA512: 2e1351fecd1c791000d8d309052d589ad4db23f9cde13de1036ea13299108fa421ded5fa1493d556d35bd22e97db3ace10a7f032c703c5c11dd99f0b5dcb63f9
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the spoke
+        run: |
+          pip install -q -e ./packages/grok-build-client -e ./packages/graph-exec
+          pip install -q -e .
+
+      - name: Build the agent's image, with the tests in it
+        run: |
+          set -eu
+          docker build -q -t miragen:check .
+          live=$(mktemp -d)
+          cp -r tests pyproject.toml "$live/"
+          cat > "$live/Dockerfile" <<'EOF'
+          FROM miragen:check
+          USER root
+          RUN pip install --quiet --no-cache-dir "pytest>=9.0" "pytest-asyncio>=1.0"
+          COPY . /src/
+          USER agentuser
+          EOF
+          docker build -q -t miragen:live "$live"
+
+      - name: A cluster with gVisor
+        run: |
+          set -eu
+          mkdir -p /tmp/gvisor && cd /tmp/gvisor
+          url=https://storage.googleapis.com/gvisor/releases/release/$GVISOR/x86_64
+          curl -fsSLO "$url/runsc" && curl -fsSLO "$url/containerd-shim-runsc-v1"
+          printf '%s  runsc\n%s  containerd-shim-runsc-v1\n' "$RUNSC_SHA512" "$SHIM_SHA512" | sha512sum -c
+          chmod 755 runsc containerd-shim-runsc-v1
+          cat > kind.yaml <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+              extraMounts:
+                - {hostPath: /tmp/gvisor/runsc, containerPath: /usr/local/bin/runsc, readOnly: true}
+                - {hostPath: /tmp/gvisor/containerd-shim-runsc-v1, containerPath: /usr/local/bin/containerd-shim-runsc-v1, readOnly: true}
+          EOF
+          kind create cluster --name live --config kind.yaml --wait 180s
+          # The handler beside runc's own, under whatever name this containerd
+          # gives that table. Cgroups are the node's business, not this test's.
+          docker exec live-control-plane sh -euc '
+            config=/etc/containerd/config.toml
+            table=$(grep -m1 -E "^ *\[plugins\..*containerd\.runtimes\.runc\] *$" $config | sed "s/runtimes\.runc\]/runtimes.runsc]/")
+            test -n "$table"
+            printf "[runsc_config]\n  ignore-cgroups = \"true\"\n" > /etc/containerd/runsc.toml
+            {
+              printf "\n%s\n  runtime_type = \"io.containerd.runsc.v1\"\n" "$table"
+              echo "$table" | sed "s/\] *$/.options]/"
+              printf "  TypeUrl = \"io.containerd.runsc.v1.options\"\n  ConfigPath = \"/etc/containerd/runsc.toml\"\n"
+            } >> $config
+            systemctl restart containerd'
+          kubectl wait --for=condition=Ready node --all --timeout=120s
+          kubectl version
+          kind load docker-image miragen:live --name live
+
+      - name: A namespace, and the rights that the spoke has
+        run: |
+          set -eu
+          kubectl apply -f - <<'EOF'
+          apiVersion: node.k8s.io/v1
+          kind: RuntimeClass
+          metadata: {name: gvisor}
+          handler: runsc
+          ---
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: agents
+            labels: {pod-security.kubernetes.io/enforce: restricted}
+          ---
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata: {name: agent-workload, namespace: agents}
+          ---
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata: {name: spoke, namespace: agents}
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          metadata: {name: spoke, namespace: agents}
+          rules:
+            - {apiGroups: [batch], resources: [jobs], verbs: [create, get, list, watch, delete]}
+            - {apiGroups: [apps], resources: [statefulsets], verbs: [create, get, list, watch, update, patch, delete]}
+            - {apiGroups: [""], resources: [persistentvolumeclaims], verbs: [create, get, list, watch, delete]}
+            - {apiGroups: [""], resources: [pods], verbs: [get, list, watch]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [create, get, list, update, delete]}
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata: {name: spoke, namespace: agents}
+          roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: spoke}
+          subjects: [{kind: ServiceAccount, name: spoke, namespace: agents}]
+          EOF
+
+      - name: Agents with an environment, under gVisor
+        run: |
+          set -eu
+          kubectl config view --raw --minify \
+            -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > /tmp/ca.crt
+          LIVE_API=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+          LIVE_TOKEN=$(kubectl -n agents create token spoke --duration=1h)
+          export LIVE_API LIVE_TOKEN LIVE_CA=/tmp/ca.crt LIVE_NAMESPACE=agents LIVE_IMAGE=miragen:live
+          python scripts/ci/spoke_environment_live.py
