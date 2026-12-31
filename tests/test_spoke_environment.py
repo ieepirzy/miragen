@@ -17,6 +17,7 @@ from miragen.daemon.spawn.kubernetes_workloads import (
     ENVIRONMENT_HASH_ANNOTATION,
     ENVIRONMENT_PREFIX,
     NETWORK_LEVEL_LABEL,
+    KubernetesWorkloadDriver,
 )
 from miragen.daemon.spoke.config import EnvironmentPolicy, SpokeConfigInvalid
 from miragen.daemon.spoke.loop import workload_name
@@ -25,7 +26,7 @@ from miragen.edf_v1alpha2 import environment_sha256, validate_environment
 from tests import test_spoke_pull_mode
 from tests.test_kubernetes_workloads import NS, FakeKubernetes
 from tests.test_spoke_earlier_pod import LEASE, _later, _restart
-from tests.test_spoke_pull_mode import TENANT, World, _config
+from tests.test_spoke_pull_mode import IMAGE, TENANT, World, _config
 
 VALUE = "a value nobody else may repeat"
 RUNNING = {"desired_state": "running", "instance_count": 1}
@@ -86,7 +87,7 @@ def _given(document: dict | None = None) -> dict:
 
 def _namespaces(**changes) -> dict:
     return {NS: {"classes": ["ephemeral", "persistent"], "organizations": [str(TENANT)],
-                 "environment": {"levels": ["closed"]}, **changes}}
+                 "environment": {"levels": ["closed"], "classes": CLASSES}, **changes}}
 
 
 OFF = {NS: {"classes": ["ephemeral", "persistent"], "organizations": [str(TENANT)]}}
@@ -326,6 +327,50 @@ def test_a_level_that_the_place_does_not_have_is_refused():
     assert refused.value.errors[0]["code"] == "spoke_refused"
 
 
+@pytest.mark.parametrize("workload_class", CLASSES)
+def test_a_class_whose_image_is_not_listed_is_given_none(workload_class):
+    """An image from before the variables would carry every mark and ignore them."""
+    other = next(name for name in CLASSES if name != workload_class)
+    place = Place(workload_class, _namespaces(environment={
+        "levels": ["closed"], "classes": [other]}))
+    place.give(1, _given())
+    (report,) = place.reports(1)
+    assert (report["phase"], report["reason"]) == (
+        "refused", f"environment refused: the image of class '{workload_class}' is not known to"
+        " take an environment")
+    assert place.written() == []
+    place.give(2, None)
+    assert place.unit is not None
+
+
+def test_an_agent_with_a_class_of_its_own_goes_by_that_class():
+    place = Place()
+    own = {"image": IMAGE, "service_account_name": "agent-sandbox", "storage_size": "10Gi",
+           "base": "persistent", "principals": [
+               {"organization": str(TENANT), "principal": place.intent["principal"]}]}
+    classes = {"persistent": {key: own[key] for key in (
+        "image", "service_account_name", "storage_size")}, "builder": own}
+
+    def configured(listed: list[str]):
+        return _config(classes=classes, namespaces={NS: {
+            "classes": ["persistent"], "organizations": [str(TENANT)],
+            "environment": {"levels": ["closed"], "classes": listed}}})
+
+    place.spoke.config = configured(["persistent"])
+    place.give(1, _given())
+    assert "class 'builder'" in place.reports(1)[-1]["reason"]
+    place.spoke.config = configured(["builder"])
+    place.give(2, _given())
+    assert len(place.environments) == 1
+
+
+def test_more_than_the_document_is_ignored_and_the_log_says_so(caplog):
+    place = Place()
+    place.give(1, {**_given(), "later": VALUE})
+    assert len(place.environments) == 1
+    assert "more about the environment" in caplog.text and VALUE not in caplog.text
+
+
 # -- off ----------------------------------------------------------------------
 
 @pytest.mark.parametrize("workload_class", CLASSES)
@@ -375,14 +420,18 @@ def test_only_a_spoke_that_takes_them_says_so_in_the_claim_and_the_heartbeat():
     assert "environment-v1alpha2" in on.hub.heartbeats[0]["capabilities"]
     assert "environment-v1alpha2" not in off.hub.heartbeats[0]["capabilities"]
     assert on.hub.heartbeats[0]["namespaces"][0]["environment"] == {
-        "variables": True, "setup": False, "levels": ["closed"]}
+        "variables": True, "setup": False, "levels": ["closed"], "classes": sorted(CLASSES)}
     assert "environment" not in off.hub.heartbeats[0]["namespaces"][0]
 
 
 @pytest.mark.parametrize("environment", [
-    {}, [], "closed", {"levels": []}, {"levels": "closed"}, {"levels": ["open"]},
-    {"levels": ["closed", "listed"]}, {"levels": ["closed"], "hosts": []}, {"levels": [["closed"]]}])
-def test_a_place_can_only_name_levels_that_are_built(environment):
+    {}, [], "closed", {"levels": ["closed"]}, {"classes": CLASSES},
+    *({"levels": levels, "classes": CLASSES} for levels in (
+        [], "closed", ["open"], ["closed", "listed"], [["closed"]])),
+    *({"levels": ["closed"], "classes": classes} for classes in (
+        [], "persistent", ["other"], [["persistent"]])),
+    {"levels": ["closed"], "classes": CLASSES, "hosts": []}])
+def test_a_place_names_levels_that_are_built_and_classes_that_it_runs(environment):
     with pytest.raises(SpokeConfigInvalid):
         _config(namespaces=_namespaces(environment=environment))
 
@@ -392,7 +441,165 @@ def test_the_hub_cannot_be_let_set_the_level():
         _config(network_label_keys=[NETWORK_LEVEL_LABEL])
 
 
+@pytest.mark.parametrize("environment", [{"document": None, "sha256": "0" * 64}, _given()])
+def test_a_first_generation_that_is_a_stop_is_stopped_whatever_the_document(environment):
+    place = Place(namespaces=OFF)
+    place.give(1, environment, STOPPED)
+    assert place.unit["spec"]["replicas"] == 0 and place.environments == {}
+    assert place.reports(1)[-1]["phase"] == "stopped"
+
+
 # -- changed ------------------------------------------------------------------
+
+@pytest.mark.parametrize("environment", [_given(_document(REPORT_REGION="eu")), None])
+def test_a_change_whose_file_cannot_be_written_changes_nothing(environment):
+    """With the new profile beside the old pod, that one would get no work."""
+    place = Place()
+    place.give(1, environment and _given())
+    place.pod()
+    before = copy.deepcopy(place.k8s.objects)
+    place.k8s.refuses_environments = True
+    changed = _given(_document(REPORT_REGION="us"))
+    place.give(2, changed, profile_yaml="name: another\n")
+    assert place.reports(2)[-1]["phase"] == "apply_failed"
+    assert place.k8s.objects == before
+    place.k8s.refuses_environments = False
+    place.give(2, changed, profile_yaml="name: another\n", attempt=2)
+    assert _marks(place.unit["spec"]["template"])[0] == changed["sha256"]
+
+
+def test_a_job_stays_while_the_next_ones_file_has_a_name_that_is_taken():
+    place = Place("ephemeral")
+    place.give(1, _given())
+    place.pod()
+    changed = _given(_document(REPORT_REGION="eu"))
+    name = f"environment-{place.name}-2-{changed['sha256'][:16]}"
+    place.k8s.objects["configmaps"][name] = {"metadata": {"name": name, "uid": "theirs"}}
+    before = copy.deepcopy(place.k8s.objects)
+    place.give(2, changed)
+    assert place.reports(2)[-1]["phase"] == "apply_failed"
+    assert place.k8s.objects == before
+
+
+def test_only_the_file_that_was_seen_is_cleared():
+    place = Place()
+    place.give(1, _given())
+    ((old, item),) = place.environments.items()
+    get = place.k8s.handler
+
+    def made_again_after_the_list(request):
+        if request.method == "DELETE" and request.url.path.endswith(old):
+            place.k8s.objects["configmaps"][old] = {
+                **item, "metadata": {**item["metadata"], "uid": "another"}}
+        return get(request)
+
+    place.spoke.driver = KubernetesWorkloadDriver(
+        base_url="https://k8s.invalid", token="t",
+        transport=httpx.MockTransport(made_again_after_the_list))
+    place.give(2, _given(_document(REPORT_REGION="eu")))
+    assert place.environments[old]["metadata"]["uid"] == "another"
+
+
+# -- offered again --------------------------------------------------------------
+
+def _refused_before(place: Place, generation: int) -> None:
+    """The hub's last word, as a spoke with that fault left it."""
+    place.hub.reports.append(("", {"generation": generation, "phase": "refused"}))
+
+
+@pytest.mark.parametrize("workload_class", CLASSES)
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("why", ["silent hub", "no section", "class not listed", "bad document"])
+def test_a_generation_that_runs_is_not_refused_when_it_is_offered_again(
+        workload_class, restarted, why):
+    place = Place(workload_class)
+    given = offered = _given()
+    place.give(1, given)
+    place.pod()
+    if why == "silent hub":
+        offered = SAYS_NOTHING
+    elif why == "bad document":
+        offered = {**given, "document": REFUSED["setup"]}
+    else:
+        section = {} if why == "no section" else {"environment": {
+            "levels": ["closed"], "classes": [c for c in CLASSES if c != workload_class]}}
+        place.spoke.config = _config(namespaces={NS: {**OFF[NS], **section}})
+    if restarted:
+        _restart(place)
+        place.spoke.tick()  # it has reported already what it found
+    before, acks = copy.deepcopy(place.k8s.objects), len(place.hub.acks)
+    _later(place, LEASE)
+    _refused_before(place, 1)
+    place.give(1, offered, attempt=2)
+    assert "refused" not in [body["phase"] for body in place.reports(1)[-1:]]
+    report = place.reports(1)[-1]
+    assert (report["phase"], report["environment_sha256"]) == ("running", given["sha256"])
+    assert place.k8s.objects == before and len(place.hub.acks) == acks + 1
+
+
+@pytest.mark.parametrize("workload_class", CLASSES)
+def test_a_later_tick_reports_it_when_the_cluster_did_not_answer(workload_class):
+    place = Place(workload_class)
+    place.give(1, _given())
+    place.pod()
+    _later(place, LEASE)
+    _refused_before(place, 1)
+    place.k8s_fail = {"GET /api/v1/namespaces/" + NS + "/pods"}
+    try:
+        place.give(1, SAYS_NOTHING, attempt=2)
+    except SpawnOperationFailed:
+        pass
+    assert place.reports(1)[-1]["phase"] == "refused"
+    place.k8s_fail = set()
+    place.spoke.tick()
+    assert place.reports(1)[-1]["phase"] == "running"
+
+
+@pytest.mark.parametrize("workload_class", CLASSES)
+@pytest.mark.parametrize("lacks", ["the file", "the hash", "the generation"])
+def test_what_is_not_there_as_the_hub_names_it_is_still_refused(workload_class, lacks):
+    place = Place(workload_class)
+    given = _given()
+    place.give(1, given)
+    generation = 1
+    if lacks == "the file":
+        for name in place.environments:
+            del place.k8s.objects["configmaps"][name]
+    elif lacks == "the hash":
+        given = _given(_document(REPORT_REGION="eu"))
+    else:
+        generation = 2
+    place.configure(OFF)
+    place.give(generation, given, attempt=2)
+    assert "refused" in [body["phase"] for body in place.reports(generation)]
+
+
+@pytest.mark.parametrize("failed", ["POST /api/v1/namespaces/" + NS + "/configmaps", "PATCH "])
+def test_a_statefulset_that_was_never_raised_is_still_refused(failed):
+    place = Place()
+    if failed == "PATCH ":
+        place.k8s_fail = {failed}
+    else:
+        place.k8s.refuses_environments = True
+    place.give(1, _given())
+    assert len(place.environments) == (failed == "PATCH ")
+    place.give(1, SAYS_NOTHING, attempt=2)
+    assert place.unit["spec"]["replicas"] == 0
+    assert "refused" in [body["phase"] for body in place.reports(1)]
+
+
+def test_a_job_that_ended_and_went_is_not_refused():
+    place = Place("ephemeral")
+    place.give(1, _given())
+    del place.k8s.objects["jobs"][place.name]
+    place.k8s.collect()
+    place.spoke.config = _config(namespaces=OFF)
+    place.give(1, _given(), attempt=2)
+    assert "refused" not in [body["phase"] for body in place.reports(1)]
+    assert place.unit is None
+
+
+# -- changed, step by step --------------------------------------------------------
 
 def test_a_change_is_a_new_file_and_the_old_one_stays_while_a_pod_has_it():
     place = Place()

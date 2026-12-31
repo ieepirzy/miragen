@@ -943,6 +943,14 @@ class Spoke:
                           if found.environment is not None else None)
         if intent.environment is None:
             return None, None
+        reason = self.config.no_environments(intent.namespace, intent.workload_class,
+                                             intent.organization_id, intent.principal)
+        if reason is not None:
+            return None, f"environment refused: {reason}"
+        if isinstance(intent.environment, dict) and set(intent.environment) > {
+                "sha256", "document"}:
+            logger.warning("intent %s: the hub says more about the environment than this spoke"
+                           " knows, which is ignored", intent.intent_id)
         try:
             return workload_environment(
                 intent.environment, self.config.namespaces[intent.namespace].environment), None
@@ -951,6 +959,45 @@ class Spoke:
             where = f"{error['loc']}: " if error["loc"] else ""
             more = f" (and {len(exc.errors) - 1} more)" if len(exc.errors) > 1 else ""
             return None, f"environment refused: {where}{error['message']}{more}"
+
+    def _is_there_already(self, intent: ClaimedIntent, found: Found,
+                          earlier: TrackedWorkload | None) -> bool:
+        """Whether this very generation was started before, with the environment
+        that the hub names now, if it names one. Then there is nothing left to
+        refuse, and a refusal would keep all work from an agent that runs."""
+        if found.unit is None:  # a Job that has ended and gone
+            return earlier is not None and earlier.generation == intent.generation
+        marks = found.environment
+        if (found.generation != intent.generation or marks is None
+                or marks.mounted_sha256 is None):
+            return False
+        if intent.says_environment and (
+                not isinstance(intent.environment, dict)
+                or intent.environment.get("sha256") != marks.mounted_sha256):
+            return False
+        return found.unit["spec"].get("replicas") != 0 and self.driver.has_file(
+            intent.namespace, found)
+
+    def _confirm_as_it_is(self, intent: ClaimedIntent, found: Found) -> None:
+        """Confirm a generation that is there already, and report it again: the
+        hub's last word about it may be a refusal."""
+        tracked = self.workloads.get(_key(intent))
+        if tracked is None or tracked.generation != intent.generation:
+            ephemeral = intent.workload_class == "ephemeral"
+            tracked = self.workloads[_key(intent)] = TrackedWorkload(
+                organization_id=intent.organization_id,
+                intent_id=intent.intent_id,
+                name=found.name,
+                namespace=intent.namespace,
+                workload_class=intent.workload_class,
+                generation=intent.generation,
+                attempt=intent.attempt,
+                job_uid=found.uid if ephemeral else None,
+                clears_environments=not ephemeral,
+            )
+        tracked.attempt, tracked.offered_at = intent.attempt, self.monotonic()
+        tracked.last_phase = None
+        self._confirm(intent, tracked)
 
     def _not_theirs(self, intent: ClaimedIntent, found: Found, *,
                     starts: bool = False) -> str | None:
@@ -1138,12 +1185,23 @@ class Spoke:
         if running or (not ephemeral and intent.desired_state != "deleted"):
             environment, reason = self._environment(intent, found)
             if reason is not None and running:
-                self._refuse(intent, reason)
+                try:
+                    there = self._is_there_already(intent, found, earlier)
+                except SpawnOperationFailed as exc:
+                    self._apply_failed(intent, str(exc))
+                    return
+                if there:
+                    logger.warning("intent %s generation %s runs already and stays as it is: %s",
+                                   intent.intent_id, intent.generation, reason)
+                    self._confirm_as_it_is(intent, found)
+                else:
+                    self._refuse(intent, reason)
                 return
             if reason is not None:
                 logger.info("stopping intent %s with the environment it has: %s",
                             intent.intent_id, reason)
-                template = None
+                if found.unit is not None:
+                    template = None
 
         if intent.desired_state == "deleted":
             if not self._drain_runs(key):

@@ -50,7 +50,9 @@ off (docs/design/spoke-pull-mode.md §3). Nothing here ever comes from the hub.
             - https://tools.example/mcp/  #   when the entry ends with "/"
           targets: [staging]
         environment:                      # agents here may have an environment
-          levels: [closed]                #   (MiraRun ADR-066); without it, none may
+          levels: [closed]                #   (MiraRun ADR-066); without it, none may.
+          classes: [persistent, builder]  # by the names above: those whose image
+                                          #   gives the variables to the agent
     network_label_keys:                   # hub labels the spoke will set on a pod
       - access.mirarun.io/loimi
     heartbeat:                            # optional
@@ -64,6 +66,7 @@ from __future__ import annotations
 import base64
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -161,9 +164,11 @@ class EdfPolicy:
 class EnvironmentPolicy:
     """What an agent's environment may ask for in a namespace (MiraRun
     ADR-066). A level is listed here once the namespace's network policies
-    enforce it: the spoke only labels the pod."""
+    enforce it: the spoke only labels the pod. A class is listed here once its
+    image reads the variables: an older one ignores them without a word."""
 
     levels: frozenset[str]
+    classes: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -239,13 +244,25 @@ class SpokeConfig:
             {"namespace": name, "classes": sorted(policy.classes),
              **({"runtime_class": policy.runtime_class} if policy.runtime_class else {}),
              **({"environment": {"variables": True, "setup": False,
-                                 "levels": sorted(policy.environment.levels)}}
+                                 "levels": sorted(policy.environment.levels),
+                                 "classes": sorted(policy.environment.classes)}}
                 if policy.environment else {})}
             for name, policy in sorted(self.namespaces.items())
         ]
 
     def takes_environments(self) -> bool:
         return any(policy.environment is not None for policy in self.namespaces.values())
+
+    def no_environments(self, namespace: str, workload_class: str, organization_id: UUID,
+                        principal: str | None) -> str | None:
+        """Why this agent's pod can't be given an environment, None if it can."""
+        policy = self.namespaces[namespace].environment
+        if policy is None:
+            return "this namespace runs no agent with an environment"
+        own = self.principal_class(workload_class, organization_id, principal)
+        name = own.name if own is not None else workload_class
+        return None if name in policy.classes else (
+            f"the image of class '{name}' is not known to take an environment")
 
     def principal_class(self, workload_class: str, organization_id: UUID,
                         principal: str | None) -> PrincipalClass | None:
@@ -411,7 +428,9 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         namespaces[name] = NamespacePolicy(
             classes=allowed, organizations=organizations, edf=_edf_policy(name, body.get("edf")),
             runtime_class=runtime_class,
-            environment=_environment_policy(name, body.get("environment")),
+            environment=_environment_policy(name, body.get("environment"), [
+                *(allowed & set(classes)),
+                *(own.name for own in own_classes if own.base in allowed)]),
         )
     if not namespaces:
         raise SpokeConfigInvalid("namespaces: at least one is required")
@@ -524,18 +543,25 @@ def _check_principal_classes(own_classes: list[PrincipalClass],
         labels |= own.network_label_keys
 
 
-def _environment_policy(namespace: str, raw: Any) -> EnvironmentPolicy | None:
+def _environment_policy(namespace: str, raw: Any,
+                        runs: Iterable[str]) -> EnvironmentPolicy | None:
     if raw is None:
         return None
     where = f"namespaces.{namespace}.environment"
-    if not isinstance(raw, dict) or set(raw) != {"levels"}:
-        raise SpokeConfigInvalid(f"{where} must be a mapping with `levels` and nothing else")
+    if not isinstance(raw, dict) or set(raw) != {"levels", "classes"}:
+        raise SpokeConfigInvalid(
+            f"{where} must be a mapping with `levels` and `classes` and nothing else")
     levels = raw["levels"]
     if (not isinstance(levels, list) or not levels
             or not all(isinstance(level, str) and level in _NETWORK_LEVELS for level in levels)):
         raise SpokeConfigInvalid(
             f"{where}.levels must list network levels that are built: {sorted(_NETWORK_LEVELS)}")
-    return EnvironmentPolicy(levels=frozenset(levels))
+    classes = raw["classes"]
+    if (not isinstance(classes, list) or not classes
+            or not all(isinstance(item, str) and item in runs for item in classes)):
+        raise SpokeConfigInvalid(
+            f"{where}.classes must list classes that this namespace runs: {sorted(runs)}")
+    return EnvironmentPolicy(levels=frozenset(levels), classes=frozenset(classes))
 
 
 def _edf_policy(namespace: str, raw: Any) -> EdfPolicy | None:
