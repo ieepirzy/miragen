@@ -15,8 +15,9 @@ they run as the same user. Then it does not matter if they are in one container 
 several. That holds on every local Linux file system, and on NFS from version 4 on.
 Several machines on another kind of network file system may each have a lock of their
 own, and miragen cannot see that. Where `flock` itself fails or locks nothing, no move
-can begin, and work goes on as it did before there were moves. A lock file is never
-deleted: whoever has it open would hold a lock that nobody else sees.
+can begin, and work goes on as it did before there were moves. Nothing deletes a lock
+file yet. Whoever takes a lock looks if the file is still the one at its path, because a
+lock on a file that is gone is one that nobody else sees.
 
 The lock keeps work and a step of a move apart, not work and work: two processes on one
 volume can both run the same instance, as they always could. And work that found no lock
@@ -52,6 +53,7 @@ from miragen.migration.grants import (
     Strict,
     verified,
 )
+from miragen.migration.requirements import Few
 from miragen.models import INSTANCE_NAME_PATTERN
 
 logger = logging.getLogger(__name__)
@@ -59,6 +61,9 @@ logger = logging.getLogger(__name__)
 _RECORD_MAX = 1024 * 1024
 # What ends by itself. For anything else trying again changes nothing.
 PASSES = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EINTR, errno.EAGAIN})
+
+_LOCK_TRIES = 5
+_PLACES = ("records", "stray", "incoming", "kept")
 
 # The conversation itself goes out of sight first and comes back last.
 FILES = (HISTORY, SAVES, RUNS)
@@ -105,9 +110,9 @@ class Record(Strict):
     state: Literal["active", "suspended", "handed_over", "importing", "prepared"]
     epoch: int = Field(ge=1)
     offered: int = Field(ge=1)  # the highest one that this side has seen or offered
-    holders: list[Holder]  # who had it before this side
+    holders: Few[Holder]  # who had it before this side
     # Moves that are over, also the ones that brought it here: a late request changes nothing.
-    ended: list[Id] = Field(default_factory=list)
+    ended: Few[Id] = Field(default_factory=list)
     move: Move | None = None
     arrival: Arrival | None = None
     receipt: Signed | None = None  # how it came here, or that it has started elsewhere
@@ -162,6 +167,10 @@ _AT_TARGET = ("importing", "prepared")
 
 
 class Volume:
+    """The messages have `<name>` in a path and not the instance, because whatever cleans
+    a text of keys on its way to the hub takes a long path for one. It also cuts the text
+    at 900 characters."""
+
     def __init__(self, histories: Path,
                  clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
         self.histories = histories
@@ -188,13 +197,31 @@ class Volume:
     def known(self) -> list[str]:
         """Every instance that something here speaks of, by the names of the files. OSError."""
         names: set[str] = set()
-        for place in ("records", "stray", "incoming", "kept"):
-            directory = self.root / place
-            if directory.is_symlink():  # in an agent's hands; it can lead anywhere
-                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(directory))
+        if wrong := self._no_directory():
+            raise OSError(errno.ENOTDIR, wrong)
+        for place in _PLACES:
             with suppress(FileNotFoundError):
-                names.update(name.removesuffix(".json") for name in disk.entries(directory))
+                names.update(name.removesuffix(".json") for name in disk.entries(self.root / place))
         return sorted(names)
+
+    def nothing_moved(self) -> bool:
+        """Nothing here speaks of a move of any instance, or there is no volume."""
+        try:
+            return not self.known()
+        except OSError:
+            return not os.path.lexists(self.root)
+
+    def _no_directory(self) -> str | None:
+        """What is in the way, if a link or a file is where one of the directories belongs.
+        A link can lead anywhere, and one that leads to nowhere looks as if nothing had moved."""
+        for directory in (self.root, *(self.root / place for place in _PLACES)):
+            try:
+                mode = os.lstat(directory).st_mode
+            except OSError:
+                continue  # not there; and what cannot be looked at stops whoever reads it
+            if not stat.S_ISDIR(mode):
+                return f"{directory} is a {'link' if stat.S_ISLNK(mode) else 'file'} and not a directory"
+        return None
 
     def _record(self, instance: str) -> Path:
         return self.root / "records" / f"{instance}.json"
@@ -205,6 +232,11 @@ class Volume:
         """None: it has never moved, or the volume is not there at all. When there is a
         record and it cannot be read, nobody knows who may run the instance."""
         path = self._record(instance)
+        if wrong := self._no_directory():
+            raise Unclear(
+                f"instance '{instance}' does not run: miragen cannot tell if it may, because {wrong}. An "
+                "operator has to look what it is and how it came there. If an instance here has ever "
+                "moved, the directory has to come back. If none has, move it away")
         if not self._is_there(instance, path):
             return None
         try:
@@ -222,10 +254,10 @@ class Volume:
                 return record
             why = "it is about another instance"
         raise Unclear(
-            f"instance '{instance}' does not run: {path} says who may run it, and it is damaged "
+            f"instance '{instance}' does not run: {path.parent}/<name>.json says who may run it, and it is damaged "
             f"({why}). If a newer version of miragen wrote it, run that version again. If not, an "
             "operator has to find out where the instance is. Without that file it runs here, so "
-            "take it away only if no other runtime has the instance")
+            "move it away only if no other runtime has the instance")
 
     def write(self, record: Record) -> Record:
         disk.write(self._record(record.instance), record.model_dump_json(indent=1).encode())
@@ -236,38 +268,57 @@ class Volume:
 
     def check_known(self, instance: str, record: Record | None) -> None:
         """Nothing here that nobody can account for."""
-        stray, incoming, kept = (self.root / name / instance for name in ("stray", "incoming", "kept"))
-        # What arrived is newer than what stayed when it left.
-        found = [place for place in (incoming, kept, stray) if self._holds(instance, place)]
-        history, place = HISTORY.rpartition("/")[2], self.place(instance)[HISTORY]
-        if record is None and found:
+        left = {place: names for place in ("incoming", "kept", "stray")
+                if (names := self._left(instance, self.root / place / instance))}
+        if record is None and left:
             raise Unclear(
-                f"instance '{instance}' does not run: it has moved before, and the record of who may "
-                "run it is gone. An operator has to find out where it is. If another runtime has it, "
-                "or may have it, leave everything as it is: it must not run here, and only what is "
-                f"in {_either(found)} still stops it. If no runtime has it, " + (
-                    "" if found[0] == stray else
-                    f"put {place} aside if it is there, move {history} from {found[0]} to there, and ")
-                + f"take {'everything' if found[0] == stray else 'the rest'} out of {_either(found)}: "
-                "then it runs here")
-        if stray in found:
+                f"instance '{instance}' does not run: it has moved before, and the record of who may run "
+                "it is gone. An operator has to find out where it is. If another runtime has it, or may "
+                "have it, leave everything as it is: only that still stops it here. If no runtime has "
+                f"it, {self._way_back(instance, left)}")
+        if "stray" in left:
             raise Unclear(
                 f"instance '{instance}' does not run and does not move: an older version of miragen "
-                f"began another conversation under its name. An operator has to look at it, and then "
-                f"take it out of {stray}")
-        if record is not None and record.state == "active" and incoming in found:
+                "began another conversation under its name. An operator has to look at it, and then move "
+                f"it out of {self.root}/stray/<name>. Delete nothing")
+        if record is not None and record.state == "active" and "incoming" in left:
             raise Unclear(
                 f"instance '{instance}' does not run: its record says that it has started here, and "
-                f"its conversation from the move is still in {incoming}. An operator has to look if "
-                f"{place} is the newer one. If not, put that aside and move {history} from there to "
-                f"it. Then take the rest out of {incoming}")
+                "something of the move has not come out of `incoming`. An operator has to look: "
+                + self._way_back(instance, {"incoming": left["incoming"]}))
 
-    def _holds(self, instance: str, directory: Path) -> bool:
-        """Something lies in it. A crash can leave an empty one."""
+    def _way_back(self, instance: str, left: dict[str, list[str]]) -> str:
+        """To a conversation that may run here and nothing left of a move, for a person. It
+        names only what is there now, so it is also right for one who reads it again after
+        each step. A conversation can lie in several places, and only a person can tell which
+        is the newest."""
+        history, place = HISTORY.rpartition("/")[2], self.place(instance)[HISTORY]
+        there = [f".migration/{name}/<name>/{history}" for name in ("incoming", "kept")
+                 if history in left.get(name, [])]
+        in_place = self._is_there(instance, place)
+        said = (f"do this in {self.histories}, where <name> is '{instance}'. Delete nothing, put what has "
+                "to go outside of it. ")
+        if there and in_place:
+            said += (f"Look which is the newest: {', '.join(['<name>.json', *there])}. If that is not the "
+                     "first, the first has to go, and the newest comes to its place. Then ")
+        elif len(there) > 1:
+            said += f"Look which is the newest: {', '.join(there)}. Move that one to <name>.json. Then "
+        elif there:
+            said += f"Move {there[0]} to <name>.json. Then "
+        elif in_place:
+            said += "Leave <name>.json as it is. "
+        else:
+            said += "Its own conversation is not here any more, so it will begin an empty one. "
+        rest = ", ".join(f".migration/{name}/<name>" for name in left)
+        return said + (f"{'all' if said.endswith('Then ') else 'All'} that is still in {rest} has to go. "
+                       "After that it runs here")
+
+    def _left(self, instance: str, directory: Path) -> list[str]:
+        """What lies in it. A crash can leave an empty one."""
         if not self._is_there(instance, directory):
-            return False
+            return []
         try:
-            return bool(disk.entries(directory))
+            return disk.entries(directory)
         except OSError as exc:
             raise self._cannot_see(instance, directory, exc) from exc
 
@@ -290,7 +341,7 @@ class Volume:
         return Unclear(
             f"instance '{instance}' does not run: miragen cannot see if it may ({path}: "
             f"{exc.strerror}). An operator has to repair that. Everything in {self.root} has to belong "
-            "to the user that miragen runs as, also after a restore. Do not delete anything there")
+            "to the user that the agent runs as, also after a restore. Do not delete anything there")
 
     # -- the lock ----------------------------------------------------------------------
 
@@ -353,10 +404,6 @@ def _in(directory: Path) -> dict[str, Path]:
     return {name: directory / name.rpartition("/")[2] for name in FILES}
 
 
-def _either(places: list[Path]) -> str:
-    return " and ".join(map(str, places))
-
-
 class _NotPlain(Exception):
     pass
 
@@ -383,13 +430,25 @@ def _take(path: Path, how: int) -> int:
     if not path.parent.is_dir():  # without `disk.make`, which would wait for the disk
         path.parent.parent.mkdir(mode=0o755, exist_ok=True)
         path.parent.mkdir(mode=0o755, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
-    try:
-        fcntl.flock(fd, how | (fcntl.LOCK_NB if how == fcntl.LOCK_SH else 0))
-    except BaseException:
+    for _ in range(_LOCK_TRIES):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        try:
+            fcntl.flock(fd, how | (fcntl.LOCK_NB if how == fcntl.LOCK_SH else 0))
+            if _is_at(path, fd):
+                return fd
+        except BaseException:
+            os.close(fd)
+            raise
+        # Deleted after it was opened: whoever comes next would lock another file.
         os.close(fd)
-        raise
-    return fd
+    raise OSError(errno.ESTALE, os.strerror(errno.ESTALE), str(path))
+
+
+def _is_at(path: Path, fd: int) -> bool:
+    try:
+        return os.path.samestat(os.fstat(fd), os.lstat(path))
+    except FileNotFoundError:
+        return False
 
 
 def _give_back(fd: int) -> None:

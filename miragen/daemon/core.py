@@ -32,6 +32,7 @@ import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import yaml
 from pydantic import ValidationError
@@ -157,6 +158,7 @@ MIGRATION_DIR = "histories/.migration"
 EXPORT_EXCLUDE_FILES = frozenset({"history.json", *CREDENTIAL_STORE_FILES})
 MAX_EXPORT_FILE_BYTES = 10 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
+UNCHECKED = ".unchecked"  # an archive that nobody may import
 
 # Default cap on concurrently-managed agents/containers, and default
 # per-container resource limits applied to every managed agent's compose
@@ -1875,7 +1877,16 @@ class LifecycleCore:
         self.exports_dir.mkdir(parents=True, exist_ok=True)
         timestamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%d-%H%M%S")
         archive_path = self.exports_dir / f"{agent}-{timestamp}.tar.gz"
+        # It gets its name when it has been checked, also if this process is killed.
+        unchecked = self.exports_dir / f".{agent}-{uuid4().hex}{UNCHECKED}"
+        try:
+            written = self._write_archive(agent, d, unchecked)
+            unchecked.replace(archive_path)
+        finally:
+            unchecked.unlink(missing_ok=True)
+        return {"agent": agent, "archive_path": str(archive_path), **written}
 
+    def _write_archive(self, agent: str, d: Path, archive_path: Path) -> dict:
         included: list[str] = []
         skipped: list[dict] = []
         members: list[tuple[Path, str]] = []
@@ -1938,23 +1949,16 @@ class LifecycleCore:
                 tar.addfile(info, io.BytesIO(record))
                 included.append(rel)
 
-        try:
-            if self._moved_away(agent) != away:
-                raise InstanceMoving("an instance has moved while the archive was made; try again")
-        except InstanceMoving:
-            archive_path.unlink(missing_ok=True)
-            raise
+        if self._moved_away(agent) != away:
+            raise InstanceMoving("an instance has moved while the archive was made; try again")
 
         size_bytes = archive_path.stat().st_size
         if size_bytes > MAX_ARCHIVE_BYTES:
-            archive_path.unlink(missing_ok=True)
             raise ArchiveTooLarge(
                 f"export archive would be {size_bytes} bytes, over the 50 MB cap"
             )
 
         return {
-            "agent": agent,
-            "archive_path": str(archive_path),
             "included": sorted(included),
             "skipped": skipped,
             "size_bytes": size_bytes,
@@ -2000,6 +2004,8 @@ class LifecycleCore:
         full = self._safe_export_path(archive_path)
         if not full.exists():
             raise ArchiveNotFound(f"archive not found: {archive_path}")
+        if full.name.endswith(UNCHECKED):
+            raise ArchiveInvalid(f"'{archive_path}' is of an export that did not end; export the agent again")
 
         staging = None
         created_dir = False

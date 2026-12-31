@@ -267,7 +267,7 @@ def test_a_resume_kept_for_a_later_tick_does_not_outlive_its_generation():
     offered = offered_delivery(intent, kind="resume", generation=1)
     world.hub.claimed[offered["delivery_id"]] = offered
     delivery = ClaimedDelivery.from_json(offered)
-    world.spoke.waiting[delivery.delivery_id] = delivery
+    world.spoke.waiting[delivery.organization_id, delivery.delivery_id] = delivery
     _offer(world, intent, 2, NEXT)
     assert (_sent(world), _settled(world, offered)) == ([], "rejected")
 

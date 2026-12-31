@@ -18,25 +18,35 @@ import pytest
 
 from miragen.daemon.spawn.kubernetes_workloads import KubernetesWorkloadDriver
 from miragen.daemon.spoke.loop import _LATE_POD_SECONDS
-from tests.test_spoke_earlier_pod import LEASE, NEXT, RUNNING, STOPPED, _restart
+from tests.test_kubernetes_workloads import NS
+from tests.test_spoke_earlier_pod import DELETED, LEASE, NEXT, RUNNING, STOPPED, _restart
 from tests.test_spoke_pull_mode import World
 
-LATEST = 25.0  # seconds after its Job was made that a pod comes at the latest
+LATEST = 29.9  # seconds after its Job has gone that a pod comes at the latest
+NEVER = 10_000.0  # not while its Job is there
+JOBS = f"/apis/batch/v1/namespaces/{NS}/jobs"
 OWN = {"stopped", "absent", "succeeded"}  # say something of their own pod too
 EARLIER = {"pending", "running", "failed"}
 
 
 class Timed:
-    """One intent, a hub that leases it, and a cluster whose controller makes
-    the pod of every Job, also when the Job has gone by then. `broken` lists the
-    pods that contradict an acknowledged generation."""
+    """One intent, a hub that leases it, and a cluster whose controller makes a
+    pod for every Job: `pod_after` it was made, or `late` after it has gone if
+    that was sooner. `broken` lists the pods that contradict an acknowledged
+    generation."""
 
-    def __init__(self, pod_after: Callable[[], float] = lambda: LATEST,
+    def __init__(self, pod_after: Callable[[], float] = lambda: NEVER,
+                 late: Callable[[], float] = lambda: LATEST,
                  ends_after: Callable[[], float | None] = lambda: None) -> None:
-        self.world, self.now, self.api_seconds = World(), 1000.0, 0.0
+        self.world, self.now = World(), 1000.0
         self.looked_at_after = 0.0  # how long the rest of a claim takes first
-        self.pod_after, self.ends_after = pod_after, ends_after
-        self.lose: list[float] = []  # answers to lose: when the request is carried out
+        self.pod_after, self.late, self.ends_after = pod_after, late, ends_after
+        # By a part of "METHOD path". How long a request takes until it is
+        # carried out, and from then until its answer is here.
+        self.slow: dict[str, tuple[float, float]] = {}
+        # The next one gets no answer: when it is carried out, None for never.
+        self.lose: dict[str, float | None] = {}
+        self.with_pod: set[str] = set()  # the Jobs that had theirs
         self.due: list[tuple[float, int, Callable[[], None]]] = []
         self.count = itertools.count()
         self.broken: list[str] = []
@@ -68,12 +78,20 @@ class Timed:
     # -- the cluster
 
     def _k8s(self, request: httpx.Request) -> httpx.Response:
-        self.wait(self.api_seconds)
-        if request.method == "POST" and request.url.path.endswith("/jobs") and self.lose:
-            self.later(self.lose.pop(), lambda: self._carry_out(request))
+        what = f"{request.method} {request.url.path}"
+        before, after = next(
+            (times for part, times in self.slow.items() if part in what), (0.0, 0.0))
+        self.wait(before)
+        lost = next((part for part in self.lose if part in what), None)
+        if lost is not None:
+            seconds = self.lose.pop(lost)
+            if seconds is not None:
+                self.later(seconds, lambda: self._carry_out(request))
             self.wait(1.0)
             raise httpx.ReadTimeout("lost")
-        return self._carry_out(request)
+        response = self._carry_out(request)
+        self.wait(after)
+        return response
 
     def _carry_out(self, request: httpx.Request) -> httpx.Response:
         jobs = self.world.k8s.objects["jobs"]
@@ -84,14 +102,26 @@ class Timed:
                 self.later(self.pod_after(), lambda job=job: self._pod_comes(job))
         for name, job in before.items():
             if jobs.get(name) is not job:
-                self.later(5.0, lambda job=job: self._pod_goes(job))
+                self._job_went(job)
         return response
+
+    def job_vanishes(self) -> None:
+        (job,) = self.world.k8s.objects["jobs"].values()
+        self.world.k8s.objects["jobs"].clear()
+        self._job_went(job)
+
+    def _job_went(self, job: dict) -> None:
+        self.later(5.0, lambda: self._pod_goes(job))
+        self.later(self.late(), lambda: self._pod_comes(job, late=True))
 
     def _is_there(self, job: dict) -> bool:
         return self.world.k8s.objects["jobs"].get(job["metadata"]["name"]) is job
 
-    def _pod_comes(self, job: dict) -> None:
+    def _pod_comes(self, job: dict, *, late: bool = False) -> None:
         uid, name = job["metadata"]["uid"], job["metadata"]["name"]
+        if uid in self.with_pod or self._is_there(job) == late:
+            return
+        self.with_pod.add(uid)
         self.world.k8s.objects["pods"][uid] = {
             "metadata": {**job["spec"]["template"]["metadata"], "name": f"pod-{uid}", "uid": uid,
                          "ownerReferences": [{"kind": "Job", "name": name, "uid": uid,
@@ -136,7 +166,8 @@ class Timed:
         for pod in self.world.k8s.objects["pods"].values():
             made_for = int(pod["metadata"]["annotations"]["miragen.io/generation"])
             for generation in self.acks if pod["status"]["phase"] == "Running" else ():
-                words = self.said.get(generation, set())
+                # The acknowledgement alone says as much as `pending`.
+                words = self.said.get(generation, set()) - {"apply_failed"} or {"pending"}
                 if words & OWN and made_for <= generation or (
                         words & EARLIER and made_for < generation):
                     self.broken.append(f"a pod of {made_for} after {generation} was {words}")
@@ -176,8 +207,8 @@ def test_a_slow_first_look_does_not_shorten_the_time(last):
 @pytest.mark.parametrize("last", [STOPPED, NEXT])
 @pytest.mark.parametrize("between", ["another pod", "a restart", "a refusal"])
 def test_nothing_that_happens_between_shortens_the_time(between, last):
-    pods = [LATEST, 0.0]
-    timed = Timed(pod_after=lambda: pods.pop(0) if pods else LATEST, ends_after=lambda: 0.0)
+    pods = [NEVER, 0.0]
+    timed = Timed(pod_after=lambda: pods.pop(0) if pods else NEVER, ends_after=lambda: 0.0)
     timed.go(0)
     timed.order(NEXT if between == "another pod" else STOPPED)
     timed.go(1)
@@ -198,26 +229,207 @@ def test_nothing_that_happens_between_shortens_the_time(between, last):
 def test_a_job_that_comes_right_after_the_look_starts_the_time_anew(last):
     """The one of a start that was not answered: the spoke looks, finds nothing,
     and it is there when the spoke deletes or replaces."""
-    timed = Timed(pod_after=lambda: 30.0)
-    timed.lose = [10.5]
+    timed = Timed()
+    timed.lose["POST " + JOBS] = 10.5
     timed.go(8)
     assert timed.said == {1: {"apply_failed"}}
     timed.order(last)
-    timed.api_seconds, timed.looked_at_after = 1.0, 37.0
+    timed.slow[""], timed.looked_at_after = (1.0, 0.0), 37.0
     timed.go(0)
-    timed.api_seconds = timed.looked_at_after = 0.0
+    timed.slow.clear()
+    timed.looked_at_after = 0.0
     assert timed.world.k8s.created >= 1
     timed.go(300)
     assert timed.broken == [] and 2 in timed.acks
 
 
+@pytest.mark.parametrize("last", [STOPPED, NEXT])
+def test_the_time_begins_when_the_job_has_gone_and_not_when_that_was_asked(last):
+    pods = [NEVER, 0.0, 0.0]
+    timed = Timed(pod_after=lambda: pods.pop(0), ends_after=lambda: 0.0)
+    timed.go(0)
+    timed.order(last)
+    timed.slow["DELETE " + JOBS] = (25.0, 0.0)
+    timed.go(0)
+    timed.slow.clear()
+    timed.go(6)
+    timed.order(last)
+    timed.go(300)
+    assert timed.broken == [] and 3 in timed.acks
+
+
+@pytest.mark.parametrize("last", [STOPPED, NEXT])
+def test_the_time_is_as_long_as_a_pod_may_take(last):
+    timed = Timed()
+    timed.go(0)
+    timed.order(STOPPED)
+    timed.go(LATEST - 0.5)
+    timed.order(last)
+    timed.go(300)
+    assert timed.broken == [] and 3 in timed.acks
+
+
+@pytest.mark.parametrize("last", [STOPPED, NEXT])
+def test_a_job_that_the_spoke_never_heard_of_counts_when_it_is_replaced(last):
+    timed = Timed()
+    timed.lose["POST " + JOBS] = 0.5
+    timed.go(LEASE - 25)
+    timed.order(NEXT)
+    timed.go(10)
+    timed.order(last)
+    timed.go(300)
+    assert timed.broken == [] and 3 in timed.acks
+
+
+@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("fails", ["answer", "profile"])
+def test_a_delete_that_failed_may_have_deleted_the_job(fails, last):
+    """One that the spoke never heard of, so nothing else tells it."""
+    timed = Timed()
+    timed.lose["POST " + JOBS] = 0.5
+    timed.go(LEASE - 25)
+    timed.order(STOPPED)
+    timed.lose.update({"DELETE " + JOBS: 0.5} if fails == "answer" else {"DELETE /api/v1/": None})
+    timed.go(0)
+    assert timed.said[2] == {"apply_failed"}
+    timed.go(10)
+    timed.order(last)
+    timed.go(300)
+    assert timed.broken == [] and 3 in timed.acks
+
+
+@pytest.mark.parametrize("last", [STOPPED, NEXT])
+@pytest.mark.parametrize("job", ["watched", "unknown", "unknown, in the watched one's place"])
+@pytest.mark.parametrize("order", [STOPPED, NEXT])
+@pytest.mark.parametrize("seconds", [2.0, 12.0, 28.0, 45.0])
+def test_a_delete_may_be_carried_out_long_after_it_failed(seconds, order, job, last):
+    """An unknown Job is one whose start got no answer."""
+    timed = Timed()
+    if job.endswith("place"):
+        timed.go(0)
+        timed.order(NEXT)
+    if job != "watched":
+        timed.lose["POST " + JOBS] = 0.5
+    timed.go(LEASE - 25)
+    timed.order(order)
+    timed.lose["DELETE " + JOBS] = seconds
+    timed.go(seconds + 20)
+    timed.order(last)
+    timed.go(300)
+    assert timed.broken == [] and timed.generation in timed.acks
+
+
+@pytest.mark.parametrize("order", [STOPPED, NEXT, DELETED])
+def test_a_job_whose_delete_failed_is_forgotten_when_it_is_deleted_later(order):
+    """Otherwise it would cost some later order one more offer."""
+    timed = Timed()
+    timed.lose["POST " + JOBS] = 0.5
+    timed.go(LEASE - 25)
+    timed.order(STOPPED)
+    timed.lose["DELETE " + JOBS] = None
+    timed.go(0)
+    (job,) = timed.world.k8s.objects["jobs"].values()
+    assert list(timed.world.spoke.going.values()) == [job["metadata"]["uid"]]
+    timed.order(order)
+    timed.go(0)
+    assert timed.world.spoke.going == {}
+    assert job not in timed.world.k8s.objects["jobs"].values()
+
+
+def test_a_start_that_finds_another_job_made_meanwhile_may_leave_a_pod():
+    """The other one goes again before anybody has looked."""
+    timed = Timed()
+    driver = timed.world.spoke.driver
+    create = driver._create
+
+    def taken(namespace, kind, body):
+        if kind == "jobs":
+            driver._create = create
+            create(namespace, kind, body)
+            try:
+                return create(namespace, kind, body)
+            finally:
+                timed.job_vanishes()
+        return create(namespace, kind, body)
+
+    driver._create = taken
+    timed.go(5)
+    assert timed.said == {1: {"apply_failed"}}
+    timed.order(STOPPED)
+    timed.go(300)
+    assert timed.broken == [] and 2 in timed.acks
+
+
+def test_the_time_begins_again_when_a_later_delete_succeeds():
+    timed = Timed()
+    timed.lose["POST " + JOBS] = 0.5
+    timed.go(LEASE - 25)
+    timed.order(STOPPED)
+    timed.lose["DELETE " + JOBS] = None
+    timed.go(300)
+    assert timed.said[2] == {"apply_failed", "stopped"} and timed.broken == []
+
+
+@pytest.mark.parametrize("word,at,takes", [("absent", 28.0, 5.0), ("stopped", 25.0, 3.0),
+                                           ("pending", 28.0, 5.0)])
+def test_a_pod_that_comes_while_the_answer_is_on_its_way_counts(word, at, takes):
+    """The list of pods is from before it came, and here after the time."""
+    timed = Timed(late=lambda: 28.5)
+    timed.go(0)
+    timed.job_vanishes()
+    timed.go(0)
+    timed.wait(at)
+    if word != "absent":
+        timed.order(STOPPED if word == "stopped" else NEXT)
+    timed.slow["/pods"] = (0.0, takes)
+    timed.go(0)
+    timed.slow.clear()
+    timed.go(300)
+    assert timed.broken == [] and word in timed.said[timed.generation]
+
+
+@pytest.mark.parametrize("last", [STOPPED, NEXT])
+def test_a_spoke_that_has_just_started_counts_from_before_the_look_too(last):
+    timed = Timed()
+    timed.go(0)
+    timed.order(STOPPED)
+    timed.go(0)
+    _restart(timed.world)
+    timed.wait(28.0)
+    timed.order(last)
+    timed.slow["/pods"] = (0.0, 5.0)
+    timed.go(0)
+    timed.slow.clear()
+    timed.go(300)
+    assert timed.broken == [] and 3 in timed.acks
+
+
+@pytest.mark.parametrize("made,ordered", [
+    (28.0, 25.5),   # comes after the delete found none
+    (29.5, 27.0)])  # and the first look ends after the time
+def test_a_job_that_comes_while_the_answers_are_on_their_way_counts(made, ordered):
+    """The one of a start that was not answered, made just before the time is
+    over. It would run on with nobody watching it."""
+    timed = Timed(pod_after=lambda: 5.0)
+    timed.lose["POST " + JOBS] = made
+    timed.go(0)
+    timed.wait(ordered)
+    timed.order(STOPPED)
+    timed.slow[""] = (1.0, 0.0)
+    timed.go(0)
+    timed.slow.clear()
+    timed.go(300)
+    assert timed.broken == [] and timed.world.k8s.objects["jobs"] == {}
+    assert timed.world.k8s.created == 2 and 2 in timed.acks  # the profile and the Job
+
+
 def test_the_pod_of_an_earlier_job_says_nothing_about_the_next_one():
     """Generation 1's pod was seen. The Job of generation 2 was made, but the
     spoke got no answer, and its pod has not come."""
-    pods = [0.0, 60.0]
+    pods = [0.0, NEVER]
     timed = Timed(pod_after=lambda: pods.pop(0))
     timed.go(5)
-    timed.lose = [0.5]
+    timed.lose["POST " + JOBS] = 0.5
     timed.order(NEXT)
     timed.go(LEASE - 15)
     timed.order(STOPPED)
@@ -232,7 +444,7 @@ def test_the_time_of_each_intent_is_its_own_and_is_forgotten_in_the_end():
     timed.go(0)
     spoke, intent = timed.world.spoke, UUID(timed.intent["intent_id"])
     spoke._pod_may_come(other, None)
-    assert spoke._may_come(intent, 1) and spoke._may_come(other, 1)
+    assert spoke._may_come(intent, 1, timed.now) and spoke._may_come(other, 1, timed.now)
     timed.wait(10 * LEASE)
     spoke._pod_may_come(other, None)
     assert list(spoke.late_pods) == [other]
@@ -256,7 +468,7 @@ def test_the_time_is_over_by_the_next_offer():
 
 
 def test_a_job_that_ended_without_a_pod_in_sight_is_no_proof():
-    timed = Timed(pod_after=lambda: 1000.0)
+    timed = Timed()
     timed.go(0)
     (job,) = timed.world.k8s.objects["jobs"].values()
     job["status"] = {"failed": 1}
@@ -281,12 +493,32 @@ def test_a_spoke_that_has_just_started_does_not_know_what_was_deleted_before(up)
     assert timed.acks == {2: ordered + (0.0 if up else LEASE)}
 
 
+@pytest.mark.parametrize("last", [STOPPED, NEXT])
+def test_what_went_while_a_new_spoke_was_still_looking_counts(last):
+    """The one before it had asked for a delete, and that is carried out before
+    the new one has listed the Jobs."""
+    timed = Timed()
+    timed.go(0)
+    timed.order(STOPPED)
+    timed.lose["DELETE " + JOBS] = 3.0
+    timed.go(0)
+    asked = timed.now
+    timed.slow[""] = (5.0, 0.0)
+    _restart(timed.world)
+    timed.slow.clear()
+    assert timed.world.spoke.workloads == {}
+    timed.wait(asked + 30.5 - timed.now)
+    timed.order(last)
+    timed.go(300)
+    assert timed.broken == [] and 3 in timed.acks
+
+
 def test_a_job_that_was_found_at_the_start_counts_when_it_vanishes():
-    timed = Timed(pod_after=lambda: 60.0)
+    timed = Timed()
     timed.go(0)
     _restart(timed.world)
     timed.go(45)
-    timed.world.k8s.objects["jobs"].clear()
+    timed.job_vanishes()
     timed.order(STOPPED)
     timed.go(300)
     assert timed.broken == [] and 2 in timed.acks
@@ -294,28 +526,32 @@ def test_a_job_that_was_found_at_the_start_counts_when_it_vanishes():
 
 @pytest.mark.parametrize("seed", range(20))
 def test_no_order_of_events_breaks_the_promise(seed):
-    """Pods come at once or late, and orders within seconds or after a lease.
-    With these numbers 8 of the 20 seeds found the fault while the promise
-    rested on a second look instead of on time."""
+    """Pods come at once or late, and orders within seconds or after a lease."""
     chance = random.Random(seed)
-    timed = Timed(pod_after=lambda: chance.choice([0.5, LATEST]),
+    timed = Timed(pod_after=lambda: chance.choice([0.5, 20.0, NEVER]),
+                  late=lambda: chance.choice([0.5, 20.0, LATEST]),
                   ends_after=lambda: chance.choice([None, 0.5, 0.5]))
     for _ in range(40):
-        happens = chance.choice(["run", "run", "stop", "stop", "refused", "restart", "slow", "lost"])
+        happens = chance.choice(["run", "run", "stop", "stop", "refused", "restart", "slow",
+                                 "lost", "lost"])
         if happens == "restart":
             _restart(timed.world)
         elif happens == "slow":
-            timed.api_seconds = chance.choice([0.0, 1.0])
+            timed.slow[""] = chance.choice([(0.0, 0.0), (1.0, 0.0), (0.0, 3.0)])
             timed.looked_at_after = chance.choice([0.0, 50.0])
         elif happens == "lost":
-            timed.lose = [chance.choice([0.5, 10.0])]
+            timed.lose.update(chance.choice([
+                {"POST " + JOBS: 0.5}, {"POST " + JOBS: 10.0}, {"DELETE " + JOBS: 0.5},
+                {"DELETE " + JOBS: 12.0}, {"DELETE " + JOBS: 45.0}, {"DELETE " + JOBS: None},
+                {"DELETE /api/v1/": None}]))
         else:
             timed.order(STOPPED if happens == "stop" else NEXT,
                         **(_refused(timed) if happens == "refused" else {}))
-        timed.go(chance.choice([0.0, 2.0, 4.0, LEASE]))
+        timed.go(chance.choice([0.0, 2.0, 4.0, 10.0, 35.0, LEASE]))
     timed.order(STOPPED)
-    timed.api_seconds = timed.looked_at_after = 0.0
-    timed.go(6 * LEASE)
+    timed.slow.clear()
+    timed.looked_at_after = 0.0
+    timed.go(8 * LEASE)
     assert timed.broken == []
     assert timed.generation in timed.acks and "stopped" in timed.said[timed.generation]
     assert timed.world.k8s.objects["jobs"] == timed.world.k8s.objects["pods"] == {}

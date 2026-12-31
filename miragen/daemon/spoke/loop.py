@@ -138,6 +138,9 @@ from miragen.events import EVENT_SCHEMA
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+# What the spoke keeps is one organization's: its id, and that of its intent or
+# delivery. Another one may name the same id.
+_Key = tuple[UUID, UUID]
 
 INTENT_LABEL = "miragen.io/intent"
 ORGANIZATION_LABEL = "miragen.io/organization"
@@ -237,9 +240,8 @@ _ENDED_PHASES = frozenset({"succeeded", "failed", "absent", "stopping", "stopped
 _UNOFFERED_SECONDS = 120.0
 # For so long after a Job has gone, a pod of it that nobody has seen may still
 # come: its controller works from what it knew before. This is an assumption
-# about the cluster, not a proof. In the simulation it was tried with, such pods
-# came up to 15 s late; this is twice that, and still less than a lease, so that
-# mostly the next offer of a generation finds the time over.
+# about the cluster, not a proof. It is less than a lease, so that mostly the
+# next offer of a generation finds the time over.
 _LATE_POD_SECONDS = 30.0
 
 
@@ -288,10 +290,14 @@ class TrackedWorkload:
     offered_at: float = 0.0
     pod_seen: bool = False
     job_uid: str | None = None
+    # Whether its Job or StatefulSet was last seen with another label than its
+    # organization's (`_token`). The log says so once.
+    mislabelled: bool = False
 
 
 @dataclass
 class TrackedRun:
+    organization_id: UUID
     run_intent_id: UUID
     intent_id: UUID
     agent_run_id: str
@@ -327,6 +333,7 @@ class PendingTurnResult:
     """A dispatched `turn` or `answer` whose record goes to the hub once the
     turn has finished."""
 
+    organization_id: UUID
     delivery_id: UUID
     intent_id: UUID
     instance: str
@@ -386,9 +393,9 @@ class _Turns:
     prompts: float = _PROMPTS_SECONDS
     onces: float = _ONCES_SECONDS
     hub: float = _HUB_SECONDS
-    left_out: set[UUID] = field(default_factory=set)
-    spent: dict[UUID, float] = field(default_factory=dict)
-    total: dict[UUID, float] = field(default_factory=dict)  # drains included
+    left_out: set[_Key] = field(default_factory=set)
+    spent: dict[_Key, float] = field(default_factory=dict)
+    total: dict[_Key, float] = field(default_factory=dict)  # drains included
 
 
 class KubeOutage(Exception):
@@ -409,12 +416,12 @@ class Spoke:
     credentials: ModelCredentialSource = field(default_factory=NoModelCredentials)
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     new_token: Callable[[], str] = lambda: secrets.token_urlsafe(32)
-    workloads: dict[UUID, TrackedWorkload] = field(default_factory=dict)
+    workloads: dict[_Key, TrackedWorkload] = field(default_factory=dict)
     runs: dict[str, TrackedRun] = field(default_factory=dict)
-    pending_settles: dict[UUID, PendingSettle] = field(default_factory=dict)
-    pending_results: dict[UUID, PendingTurnResult] = field(default_factory=dict)
-    pending_acks: dict[UUID, ClaimedIntent] = field(default_factory=dict)
-    deletions: dict[UUID, Deletion] = field(default_factory=dict)
+    pending_settles: dict[_Key, PendingSettle] = field(default_factory=dict)
+    pending_results: dict[_Key, PendingTurnResult] = field(default_factory=dict)
+    pending_acks: dict[_Key, ClaimedIntent] = field(default_factory=dict)
+    deletions: dict[_Key, Deletion] = field(default_factory=dict)
     monotonic: Callable[[], float] = time.monotonic
     _next_resync: float = 0.0
     _open_runs_supported: bool = True
@@ -432,12 +439,16 @@ class Spoke:
     _turns: _Turns = field(default_factory=_Turns)
     _turn_ends: float = float("inf")
     # Claimed deliveries that may be sent only once and wait for a tick.
-    waiting: dict[UUID, ClaimedDelivery] = field(default_factory=dict)
-    sent_once: OrderedDict[UUID, tuple[str, str | None]] = field(default_factory=OrderedDict)
-    pod_waits: dict[UUID, PodWait] = field(default_factory=dict)
-    # By intent. Only time clears it: no acknowledgement, no refusal and no
-    # later generation's pod says anything about this one.
+    waiting: dict[_Key, ClaimedDelivery] = field(default_factory=dict)
+    sent_once: OrderedDict[_Key, tuple[str, str | None]] = field(default_factory=OrderedDict)
+    pod_waits: dict[_Key, PodWait] = field(default_factory=dict)
+    # By intent alone, like the names in the cluster. Only time clears it: no
+    # acknowledgement, no refusal and no later generation's pod says anything
+    # about this one.
     late_pods: dict[UUID, LatePod] = field(default_factory=dict)
+    # By intent: the uid of a Job that an order found and failed to delete. The
+    # cluster may do it later all the same, so the time begins when it is gone.
+    going: dict[UUID, str] = field(default_factory=dict)
     _up_since: float = 0.0
     # (namespace, organization, intent) of the workloads found to be of an
     # organization that is no longer served, and let be ended for that.
@@ -476,7 +487,7 @@ class Spoke:
                 template = self.config.template_for(
                     item.workload_class, organization_id,
                     item.annotations.get(PRINCIPAL_ANNOTATION))
-                self.workloads[intent_id] = TrackedWorkload(
+                self.workloads[organization_id, intent_id] = TrackedWorkload(
                     organization_id=organization_id,
                     intent_id=intent_id,
                     name=item.name,
@@ -506,6 +517,8 @@ class Spoke:
                     "%s: %s belong to organizations it no longer serves; they stay as they are,"
                     " turns included, until the hub stops or deletes them",
                     namespace, ", ".join(sorted(unserved)))
+        # What went before it was listed here is not known either.
+        self._up_since = self.monotonic()
         self.resync_open_runs()
 
     def resync_open_runs(self) -> None:
@@ -560,10 +573,11 @@ class Spoke:
                            exc, self.config.heartbeat_seconds)
 
     def _adopt_run(self, open_run: OpenRun) -> None:
-        key = f"{open_run.intent_id}/{open_run.agent_run_id}"
+        key = _run_key(open_run, open_run.agent_run_id)
         run = self.runs.get(key)
         if run is None:
             self.runs[key] = TrackedRun(
+                organization_id=open_run.organization_id,
                 run_intent_id=open_run.run_intent_id,
                 intent_id=open_run.intent_id,
                 agent_run_id=open_run.agent_run_id,
@@ -573,15 +587,31 @@ class Spoke:
             run.after = open_run.last_event_sequence
             run.page, run.caught_up, run.stopped = None, False, None
 
+    def _token(self, tracked: TrackedWorkload) -> str | None:
+        """What the workload's agent asks for before it answers. None when
+        there is no such unit, or when it is `mislabelled`: nothing is sent
+        there. One without the label is taken for the workload's own."""
+        unit = self.driver.unit(tracked.namespace, tracked.name, tracked.workload_class)
+        own = tracked.organization_id.hex
+        labels = unit["metadata"].get("labels") if unit is not None else None
+        label = (labels or {}).get(ORGANIZATION_LABEL, own)
+        if label != own and not tracked.mislabelled:
+            logger.warning("nothing is sent to %s/%s while its %s has the label %s '%s' and not"
+                           " '%s'", tracked.namespace, tracked.name,
+                           "Job" if tracked.workload_class == "ephemeral" else "StatefulSet",
+                           ORGANIZATION_LABEL, label, own)
+        tracked.mislabelled = label != own
+        return None if tracked.mislabelled else self.driver.token_of(unit)
+
     # -- agents' time -----------------------------------------------------------
 
     @contextmanager
-    def _turn(self, intent_id: UUID, kind: str = "work") -> Iterator[float]:
+    def _turn(self, key: _Key, kind: str = "work") -> Iterator[float]:
         """This workload's share of the tick for the calls in the block: for
         ordinary `work`, a `drain`, or a delivery sent only `once`.
         _NoTimeLeft, before anything is sent, when there is none. The hub's
         time in the block (`_by_hub`) does not count. Yields the seconds."""
-        tracked = self.workloads.get(intent_id)
+        tracked = self.workloads.get(key)
         turns = self._turns
         pool = {"drain": "drains", "once": "onces"}.get(kind, "work")
         if kind != "work":
@@ -590,14 +620,14 @@ class Spoke:
             # later tick has time for.
             seconds = share if getattr(turns, pool) >= share else 0.0
         else:
-            share = _WORKLOAD_SECONDS - turns.spent.get(intent_id, 0.0)
+            share = _WORKLOAD_SECONDS - turns.spent.get(key, 0.0)
             left = turns.work
             if left < _PROMPT_SECONDS and (tracked is None or not tracked.slow):
                 pool = "prompts"
                 left = min(_PROMPT_SECONDS, turns.prompts)
             seconds = min(share, left)
         if seconds <= 0:
-            turns.left_out.add(intent_id)
+            turns.left_out.add(key)
             raise _NoTimeLeft
         started = self.monotonic()
         hub_before = turns.hub
@@ -610,10 +640,10 @@ class Spoke:
             took = max(0.0, now - started - (hub_before - turns.hub))
             setattr(turns, pool, getattr(turns, pool) - took)
             if kind == "work":
-                turns.spent[intent_id] = turns.spent.get(intent_id, 0.0) + took
-            turns.total[intent_id] = turns.total.get(intent_id, 0.0) + took
+                turns.spent[key] = turns.spent.get(key, 0.0) + took
+            turns.total[key] = turns.total.get(key, 0.0) + took
             if tracked is not None:
-                tracked.slow = tracked.slow or turns.total[intent_id] > _SLOW_SECONDS
+                tracked.slow = tracked.slow or turns.total[key] > _SLOW_SECONDS
                 if seconds >= share:
                     # Given less than its share, it keeps its place in line.
                     tracked.served_at = now
@@ -634,8 +664,8 @@ class Spoke:
         return self.monotonic() >= self._turn_ends or self._turns.hub <= 0
 
     def _new_turns(self) -> None:
-        for intent_id, took in self._turns.total.items():
-            tracked = self.workloads.get(intent_id)
+        for key, took in self._turns.total.items():
+            tracked = self.workloads.get(key)
             if tracked is not None:
                 tracked.slow = took > _SLOW_SECONDS
         self._turns = _Turns()
@@ -650,12 +680,12 @@ class Spoke:
             " took %.0fs of it, and the most time went to %s",
             len(turns.left_out), _HUB_SECONDS - turns.hub,
             ", ".join(f"{workload_name(intent_id)} ({took:.0f}s)"
-                      for intent_id, took in slowest) or "no agent")
+                      for (_, intent_id), took in slowest) or "no agent")
 
-    def _slow_last(self, intent_id: UUID) -> tuple[bool, float]:
+    def _slow_last(self, key: _Key) -> tuple[bool, float]:
         """Sort key: agents that answer promptly, then the slow ones, the one
         that has waited longest first."""
-        tracked = self.workloads.get(intent_id)
+        tracked = self.workloads.get(key)
         return (tracked.slow, tracked.served_at) if tracked is not None else (False, 0.0)
 
     # -- one item's trouble -----------------------------------------------------
@@ -705,7 +735,7 @@ class Spoke:
             intents = self.hub.claim_intents(self.config.claim_limit, wait_seconds=wait // 5)
             # The last events of agents that hang share one time limit with
             # those of the others, so they come last.
-            for intent in sorted(intents, key=lambda intent: self._slow_last(intent.intent_id)):
+            for intent in sorted(intents, key=lambda intent: self._slow_last(_key(intent))):
                 busy = True
                 self._contained("intent", intent.intent_id, self.handle_intent, intent)
             complete = len(intents) < self.config.claim_limit
@@ -716,7 +746,7 @@ class Spoke:
         self.watch()
         self.retry_settles()
         deliveries = {**self.waiting, **{
-            delivery.delivery_id: delivery for delivery in
+            _delivery_key(delivery): delivery for delivery in
             self.hub.claim_deliveries(self.config.claim_limit, wait_seconds=wait)}}
         self.waiting.clear()
         try:
@@ -727,13 +757,13 @@ class Spoke:
                 # turn.
                 delivery = min(deliveries.values(), key=lambda d: (
                     not d.at_most_once, d.kind == "resolve",
-                    *self._slow_last(d.intent_id)))
-                del deliveries[delivery.delivery_id]
+                    *self._slow_last(_key(d))))
+                del deliveries[_delivery_key(delivery)]
                 busy = True
                 self._contained("delivery", delivery.delivery_id, self.handle_delivery, delivery)
         finally:
             # Left when the tick ended early.
-            self.waiting.update((item, delivery) for item, delivery in deliveries.items()
+            self.waiting.update((key, delivery) for key, delivery in deliveries.items()
                                 if delivery.at_most_once)
         # Tokens first: an agent whose token expires stops working, while an
         # event relayed one tick later is only late.
@@ -824,37 +854,38 @@ class Spoke:
     def _ack(self, intent: ClaimedIntent) -> bool:
         """Acknowledge, or keep it to retry: the hub's ack is idempotent, and
         a lost 204 must not strand a workload that is already applied."""
+        key = _key(intent)
         try:
             self.hub.acknowledge(intent)
-            self.pending_acks.pop(intent.intent_id, None)
-            self.deletions.pop(intent.intent_id, None)
-            self.pod_waits.pop(intent.intent_id, None)
-            tracked = self.workloads.get(intent.intent_id)
+            self.pending_acks.pop(key, None)
+            self.deletions.pop(key, None)
+            self.pod_waits.pop(key, None)
+            tracked = self.workloads.get(key)
             if tracked is not None and tracked.generation == intent.generation:
                 tracked.acked = True
             return True
         except LeaseLost:
             # A newer generation took the lease; the hub offers that one next.
-            self.pending_acks.pop(intent.intent_id, None)
+            self.pending_acks.pop(key, None)
             logger.info("lease lost on intent %s generation %s", intent.intent_id,
                         intent.generation)
             return False
         except HubUnavailable:
-            self.pending_acks[intent.intent_id] = intent
+            self.pending_acks[key] = intent
             raise
 
     def retry_acks(self) -> None:
-        for intent in list(self.pending_acks.values()):
+        for key, intent in list(self.pending_acks.items()):
             try:
                 self._ack(intent)
             except HubRefused as exc:
                 if exc.status_code not in _ITEM_REFUSALS:
                     raise
-                self.pending_acks.pop(intent.intent_id, None)
+                self.pending_acks.pop(key, None)
             except HubUnavailable:
                 raise
             except Exception:  # noqa: BLE001 - one item's, whatever it is
-                self.pending_acks.pop(intent.intent_id, None)
+                self.pending_acks.pop(key, None)
                 self._unforeseen("ack", intent.intent_id)
 
     def _labels(self, intent: ClaimedIntent, *, running: bool) -> dict[str, str] | str:
@@ -879,13 +910,16 @@ class Spoke:
             labels[key] = value
         return labels
 
-    def _not_theirs(self, intent: ClaimedIntent, found: Found) -> str | None:
+    def _not_theirs(self, intent: ClaimedIntent, found: Found, *,
+                    starts: bool = False) -> str | None:
         """Why the intent's organization may not touch what was found, None
         when it may: a mistake of the hub must not reach what is another
         organization's. One that is served may have whatever does not carry
         another's label. Of one that is not, everything must carry its own.
         When nothing is left, what was found before counts: an end takes
-        several looks."""
+        several looks. What the spoke itself keeps for another one counts only
+        when nothing in the cluster has the intent's own label. A start looks
+        at no pods, so for one that counts a wait for them too."""
         own, labels = intent.organization_id.hex, found.label(ORGANIZATION_LABEL)
         served = self.config.serves(intent.namespace, intent.organization_id)
         wrong = {what: label for what, label in labels.items()
@@ -894,17 +928,25 @@ class Spoke:
             logger.warning("intent %s is for organization %s, but the cluster has %s",
                            intent.intent_id, own, ", ".join(
                                f"{what} ({label or 'no label'})" for what, label in wrong.items()))
-        if served:
             return ("what is there under the workload's name carries another"
-                    " organization's label") if wrong else None
+                    " organization's label") if served else (
+                    "this namespace does not serve the intent's organization, and what is there"
+                    " under the workload's name lacks its label")
+        kept = {*self.workloads, *self.deletions, *(self.pod_waits if starts else ())}
+        if own not in labels.values() and any(
+                intent_id == intent.intent_id and organization_id != intent.organization_id
+                for organization_id, intent_id in kept):
+            logger.warning("intent %s is for organization %s, but this spoke runs or ends its"
+                           " workload for another one", intent.intent_id, own)
+            return "this spoke runs or ends the workload for another organization"
+        if served:
+            return None
         workload = (intent.namespace, intent.organization_id, intent.intent_id)
-        if labels and not wrong:
+        if labels:
             self._theirs.add(workload)
-        if wrong or workload not in self._theirs:
-            return "this namespace does not serve the intent's organization, and " + (
-                "what is there under the workload's name lacks its label" if wrong
-                else "nothing is there under the workload's name to show whose it is")
-        return None
+        return None if workload in self._theirs else (
+            "this namespace does not serve the intent's organization, and nothing is there"
+            " under the workload's name to show whose it is")
 
     def _apply_failed(self, intent: ClaimedIntent, reason: str) -> None:
         """Not acknowledged: the hub offers this generation again when the
@@ -918,11 +960,19 @@ class Spoke:
         tracked one. If nobody has seen its pod, the time begins in which that
         may still come, once for each Job, even if it outlasts its deletion."""
         uid = uid or (tracked and tracked.job_uid)
+        if uid is not None and self.going.get(intent_id) == uid:
+            del self.going[intent_id]
         if uid is None or tracked is not None and tracked.pod_seen and uid == tracked.job_uid:
             return
         late = self.late_pods.get(intent_id)
         if late is None or late.job_uid != uid:
             self._pod_may_come(intent_id, uid)
+
+    def _may_go(self, intent_id: UUID, found: Found) -> None:
+        """The Job that was found may have been deleted, or may still be: the
+        request failed, but the cluster may carry it out all the same."""
+        if found.uid is not None:
+            self.going[intent_id] = found.uid
 
     def _pod_may_come(self, intent_id: UUID, uid: str | None) -> None:
         now = self.monotonic()
@@ -930,15 +980,16 @@ class Spoke:
                           if now - late.until < _UNOFFERED_SECONDS}
         self.late_pods[intent_id] = LatePod(now + _LATE_POD_SECONDS, uid)
 
-    def _may_come(self, intent_id: UUID, generation: int) -> bool:
-        """Whether a pod that nobody has seen may still come, of an earlier
-        generation, or of this one if its Job has gone. For as long after its
-        start the spoke says so of every generation above 1: it does not know
-        what the one before it has just deleted."""
+    def _may_come(self, intent_id: UUID, generation: int, looked_at: float) -> bool:
+        """Whether a pod that nobody has seen may have come since the cluster
+        was looked at, or may still come: of an earlier generation, or of this
+        one if its Job has gone. The time counts from before the look, which
+        may take long. For as long after its start the spoke says so of every
+        generation above 1: it does not know what the one before it has just
+        deleted."""
         late = self.late_pods.get(intent_id)
-        now = self.monotonic()
-        return late is not None and now < late.until or (
-            generation > 1 and now - self._up_since < _LATE_POD_SECONDS)
+        return late is not None and looked_at < late.until or (
+            generation > 1 and looked_at - self._up_since < _LATE_POD_SECONDS)
 
     def _wait(self, intent: ClaimedIntent, reason: str) -> None:
         """Leave a generation for its next offer, because an earlier one may
@@ -946,27 +997,28 @@ class Spoke:
         as proof that none does, so this one is neither. By the next offer
         nearly every pod is gone. One that is not may stay for good, as on a
         lost node: the hub is told why nothing happens, once."""
-        wait = self.pod_waits.get(intent.intent_id)
+        wait = self.pod_waits.get(_key(intent))
         if wait is None or wait.generation != intent.generation:
-            self.pod_waits[intent.intent_id] = PodWait(intent.generation)
+            self.pod_waits[_key(intent)] = PodWait(intent.generation)
         elif not wait.told:
             self._apply_failed(intent, reason)
             wait.told = True
 
     def _end(self, intent: ClaimedIntent, name: str, earlier: TrackedWorkload | None,
-             found: Found) -> None:
+             found: Found, looked_at: float) -> None:
         """Stop an ephemeral workload. Nothing of it stays."""
-        if not self._drain_runs(intent.intent_id):
+        if not self._drain_runs(_key(intent)):
             return  # not acknowledged: the hub offers it again
         try:
-            self.driver.delete(intent.namespace, name, intent.workload_class, found=found)
+            self.driver.delete(intent.namespace, name, intent.workload_class, found)
         except SpawnOperationFailed as exc:
+            self._may_go(intent.intent_id, found)
             self._apply_failed(intent, str(exc))
             return
         self._job_gone(intent.intent_id, found.uid, earlier)
-        self.workloads.pop(intent.intent_id, None)
+        self.workloads.pop(_key(intent), None)
         pods = self.driver.live_pods(intent.namespace, name)
-        if pods or self._may_come(intent.intent_id, intent.generation):
+        if pods or self._may_come(intent.intent_id, intent.generation, looked_at):
             self._wait(intent, f"waiting for pod {pods[0]} to end" if pods
                        else f"a pod of job {name} may still come")
             return
@@ -975,12 +1027,13 @@ class Spoke:
                                           k8s_namespace=intent.namespace))
         self._ack(intent)
 
-    def _still_earlier(self, tracked: TrackedWorkload, status: WorkloadStatus) -> str | None:
+    def _still_earlier(self, tracked: TrackedWorkload, status: WorkloadStatus,
+                       looked_at: float) -> str | None:
         """What of an earlier generation this one waits for, or None."""
         if status.earlier_pods:
             return f"waiting for pod {status.earlier_pods[0]} of an earlier generation to end"
         if tracked.workload_class == "ephemeral" and self._may_come(
-                tracked.intent_id, tracked.generation):
+                tracked.intent_id, tracked.generation, looked_at):
             return "a pod of an earlier generation may still come"
         return None
 
@@ -988,8 +1041,9 @@ class Spoke:
         """Acknowledge and report a running generation that was applied, now
         or when it was offered before."""
         if tracked.workload_class == "ephemeral":
+            looked_at = self.monotonic()
             reason = self._still_earlier(tracked, self.driver.status(
-                tracked.namespace, tracked.name, tracked.workload_class))
+                tracked.namespace, tracked.name, tracked.workload_class), looked_at)
             if reason is not None:
                 self._wait(intent, reason)
                 return
@@ -1003,13 +1057,13 @@ class Spoke:
                                         intent.organization_id, intent.principal)
         else:
             reason = self.config.allows_ending(intent.namespace, intent.workload_class)
-        name = workload_name(intent.intent_id)
-        deletion = self.deletions.get(intent.intent_id)
-        if reason is None and deletion is not None and intent.desired_state == "deleted" and (
-                deletion.intent.organization_id == intent.organization_id):
+        key, name = _key(intent), workload_name(intent.intent_id)
+        deletion = self.deletions.get(key)
+        if reason is None and deletion is not None and intent.desired_state == "deleted":
             deletion.intent = intent  # offered again: under its new lease
             self._carry_on(deletion, offered=True)
             return
+        looked_at = self.monotonic()
         if reason is None:
             try:
                 # A start touches no pod, so it does not ask for them.
@@ -1018,7 +1072,10 @@ class Spoke:
             except SpawnOperationFailed as exc:
                 self._apply_failed(intent, str(exc))
                 return
-            reason = self._not_theirs(intent, found)
+            going = self.going.get(intent.intent_id)
+            if going not in (None, found.uid):
+                self._job_gone(intent.intent_id, going, self.workloads.get(key))
+            reason = self._not_theirs(intent, found, starts=running)
         if reason is not None:
             self._refuse(intent, reason)
             return
@@ -1034,18 +1091,18 @@ class Spoke:
             self._refuse(intent, labels)
             return
         ephemeral = intent.workload_class == "ephemeral"
-        earlier = self.workloads.get(intent.intent_id) if ephemeral else None
+        earlier = self.workloads.get(key) if ephemeral else None
 
         if intent.desired_state == "deleted":
-            if not self._drain_runs(intent.intent_id):
+            if not self._drain_runs(key):
                 return  # not acknowledged: the hub offers it again
-            self.workloads.pop(intent.intent_id, None)
-            deletion = self.deletions[intent.intent_id] = Deletion(intent)
+            self.workloads.pop(key, None)
+            deletion = self.deletions[key] = Deletion(intent)
             self._carry_on(deletion, offered=True)
             return
-        self.deletions.pop(intent.intent_id, None)
+        self.deletions.pop(key, None)
         if ephemeral and not running:
-            self._end(intent, name, earlier, found)
+            self._end(intent, name, earlier, found, looked_at)
             return
         if earlier is not None and earlier.generation == intent.generation:
             # Offered again, because it was not acknowledged. It is started only
@@ -1060,7 +1117,7 @@ class Spoke:
             if deadline_seconds < 1:
                 self._refuse(intent, "the intent's deadline has already passed")
                 return
-        if ephemeral and not self._drain_runs(intent.intent_id):
+        if ephemeral and not self._drain_runs(key):
             return  # not acknowledged: the hub offers it again
         annotations = {
             INTENT_ANNOTATION: str(intent.intent_id),
@@ -1091,11 +1148,12 @@ class Spoke:
         job_uid = None
         try:
             if workload is None:  # only to be stopped: `allows` checks the rest
-                self.driver.stop_as_it_is(intent.namespace, name, intent.generation, annotations)
+                self.driver.stop_as_it_is(intent.namespace, found, intent.generation, annotations)
             else:
                 job_uid = self.driver.apply(workload, found)
         except SpawnOperationFailed as exc:
             if ephemeral:  # its Job may be made all the same
+                self._may_go(intent.intent_id, found)
                 self._pod_may_come(intent.intent_id, None)
             self._apply_failed(intent, str(exc))
             return
@@ -1114,7 +1172,7 @@ class Spoke:
         )
         # Tracked before the ack: if the ack's answer is lost, the workload is
         # still watched, and the ack is retried.
-        self.workloads[intent.intent_id] = tracked
+        self.workloads[key] = tracked
         self._confirm(intent, tracked)
 
     def _carry_on(self, deletion: Deletion, *, offered: bool = False) -> None:
@@ -1160,8 +1218,8 @@ class Spoke:
             reason = self._not_theirs(intent, found)
             if reason is not None:
                 return reason
-            self.driver.delete(intent.namespace, name, intent.workload_class,
-                               found=found, volumes=True)
+            self.driver.delete(intent.namespace, name, intent.workload_class, found, volumes=True)
+            self.going.pop(intent.intent_id, None)
             deletion.asked, deletion.unit_uid = True, found.uid
             return found.left or "looking once more"
         return found.left
@@ -1171,13 +1229,14 @@ class Spoke:
     def _report_status(self, tracked: TrackedWorkload) -> bool:
         """Report the phase if it changed. True when the workload has ended
         and can go."""
+        looked_at = self.monotonic()
         status = self.driver.status(tracked.namespace, tracked.name, tracked.workload_class)
-        if tracked.workload_class == "ephemeral" and status.generation != tracked.generation:
+        if tracked.workload_class == "ephemeral" and status.unit_uid != tracked.job_uid:
             self._job_gone(tracked.intent_id, None, tracked)
             if status.phase != "absent":
-                return False  # replaced, by a start that was not answered
+                return False  # another Job took its place
         tracked.pod_seen = tracked.pod_seen or status.pod_uid is not None
-        if self._still_earlier(tracked, status) is not None:
+        if self._still_earlier(tracked, status, looked_at) is not None:
             return False  # as in `_confirm`; reported on the tick after they went
         # A generation that may be offered again keeps its Job, and its place
         # here if the Job is gone: without either it would be started again.
@@ -1198,7 +1257,7 @@ class Spoke:
             # deadline counts as failed while its pod is still shutting down,
             # so the agent may yet answer. Once the pod is gone nothing can be
             # read any more, and `interrupted` is all that can be said.
-            if not self._drain_runs(tracked.intent_id):
+            if not self._drain_runs(_key(tracked)):
                 return False  # reported on a later tick, after its runs' end
         full = Observation(
             generation=tracked.generation,
@@ -1225,8 +1284,9 @@ class Spoke:
         return ended
 
     def watch(self) -> None:
-        for intent_id, tracked in sorted(self.workloads.items(),
-                                         key=lambda item: self._slow_last(item[0])):
+        for key, tracked in sorted(self.workloads.items(),
+                                   key=lambda item: self._slow_last(item[0])):
+            intent_id = tracked.intent_id
             if self._is_held("workload", intent_id):
                 continue
             try:
@@ -1246,18 +1306,22 @@ class Spoke:
                 continue
             self._went_well("workload", intent_id)
             if tracked.last_phase == "absent":
-                self.workloads.pop(intent_id, None)
+                self.workloads.pop(key, None)
             elif ended and tracked.workload_class == "ephemeral":
                 # The hub has the runs' last events and the final report (the
                 # call above returned), so the Job can go. Its backstop TTL
                 # covers a spoke that dies between the two.
                 try:
-                    self.driver.delete(tracked.namespace, tracked.name, "ephemeral")
+                    found = self.driver.look(tracked.namespace, tracked.name, "ephemeral",
+                                             pods=False)
+                    if found.uid not in (None, tracked.job_uid):
+                        continue  # another Job took its place
+                    self.driver.delete(tracked.namespace, tracked.name, "ephemeral", found)
                 except SpawnOperationFailed as exc:
                     logger.warning("deleting %s failed, retrying next tick: %s", tracked.name, exc)
                     continue
                 self._job_gone(intent_id, None, tracked)
-                self.workloads.pop(intent_id, None)
+                self.workloads.pop(key, None)
 
     # -- deliveries -------------------------------------------------------------
 
@@ -1271,27 +1335,27 @@ class Spoke:
         """Settle, or keep it (with its result) to retry on the next tick. A
         hub that says the delivery is gone (404), or the settle invalid (422),
         or the lease no longer this spoke's (409), ends it."""
+        key = _delivery_key(delivery)
         try:
             self.hub.settle(delivery, status, detail, result)
-            self.pending_settles.pop(delivery.delivery_id, None)
+            self.pending_settles.pop(key, None)
         except LeaseLost:
-            self.pending_settles.pop(delivery.delivery_id, None)
+            self.pending_settles.pop(key, None)
             logger.info("delivery %s: lease lost before settling", delivery.delivery_id)
         except HubRefused as exc:
             if exc.status_code not in _ITEM_REFUSALS:
-                self.pending_settles[delivery.delivery_id] = PendingSettle(
-                    delivery, status, detail, result)
+                self.pending_settles[key] = PendingSettle(delivery, status, detail, result)
                 raise
-            self.pending_settles.pop(delivery.delivery_id, None)
+            self.pending_settles.pop(key, None)
             logger.warning("delivery %s: the hub refused the settle: %s",
                            delivery.delivery_id, exc)
         except HubUnavailable:
-            self.pending_settles[delivery.delivery_id] = PendingSettle(
-                delivery, status, detail, result)
+            self.pending_settles[key] = PendingSettle(delivery, status, detail, result)
             raise
 
     def retry_settles(self) -> None:
-        for delivery_id, pending in list(self.pending_settles.items()):
+        for key, pending in list(self.pending_settles.items()):
+            delivery_id = pending.delivery.delivery_id
             if self._is_held("settle", delivery_id):
                 continue
             try:
@@ -1305,20 +1369,21 @@ class Spoke:
             except HubRefused:
                 raise
             except Exception:  # noqa: BLE001 - one item's, whatever it is
-                self.pending_settles.pop(delivery_id, None)
+                self.pending_settles.pop(key, None)
                 self._unforeseen("settle", delivery_id)
 
     def handle_delivery(self, delivery: ClaimedDelivery) -> None:
-        pending = self.pending_settles.get(delivery.delivery_id)
+        key = _delivery_key(delivery)
+        pending = self.pending_settles.get(key)
         if pending is not None:
             # Offered again while its settle was outstanding: settle it now,
             # under the new lease, without forwarding it again.
             pending.delivery = delivery
             self._settle(delivery, pending.status, pending.detail, pending.result)
             return
-        if delivery.delivery_id in self.sent_once:
+        if key in self.sent_once:
             # Already sent once: settle it as it was settled, never send again.
-            status, detail = self.sent_once[delivery.delivery_id]
+            status, detail = self.sent_once[key]
             self._settle(delivery, status, detail)
             return
         if (
@@ -1338,8 +1403,11 @@ class Spoke:
             self._settle(delivery, "rejected",
                          "refused: a launch is never forwarded without its credentials")
             return
-        tracked = self.workloads.get(delivery.intent_id)
+        tracked = self.workloads.get(_key(delivery))
         if tracked is None:
+            if any(intent_id == delivery.intent_id for _, intent_id in self.workloads):
+                logger.warning("delivery %s is for organization %s, but the workload of its intent"
+                               " is another one's", delivery.delivery_id, delivery.organization_id)
             self._settle(delivery, "rejected", "no workload for this intent on this spoke")
             return
         works = delivery.kind in (*_TURN_KINDS, "resume")
@@ -1350,8 +1418,11 @@ class Spoke:
                                                  tracked.workload_class, delivery.generation)
         else:
             endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
-        token = self.driver.internal_token(tracked.namespace, tracked.name,
-                                           tracked.workload_class)
+        token = self._token(tracked)
+        if tracked.mislabelled:
+            self._settle(delivery, "rejected",
+                         "not forwarded: the workload does not carry its organization's label")
+            return
         if endpoint is None or token is None:
             if delivery.at_most_once:
                 self._settle(delivery, "rejected", "the agent is not running; not forwarded")
@@ -1372,13 +1443,13 @@ class Spoke:
             # Before the turn: resolving is the spoke's own time, no agent's.
             snapshot = (self._check_environment(delivery, tracked)
                         if delivery.kind == "launch" else None)
-            with self._turn(delivery.intent_id, "once" if delivery.at_most_once else "work"):
+            with self._turn(_key(delivery), "once" if delivery.at_most_once else "work"):
                 forwarded = self._forward(delivery, tracked, endpoint, token, snapshot)
         except _NoTimeLeft:
             # Offered again by the hub, except one that may be sent only once:
             # that one waits here while its lease lasts.
             if delivery.at_most_once:
-                self.waiting[delivery.delivery_id] = delivery
+                self.waiting[key] = delivery
             return
         except AgentOutcomeUnknown as exc:
             if delivery.at_most_once:
@@ -1403,7 +1474,8 @@ class Spoke:
         if forwarded.turn is not None and delivery.kind in ("turn", "answer"):
             # Dispatched now; its record goes up when the turn has finished.
             instance, turn_id = forwarded.turn
-            self.pending_results[delivery.delivery_id] = PendingTurnResult(
+            self.pending_results[key] = PendingTurnResult(
+                organization_id=delivery.organization_id,
                 delivery_id=delivery.delivery_id, intent_id=delivery.intent_id,
                 instance=instance, turn_id=turn_id)
         if delivery.at_most_once:
@@ -1417,7 +1489,7 @@ class Spoke:
         resolver. Settled `accepted` with the outcome either way; `rejected`
         only when the delivery itself is unusable."""
         payload = delivery.payload
-        tracked = self.workloads.get(delivery.intent_id)
+        tracked = self.workloads.get(_key(delivery))
         # The tracked workload's namespace when there is one; otherwise the
         # one the hub names, only if this spoke serves it for that tenant.
         namespace = tracked.namespace if tracked is not None else payload.get("namespace")
@@ -1480,7 +1552,7 @@ class Spoke:
         return resolved.sha256
 
     def _remember(self, delivery: ClaimedDelivery, status: str, detail: str | None) -> None:
-        self.sent_once[delivery.delivery_id] = (status, detail)
+        self.sent_once[_delivery_key(delivery)] = (status, detail)
         while len(self.sent_once) > _SENT_ONCE_MEMORY:
             self.sent_once.popitem(last=False)
         self._settle(delivery, status, detail)
@@ -1560,8 +1632,8 @@ class Spoke:
     def _track_run(self, delivery: ClaimedDelivery, agent_run_id: str) -> None:
         if delivery.run_intent_id is None or not agent_run_id:
             return
-        key = f"{delivery.intent_id}/{agent_run_id}"
-        self.runs.setdefault(key, TrackedRun(
+        self.runs.setdefault(_run_key(delivery, agent_run_id), TrackedRun(
+            organization_id=delivery.organization_id,
             run_intent_id=delivery.run_intent_id,
             intent_id=delivery.intent_id,
             agent_run_id=agent_run_id,
@@ -1571,13 +1643,12 @@ class Spoke:
 
     def _pump(self, key: str, run: TrackedRun) -> bool:
         """Relay a bounded part of a run. True when more may be waiting."""
-        tracked = self.workloads.get(run.intent_id)
+        tracked = self.workloads.get(_key(run))
         if tracked is None:
             self.runs.pop(key, None)
             return False
         endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
-        token = self.driver.internal_token(tracked.namespace, tracked.name,
-                                           tracked.workload_class)
+        token = self._token(tracked)
         if endpoint is None or token is None:
             return False
         try:
@@ -1685,16 +1756,16 @@ class Spoke:
         prompt workload before a slow one, and within a workload the item
         that has waited longest first. No run waits for good behind another
         run, and no result behind events."""
-        items: list[tuple[UUID, TrackedRun | PendingTurnResult, Callable[[], None]]] = [
-            (run.intent_id, run, functools.partial(self._relay_run, key, run))
+        items: list[tuple[TrackedRun | PendingTurnResult, Callable[[], None]]] = [
+            (run, functools.partial(self._relay_run, key, run))
             for key, run in self.runs.items()]
         items += [
-            (pending.intent_id, pending, functools.partial(self._post_result, pending))
+            (pending, functools.partial(self._post_result, pending))
             for pending in self.pending_results.values()]
-        for intent_id, _, handle in sorted(
-                items, key=lambda item: (*self._slow_last(item[0]), item[1].asked_at)):
+        for item, handle in sorted(
+                items, key=lambda item: (*self._slow_last(_key(item[0])), item[0].asked_at)):
             if self._turns.hub <= 0:
-                self._turns.left_out.add(intent_id)
+                self._turns.left_out.add(_key(item))
                 continue
             handle()
 
@@ -1702,7 +1773,7 @@ class Spoke:
     def _item_turn(self, item: TrackedRun | PendingTurnResult) -> Iterator[None]:
         """The workload's turn, spent on one of its items. An item whose
         request was cut short by a small remainder keeps its place in line."""
-        with self._turn(item.intent_id) as seconds:
+        with self._turn(_key(item)) as seconds:
             before, item.asked_at = item.asked_at, self.monotonic()
             try:
                 yield
@@ -1747,7 +1818,7 @@ class Spoke:
         (404) stops being refreshed. Tokens are never logged."""
         now = self.clock()
         for tracked in sorted(self.workloads.values(),
-                              key=lambda tracked: self._slow_last(tracked.intent_id)):
+                              key=lambda tracked: self._slow_last(_key(tracked))):
             if tracked.model_expires_at is None or tracked.last_phase in _ENDED_PHASES:
                 continue
             if tracked.model_retry_at is not None and now < tracked.model_retry_at:
@@ -1765,12 +1836,11 @@ class Spoke:
                     tracked.model_unpushed = self.hub.refresh_model_token(
                         tracked.organization_id, tracked.intent_id)
                 endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
-                token = self.driver.internal_token(tracked.namespace, tracked.name,
-                                                   tracked.workload_class)
+                token = self._token(tracked)
                 if endpoint is None or token is None:
                     tracked.model_retry_at = now + _MODEL_PUSH_RETRY
                     continue
-                with self._turn(tracked.intent_id):
+                with self._turn(_key(tracked)):
                     self.agents.put_model_credential(endpoint, token, tracked.model_unpushed)
                 tracked.model_expires_at = _model_expiry(tracked.model_unpushed)
                 tracked.model_unpushed = None
@@ -1806,24 +1876,23 @@ class Spoke:
         agent or the hub no longer knows (404, 409) is dropped. A record the
         hub refuses as invalid or too large goes up once more, reduced, so the
         caller learns how the turn ended."""
-        delivery_id = pending.delivery_id
+        key, delivery_id = _delivery_key(pending), pending.delivery_id
         if self._is_held("result", delivery_id):
             return
-        tracked = self.workloads.get(pending.intent_id)
+        tracked = self.workloads.get(_key(pending))
         if tracked is None:
-            self.pending_results.pop(delivery_id, None)
+            self.pending_results.pop(key, None)
             return
         try:
             endpoint = self.driver.endpoint(tracked.namespace, tracked.name)
-            token = self.driver.internal_token(tracked.namespace, tracked.name,
-                                               tracked.workload_class)
+            token = self._token(tracked)
             if endpoint is None or token is None:
                 return
             with self._item_turn(pending):
                 record = self.agents.get_turn(endpoint, token, instance=pending.instance,
                                               turn_id=pending.turn_id)
             if record is None:
-                self.pending_results.pop(delivery_id, None)
+                self.pending_results.pop(key, None)
                 return
             if record.get("status") == "running":
                 return
@@ -1831,7 +1900,7 @@ class Spoke:
                 _send_or_reduced, f"the result of turn {pending.turn_id}",
                 functools.partial(self.hub.post_turn_result, delivery_id),
                 record, _reduced(record)))
-            self.pending_results.pop(delivery_id, None)
+            self.pending_results.pop(key, None)
             self._went_well("result", delivery_id)
         except _NoTimeLeft:
             return
@@ -1840,7 +1909,7 @@ class Spoke:
             raise
         except HubRefused as exc:
             if exc.status_code in (404, 409):
-                self.pending_results.pop(delivery_id, None)
+                self.pending_results.pop(key, None)
             elif exc.status_code not in _ITEM_REFUSALS:
                 raise
             else:
@@ -1856,21 +1925,21 @@ class Spoke:
         except Exception:  # noqa: BLE001 - one item's, whatever it is
             self._unforeseen("result", delivery_id)
 
-    def _drain_runs(self, intent_id: UUID) -> bool:
+    def _drain_runs(self, workload: _Key) -> bool:
         """Before a workload goes, relay what its runs still have: nothing can
         read it afterwards. False when that needs a later tick, and the
         workload must wait for it. True when nothing is left: each run was
         relayed to its end, can no longer be asked for, or has had
         `_DRAIN_TOTAL_SECONDS`."""
-        runs = [(key, run) for key, run in self.runs.items() if run.intent_id == intent_id]
+        runs = [(key, run) for key, run in self.runs.items() if _key(run) == workload]
         if not runs:
             return True
         if self._turns.hub <= 0:
-            self._turns.left_out.add(intent_id)
+            self._turns.left_out.add(workload)
             return False
         waiting = False
         try:
-            with self._turn(intent_id, "drain"):
+            with self._turn(workload, "drain"):
                 for key, run in runs:
                     if self._turn_over():
                         return False  # the rest was not asked: a later tick
@@ -1922,6 +1991,19 @@ class Spoke:
             return False
         self.runs.pop(key, None)
         return True
+
+
+def _key(item: ClaimedIntent | ClaimedDelivery | TrackedWorkload | TrackedRun | PendingTurnResult,
+         ) -> _Key:
+    return item.organization_id, item.intent_id
+
+
+def _delivery_key(item: ClaimedDelivery | PendingTurnResult) -> _Key:
+    return item.organization_id, item.delivery_id
+
+
+def _run_key(item: ClaimedDelivery | OpenRun, agent_run_id: str) -> str:
+    return f"{item.organization_id}/{item.intent_id}/{agent_run_id}"
 
 
 def _iso(value: str | None) -> str | None:
