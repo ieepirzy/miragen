@@ -20,6 +20,13 @@ def _reset_admission_state():
 
 
 @pytest.fixture(autouse=True)
+def _histories_of_its_own(monkeypatch, tmp_path_factory):
+    """Every run of a named instance takes a lock file under HISTORIES_DIR: never under
+    the real /agent. A test that wants another place still sets its own."""
+    monkeypatch.setattr(app_module, "HISTORIES_DIR", tmp_path_factory.mktemp("agent") / "histories")
+
+
+@pytest.fixture(autouse=True)
 def _reset_model_rates():
     """The model rates source is process-global (the lifespan configures
     it); no test inherits another's, and the log-once memory starts empty."""

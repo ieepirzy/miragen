@@ -302,7 +302,8 @@ never guarded and advertises `capabilities` for version-skew detection):
 - **Tools** — `GET/POST /agents/{name}/tools`,
   `GET/PATCH/DELETE /agents/{name}/tools/{tool}`
 - **Files** — `GET/PUT/PATCH /agents/{name}/files`
-- **Transfer** — `POST /agents/{name}/export`, `POST /agents/import`
+- **Transfer** — `POST /agents/{name}/export`, `POST /agents/import` (not while
+  one of the agent's instances is being moved to another runtime)
 - **Validation** — `POST /validate` (in-process `load_profile`, the same code
   path `miragen validate` runs)
 - **Schedules** — `POST/GET /schedules`, `DELETE /schedules/{job_id}`
@@ -873,16 +874,16 @@ The request is queued as usual (`GET /approvals` shows `"delivery": "async"`).
   - It runs under the asking turn's run id and instance.
 
   ```json
-  {"resolved": true, "outcome": {"approved": true, "executed": true, "ok": true,
+  {"resolved": true, "outcome": {"approved": true, "executed": true, "ok": true, "outcome": null,
     "result_text": "…", "truncated": false, "tool_name": "book", "tool_args": {…},
     "run_id": "…", "instance": "chat", "approver_note": null}}
   ```
 
   The client delivers the outcome as a later message; Mira's relay pushes it into the chat.
 
-  If the tool's server could not be reached or refused the sign-in, the outcome says `executed: false`. If the server took the call and then hung up, or answered with an HTTP error, it is `executed: true, ok: false`, and `result_text` says that it isn't known whether the call ran. It is not made again.
+  If the tool's server could not be reached or refused the sign-in, the outcome says `executed: false`. If the server took the call and then hung up, or answered with an HTTP error, it is `executed: true, ok: false, outcome: "unknown"`: it isn't known whether the call ran, and `result_text` says so. It is not made again.
 
-  **Not covered yet:** if the server breaks off an answer that it sends as an event stream, or answers with a 202 or something that isn't JSON, the POST doesn't return and there is no outcome (#360).
+  **Not covered yet:** if the server's answer breaks off before its end, or it answers with a 202 or something that isn't JSON, the POST doesn't return and there is no outcome (#360).
 - **Deny or expire.** A denied or expired request never runs. The outcome says `executed: false`, plus `reason` or `expired`.
 - **Answering twice is a 404,** so a call can't run twice.
 - **Recovering an outcome.** `GET /approvals/{id}/outcome` returns a resolved request's outcome. Use it if the POST timed out while the call ran.

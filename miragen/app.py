@@ -56,6 +56,9 @@ from miragen.harness import procs
 from miragen.harness.base import EXIT_ERROR
 from miragen.harness.threads import TrackedPool
 from miragen.load import load_profile
+from miragen.migration import gate
+from miragen.migration.errors import NotHere
+from miragen.migration.volume import Volume
 from miragen.profile_contract import SUPPORTED_PROFILE_CONTRACTS
 from miragen.models import (
     DEFAULT_INSTANCE,
@@ -180,6 +183,8 @@ def _spawn_background(coro) -> asyncio.Task:
 #   - a container-wide cap on concurrently running turns, and
 #   - at most one running turn per named instance, which is what makes
 #     per-instance history writes safe by construction.
+# And one question, for a named instance: may it run here at all, or has it
+# moved to another runtime (docs/design/instance-migration.md)?
 # Plain counter + set, no locks: every acquire/release runs synchronously on
 # the single event loop (all handlers here are `async def`, so none are moved
 # to a threadpool).
@@ -218,7 +223,8 @@ def _check_instance_name(instance: str) -> str:
 
 def _acquire_run_slot(instance: str | None) -> Callable[[], None]:
     """Claim one run slot (and the instance's turn, when named). Returns an
-    idempotent release callable; raises RunBusy when either bound is hit.
+    idempotent release callable; raises RunBusy when either bound is hit, and
+    NotHere when the instance has moved away or is being moved.
     The busy-instance answer comes first — "this conversation is mid-turn"
     is more actionable than "the container is full" when both are true."""
     global _active_runs
@@ -234,6 +240,7 @@ def _acquire_run_slot(instance: str | None) -> Callable[[], None]:
             "retry later or raise limits.max_concurrent_runs / MIRAGEN_MAX_CONCURRENT",
             retry_after_s=30,
         )
+    leave = gate.enter(Volume(HISTORIES_DIR), instance) if instance is not None else None
     _active_runs += 1
     if instance is not None:
         _busy_instances.add(instance)
@@ -248,6 +255,8 @@ def _acquire_run_slot(instance: str | None) -> Callable[[], None]:
         _active_runs -= 1
         if instance is not None:
             _busy_instances.discard(instance)
+        if leave is not None:
+            leave()
 
     return release
 
@@ -261,6 +270,30 @@ def _admit_or_429(instance: str | None) -> Callable[[], None]:
             detail=str(exc),
             headers={"Retry-After": str(exc.retry_after_s)},
         ) from exc
+    except NotHere as exc:
+        raise _not_here_http(exc) from exc
+
+
+def _not_here_http(exc: NotHere) -> HTTPException:
+    """503: nothing ran, try again. 409: trying again changes nothing."""
+    logger.warning(f"refused: {exc}")
+    if exc.retry_after_s is None:
+        return HTTPException(status_code=409, detail=exc.answer)
+    return HTTPException(status_code=503, detail=exc.answer,
+                         headers={"Retry-After": str(exc.retry_after_s)})
+
+
+@contextmanager
+def _at_home(instance: str) -> Iterator[None]:
+    """For work on an instance that is no turn and takes no slot."""
+    try:
+        leave = gate.enter(Volume(HISTORIES_DIR), instance)
+    except NotHere as exc:
+        raise _not_here_http(exc) from exc
+    try:
+        yield
+    finally:
+        leave()
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────────────────
@@ -1003,6 +1036,7 @@ class SkippedRun(Enum):
     OVER_BUDGET = "daily budget spent"
     BUDGET_HELD = "daily budget held for running runs"
     BUSY = "instance busy or no free run slot"
+    NOT_HERE = "instance may not run here"
 
 
 async def run_agent_scheduled(
@@ -1051,9 +1085,9 @@ async def run_agent_scheduled(
 
     try:
         release = _acquire_run_slot(instance)
-    except RunBusy as e:
+    except (RunBusy, NotHere) as e:
         logger.warning(f"[{_profile.name}] scheduled run skipped: {e}")
-        return SkippedRun.BUSY
+        return SkippedRun.NOT_HERE if isinstance(e, NotHere) else SkippedRun.BUSY
 
     if stamp and _profile.inject_timestamp:
         prompt = _stamp_prompt(prompt)
@@ -2960,7 +2994,8 @@ async def rotate_instance(name: str):
     if name in _busy_instances:
         raise HTTPException(status_code=409, detail=f"instance '{name}' has a running turn")
     try:
-        info = await rotate(name)
+        with _at_home(name):
+            info = await rotate(name)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"instance '{name}' has no session") from None
     except InstanceBusyError as exc:
@@ -2978,7 +3013,17 @@ async def delete_instance(name: str):
             status_code=409,
             detail=f"instance '{name}' has a running turn; retry after it finishes",
         )
-    deleted = []
+    with _at_home(name):
+        deleted = await _discard_conversation(name)
+    if not deleted:
+        raise HTTPException(
+            status_code=404, detail=f"instance '{name}' has no persisted state"
+        )
+    return {"instance": name, "deleted": deleted}
+
+
+async def _discard_conversation(name: str) -> list[str]:
+    deleted: list[str] = []
     # A harness that owns its conversation natively (Grok Build) holds the
     # real state: its process, session files and working directory.
     forget = getattr(_harness, "forget", None)
@@ -3001,11 +3046,7 @@ async def delete_instance(name: str):
         if path.exists():
             path.unlink()
             deleted.append(path.name)
-    if not deleted:
-        raise HTTPException(
-            status_code=404, detail=f"instance '{name}' has no persisted state"
-        )
-    return {"instance": name, "deleted": deleted}
+    return deleted
 
 
 class ApprovalListResponse(BaseModel):
@@ -3017,8 +3058,9 @@ class ApprovalListResponse(BaseModel):
 class ResolveApprovalResponse(BaseModel):
     resolved: bool
     # approval_delivery: async only — what happened: executed (bool), ok,
-    # result_text (truncated), approved/expired/reason, tool_name, tool_args,
-    # run_id, instance. None for blocking approvals (the waiting turn goes on).
+    # outcome ("unknown": the call may have run), result_text (truncated),
+    # approved/expired/reason, tool_name, tool_args, run_id, instance. None for
+    # blocking approvals (the waiting turn goes on).
     outcome: Optional[dict] = None
 
 
@@ -3066,7 +3108,11 @@ async def resolve_approval(request_id: str, response: ApprovalResponse):
     denied; answering it again is a 404, so it can't run twice."""
     broker = get_broker()
     if broker.is_async(request_id):
-        outcome = await broker.resolve_async(request_id, response)
+        # The call runs now, for an instance that may have left since it asked. Then
+        # this answers 503 or 409, and the request stays in the queue.
+        instance = _instance_that_asked(request_id) if response.approved else None
+        with _at_home(instance) if instance is not None else nullcontext():
+            outcome = await broker.resolve_async(request_id, response)
         if outcome is not None:
             return ResolveApprovalResponse(resolved=True, outcome=outcome)
     if not broker.resolve(request_id, response):
@@ -3076,6 +3122,15 @@ async def resolve_approval(request_id: str, response: ApprovalResponse):
             detail={"error": f"unknown, already resolved, or expired approval '{request_id}'", "pending": pending_ids},
         )
     return ResolveApprovalResponse(resolved=True)
+
+
+def _instance_that_asked(request_id: str) -> str | None:
+    """For an async approval. The run's record says it: a harness names a run without
+    history after itself, also when it is one of a named instance."""
+    run_id, named = get_broker().asked_by(request_id)
+    record = _run_store.get(run_id) if run_id and _run_store is not None else None
+    instance = record.instance if record is not None else named
+    return instance if instance is not None and _INSTANCE_RE.fullmatch(instance) else None
 
 
 @app.get("/approvals/{request_id}/outcome", dependencies=[_internal_auth])
