@@ -12,6 +12,7 @@ on:
       - plugins/miragen-memory/**
       - .claude-plugin/marketplace.json
       - .github/workflows/engineer-image.yml
+      - miragen/harness/claude_code.py
       - miragen/harness/shell_env.py
       - tests/test_shell_env.py
 
