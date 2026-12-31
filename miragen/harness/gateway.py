@@ -36,6 +36,7 @@ import asyncio
 import collections
 import contextlib
 import contextvars
+import copy
 import functools
 import hashlib
 import inspect
@@ -759,7 +760,8 @@ class ToolGateway:
             wait: dict = {"tool": name, "start": time.monotonic()}
             log.approval_waits.append(wait)
             try:
-                response = await decide_approval(self.profile, name, arguments)
+                # A copy: a handler may mask a value in it before it shows it.
+                response = await decide_approval(self.profile, name, copy.deepcopy(arguments))
             except ApprovalFailed as exc:
                 return self._record(log, name, arguments, ok=False, result=_error(str(exc)),
                                     gate_failure=exc.reason)
@@ -804,7 +806,8 @@ class ToolGateway:
         try:
             with self._bind(run_id, instance):
                 if kind == "local":
-                    return _text_result(await target.fn_tool.run(arguments))
+                    # A copy: a tool that changes it in place would change the record.
+                    return _text_result(await target.fn_tool.run(copy.deepcopy(arguments)))
                 return await self._call_upstream(target, raw, arguments, timing)
         except asyncio.CancelledError as exc:
             if asyncio.current_task().cancelling():
@@ -866,7 +869,6 @@ class ToolGateway:
         """approval_delivery: async. Queue the call and answer at once; the
         approval (POST /approvals/{id}) runs it later with these arguments,
         frozen now, under the asking turn's run id and instance."""
-        import copy
         import uuid
 
         from miragen.broker import get_broker
