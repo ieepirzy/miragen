@@ -127,6 +127,32 @@ def test_what_is_not_shown_to_be_its_own_is_not_ended(workload_class, desired, s
 
 @pytest.mark.parametrize("workload_class", CLASSES)
 @pytest.mark.parametrize("desired", [STOPPED, DELETED])
+@pytest.mark.parametrize("phase", ["Running", "Succeeded"])
+def test_every_pod_counts_also_one_that_has_ended(workload_class, desired, phase):
+    world, intent, name = _taken_off(workload_class)
+    world.k8s.add_pod(name, phase=phase, uid="another-pod")
+    *_, thing = world.k8s.objects["pods"].values()
+    thing["metadata"]["labels"][ORGANIZATION_LABEL] = OTHER.hex
+    before = len(world.timeline)
+    _offer(world, intent, 2, desired)
+    assert _phases(world, 2) == ["refused"] and _untouched(world, name, before)
+
+
+def test_what_carried_another_label_is_not_remembered_as_its_own():
+    """Neither when that one has gone."""
+    world, intent, _ = _taken_off("persistent")
+    (unit,) = world.k8s.objects["statefulsets"].values()
+    unit["metadata"]["labels"][ORGANIZATION_LABEL] = OTHER.hex
+    _offer(world, intent, 2, DELETED)
+    for store in world.k8s.objects.values():
+        store.clear()
+    _offer(world, intent, 3, DELETED)
+    assert _phases(world, 2) == _phases(world, 3) == ["refused"]
+    assert NOTHING_THERE in [body.get("reason") for _, body in world.hub.reports]
+
+
+@pytest.mark.parametrize("workload_class", CLASSES)
+@pytest.mark.parametrize("desired", [STOPPED, DELETED])
 def test_an_organization_does_not_end_what_another_one_runs(workload_class, desired):
     world, intent, name = _taken_off(workload_class)
     before = len(world.timeline)
@@ -362,6 +388,7 @@ def test_a_stop_only_scales_down():
     world, intent, name = _taken_off("persistent")
     (profile,) = world.k8s.objects["configmaps"].values()
     unit = world.k8s.objects["statefulsets"][name]
+    unit["metadata"]["annotations"]["example.com/note"] = "kept"
     was = (dict(profile["data"]), str(unit["spec"]["template"]))
     before = len(world.timeline)
     _offer(world, intent, 2, STOPPED, profile_yaml="name: changed\n")
@@ -369,6 +396,7 @@ def test_a_stop_only_scales_down():
     unit = world.k8s.objects["statefulsets"][name]
     assert (dict(profile["data"]), str(unit["spec"]["template"])) == was
     assert unit["spec"]["replicas"] == 0
+    assert unit["metadata"]["annotations"]["example.com/note"] == "kept"
     writes = [what for who, what in list(world.timeline)[before:] if who == "k8s"]
     assert writes == [f"PATCH /apis/apps/v1/namespaces/{NS}/statefulsets/{name}"]
 
@@ -400,6 +428,28 @@ def test_what_another_organization_made_during_the_deletion_stays(workload_class
     _offer(world, intent, 2, DELETED, attempt=2)
     assert name in units and "deleted" not in _phases(world, 2)
     assert "lacks its label" in world.hub.reports[-1][1]["reason"]
+
+
+@pytest.mark.parametrize("desired,served", [(NEXT, True), (STOPPED, True), (STOPPED, False)])
+def test_an_agent_that_took_its_place_after_the_look_is_not_changed(desired, served):
+    world, intent, name = _taken_off("persistent")
+    if served:
+        _serve(world, TENANT)
+    look = world.spoke.driver.look
+
+    def then_replaced(*args, **kwargs):
+        found = look(*args, **kwargs)
+        for kind in ("statefulsets", "configmaps"):
+            (thing,) = world.k8s.objects[kind].values()
+            thing["metadata"].update(uid="new", labels={ORGANIZATION_LABEL: OTHER.hex})
+        was.append(str((world.k8s.objects["statefulsets"], world.k8s.objects["configmaps"])))
+        return found
+
+    was: list[str] = []
+    world.spoke.driver.look = then_replaced
+    _offer(world, intent, 2, desired, profile_yaml="name: changed\n")
+    assert _phases(world, 2) == ["apply_failed"] and _acked(world)[-1][0] == 1
+    assert [str((world.k8s.objects["statefulsets"], world.k8s.objects["configmaps"]))] == was
 
 
 @pytest.mark.parametrize("workload_class,desired", [
