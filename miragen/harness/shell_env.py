@@ -1,7 +1,7 @@
 """An agent's variables, for the commands it runs in its shell (MiraRun ADR-066).
 
-**Off unless the platform names a file** in ``MIRAGEN_SHELL_ENV_FILE``. No spoke
-does yet.
+**Off unless the platform names a file** in ``MIRAGEN_SHELL_ENV_FILE``. The spoke
+does, for an agent with an environment (docs/design/spoke-pull-mode.md §4).
 
 The spoke writes the file with ``shell_file``, before the agent starts, and
 mounts it read-only. Claude Code runs it before each Bash command

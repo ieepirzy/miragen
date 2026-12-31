@@ -9,7 +9,9 @@ One tick:
    Otherwise render it from the spoke's own template, apply
    it, then acknowledge the generation, then report what the cluster says
    (the end of a workload is reported first, then acknowledged).
-   Applying is idempotent, so a lease offered again is safe. An ephemeral
+   Applying is idempotent, so a lease offered again is safe. An environment
+   (MiraRun ADR-066) is checked here too, and one that can't be given whole
+   is not given at all: the generation is refused, and what runs stays. An ephemeral
    workload is acknowledged and reported only once no pod of an earlier
    generation is left: until then the hub offers it again. A deleted workload
    of either class is reported `deleting` until nothing of it is left in the
@@ -99,9 +101,11 @@ from uuid import UUID
 
 from miragen.daemon.spawn.base import SpawnOperationFailed
 from miragen.daemon.spawn.kubernetes_workloads import (
+    EnvironmentMarks,
     Found,
     KubernetesWorkloadDriver,
     Workload,
+    WorkloadEnvironment,
     WorkloadStatus,
 )
 from miragen.daemon.spoke.agents import (
@@ -128,10 +132,14 @@ from miragen.daemon.spoke.hub import (
 )
 from miragen.daemon.spoke.resolve import (
     EdfRefused,
+    check_environment,
+    environment_result,
+    is_environment,
     profile_model,
     resolution_result,
     resolve_allowed,
     source_sha256,
+    workload_environment,
 )
 from miragen.events import EVENT_SCHEMA
 
@@ -149,6 +157,9 @@ INTENT_ANNOTATION = "miragen.io/intent-id"
 ORGANIZATION_ANNOTATION = "miragen.io/organization-id"
 ATTEMPT_ANNOTATION = "miragen.io/lease-attempt"
 PRINCIPAL_ANNOTATION = "miragen.io/principal"
+# In the claim of intents, and in the heartbeat: this spoke can start an agent
+# with an environment (MiraRun ADR-066).
+ENVIRONMENT_CAPABILITY = "environment-v1alpha2"
 
 _INSTANCE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")  # INSTANCE_NAME_PATTERN
 _LABEL_VALUE = re.compile(r"^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$")
@@ -293,6 +304,10 @@ class TrackedWorkload:
     # Whether its Job or StatefulSet was last seen with another label than its
     # organization's (`_token`). The log says so once.
     mislabelled: bool = False
+    # The pod with an environment that was last reported, by uid, and whether
+    # ConfigMaps of earlier environments may be left.
+    reported_environment: tuple[str | None, EnvironmentMarks] | None = None
+    clears_environments: bool = False
 
 
 @dataclass
@@ -501,6 +516,8 @@ class Spoke:
                                       and template.model_gateway_url else None),
                     offered_at=self.monotonic(),
                     job_uid=item.uid,
+                    clears_environments=item.workload_class == "persistent" and (
+                        item.has_environment or policy.environment is not None),
                 )
                 if policy.runtime_class is not None and self.driver.runtime_class(
                         namespace, item.name, item.workload_class) != policy.runtime_class:
@@ -550,7 +567,7 @@ class Spoke:
             "version": self.version[:255],
             "address": (self.config.heartbeat_address or self.host_name())[:255],
             "namespaces": self.config.served_namespaces(),
-            "capabilities": list(self.capabilities),
+            "capabilities": [*self.capabilities, *self._claim_capabilities()],
             "started_at": self.started_at.isoformat(),
         }
         try:
@@ -571,6 +588,9 @@ class Spoke:
         except HubUnavailable as exc:
             logger.warning("heartbeat not delivered (%s); retrying in %.0fs",
                            exc, self.config.heartbeat_seconds)
+
+    def _claim_capabilities(self) -> tuple[str, ...]:
+        return (ENVIRONMENT_CAPABILITY,) if self.config.takes_environments() else ()
 
     def _adopt_run(self, open_run: OpenRun) -> None:
         key = _run_key(open_run, open_run.agent_run_id)
@@ -732,7 +752,8 @@ class Spoke:
         wait = 0 if relaying else self.config.wait_seconds
         complete = False
         try:
-            intents = self.hub.claim_intents(self.config.claim_limit, wait_seconds=wait // 5)
+            intents = self.hub.claim_intents(self.config.claim_limit, wait_seconds=wait // 5,
+                                             capabilities=self._claim_capabilities())
             # The last events of agents that hang share one time limit with
             # those of the others, so they come last.
             for intent in sorted(intents, key=lambda intent: self._slow_last(_key(intent))):
@@ -909,6 +930,74 @@ class Spoke:
                 return f"network label '{key}' has an invalid value"
             labels[key] = value
         return labels
+
+    def _environment(self, intent: ClaimedIntent,
+                     found: Found) -> tuple[WorkloadEnvironment | None, str | None]:
+        """The environment this generation's pod gets, None for none, and why
+        it can't be given what the hub says. Checked here, under this spoke's
+        own configuration, whatever the hub checked."""
+        if not intent.says_environment:
+            # From a hub that does not know environments. Its silence takes
+            # none away.
+            return None, ("the hub did not say which environment"
+                          if found.environment is not None else None)
+        if intent.environment is None:
+            return None, None
+        reason = self.config.no_environments(intent.namespace, intent.workload_class,
+                                             intent.organization_id, intent.principal)
+        if reason is not None:
+            return None, f"environment refused: {reason}"
+        if isinstance(intent.environment, dict) and set(intent.environment) > {
+                "sha256", "document"}:
+            logger.warning("intent %s: the hub says more about the environment than this spoke"
+                           " knows, which is ignored", intent.intent_id)
+        try:
+            return workload_environment(
+                intent.environment, self.config.namespaces[intent.namespace].environment), None
+        except EdfRefused as exc:
+            error = exc.errors[0]
+            where = f"{error['loc']}: " if error["loc"] else ""
+            more = f" (and {len(exc.errors) - 1} more)" if len(exc.errors) > 1 else ""
+            return None, f"environment refused: {where}{error['message']}{more}"
+
+    def _is_there_already(self, intent: ClaimedIntent, found: Found,
+                          earlier: TrackedWorkload | None) -> bool:
+        """Whether this very generation was started before, with the environment
+        that the hub names now, if it names one. Then there is nothing left to
+        refuse, and a refusal would keep all work from an agent that runs."""
+        if found.unit is None:  # a Job that has ended and gone
+            return earlier is not None and earlier.generation == intent.generation
+        marks = found.environment
+        if (found.generation != intent.generation or marks is None
+                or marks.mounted_sha256 is None):
+            return False
+        if intent.says_environment and (
+                not isinstance(intent.environment, dict)
+                or intent.environment.get("sha256") != marks.mounted_sha256):
+            return False
+        return found.unit["spec"].get("replicas") != 0 and self.driver.has_file(
+            intent.namespace, found)
+
+    def _confirm_as_it_is(self, intent: ClaimedIntent, found: Found) -> None:
+        """Confirm a generation that is there already, and report it again: the
+        hub's last word about it may be a refusal."""
+        tracked = self.workloads.get(_key(intent))
+        if tracked is None or tracked.generation != intent.generation:
+            ephemeral = intent.workload_class == "ephemeral"
+            tracked = self.workloads[_key(intent)] = TrackedWorkload(
+                organization_id=intent.organization_id,
+                intent_id=intent.intent_id,
+                name=found.name,
+                namespace=intent.namespace,
+                workload_class=intent.workload_class,
+                generation=intent.generation,
+                attempt=intent.attempt,
+                job_uid=found.uid if ephemeral else None,
+                clears_environments=not ephemeral,
+            )
+        tracked.attempt, tracked.offered_at = intent.attempt, self.monotonic()
+        tracked.last_phase = None
+        self._confirm(intent, tracked)
 
     def _not_theirs(self, intent: ClaimedIntent, found: Found, *,
                     starts: bool = False) -> str | None:
@@ -1092,6 +1181,27 @@ class Spoke:
             return
         ephemeral = intent.workload_class == "ephemeral"
         earlier = self.workloads.get(key) if ephemeral else None
+        environment = None
+        if running or (not ephemeral and intent.desired_state != "deleted"):
+            environment, reason = self._environment(intent, found)
+            if reason is not None and running:
+                try:
+                    there = self._is_there_already(intent, found, earlier)
+                except SpawnOperationFailed as exc:
+                    self._apply_failed(intent, str(exc))
+                    return
+                if there:
+                    logger.warning("intent %s generation %s runs already and stays as it is: %s",
+                                   intent.intent_id, intent.generation, reason)
+                    self._confirm_as_it_is(intent, found)
+                else:
+                    self._refuse(intent, reason)
+                return
+            if reason is not None:
+                logger.info("stopping intent %s with the environment it has: %s",
+                            intent.intent_id, reason)
+                if found.unit is not None:
+                    template = None
 
         if intent.desired_state == "deleted":
             if not self._drain_runs(key):
@@ -1104,7 +1214,13 @@ class Spoke:
         if ephemeral and not running:
             self._end(intent, name, earlier, found, looked_at)
             return
-        if earlier is not None and earlier.generation == intent.generation:
+        try:
+            offered_again = (earlier is not None and earlier.generation == intent.generation
+                             and self._has_environment(intent, found, environment))
+        except SpawnOperationFailed as exc:
+            self._apply_failed(intent, str(exc))
+            return
+        if earlier is not None and offered_again:
             # Offered again, because it was not acknowledged. It is started only
             # once, whatever became of its Job since.
             earlier.attempt, earlier.offered_at = intent.attempt, self.monotonic()
@@ -1144,6 +1260,7 @@ class Spoke:
                 "MIRARUN_PRINCIPAL": intent.principal,
             },
             deadline_seconds=deadline_seconds if ephemeral else None,
+            environment=environment,
         )
         job_uid = None
         try:
@@ -1169,11 +1286,27 @@ class Spoke:
             attempt=intent.attempt,
             offered_at=self.monotonic(),
             job_uid=job_uid,
+            clears_environments=not ephemeral and (
+                found.environment is not None or environment is not None),
         )
         # Tracked before the ack: if the ack's answer is lost, the workload is
         # still watched, and the ack is retried.
         self.workloads[key] = tracked
         self._confirm(intent, tracked)
+
+    def _has_environment(self, intent: ClaimedIntent, found: Found,
+                         environment: WorkloadEnvironment | None) -> bool:
+        """Whether the Job that is there was made with this environment, whose
+        ConfigMap is made now if the spoke ended before it could. True when the
+        Job has gone: there is nothing to change any more."""
+        if found.unit is None or environment is None and found.environment is None:
+            return True
+        if environment is None or found.environment != environment.marks(
+                found.name, intent.generation):
+            return False
+        self.driver.put_environment(intent.namespace, found.unit, intent.workload_class,
+                                    intent.generation, environment)
+        return True
 
     def _carry_on(self, deletion: Deletion, *, offered: bool = False) -> None:
         """Report `deleted` once nothing of the workload is left, and until
@@ -1245,7 +1378,12 @@ class Spoke:
         if status.phase == "absent" and tracked.workload_class == "ephemeral" and not acked:
             return False
         ended = status.terminal and acked
-        if status.phase == tracked.last_phase:
+        # One phase, but another pod or environment: the hub gives work only to
+        # the pod whose environment it was told.
+        environment = ((status.pod_uid, status.environment)
+                       if status.environment is not None else None)
+        if status.phase == tracked.last_phase and environment in (
+                None, tracked.reported_environment):
             return ended
         # A refused report does not hold back the next phase's.
         report = ("report", (tracked.intent_id, tracked.generation, status.phase))
@@ -1270,6 +1408,8 @@ class Spoke:
             oom_killed=status.oom_killed,
             k8s_namespace=tracked.namespace,
             pod_uid=status.pod_uid,
+            environment_sha256=status.environment and status.environment.mounted_sha256,
+            network_level=status.environment and status.environment.network_level,
         )
         bare = Observation(tracked.generation, tracked.attempt, status.phase)
         try:
@@ -1281,6 +1421,7 @@ class Spoke:
             raise
         self._went_well(*report)
         tracked.last_phase = status.phase
+        tracked.reported_environment = environment or tracked.reported_environment
         return ended
 
     def watch(self) -> None:
@@ -1291,6 +1432,9 @@ class Spoke:
                 continue
             try:
                 ended = self._report_status(tracked)
+                if tracked.clears_environments:
+                    tracked.clears_environments = not self.driver.clear_environments(
+                        tracked.namespace, tracked.name)
             except HubUnavailable:
                 raise
             except HubRefused as exc:
@@ -1510,7 +1654,9 @@ class Spoke:
             self._settle(delivery, "rejected", "the EDF does not match its source_sha256")
             return
         try:
-            result = resolution_result(
+            result = environment_result(
+                check_environment(document, policy.environment), expected
+            ) if is_environment(document) else resolution_result(
                 resolve_allowed(
                     document, policy.edf,
                     instructions=instructions if isinstance(instructions, str) else None),
