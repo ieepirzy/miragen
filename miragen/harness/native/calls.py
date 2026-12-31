@@ -12,7 +12,7 @@ import inspect
 import json
 import logging
 from collections.abc import Callable, Iterator
-from dataclasses import is_dataclass, replace
+from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -95,16 +95,20 @@ def _apart(value: Any) -> Any:
     object()`, a device looked up by its name."""
     if type(value) is tuple:
         return tuple(map(_apart, value))
-    model = isinstance(value, BaseModel) or (
-        is_dataclass(value) and not isinstance(value, type) and hasattr(value, "__dict__"))
-    if not model and not isinstance(value, (list, dict, set)):
+    record = is_dataclass(value) and not isinstance(value, type)
+    if not record and not isinstance(value, (BaseModel, list, dict, set)):
         return value
     fresh = copy.copy(value)
     if isinstance(value, list):
         fresh[:] = map(_apart, value)
-    elif model or isinstance(value, dict):
-        inside = vars(fresh) if model else fresh
-        inside.update({key: _apart(item) for key, item in inside.items()})
+    elif record:  # one with slots has no `__dict__`, and a frozen one lets nobody set
+        for name in {*(field.name for field in fields(value)), *getattr(value, "__dict__", ())}:
+            if hasattr(value, name):
+                object.__setattr__(fresh, name, _apart(getattr(value, name)))
+    elif not isinstance(value, set):
+        model = isinstance(value, BaseModel)
+        for inside in (vars(fresh), fresh.model_extra or {}) if model else (fresh,):
+            inside.update({key: _apart(item) for key, item in inside.items()})
     return fresh
 
 
