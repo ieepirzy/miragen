@@ -433,14 +433,23 @@ yet. Claude Code runs that file before each Bash command.
   missing, or could be changed by the agent.
 - **Set twice:** in the process environment and in the flag settings. `env` in
   the user settings wins over the first, and a session can rewrite those.
+- **How large:** at most 32 KiB, counted as written (a `'` takes four bytes).
+  Claude Code puts the file and the command into one argument for bash, and
+  Linux takes 128 KiB there.
 - **A plugin's SessionStart hook** may add variables of its own. Claude Code
   gives it a separate file under `<CLAUDE_CONFIG_DIR>/session-env/<session>/`,
   runs it after the platform's, so the hook's value wins, and keeps it when the
-  session is resumed. The harness therefore removes that directory before it
-  resumes a session; the hooks run again. Otherwise a command could leave
-  variables there for the next run.
-- **What this does not stop:** see "the container is the only boundary" below.
-  A session can still change its own running process, or another instance's.
+  session is resumed. A command could leave a file there too, so the harness
+  removes that directory before it resumes a session. Hooks that run on a
+  resume write their variables again. **One with the matcher `startup` does
+  not, and its variables are gone after a resume.** The `miragen-memory` and
+  `miradesign` plugins have no such hook.
+- **What this promises, and what not.** The platform's file cannot be changed by
+  the agent. An agent with a persistent home can still influence its own later
+  runs, as it could before: with a `SessionStart` hook in its user settings,
+  with `readonly NAME=…` in `~/.bashrc`, or with a process that survives the run
+  and writes into `session-env/` again. So a variable is a setting, not a
+  control: nothing may rely on an agent having the value it was given.
 
 The posture is subscription-only like the locked one (`CLAUDE_CODE_OAUTH_TOKEN`
 or a login in `CLAUDE_CONFIG_DIR`).

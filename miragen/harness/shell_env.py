@@ -21,7 +21,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from miragen.edf_v1alpha2 import validate_environment
+from miragen.edf_v1alpha2 import shell_line, validate_environment
 from miragen.harness.base import PYDANTIC_AI, parse_harness_model
 from miragen.models import AgentProfile
 
@@ -69,12 +69,7 @@ def shell_file(document: Any) -> str:
     variables, so that nothing unchecked can be written: EDFValidationError for
     a refused name or value."""
     variables = validate_environment(document).spec.variables
-    return "".join(f"export {name}={_quoted(value)}\n" for name, value in sorted(variables.items()))
-
-
-def _quoted(value: str) -> str:
-    # Inside single quotes the shell takes everything as it is, newlines too.
-    return "'" + value.replace("'", "'\\''") + "'"
+    return "".join(shell_line(*variable) for variable in sorted(variables.items()))
 
 
 def _changeable(path: Path) -> bool:
