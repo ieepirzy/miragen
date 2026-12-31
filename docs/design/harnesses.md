@@ -421,6 +421,27 @@ bridge's URL and token). The exec wrapper's allowlist strips everything else.
   `ALL_PROXY`).
 - **At spawn,** a passthrough never overrides a variable the harness set.
 
+**Variables for the shell** (MiraRun ADR-066; `miragen/harness/shell_env.py`).
+Off unless the platform names a file in `MIRAGEN_SHELL_ENV_FILE`; no spoke does
+yet. Claude Code runs that file before each Bash command.
+- **Who gets them:** the commands, including those in the background. Not
+  MiraGen, the `claude` process, hooks, stdio MCP servers or the
+  `apiKeyHelper`: `tests/test_shell_env.py` reads the environment of each with
+  the real CLI, also with refused names forced into the file.
+- **Who writes it:** the platform, with `shell_file`, which checks the document
+  and quotes every value. The harness refuses to start an agent whose file is
+  missing, or could be changed by the agent.
+- **Set twice:** in the process environment and in the flag settings. `env` in
+  the user settings wins over the first, and a session can rewrite those.
+- **A plugin's SessionStart hook** may add variables of its own. Claude Code
+  gives it a separate file under `<CLAUDE_CONFIG_DIR>/session-env/<session>/`,
+  runs it after the platform's, so the hook's value wins, and keeps it when the
+  session is resumed. The harness therefore removes that directory before it
+  resumes a session; the hooks run again. Otherwise a command could leave
+  variables there for the next run.
+- **What this does not stop:** see "the container is the only boundary" below.
+  A session can still change its own running process, or another instance's.
+
 The posture is subscription-only like the locked one (`CLAUDE_CODE_OAUTH_TOKEN`
 or a login in `CLAUDE_CONFIG_DIR`).
 

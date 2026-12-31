@@ -87,6 +87,7 @@ from miragen.harness.procs import (
     ADOPT_ORPHANS, Proc, end_process, ended, spawned, uncancelled, watching,
 )
 from miragen.harness.served import ServedLedger
+from miragen.harness.shell_env import CLAUDE_ENV_FILE, ShellEnvError, shell_env_file
 from miragen.memory.claude_code import SCRUBBED_ENV, WORKER_ENV
 from miragen.models import AgentProfile, CallUsage, RunUsage, anthropic_usage_fields
 from miragen.skills import qualified as qualified_skill
@@ -496,6 +497,7 @@ class ClaudeCodeHarness(MiraRunEnv):
         # session that rewrites its settings.json cannot point the token at
         # another host or swap the helper.
         return json.dumps({**(base or {}), "apiKeyHelper": command, "env": {
+            **(base or {}).get("env", {}),
             "ANTHROPIC_BASE_URL": base_url,
             "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": str(HELPER_TTL_MS)}})
 
@@ -871,6 +873,9 @@ class ClaudeCodeHarness(MiraRunEnv):
             # names it knows; this holds for any it adds later).
             if name in os.environ and name not in env:
                 env[name] = os.environ[name]
+        if (shell_env := self._shell_env_file()) is not None:
+            # The path only. The variables never enter this environment.
+            env[CLAUDE_ENV_FILE] = str(shell_env)
         keep = [k for k in ENV_ALLOWLIST if k in os.environ]
         keep += [*env, "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SDK_READS_SESSION_STATE", "PWD"]
         keep = list(dict.fromkeys(keep))
@@ -971,6 +976,7 @@ class ClaudeCodeHarness(MiraRunEnv):
         from claude_agent_sdk import ClaudeAgentOptions, HookMatcher
 
         spec = harness_spec(self.profile)
+        shell_env = self._shell_env_file()
         depth = SubagentDepthPolicy(spec.subagent_depth)
         hooks = {"PreCompact": [HookMatcher(hooks=[pre_compact])], **depth.hooks()}
         system_prompt: dict[str, str] = {"type": "preset", "preset": "claude_code"}
@@ -999,7 +1005,11 @@ class ClaudeCodeHarness(MiraRunEnv):
             # posture. A deny rule removes the tool from the session, under
             # bypassPermissions too.
             settings=self._gateway_settings({
-                "disableAllHooks": False, **self._web_tool_rules()}),
+                "disableAllHooks": False, **self._web_tool_rules(),
+                # Here too: `env` in the user settings, which a session can
+                # rewrite, would win over the process environment and name
+                # another file (observed, CLI 2.1.316).
+                **({"env": {CLAUDE_ENV_FILE: str(shell_env)}} if shell_env else {})}),
             skills="all",
             plugins=[{"type": "local", "path": p} for p in spec.plugin_dirs]
             + self._skill_plugins(),
@@ -1017,6 +1027,34 @@ class ClaudeCodeHarness(MiraRunEnv):
             hooks=hooks,
             stderr=stderr.append,
         )
+
+    def _shell_env_file(self) -> Path | None:
+        """The file with the agent's variables for its shell, if the platform
+        named one (miragen/harness/shell_env.py)."""
+        try:
+            return shell_env_file()
+        except ShellEnvError as exc:
+            raise ClaudeCodeHarnessError(str(exc)) from exc
+
+    def _forget_shell_env(self, session_id: str) -> None:
+        """Remove what an earlier process of this session left to run before
+        each command. SessionStart hooks may add variables of their own there,
+        and Claude Code runs those files after ours, also when the session is
+        resumed: a command could leave one for the next run. The hooks run
+        again at each start."""
+        root = self.settings.claude_home / "session-env"
+        try:
+            # From the state file, which a session can rewrite: never a path.
+            name = str(uuid.UUID(session_id))
+            for path in (root, root / name):
+                if path.is_symlink():
+                    path.unlink()
+            if (root / name).exists():
+                shutil.rmtree(root / name)
+        except (OSError, ValueError) as exc:
+            raise ClaudeCodeHarnessError(
+                f"the shell variables an earlier run left could not be removed "
+                f"({type(exc).__name__})") from exc
 
     async def _workspace(self, instance: str, *, ephemeral: bool) -> Path | None:
         """engineer: the instance's worktree(s), made before its process
@@ -1070,6 +1108,8 @@ class ClaudeCodeHarness(MiraRunEnv):
             await self._update_instance(instance, session_id=None, lost=True)
             known = None
         session_id = known or str(uuid.uuid4())
+        if known and self.engineer and self._shell_env_file() is not None:
+            self._forget_shell_env(known)
         stderr: deque = deque(maxlen=40)
         client = self._client_factory(self._options(
             instance, cwd, resume=known, new_id=None if known else session_id, stderr=stderr,
@@ -1120,6 +1160,8 @@ class ClaudeCodeHarness(MiraRunEnv):
                          before_start: Callable[[], None] = lambda: None) -> _Agent:
         if self.engineer and not ephemeral:
             check_miradesign_actor_name(self.profile, instance)
+        if self.engineer:
+            self._shell_env_file()  # refused before a workspace is made
         cwd = None
         credential = _run_token_digest(broker)
         if self.engineer:
