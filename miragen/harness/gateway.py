@@ -665,12 +665,12 @@ class ToolGateway:
                           (failed, time.monotonic() + _UPSTREAM_BACKOFF_S))
             return tools
 
-    async def tools_for(self, instance: str | None) -> list[types.Tool]:
-        """The tools this instance's turn gets, listed with its credential. A
-        harness in this process asks here, because it makes no MCP request."""
+    async def tools_for(self, instance: str | None) -> tuple[list[types.Tool], frozenset[str]]:
+        """The tools this instance's turn gets, listed with its credential, and the
+        servers that did not answer. A harness in this process asks here, because it
+        makes no MCP request."""
         with self._listing_for(instance):
-            tools, _ = await self._list_tools_for(instance)
-        return tools
+            return await self._list_tools_for(instance)
 
     async def _list_tools_for(self, caller: str | None) -> tuple[list[types.Tool], frozenset[str]]:
         out: list[types.Tool] = []

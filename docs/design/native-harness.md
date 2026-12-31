@@ -138,7 +138,7 @@ folder in the session, and
 
 An `outcome` is `ok`, `failed`, `denied` (it never ran: a hook or the gate refused
 it, or a hook's change made its arguments unfit), `cancelled` (called off before
-it ran) or `unknown` (called off while it ran).
+it ran) or `unknown` (called off while it ran, or its result was lost on the way).
 
 ### Writing one
 
@@ -798,12 +798,17 @@ is open. It runs nothing again:
 Then it tells the hooks what they have missed ([the promise](#reserving)). A rotation
 does the same before it starts the new log: a reservation in a conversation that
 nobody goes on with would never be given back. It takes 15 seconds at most, and a log
-that cannot be read is rotated without it. A message that comes meanwhile waits, and
-is the first of the new session.
+that cannot be read or worked on is rotated without it. **Hooks that hang can use
+those seconds up, and one that comes after them is then never told.** So a hook that
+gives something back should come early: `order` in the profile says when. A message
+that comes meanwhile waits, and is the first of the new session.
 
-**Once a call has started, nothing says that it did not run**, whatever goes wrong
-after it. If its result is lost on the way, its outcome is `unknown`, and a hook
-does not give a reservation back.
+**Once a call has started, no outcome says that it did not run**, whatever goes wrong
+after it. If its result is lost on the way, also between an MCP server and the
+gateway, its outcome is `unknown`, and a hook does not give a reservation back. When
+the gateway knows that an MCP server never had the call, because it could not be
+reached or refused the sign-in, the model reads that it was not run. The outcome is
+`failed` then, and the reservation stays too.
 
 A process that dies while it writes can leave half a line at the end. That line
 is dropped: nothing it says has taken effect. A line that cannot be written, on a

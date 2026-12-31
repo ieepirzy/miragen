@@ -4,8 +4,8 @@ calls them, and what a turn does when there are none."""
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -17,7 +17,7 @@ from miragen.harness.base import TurnStopped
 from miragen.harness.gateway import GatewayConfigError
 from miragen.harness.native import calls
 from tests.native_fakes import Agent, call, reply
-from tests.test_tool_gateway import memory_client_factory
+from tests.test_tool_gateway import Loopback, memory_client_factory
 
 
 class Servers:
@@ -105,17 +105,60 @@ async def test_a_server_that_does_not_answer_now_keeps_the_tools_it_had(agent):
     assert [r["ok"] for r in agent.lines("entry") if r["role"] == "tool"] == [False]
 
 
-async def test_what_another_instance_was_refused_says_nothing_about_this_one():
+async def test_a_missing_server_is_told_however_much_is_listed_meanwhile(agent):
+    """The gateway keeps only its last listings, those of all instances together."""
+    agent.serve(Servers(db=None, web=["get"]))
+    agent.gateway.listings = collections.deque(maxlen=1)
+    await agent.run(reply("ok"))
+    assert "the tools of db" in str(agent.requests[0].messages)
+
+
+async def test_a_listing_that_is_cut_as_a_whole_is_told_too(agent, monkeypatch):
+    """The limits of the servers come first, unless something holds all of them up."""
+    monkeypatch.setattr(calls, "LISTING_S", 0.3)
+    servers = agent.serve(Servers(mail=["read"], web=["get"]), mail=True, web=True)
+    servers.hangs.add("mail")
+    await agent.run(reply("ok"))
+    # All are named: which of them had answered by then is not known here.
+    assert set(agent.listed()) <= {"web_get"} and "the tools of mail, web." in agent.sent()[0]
+
+
+@pytest.mark.parametrize("answer, outcome, says", [
+    (b"", "unknown", "It is not known whether 'far_read' ran: "),
+    (b"HTTP/1.1 502 No\r\nContent-Length: 0\r\n\r\n", "unknown", "the server answered HTTP 502"),
+    (b"HTTP/1.1 401 No\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n", "failed",
+     "'far_read' was not run: the server refused the sign-in"),
+    (None, "failed", "its server answered with an error: the disk is full")])
+async def test_a_call_whose_server_never_said_how_it_ended_is_unknown(agent, answer, outcome, says):
+    """To the hooks too: what one reserved for it stays reserved."""
+    told = []
+    agent.hook("tool.finished", lambda s, e: told.append((e.call_id, e.outcome)))
+    async with Loopback() as far:
+        agent.spec["capabilities"] = [{"MCP": {
+            "name": "far", "url": far.gateway._upstreams["far"].url}}]
+        far.answers["tools/call"] = {"code": -32000, "message": "the disk is full"}
+        far.instead["delete"] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        if answer is not None:
+            far.instead["tools/call"] = answer
+        result = await agent.run(reply("", call("far_read")), reply("ok"))
+    assert told == [("c1", outcome)] and says in agent.sent()[-1]
+    assert [r["outcome"] for r in agent.lines("ended")] == [outcome]
+    assert [(c.ok, c.outcome) for c in result.tool_calls] == [
+        (False, "unknown" if outcome == "unknown" else None)]
+
+
+async def test_a_new_tool_replaces_the_one_that_was_kept(agent):
+    """Both have the name: a tool of the agent's own, and one of a server that is gone."""
+    servers = agent.serve(Servers(db=["read"], db_x=["get"]))
+    await agent.run(reply("ok"))
+    agent.expire()
+    servers.tools["db"] = None
+
     async def tools_for(instance):
-        gateway.listings.append({"upstream": "db", "start": float("inf"), "instance": "b",
-                                 "ok": False})
-        return []
-    old = types.Tool(name="db_gone", inputSchema={})
-    gateway = SimpleNamespace(tools_for=tools_for, listings=[], needs_tools=False,
-                              kept_tools=lambda server, instance: [old])
-    assert await calls.list_tools(gateway, "a") == ([], [])
-    tools, silent = await calls.list_tools(gateway, "b")
-    assert [tool["name"] for tool in tools] == ["db_gone"] and silent == ["db"]
+        return [types.Tool(name="db_read", description="new", inputSchema={})], frozenset({"db"})
+    agent.gateway.tools_for = tools_for
+    await agent.run(reply("ok"))
+    assert [(t.name, t.description) for t in agent.requests[-1].tools] == [("db_read", "new")]
 
 
 @pytest.mark.parametrize("how", ["refuses it", "is told 401", "takes no token of a turn"])
@@ -153,7 +196,7 @@ async def test_a_server_that_refuses_the_credential_takes_its_tools_back(agent, 
 @pytest.mark.parametrize("own", [True, False])
 async def test_a_turn_without_one_of_its_servers_says_so(agent, monkeypatch, order, own):
     """To the model, which would report no news in the mail; and in the run's events."""
-    monkeypatch.setattr(gateway_module, "_LISTING_S", 0.2)
+    monkeypatch.setattr(gateway_module, "_LISTING_S", 1.0)
     servers = agent.serve(Servers(**{name: ["read"] for name in order}), *([note] if own else []))
     servers.hangs.add("mail")
     events = []

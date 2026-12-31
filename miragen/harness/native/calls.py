@@ -271,26 +271,27 @@ async def list_tools(gateway: ToolGateway,
 
     An agent that should have tools and has none now gets no turn: the model
     would answer without them, and that would pass for a success."""
-    asked, tools = time.monotonic(), {}
+    tools: dict[str, dict[str, Any]] = {}
+    failed = frozenset(gateway._upstreams)  # as long as nobody has answered
     with contextlib.suppress(TimeoutError):
         async with asyncio.timeout(LISTING_S):
-            tools = await _listed(gateway, instance)
+            tools, failed = await _listed(gateway, instance)
             if not tools and gateway.needs_tools and await gateway.list_again(instance):
-                tools = await _listed(gateway, instance)
+                tools, failed = await _listed(gateway, instance)
     if not tools and gateway.needs_tools:
         without = ", ".join(gateway.upstreams_without_tools(instance))
         raise Stopped("no_tools", "the agent has none of its tools, so no turn was started"
                                   + (f" (none from: {without})" if without else ""))
-    last = {entry["upstream"]: entry["ok"] for entry in gateway.listings
-            if entry["start"] >= asked and entry["instance"] == instance}
-    silent = sorted(name for name, ok in last.items() if not ok)
+    silent = sorted(failed)
     for name in silent:
         tools = _specs(gateway.kept_tools(name, instance)) | tools
     return [tools[name] for name in sorted(tools)], silent
 
 
-async def _listed(gateway: ToolGateway, instance: str) -> dict[str, dict[str, Any]]:
-    return _specs(await gateway.tools_for(instance))
+async def _listed(gateway: ToolGateway,
+                  instance: str) -> tuple[dict[str, dict[str, Any]], frozenset[str]]:
+    listed, failed = await gateway.tools_for(instance)
+    return _specs(listed), failed
 
 
 def _specs(listed: list[types.Tool]) -> dict[str, dict[str, Any]]:

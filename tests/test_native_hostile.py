@@ -376,9 +376,10 @@ async def test_a_schema_nobody_can_read_costs_only_its_tool(agent, monkeypatch, 
     listing = agent.gateway.tools_for
 
     async def lists(instance):
-        return [*await listing(instance), *[types.Tool(name=f"deep{n}", inputSchema={"default": nested(n)})
-                                    for n in (200, 50_000)],
-                types.Tool(name="nan", inputSchema={"default": float("nan")})]
+        tools, failed = await listing(instance)
+        return [*tools, *[types.Tool(name=f"deep{n}", inputSchema={"default": nested(n)})
+                          for n in (200, 50_000)],
+                types.Tool(name="nan", inputSchema={"default": float("nan")})], failed
     monkeypatch.setattr(agent.gateway, "tools_for", lists)
     assert (await agent.run(reply("", call("pay")), reply("ok"))).output == "ok"
     tools = {tool.name: tool.parameters for tool in agent.requests[0].tools}

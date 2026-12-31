@@ -270,6 +270,8 @@ class Turn:
                 self.record(call.name, args, "unknown" if serving.started else "not_run")
             if serving.was_left:
                 self.served.calls[-1].reason = calls.STILL_THERE
+        if self.served.calls[-1].outcome == "unknown":  # also when a server never answered
+            outcome = "unknown"
         ok, seen, notes = await self._ended(call, args, outcome, text, self.served.calls[-1])
         return ok, seen, [*serving.notes, *notes]
 
