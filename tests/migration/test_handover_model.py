@@ -9,7 +9,7 @@ from dataclasses import fields, replace
 
 import pytest
 
-from tests.migration.handover_model import Rules, explore
+from tests.migration.handover_model import NAMES, Rules, explore
 
 ONE_PROCESS = Rules()
 TWO_AT_SOURCE = Rules(procs=(2, 1), imports=1)
@@ -68,7 +68,8 @@ def test_a_lost_record_wakes_nobody(rules: Rules):
 
 
 def test_the_model_reaches_the_ends_that_matter():
-    records = explore(ONE_PROCESS).records
+    records = {(NAMES[h], host.record.state, host.record.epoch) for state in explore(ONE_PROCESS).every
+               for h, host in enumerate(state.hosts) if host.record is not None}
     assert ("B", "active", 2) in records  # moved
     assert ("A", "active", 3) in records  # taken back after a dead import
     assert ("A", "active", 1) in records  # rolled back

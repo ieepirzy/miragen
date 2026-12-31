@@ -29,7 +29,7 @@ class Strict(BaseModel):
 
 
 class _Import(Strict):
-    """Which import of which move of which instance."""
+    """Which import of which bundle, of which move of which instance, to which runtime."""
 
     instance: str = Field(pattern=INSTANCE_NAME_PATTERN)
     uid: Id
@@ -37,6 +37,7 @@ class _Import(Strict):
     migration_id: Id
     import_id: Id
     target_runtime_id: Id
+    bundle_id: Hex64
 
     def names(self) -> dict[str, str | int]:
         return self.model_dump(include=set(_Import.model_fields))
@@ -45,13 +46,11 @@ class _Import(Strict):
 class Acceptance(_Import):
     """The target has everything and waits for the grant."""
 
-    bundle_id: Hex64
     receipt_key: Hex64  # public
 
 
 class Grant(_Import):
     type: Literal["miragen/instance-grant/v1"] = "miragen/instance-grant/v1"
-    bundle_id: Hex64
 
 
 class Receipt(_Import):

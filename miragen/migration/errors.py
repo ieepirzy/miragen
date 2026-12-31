@@ -30,6 +30,10 @@ class NotHere(MigrationError):
         self.answer = {"error": self.code, "message": message, **more}
 
 
+class RanOut(NotHere):
+    """A suspend whose time is over. The next turn ends it."""
+
+
 class Unclear(NotHere):
     """And nobody knows who may: a person has to look. Until then no answer that asks to
     try again, or a hub would send the turn for ever."""

@@ -8,7 +8,10 @@ for it, and the places a conversation can lie in.
         kept/<instance>/          the copy that stays when it has moved away
         incoming/<instance>/      one that has arrived and may not run yet
         carried/<instance>.json   run records that came with it
-        stray/<instance>/         a conversation that an older version began meanwhile
+        receipts/<instance>/      how each import here ended
+        stray/<instance>/<time>/  a conversation that an older version began meanwhile
+        seen/<instance>/<time>/   the same, after an operator has looked
+        runtime-id                made for the first move
 
 What is assumed of the volume: `flock` works between all processes that use it, and
 they run as the same user. Then it does not matter if they are in one container or in
@@ -31,6 +34,7 @@ import errno
 import fcntl
 import logging
 import os
+import re
 import stat
 import time
 from collections import Counter
@@ -39,6 +43,7 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
 from pydantic import AwareDatetime, Field, ValidationError, model_validator
 
@@ -50,11 +55,13 @@ from miragen.migration.grants import (
     Grant,
     Hex64,
     Id,
+    Receipt,
     Signed,
     Strict,
     verified,
 )
 from miragen.migration.requirements import Few
+from miragen.migration.state import Keeps, Messages, Plain, Slot
 from miragen.models import INSTANCE_NAME_PATTERN
 
 logger = logging.getLogger(__name__)
@@ -65,10 +72,7 @@ PASSES = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EINTR, errno
 
 _LOCK_TRIES = 20
 _SPEAK = ("records", "stray", "incoming", "kept")  # of an instance that has moved or moves
-_PLACES = (*_SPEAK, "carried", "locks")
-
-# The conversation itself goes out of sight first and comes back last.
-FILES = (HISTORY, SAVES, RUNS)
+_PLACES = (*_SPEAK, "carried", "receipts", "seen")
 
 # Work that runs without a lock, by lock file: at least this process does not begin a
 # move in the middle of it.
@@ -77,7 +81,7 @@ _unlocked: Counter[Path] = Counter()
 
 class Exported(Strict):
     bundle_id: Hex64
-    files: dict[str, Hex64]
+    files: dict[str, Hex64]  # of each part, where the agent looks for it
 
 
 class Move(Strict):
@@ -119,6 +123,8 @@ class Record(Strict):
     arrival: Arrival | None = None
     receipt: Signed | None = None  # how it came here, or that it has started elsewhere
     previous: Record | None = None  # what an import replaced
+    # Of an instance that has come back: the old copy, until it is deleted.
+    replaced: dict[str, Hex64] | None = None
 
     @property
     def holds_key(self) -> bool:
@@ -130,6 +136,8 @@ class Record(Strict):
         same move. Whoever reads a record relies on that."""
         if self.epoch > self.offered:
             raise ValueError("an epoch that was never offered")
+        if self.replaced is not None and self.state != "active":
+            raise ValueError("an old copy that this state does not have")
         move, arrival, before = self.move, self.arrival, self.previous
         at_source, at_target = self.state in _AT_SOURCE, self.state in _AT_TARGET
         if (move is not None, arrival is not None) != (at_source, at_target) or (
@@ -149,12 +157,26 @@ class Record(Strict):
             raise ValueError("an acceptance of something else")
         if self.state == "handed_over":
             self._check_grant(move)
+            self._check_receipt(move.accepted)
+        elif self.receipt is not None and self.state != "active":
+            raise ValueError("a receipt that this state does not have")
         if arrival is not None and self.epoch != self.offered:
             raise ValueError("an arrival with two epochs")
         if before is not None and (before.state, before.instance, before.uid) != (
                 "handed_over", self.instance, self.uid):
             raise ValueError("it cannot have replaced that")
         return self
+
+    def _check_receipt(self, accepted: Acceptance) -> None:
+        """With one the old copy here is deleted."""
+        if self.receipt is None:
+            return
+        try:
+            receipt = verified(self.receipt, accepted.receipt_key, Receipt)
+        except CannotCarry as exc:
+            raise ValueError(str(exc)) from None
+        if (receipt.names(), receipt.outcome) != (accepted.names(), "active"):
+            raise ValueError("a receipt for something else")
 
     def _check_grant(self, move: Move) -> None:
         accepted = move.accepted
@@ -164,7 +186,7 @@ class Record(Strict):
             grant = verified(move.grant, move.public_key, Grant)
         except CannotCarry as exc:
             raise ValueError(str(exc)) from None
-        if (grant.names(), grant.bundle_id) != (accepted.names(), accepted.bundle_id):
+        if grant.names() != accepted.names():
             raise ValueError("a grant for something else")
 
 
@@ -177,28 +199,53 @@ class Volume:
     a text of keys on its way to the hub takes a long path for one. It also cuts the text
     at 900 characters."""
 
-    def __init__(self, histories: Path,
-                 clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+    def __init__(self, histories: Path, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+                 keeps: Keeps | None = None) -> None:
         self.histories = histories
         self.root = histories / ".migration"
         self.now = clock
+        self.keeps = keeps or Messages(histories)
 
     # -- places ------------------------------------------------------------------------
 
-    def place(self, instance: str) -> dict[str, Path]:
-        """Where miragen looks for each file."""
-        return {HISTORY: self.histories / f"{instance}.json",
-                SAVES: self.histories / f"{instance}.runs.jsonl",
-                RUNS: self.root / "carried" / f"{instance}.json"}
+    @property
+    def parts(self) -> tuple[str, ...]:
+        """In the order in which they go out of sight."""
+        return (*self.keeps.parts, RUNS)
+
+    def place(self, instance: str) -> dict[str, Slot]:
+        """Where the agent looks for each part."""
+        return {**self.keeps.slots(instance), RUNS: Plain(self.root / "carried" / f"{instance}.json")}
 
     def kept(self, instance: str) -> dict[str, Path]:
-        return _in(self.root / "kept" / instance)
+        return self._out_of_sight("kept", instance)
 
     def incoming(self, instance: str) -> dict[str, Path]:
-        return _in(self.root / "incoming" / instance)
+        return self._out_of_sight("incoming", instance)
+
+    def _out_of_sight(self, place: str, instance: str) -> dict[str, Path]:
+        return {name: self.root / place / instance / name.rpartition("/")[2] for name in self.parts}
 
     def stray(self, instance: str) -> Path:
         return self.root / "stray" / instance
+
+    def receipts(self, instance: str) -> Path:
+        return self.root / "receipts" / instance
+
+    def runtime_id(self) -> str:
+        """Made for the first move, and the same from then on."""
+        path = self.root / "runtime-id"
+        with self._locked(self.root / "locks" / ".runtime-id", fcntl.LOCK_EX):
+            if not os.path.lexists(path):
+                disk.write(path, uuid4().hex.encode())
+            try:
+                found = _plain(path).decode(errors="replace")
+            except NotPlain:
+                found = ""
+        if not re.fullmatch("[0-9a-f]{32}", found):
+            raise CannotCarry(f"{path} is damaged. It says which runtime this is, and nothing can move "
+                              "before an operator has put the right one back")
+        return found
 
     def known(self) -> list[str]:
         """Every instance that something here speaks of, by the names of the files. OSError."""
@@ -241,7 +288,7 @@ class Volume:
     def _no_directory(self) -> str | None:
         """What is in the way, if a link or a file is where one of the directories belongs.
         A link can lead anywhere, and one that leads to nowhere looks as if nothing had moved."""
-        for directory in (self.root, *(self.root / place for place in _PLACES)):
+        for directory in (self.root, *(self.root / place for place in (*_PLACES, "locks"))):
             try:
                 mode = self._kind(directory)
             except OSError:
@@ -249,6 +296,21 @@ class Volume:
             if not stat.S_ISDIR(mode):
                 return f"{directory} is a {'link' if stat.S_ISLNK(mode) else 'file'} and not a directory"
         return None
+
+    def sync(self, instance: str) -> None:
+        """All that a step can have changed. One that was cut short may have changed a
+        directory last, and then a power cut can still undo that. OSError."""
+        if self._no_volume():
+            return
+        own = [self.root / place / instance for place in _PLACES]
+        for directory in (self.histories.parent, self.histories, self.root,
+                          *(self.root / place for place in _PLACES), *own):
+            if directory.is_dir():
+                disk.sync(directory)
+                if directory in own:
+                    for path in directory.iterdir():
+                        if path.is_dir():
+                            disk.sync(path)
 
     def _record(self, instance: str) -> Path:
         return self.root / "records" / f"{instance}.json"
@@ -289,7 +351,10 @@ class Volume:
     def write(self, record: Record) -> Record:
         """Only one with a key in it is for the agent's user alone. miragend can be another
         user, and has to see that an instance has moved."""
-        disk.write(self._record(record.instance), record.model_dump_json(indent=1).encode(),
+        # Left out when there is none, so that a version that does not know it can read the
+        # record. The one that an import replaced never has one.
+        without = {"previous": {"replaced"}} | ({"replaced": True} if record.replaced is None else {})
+        disk.write(self._record(record.instance), record.model_dump_json(indent=1, exclude=without).encode(),
                    0o600 if record.holds_key else 0o644)
         return record
 
@@ -311,11 +376,17 @@ class Volume:
                 f"instance '{instance}' does not run and does not move: an older version of miragen "
                 "began another conversation under its name. An operator has to look at it, and then move "
                 f"it out of {self.root}/stray/<name>. Delete nothing")
-        if record is not None and record.state == "active" and "incoming" in left:
+        if record is None or record.state != "active":
+            return
+        if record.replaced is not None:
+            left.pop("kept", None)  # a copy that is about to be deleted
+        if left:
             raise Unclear(
-                f"instance '{instance}' does not run: its record says that it has started here, and "
-                "something of the move has not come out of `incoming`. An operator has to look: "
-                + self._way_back(instance, {"incoming": left["incoming"]}))
+                f"instance '{instance}' does not run: its record says that it runs here, and in "
+                f"{' and '.join(f'.migration/{place}' for place in left)} there is something of a move that "
+                "is not over. That can be half a backup. An operator has to find out where the instance is. "
+                "If another runtime has it, or may have it, leave everything as it is. If none has "
+                f"it, {self._way_back(instance, left)}")
 
     def _way_back(self, instance: str, left: dict[str, list[str]]) -> str:
         """To a conversation that may run here and nothing left of a move, for a person. It
@@ -433,10 +504,6 @@ class Volume:
 
 
 _told: set[Path] = set()
-
-
-def _in(directory: Path) -> dict[str, Path]:
-    return {name: directory / name.rpartition("/")[2] for name in FILES}
 
 
 class NotPlain(Exception):

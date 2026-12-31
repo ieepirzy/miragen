@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import tarfile
 import tracemalloc
 from pathlib import Path
@@ -20,6 +21,7 @@ from miragen.migration.volume import Volume
 
 from ..test_daemon_agents_host import _core, _yaml
 from .moves import MOVE, record
+from .test_handover import NEXT_MOVE, SECOND, Side, move
 
 
 @pytest.fixture
@@ -295,6 +297,46 @@ def test_when_the_agent_is_another_user_the_answer_does_not_say_to_change_the_ow
         core.export_agent("alpha")
     assert "Do not change the owner" in str(told.value) and "has to belong to" not in str(told.value)
     assert str(closed.parent) in str(told.value)
+
+
+def _as_another_user(monkeypatch) -> None:
+    """From here on nothing opens that only its owner may read."""
+    real = os.open
+
+    def opened(path, flags, *args, **more):
+        fd = real(path, flags, *args, **more)
+        if not flags & (os.O_WRONLY | os.O_RDWR) and not os.fstat(fd).st_mode & stat.S_IROTH:
+            os.close(fd)
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return fd
+
+    monkeypatch.setattr(os, "open", opened)
+
+
+def test_when_the_agent_is_another_user_a_conversation_that_has_arrived_is_exported_too(
+        core, tmp_path, monkeypatch):
+    """And one that has moved away and what it left stay out, but for the record."""
+    here, elsewhere, umask = Side(core.agents_dir / "alpha"), Side(tmp_path / "elsewhere"), os.umask(0o022)
+    try:
+        elsewhere.talk("one")
+        move(elsewhere, here)
+        with monkeypatch.context() as patched:
+            _as_another_user(patched)
+            result = core.export_agent("alpha")
+        assert {"histories/alpha.json", "histories/alpha.runs.jsonl"} <= set(result["included"])
+        core.import_agent("copy", result["archive_path"], start=False)
+        copy = Side(core.agents_dir / "copy")
+        assert copy.runs and copy.conversation == ["one"] and copy.state is None
+
+        move(here, elsewhere, name=NEXT_MOVE, import_id=SECOND)
+        Path(result["archive_path"]).unlink()
+        with monkeypatch.context() as patched:
+            _as_another_user(patched)
+            result = core.export_agent("alpha")
+        assert [name for name in result["included"] if name.startswith("histories")] == [
+            "histories/.migration/records/alpha.json"]
+    finally:
+        os.umask(umask)
 
 
 def _archive(core: LifecycleCore, fill) -> str:

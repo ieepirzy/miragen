@@ -10,10 +10,21 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 
+from miragen.migration import handover
 from miragen.migration.bundle import HISTORY
-from miragen.migration.errors import HandedOver, NotHere, Unclear, Waits
+from miragen.migration.errors import (
+    Busy,
+    CannotCarry,
+    HandedOver,
+    NotHere,
+    RanOut,
+    Unclear,
+    Waits,
+)
+from miragen.migration.state import sha256
 from miragen.migration.volume import PASSES, Record, Volume
 
 logger = logging.getLogger(__name__)
@@ -24,6 +35,14 @@ def enter(volume: Volume, instance: str) -> Callable[[], None]:
     has to be called when the work is over. Raises NotHere, and then nothing ran.
 
     The lock first and then the record, or a step of a move could come in between."""
+    try:
+        return _enter(volume, instance)
+    except RanOut:
+        _end_suspend(volume, instance)
+        return _enter(volume, instance)
+
+
+def _enter(volume: Volume, instance: str) -> Callable[[], None]:
     unlocked = None
     try:
         leave = volume.share(instance)
@@ -33,7 +52,8 @@ def enter(volume: Volume, instance: str) -> Callable[[], None]:
     except OSError as exc:
         unlocked, leave = exc, volume.without_lock(instance, exc)
     try:
-        record = look(volume, instance)
+        record = volume.read(instance)
+        judge(volume, instance, record)
         if record is not None and unlocked is not None:
             raise _not_locked(volume, instance, unlocked)
     except NotHere:
@@ -50,17 +70,33 @@ def enter(volume: Volume, instance: str) -> Callable[[], None]:
     return leave
 
 
-def look(volume: Volume, instance: str) -> Record | None:
-    """The record, if the instance may run here. If not, NotHere says why."""
-    return judge(volume, instance, volume.read(instance))
+def _end_suspend(volume: Volume, instance: str) -> None:
+    """A driver that has died must not block the instance for ever."""
+    try:
+        handover.settle(volume, instance)
+    except Busy as exc:
+        raise NotHere(f"{exc}; nothing ran. Try again later") from exc
+    except CannotCarry as exc:
+        why = f"instance '{instance}' does not run: its move is over, and miragen could not end it. {exc}"
+        passes = isinstance(exc.__cause__, OSError) and exc.__cause__.errno in PASSES
+        raise (NotHere if passes else Unclear)(why) from exc
 
 
-def judge(volume: Volume, instance: str, record: Record | None) -> Record | None:
-    """The same for a record that has been read already."""
+def judge(volume: Volume, instance: str, record: Record | None) -> None:
+    """NotHere, if the instance may not run here."""
     volume.check_known(instance, record)
     if record is not None and record.state != "active":
         raise _not_here(volume, record)
-    return record
+
+
+def check_readable(volume: Volume, instance: str) -> None:
+    """Before an answer about its conversation: NotHere, if what lies here is not the whole
+    of it. Until it is released everybody may read it here."""
+    record = volume.read(instance)
+    if record is not None and record.state == "suspended" and (
+            volume.place(instance)[volume.parts[0]].sha256() is not None):
+        return
+    judge(volume, instance, record)
 
 
 def _not_locked(volume: Volume, instance: str, why: OSError) -> NotHere:
@@ -78,12 +114,10 @@ def _not_here(volume: Volume, record: Record) -> NotHere:
     if record.state == "suspended":
         move = record.move
         why = f"instance '{name}' is being moved (migration {short(move.migration_id)}); nothing ran. "
-        if volume.now() < move.until:
+        if not handover.ran_out(volume, record):
             return NotHere(why + "Try again later", migration_id=move.migration_id)
-        # No answer that asks to try again, for something that does not end by itself.
-        return Unclear(why + f"The move should have been over by {move.until:%Y-%m-%d %H:%M} UTC. "
-                       "This version of miragen cannot take it back; the one that began it can",
-                       migration_id=move.migration_id)
+        return RanOut(why + f"It was not released by {move.until:%Y-%m-%d %H:%M} UTC, so it goes on here "
+                      "with the next turn", migration_id=move.migration_id)
     import_id = record.arrival.accepted.import_id
     return Waits(
         f"instance '{name}' has arrived here and may not run yet; nothing ran. Somebody has to "
@@ -102,16 +136,28 @@ def _moved(volume: Volume, record: Record) -> str:
     name, move = record.instance, record.move
     said = (f"instance '{name}' has moved to runtime {short(move.accepted.target_runtime_id)}, on "
             f"{move.released_at:%Y-%m-%d %H:%M} UTC. It does not run here any more: send it there. ")
-    kept = volume.kept(name)[HISTORY]
-    if (there := _is_there(kept)) is False:
+    if (copy := old_copy(volume, record)) is None:
         return said + "There is no copy of its conversation here"
+    path = "<name>.json" if copy.parent == volume.histories else f".migration/kept/<name>/{copy.name}"
     return said + (
         f"If that runtime is lost for good: in {volume.histories} the conversation as it left is still "
-        f"there, as .migration/kept/<name>/{kept.name}{'' if there else ' (miragen cannot look into it now)'}. "
+        f"there, as {path}{'' if _is_there(copy) else ' (miragen cannot look into it now)'}. "
         "Copied to <new name>.json it goes on under the new name. That is a fork, "
         "another instance with an identity of its own, and what happened after the move is not in "
         f"it. There is no switch that starts '{name}' here again: a runtime that is lost and one "
         "that cannot be reached look the same from here, and then two copies of it could run")
+
+
+def old_copy(volume: Volume, record: Record) -> Path | None:
+    """Of an instance that has moved: where its conversation lies here, as it left."""
+    kept, place = volume.kept(record.instance)[HISTORY], volume.histories / f"{record.instance}.json"
+    if _is_there(kept) is not False:
+        return kept
+    # A crash while it was taken back leaves it there, until the next step or start.
+    with suppress(OSError):
+        if sha256(place) == record.move.exported.files.get(HISTORY, ""):
+            return place
+    return None
 
 
 def _is_there(path: Path) -> bool | None:

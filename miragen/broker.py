@@ -54,6 +54,7 @@ class ApprovalBroker:
         self._pending: dict[str, PendingApproval] = {}
         self._futures: dict[str, asyncio.Future[ApprovalResponse]] = {}
         self._async: dict[str, _AsyncEntry] = {}
+        self._running: dict[str, _AsyncEntry] = {}  # approved, and not over yet
         self._outcomes: OrderedDict[str, dict[str, Any]] = OrderedDict()
         # Long-poll support: `version` moves whenever the pending set does,
         # and waiters are woken then (GET /approvals?since=&wait=).
@@ -159,6 +160,12 @@ class ApprovalBroker:
         entry = self._async.get(request_id)
         return (entry.run_id, entry.instance) if entry is not None else (None, None)
 
+    def open_calls(self) -> dict[str, tuple[str | None, str | None]]:
+        """`asked_by` for every async request that waits for an answer, and every approved
+        one that runs now."""
+        return {request_id: (entry.run_id, entry.instance)
+                for request_id, entry in [*self._async.items(), *self._running.items()]}
+
     async def resolve_async(self, request_id: str,
                             response: ApprovalResponse) -> dict[str, Any] | None:
         """Resolve an async request: approved → run it (once: the entry is
@@ -174,11 +181,14 @@ class ApprovalBroker:
             outcome: dict[str, Any] = {"executed": False, "approved": False,
                                        "reason": response.prompt}
         else:
+            self._running[request_id] = entry
             try:
                 outcome = {"approved": True, **await entry.execute(response)}
             except Exception as exc:  # noqa: BLE001 — reported, never re-run
                 outcome = {"approved": True, "executed": False, "ok": False,
                            "result_text": f"{type(exc).__name__}: {exc}"}
+            finally:
+                del self._running[request_id]
         return self._store(pending.request, outcome)
 
     def _store(self, request: ApprovalRequest, outcome: dict[str, Any]) -> dict[str, Any]:
