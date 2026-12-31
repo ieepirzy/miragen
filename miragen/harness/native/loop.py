@@ -413,11 +413,11 @@ class Turn:
         for _, name, fn in self.parts.views:
             if f"{name} view" in self.hooks.hung:
                 continue
-            seen = View(entries=tuple(copy.deepcopy(self.log.entries[i]) for i in self.log.view),
-                        task=self.task,
-                        context_tokens=self._context_tokens(), must_fit=must_fit,
-                        window_tokens=self.parts.facts.window_tokens, dir=plugin_dir(self.log, name))
             try:
+                seen = View(
+                    entries=tuple(copy.deepcopy(self.log.entries[i]) for i in self.log.view),
+                    task=self.task, context_tokens=self._context_tokens(), must_fit=must_fit,
+                    window_tokens=self.parts.facts.window_tokens, dir=plugin_dir(self.log, name))
                 items = await call_plugin(fn, seen, timeout_s=VIEW_TIMEOUT_S)
                 if items is not None:
                     changed |= view.apply_edit(self.log, items, task=self.task, by=name)

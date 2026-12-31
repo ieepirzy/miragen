@@ -844,7 +844,8 @@ its hash between turns, as long as it runs. That finds accidents.
 
 **A log that was emptied or deleted was changed too**: a guard that counts for the
 session would start at zero, and nobody would be told. Only when the whole directory
-is gone has somebody deleted the session, and the next message starts a new one. All
+is gone has somebody deleted the session, and the next message starts a new one; a
+turn that is running then ends as `log_changed` with the next line it writes. All
 this holds as long as the process runs: after a restart, an empty log cannot be told
 from a session whose first process died before it wrote a line. **It does not
 protect against a hostile command**: that runs as the same user, and could

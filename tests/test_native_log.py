@@ -357,6 +357,29 @@ async def test_a_log_changed_during_a_turn_stops_it(agent):
     await refused(agent, "log_changed")
 
 
+@pytest.mark.parametrize("when", ["a tool runs", "a step ends"])
+async def test_a_session_deleted_during_a_turn_ends_it(agent, when):
+    def gone(*about) -> None:
+        shutil.rmtree(agent.folder, ignore_errors=True)
+    if when == "a tool runs":
+        def remove() -> str:
+            """Remove it all."""
+            gone()
+            return "ok"
+        agent.tools = [remove]
+    else:  # and the next to touch the folder is a view
+        agent.hook("step.finished", gone, name="zz")
+        agent.plugin("shorter", lambda r: r.view(lambda view: None))
+        agent.ran.clear()
+    with pytest.raises(TurnStopped, match="deleted while a turn was running") as stopped:
+        await agent.run(reply("", call("remove" if when == "a tool runs" else "pay",
+                                       **({} if when == "a tool runs" else {"amount": 5}))),
+                        reply("never"))
+    assert stopped.value.reason == "log_changed" and not agent.folder.exists()
+    await agent.run(reply("fresh"))
+    assert agent.sent() == ["go"]
+
+
 async def test_a_log_of_another_format_is_left_alone(agent):
     with pytest.MonkeyPatch.context() as another_miragen:
         another_miragen.setattr(logs, "FORMAT", 2)
