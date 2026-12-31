@@ -302,7 +302,8 @@ never guarded and advertises `capabilities` for version-skew detection):
 - **Tools** — `GET/POST /agents/{name}/tools`,
   `GET/PATCH/DELETE /agents/{name}/tools/{tool}`
 - **Files** — `GET/PUT/PATCH /agents/{name}/files`
-- **Transfer** — `POST /agents/{name}/export`, `POST /agents/import`
+- **Transfer** — `POST /agents/{name}/export`, `POST /agents/import` (not while
+  one of the agent's instances is being moved to another runtime)
 - **Validation** — `POST /validate` (in-process `load_profile`, the same code
   path `miragen validate` runs)
 - **Schedules** — `POST/GET /schedules`, `DELETE /schedules/{job_id}`
