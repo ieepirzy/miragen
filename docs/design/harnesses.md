@@ -422,8 +422,8 @@ bridge's URL and token). The exec wrapper's allowlist strips everything else.
 - **At spawn,** a passthrough never overrides a variable the harness set.
 
 **Variables for the shell** (MiraRun ADR-066; `miragen/harness/shell_env.py`).
-Off unless the platform names a file in `MIRAGEN_SHELL_ENV_FILE`; no spoke does
-yet. Claude Code runs that file before each Bash command.
+Off unless the platform names a file in `MIRAGEN_SHELL_ENV_FILE`. The spoke does
+for an agent with an environment (`spoke-pull-mode.md` §4). Claude Code runs that file before each Bash command.
 - **Who gets them:** the commands, including those in the background. Not
   MiraGen, the `claude` process, hooks, stdio MCP servers or the
   `apiKeyHelper`: `tests/test_shell_env.py` reads the environment of each with

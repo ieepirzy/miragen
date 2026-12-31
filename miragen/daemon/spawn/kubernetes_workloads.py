@@ -27,6 +27,9 @@ assessment's G1-G5):
 Agent pods never mount a ServiceAccount token, drop every capability, run
 as non-root with RuntimeDefault seccomp, and cannot escalate.
 
+An agent's environment (MiraRun ADR-066) is a second, immutable ConfigMap of its
+own, owned by the Job or StatefulSet. See `put_environment`.
+
 Not done, by design: no Namespace, NetworkPolicy, Role or Service is created.
 Those belong to the cluster's GitOps (infra ADR-0025: the namespace's
 admission and default-deny policies are the boundary). An agent is reached at
@@ -41,13 +44,14 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import httpx
 
 from miragen.daemon.spawn.base import SpawnOperationFailed
 from miragen.daemon.spawn.serviceaccount import INCLUSTER_DIR, ServiceAccountTokenAuth
+from miragen.harness.shell_env import FILE_ENV
 
 WORKLOAD_CLASSES = ("persistent", "ephemeral")
 AGENT_PORT = 8000
@@ -60,6 +64,16 @@ MANAGED_BY = "miragen.io/managed-by"
 MANAGED_BY_VALUE = "miragen-spoke"
 WORKLOAD_LABEL = "miragen.io/workload"
 GENERATION_ANNOTATION = "miragen.io/generation"
+
+# The three marks of a pod that has an environment (MiraRun ADR-066): the
+# document's hash, the network level, and the volume from a ConfigMap whose name
+# begins with the prefix. They are in the pod template and nowhere else.
+ENVIRONMENT_HASH_ANNOTATION = "environment.mirarun.io/sha256"
+NETWORK_LEVEL_LABEL = "environment.mirarun.io/network"
+ENVIRONMENT_PREFIX = "environment-"
+ENVIRONMENT_VOLUME = "environment"
+ENVIRONMENT_DIR = "/etc/miragen/environment"
+SHELL_FILE_KEY = "variables.sh"
 
 _DNS1123 = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
@@ -123,6 +137,36 @@ def env_problem(env: Mapping[str, Any]) -> str | None:
 
 
 @dataclass(frozen=True)
+class WorkloadEnvironment:
+    """An agent's environment, checked (`spoke/resolve.py`)."""
+
+    sha256: str
+    network_level: str
+    # The variables, as the shell reads them. Not secret, but not for a log.
+    shell_file: str = field(repr=False)
+
+    def marks(self, name: str, generation: int) -> EnvironmentMarks:
+        """As the pods of this generation carry them."""
+        return EnvironmentMarks(self.sha256, self.network_level,
+                                environment_configmap_name(name, generation, self.sha256))
+
+
+@dataclass(frozen=True)
+class EnvironmentMarks:
+    """What a pod, or a template, says about its environment."""
+
+    sha256: str | None
+    network_level: str | None
+    configmap: str | None
+
+    @property
+    def mounted_sha256(self) -> str | None:
+        """The hash, if the volume that goes with it is there too."""
+        fits = self.sha256 and (self.configmap or "").endswith("-" + self.sha256[:16])
+        return self.sha256 if fits else None
+
+
+@dataclass(frozen=True)
 class Workload:
     name: str
     namespace: str
@@ -136,6 +180,11 @@ class Workload:
     annotations: Mapping[str, str] = field(default_factory=dict)
     env: Mapping[str, str] = field(default_factory=dict)
     deadline_seconds: int | None = None
+    environment: WorkloadEnvironment | None = None
+
+    @property
+    def marks(self) -> EnvironmentMarks | None:
+        return self.environment and self.environment.marks(self.name, self.generation)
 
     def __post_init__(self) -> None:
         for value, what in ((self.name, "name"), (self.namespace, "namespace")):
@@ -170,6 +219,8 @@ class WorkloadStatus:
     # An ephemeral workload's pods that are not its Job's own and have not
     # ended, by name: deleting a Job does not wait for its pod.
     earlier_pods: tuple[str, ...] = ()
+    # Read from the pod itself. None: it has no environment, or there is no pod.
+    environment: EnvironmentMarks | None = None
 
     @property
     def terminal(self) -> bool:
@@ -191,6 +242,11 @@ class Found:
     @property
     def uid(self) -> str | None:
         return self.unit["metadata"]["uid"] if self.unit is not None else None
+
+    @property
+    def environment(self) -> EnvironmentMarks | None:
+        """The environment that the unit's pods get."""
+        return _template_marks(self.unit)
 
     @property
     def left(self) -> str | None:
@@ -216,10 +272,16 @@ class ManagedWorkload:
     labels: Mapping[str, str]
     annotations: Mapping[str, str]
     uid: str
+    has_environment: bool = False
 
 
 def profile_configmap_name(name: str) -> str:
     return f"{name}-profile"
+
+
+def environment_configmap_name(name: str, generation: int, sha256: str) -> str:
+    """One for each generation: a pod never reads what a later one was given."""
+    return f"{ENVIRONMENT_PREFIX}{name}-{generation}-{sha256[:16]}"
 
 
 class KubernetesWorkloadDriver:
@@ -366,6 +428,13 @@ class KubernetesWorkloadDriver:
             "miragen.io/workload-class": workload.workload_class,
         }
 
+    def _pod_metadata(self, workload: Workload) -> dict:
+        labels, annotations = self._labels(workload), self._annotations(workload)
+        if workload.environment is not None:
+            labels[NETWORK_LEVEL_LABEL] = workload.environment.network_level
+            annotations[ENVIRONMENT_HASH_ANNOTATION] = workload.environment.sha256
+        return {"labels": labels, "annotations": annotations}
+
     def _pod_spec(self, workload: Workload, *, restart_policy: str) -> dict:
         template = workload.template
         env = {
@@ -392,6 +461,10 @@ class KubernetesWorkloadDriver:
         if template.model_gateway_url:
             # The model token's only home: memory, never the node's disk.
             mounts.append({"name": "model-token", "mountPath": template.model_token_dir})
+        if workload.environment is not None:
+            env[FILE_ENV] = f"{ENVIRONMENT_DIR}/{SHELL_FILE_KEY}"
+            mounts.append({"name": ENVIRONMENT_VOLUME, "mountPath": ENVIRONMENT_DIR,
+                           "readOnly": True})
         container_security = {
             "allowPrivilegeEscalation": False,
             "capabilities": {"drop": ["ALL"]},
@@ -436,6 +509,17 @@ class KubernetesWorkloadDriver:
         if template.model_gateway_url:
             spec["volumes"].append({"name": "model-token",
                                     "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}})
+        if workload.environment is not None:
+            # Not optional: without it the pod waits, and nothing in it starts.
+            spec["volumes"].append({
+                "name": ENVIRONMENT_VOLUME,
+                "configMap": {
+                    "name": environment_configmap_name(
+                        workload.name, workload.generation, workload.environment.sha256),
+                    "items": [{"key": SHELL_FILE_KEY, "path": SHELL_FILE_KEY}],
+                    "defaultMode": 0o444,
+                },
+            })
         if template.runtime_class_name:
             spec["runtimeClassName"] = template.runtime_class_name
         if template.node_selector:
@@ -474,7 +558,7 @@ class KubernetesWorkloadDriver:
             "backoffLimit": 0,
             "ttlSecondsAfterFinished": workload.template.backstop_ttl_seconds,
             "template": {
-                "metadata": {"labels": labels, "annotations": self._annotations(workload)},
+                "metadata": self._pod_metadata(workload),
                 "spec": self._pod_spec(workload, restart_policy="Never"),
             },
         }
@@ -515,7 +599,7 @@ class KubernetesWorkloadDriver:
                 "serviceName": workload.name,
                 "selector": {"matchLabels": {WORKLOAD_LABEL: workload.name}},
                 "template": {
-                    "metadata": {"labels": labels, "annotations": self._annotations(workload)},
+                    "metadata": self._pod_metadata(workload),
                     "spec": self._pod_spec(workload, restart_policy="Always"),
                 },
                 "volumeClaimTemplates": [claim],
@@ -541,6 +625,64 @@ class KubernetesWorkloadDriver:
                                  json=body)
         self._expect(response, (200,), f"writing configmaps/{name}")
 
+    def put_environment(self, namespace: str, unit: dict, workload_class: str,
+                        generation: int, environment: WorkloadEnvironment) -> None:
+        """The ConfigMap that the pods of `unit` mount. The unit owns it, so it
+        goes when the unit goes, whoever deletes that. It can't be changed: one
+        that is there is right, or this fails."""
+        metadata = unit["metadata"]
+        api_version, kind = (("batch/v1", "Job") if workload_class == "ephemeral"
+                             else ("apps/v1", "StatefulSet"))
+        name = environment_configmap_name(metadata["name"], generation, environment.sha256)
+        body = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": name,
+                "labels": dict(metadata.get("labels") or {}),
+                "annotations": {GENERATION_ANNOTATION: str(generation),
+                                ENVIRONMENT_HASH_ANNOTATION: environment.sha256},
+                "ownerReferences": [{"apiVersion": api_version, "kind": kind,
+                                     "name": metadata["name"], "uid": metadata["uid"]}],
+            },
+            "immutable": True,
+            "data": {SHELL_FILE_KEY: environment.shell_file},
+        }
+        response = self._request("POST", self._path(namespace, "configmaps"), json=body)
+        if response.status_code in (200, 201):
+            return
+        if response.status_code != 409:
+            # Not the answer's text, which may repeat what was sent.
+            raise SpawnOperationFailed(
+                f"creating configmaps/{name} failed: {response.status_code}")
+        there = self._get(namespace, "configmaps", name)
+        owners = ((there or {}).get("metadata") or {}).get("ownerReferences") or []
+        if (there is None or there.get("immutable") is not True or there.get("data") != body["data"]
+                or [owner.get("uid") for owner in owners] != [metadata["uid"]]):
+            raise SpawnOperationFailed(f"configmaps/{name} is there and is not this workload's")
+
+    def clear_environments(self, namespace: str, name: str) -> bool:
+        """Delete the ConfigMaps of a StatefulSet's earlier environments that no
+        pod has mounted. True when none is left to look for."""
+        unit = self._get(namespace, "statefulsets", name)
+        if unit is None:
+            return True  # they go with it
+        current = _template_marks(unit)
+        earlier = [item["metadata"] for item in self._list(
+                       namespace, "configmaps", f"{WORKLOAD_LABEL}={name}")
+                   if item["metadata"]["name"].startswith(ENVIRONMENT_PREFIX)
+                   and (current is None or item["metadata"]["name"] != current.configmap)]
+        if not earlier:
+            return True
+        if not _seen(unit):
+            return False  # its controller may still make a pod of the earlier one
+        mounted = {marks.configmap for pod in self._pods(namespace, name)
+                   if (marks := environment_marks(pod)) is not None}
+        for metadata in earlier:
+            if metadata["name"] not in mounted:
+                self._delete(namespace, "configmaps", metadata["name"], metadata["uid"])
+        return not any(metadata["name"] in mounted for metadata in earlier)
+
     def apply(self, workload: Workload, found: Found | None = None) -> str | None:
         """Make the cluster match this generation. Idempotent: applying the
         generation that is already there changes nothing, so a lease the hub
@@ -561,24 +703,50 @@ class KubernetesWorkloadDriver:
         existing = found.unit
         if existing is not None:
             annotations = (existing.get("metadata") or {}).get("annotations") or {}
-            if annotations.get(GENERATION_ANNOTATION) == str(workload.generation):
+            if (annotations.get(GENERATION_ANNOTATION) == str(workload.generation)
+                    and found.environment == workload.marks):
+                self._put_environment_of(workload, existing)
                 return found.uid
             # A Job's pod template is immutable: a new generation replaces it.
             self._delete(workload.namespace, "jobs", workload.name, found.uid)
         self._put_configmap(workload, found)
-        return self._create(workload.namespace, "jobs", self.render_job(workload))
+        body = self.render_job(workload)
+        uid = self._create(workload.namespace, "jobs", body)
+        # Only now, because the Job is its owner. Until it is there, the pod
+        # waits. If this fails, the next offer of the generation does it.
+        self._put_environment_of(workload, _made(body, uid))
+        return uid
+
+    def _put_environment_of(self, workload: Workload, unit: dict) -> None:
+        if workload.environment is not None:
+            self.put_environment(workload.namespace, unit, workload.workload_class,
+                                 workload.generation, workload.environment)
 
     def _apply_statefulset(self, workload: Workload, found: Found) -> None:
+        existing = found.unit
+        if existing is not None and workload.running:
+            # First: if this fails, everything is as it was.
+            self._put_environment_of(workload, existing)
         self._put_configmap(workload, found)
         body = self.render_statefulset(workload)
-        existing = found.unit
         if existing is None:
-            self._create(workload.namespace, "statefulsets", body)
+            if workload.environment is None or not workload.running:
+                self._create(workload.namespace, "statefulsets", body)
+                return
+            # No pod before its environment is there. A StatefulSet does not
+            # replace a pod that never got ready, so one that waits for a
+            # ConfigMap could be in the way of the next generation.
+            waiting = {**body, "spec": {**body["spec"], "replicas": 0}}
+            made = _made(waiting, self._create(workload.namespace, "statefulsets", waiting))
+            self._put_environment_of(workload, made)
+            self._patch_statefulset(workload.namespace, replace(found, unit=made),
+                                    {"/spec/replicas": 1})
             return
         annotations = (existing.get("metadata") or {}).get("annotations") or {}
         if (
             annotations.get(GENERATION_ANNOTATION) == str(workload.generation)
             and (existing.get("spec") or {}).get("replicas") == body["spec"]["replicas"]
+            and found.environment == workload.marks
         ):
             return
         # The template whole, never merged: what the new one leaves out (a pod
@@ -702,6 +870,7 @@ class KubernetesWorkloadDriver:
             unit_uid=unit["metadata"]["uid"],
             reason=reason,
             earlier_pods=earlier,
+            environment=environment_marks(pod),
         )
 
     def endpoint(self, namespace: str, name: str) -> str | None:
@@ -776,6 +945,7 @@ class KubernetesWorkloadDriver:
                         labels=dict(metadata.get("labels") or {}),
                         annotations=dict(metadata.get("annotations") or {}),
                         uid=metadata["uid"],
+                        has_environment=_template_marks(item) is not None,
                     )
                 )
         return found
@@ -787,6 +957,33 @@ def _generation(item: dict | None) -> int | None:
     value = (((item or {}).get("metadata") or {}).get("annotations") or {}).get(
         GENERATION_ANNOTATION)
     return int(value) if value and value.isdigit() else None
+
+
+def environment_marks(item: dict | None) -> EnvironmentMarks | None:
+    """The marks of a pod or a pod template, None when it has none of them."""
+    metadata = (item or {}).get("metadata") or {}
+    volumes = ((item or {}).get("spec") or {}).get("volumes") or []
+    names = [(volume.get("configMap") or {}).get("name") or "" for volume in volumes]
+    marks = EnvironmentMarks(
+        sha256=(metadata.get("annotations") or {}).get(ENVIRONMENT_HASH_ANNOTATION),
+        network_level=(metadata.get("labels") or {}).get(NETWORK_LEVEL_LABEL),
+        configmap=next((name for name in names if name.startswith(ENVIRONMENT_PREFIX)), None))
+    return None if marks == EnvironmentMarks(None, None, None) else marks
+
+
+def _template_marks(unit: dict | None) -> EnvironmentMarks | None:
+    return environment_marks(((unit or {}).get("spec") or {}).get("template"))
+
+
+def _made(body: dict, uid: str) -> dict:
+    """What was sent, with the uid it got."""
+    return {**body, "metadata": {**body["metadata"], "uid": uid}}
+
+
+def _seen(unit: dict) -> bool:
+    """Whether the controller has seen the unit's spec as it is now."""
+    seen = (unit.get("status") or {}).get("observedGeneration") or 0
+    return seen >= (unit["metadata"].get("generation") or 0)
 
 
 def _going(pod: dict) -> bool:
@@ -820,8 +1017,7 @@ def _stopping(unit: dict, pods: Sequence[dict]) -> str | None:
     controller has seen the new spec, it may still make one."""
     if pods:
         return _waiting_for(pods)
-    seen = (unit.get("status") or {}).get("observedGeneration") or 0
-    if seen < (unit["metadata"].get("generation") or 0):
+    if not _seen(unit):
         return "waiting for the controller to scale down"
     return None
 

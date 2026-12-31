@@ -33,7 +33,8 @@ try:  # the C loader where there is one: pinned skills make profiles long
 except ImportError:
     from yaml import SafeLoader
 
-from miragen.daemon.spoke.config import EdfPolicy
+from miragen.daemon.spawn.kubernetes_workloads import WorkloadEnvironment
+from miragen.daemon.spoke.config import EdfPolicy, EnvironmentPolicy
 from miragen.daemon.spoke.redact import scrub, scrub_names
 from miragen.edf import (
     EDFTools,
@@ -45,6 +46,15 @@ from miragen.edf import (
     resolve_edf,
     validate_edf,
 )
+from miragen.edf_v1alpha2 import API_VERSION as ENVIRONMENT_API_VERSION
+from miragen.edf_v1alpha2 import RESOLVER_VERSION as ENVIRONMENT_RESOLVER_VERSION
+from miragen.edf_v1alpha2 import (
+    AgentEnvironment,
+    canonical_environment,
+    environment_sha256,
+    validate_environment,
+)
+from miragen.harness.shell_env import shell_file
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +205,52 @@ def resolve_allowed(
             raise EdfRefused(errors)
         context = ResolutionContext(instructions=instructions) if instructions else None
         return resolve_edf(document, context=context)
+
+
+def check_environment(document: Any, policy: EnvironmentPolicy | None) -> AgentEnvironment:
+    """An agent's environment (v1alpha2, MiraRun ADR-066), checked here whatever
+    the hub found, or EdfRefused and nothing else. What the format does not have
+    yet, such as setup or hosts, makes it invalid."""
+    with _refusing():
+        if policy is None:
+            raise EdfRefused([{"loc": "", "code": SPOKE_REFUSED,
+                               "message": "this namespace runs no agent with an environment"}])
+        misshapen = shape_error(document)
+        if misshapen is not None:
+            raise EdfRefused([{"loc": "", "message": misshapen}])
+        environment = validate_environment(document)
+        if environment.spec.network.level not in policy.levels:
+            raise EdfRefused([{"loc": "spec.network.level", "code": SPOKE_REFUSED,
+                               "message": "this namespace does not have this network level"}])
+        return environment
+
+
+def workload_environment(offered: Any, policy: EnvironmentPolicy | None) -> WorkloadEnvironment:
+    """What an intent's `{sha256, document}` gives its pod, or EdfRefused."""
+    document = offered.get("document") if isinstance(offered, dict) else None
+    environment = check_environment(document, policy)
+    with _refusing():
+        sha256 = environment_sha256(environment)
+        if offered.get("sha256") != sha256:
+            raise EdfRefused([{"loc": "", "message": "the document is not the one the hub named"}])
+        return WorkloadEnvironment(sha256=sha256, network_level=environment.spec.network.level,
+                                   shell_file=shell_file(document))
+
+
+def environment_result(environment: AgentEnvironment, source: str) -> dict[str, Any]:
+    """The settle result for an agent's environment."""
+    return {"resolution": "resolved", "resolved": {
+        "resolver_version": ENVIRONMENT_RESOLVER_VERSION,
+        "api_version": ENVIRONMENT_API_VERSION,
+        "name": environment.metadata.name,
+        "sha256": environment_sha256(environment),
+        "canonical": canonical_environment(environment),
+        "source_sha256": source,
+    }}
+
+
+def is_environment(document: Any) -> bool:
+    return isinstance(document, dict) and document.get("apiVersion") == ENVIRONMENT_API_VERSION
 
 
 def resolution_result(resolved: ResolvedEDF, source: str) -> dict[str, Any]:

@@ -70,7 +70,8 @@ listed in §6, which the spoke's own driver does not have.
      does not know this, and refuses.) Such a stop only scales down what is
      there: no profile and no template is written, and nothing is created.
    - **Render it from the spoke's own class template and apply it.** The
-     hub sends no pod spec, image, or environment.
+     hub sends no pod spec, no image and no process environment. It may send an
+     *agent environment*, which the spoke checks itself (see §4).
    - **Acknowledge** the generation under the lease.
    - **Report** what the cluster says.
 
@@ -386,6 +387,12 @@ Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
   before the pin gets no launch, turn, answer or resume until it is applied
   again. There is no fallback to the default runtime.
 
+- **`namespaces.<name>.environment`** (optional): agents there may have an
+  environment (§4). `levels` lists the network levels that the namespace's own
+  network policies enforce. Only `closed` is built; anything else stops the
+  spoke at start. Without the section, an agent with an environment is refused
+  there, and can still be stopped and deleted.
+
 An unknown key in a namespace or its `edf` stops the spoke at start: a
 misspelt pin must not read as none. Ship the image that knows a key before
 the config that uses it. An unknown key at the top of the file is only logged
@@ -496,6 +503,59 @@ hub.
 
   All of it is scoped to the namespaces it serves.
 
+### An agent's environment (MiraRun ADR-066)
+
+**Off until a namespace has `environment`.** An agent without one gets exactly
+the pod it got before: `tests/test_spoke_pods_unchanged.py` compares every
+request to the API server, for every shape of class, with what the code before
+this wrote.
+
+A generation may name an environment: a v1alpha2 document, which so far holds
+variables and the level `closed`.
+
+- **Checked here**, whatever the hub checked, against this spoke's configuration
+  as it is now. A document that is invalid, that has a part which is not built
+  (setup, hosts, another level), whose hash is not the one named, or that this
+  namespace does not allow is **refused**. Nothing is written, and what runs goes
+  on. The reason names the field, never a value.
+- **The file.** The variables become one file for the agent's shell
+  (`miragen/harness/shell_env.py`), in a ConfigMap of its own, mounted read-only
+  at `/etc/miragen/environment`. They are nowhere else: not in the pod's `env`,
+  a log, a report or an error.
+  - One ConfigMap for each generation, `immutable`, with the generation and the
+    start of the hash in its name. A pod never reads what a later one was given.
+  - Its owner is the Job or StatefulSet, so Kubernetes removes it with that,
+    also when a spoke from before environments deletes the workload. Those of a
+    StatefulSet's earlier generations go once no pod has them mounted.
+  - **No pod starts without it.** A new StatefulSet is made with no replica, and
+    gets one when the ConfigMap is there. A Job's pod waits for the mount. If the
+    ConfigMap can't be written, the generation is `apply_failed` and the next
+    offer goes on from there.
+- **Three marks on the pod:** the annotation `environment.mirarun.io/sha256`, the
+  label `environment.mirarun.io/network` with the level, and the volume. Only the
+  spoke sets them: the label can't be in `network_label_keys`. **The label
+  enforces nothing by itself.** What the pod can reach is what the namespace's
+  network policies give, today as before.
+- **Reported as the pod carries it:** `environment_sha256` (only if the volume is
+  there too) and `network_level`, with the `pod_uid`. Another pod of the same
+  generation is reported anew.
+- **Stopping and deleting always pass**, without a look at the document, also when
+  the section is gone.
+- **Silence is not "none".** A hub that knows environments always sends the
+  field, `null` for none, and that takes one away. If the field is missing and
+  the Job or StatefulSet has an environment, a generation that is to run is
+  refused: "the hub did not say which environment". One that stops leaves the
+  marks, so a start after it is caught too. A Job has gone after its stop, so
+  there only the hub can notice.
+- **Rolling back the spoke's image:** take `environment` out of the configuration
+  in the same change, because an older image does not start with a key it does not
+  know. Its claims do not list the capability, so the hub gives it no such
+  agent to start. Pods that run go on. If it stops a persistent agent, it writes
+  the pod template anew without the marks; the hub then has to give the
+  environment again.
+- **A `resolve` of a v1alpha2 document** answers whether this namespace takes it,
+  and with which hash, before anybody gives it to an agent.
+
 ## 5. Credentials
 
 - **The pod spec never holds a model or provider credential.** `Workload`
@@ -575,6 +635,8 @@ hub.
 
 ## 6. Not done
 
+- **Of environments:** a setup script and every network level but `closed`.
+
 - **Event cursors live in memory.** After a spoke restart, relay for a run
   resumes only when the hub delivers to that run again. Persisting cursors,
   for example as an annotation on the unit, is a follow-up.
@@ -615,6 +677,14 @@ hub.
   - That test uses the hub's own run-record and event-page parsers, and its
     turn-record checks, fed by miragen's own `RunStore` and event writer.
   - Last run against feat/workload-deliveries-wiring `42d015d`: 5 passed.
+- **Environments are newer than the published spec.** Until the hub's side is
+  built, these names are this side's proposal. All are optional, and a hub that
+  does not know them ignores them:
+  - in the claim of intents: `capabilities: ["environment-v1alpha2"]`, only when a
+    namespace takes environments. The heartbeat has it too, and says
+    `environment: {variables, setup, levels}` for the namespace;
+  - in a claimed intent: `environment`, `null` or `{sha256, document}`;
+  - in an observation: `environment_sha256` and `network_level`.
 - **Settle means dispatched.** A `turn`'s or `answer`'s reply goes to
   `POST deliveries/{id}/result` once the turn has finished. A settle that
   carries one is refused.

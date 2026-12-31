@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -107,6 +107,11 @@ class ClaimedIntent:
     deadline_at: datetime | None
     trace_id: str | None
     attempt: int
+    # The agent's environment (MiraRun ADR-066), `{sha256, document}`, as the
+    # hub sent it; None for none. A hub that knows environments always says,
+    # and one that does not leaves the field out. Never in a repr.
+    environment: Any = field(default=None, repr=False)
+    says_environment: bool = False
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> ClaimedIntent:
@@ -129,6 +134,8 @@ class ClaimedIntent:
             deadline_at=_timestamp(deadline) if deadline else None,
             trace_id=item.get("trace_id"),
             attempt=int(item["attempt"]),
+            environment=item.get("environment"),
+            says_environment="environment" in item,
         )
 
 
@@ -187,6 +194,9 @@ class Observation:
     oom_killed: bool | None = None
     k8s_namespace: str | None = None
     pod_uid: str | None = None
+    # What the pod itself carries (MiraRun ADR-066).
+    environment_sha256: str | None = None
+    network_level: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         body = {k: v for k, v in self.__dict__.items() if v is not None}
@@ -285,10 +295,15 @@ class HubClient:
         self._seen(response)
         return _checked(response, lease=False)
 
-    def claim_intents(self, limit: int, *, wait_seconds: int = 0) -> list[ClaimedIntent]:
-        response = self._post(
-            f"{API_PREFIX}/intents/claim", _claim_body(limit, wait_seconds)
-        )
+    def claim_intents(self, limit: int, *, wait_seconds: int = 0,
+                      capabilities: Sequence[str] = ()) -> list[ClaimedIntent]:
+        """`capabilities`: what a generation may need that this spoke can do.
+        The hub hands one that needs more only to a claim that lists it, so
+        it goes by the claim and not by an earlier heartbeat."""
+        body = _claim_body(limit, wait_seconds)
+        if capabilities:
+            body["capabilities"] = list(capabilities)
+        response = self._post(f"{API_PREFIX}/intents/claim", body)
         return [ClaimedIntent.from_json(item) for item in _json(response).get("intents") or []]
 
     def acknowledge(self, intent: ClaimedIntent) -> None:
