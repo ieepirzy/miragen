@@ -980,7 +980,7 @@ class _Session(ClientSession):
         try:
             return await super().send_request(*args, **kwargs)
         except McpError as exc:
-            if not self._token or self._token not in exc.error.message:
+            if not self._token or str(exc) in _CLIENTS_OWN_ERRORS:
                 raise
             raise McpError(exc.error.model_copy(update={
                 "message": exc.error.message.replace(self._token, "[the token]")})) from None
