@@ -136,6 +136,15 @@ async def test_output_past_the_limit_is_dropped_and_the_command_goes_on(tmp_path
     result = await procs.run([sys.executable, "-c", endless], cwd=tmp_path, env=dict(os.environ),
                              keep=50_000)
     assert len(result.out) == 50_000 and result.cut
+    # What looks through it as it comes says when it has seen enough. Nothing is kept then.
+    seen = []
+
+    def sink(piece: bytes) -> bool:
+        seen.append(len(piece))
+        return sum(seen) < 500_000
+    result = await asyncio.wait_for(procs.run([sys.executable, "-c", endless], cwd=tmp_path, env=dict(os.environ),
+                                              keep=0, sink=sink), 60)
+    assert (result.out, result.cut) == ("", True) and sum(seen) - seen[-1] < 500_000 <= sum(seen)
 
 
 def test_the_file(tmp_path):
@@ -145,6 +154,7 @@ def test_the_file(tmp_path):
         result_chars = 6000
         time_limit_s = 50
         log = "calls.jsonl"
+        git_needs_landlock = true
         [commands.tests]
         argv = ["pytest", "-q"]
         args = ["tests/.*"]
@@ -153,6 +163,7 @@ def test_the_file(tmp_path):
     """))
     assert config.roots == (tmp_path / "project",) and config.log == tmp_path / "calls.jsonl"
     assert (config.refuse, config.result_chars, config.time_limit_s) == (("*.sqlite",), 6000, 50.0)
+    assert config.git_needs_landlock and not load(write(tmp_path, "")).git_needs_landlock
     (tests,) = config.commands
     assert (tests.name, tests.argv, tests.read_only) == ("tests", ("pytest", "-q"), True)
     assert (tests.args, tests.flags) == (("tests/.*",), ("-k",))
@@ -175,6 +186,7 @@ async def test_a_pattern_that_takes_too_long_refuses(monkeypatch):
     ("roots = 'x'", "roots is a list of texts"),
     ("result_chars = 10", "from 2,000 to 100,000"),
     ("time_limit_s = 0", "time_limit_s is a number of seconds"),
+    ("git_needs_landlock = 1", "git_needs_landlock is true or false"),
     ("[commands.read]\nargv = ['x']", "choose another name"),
     ("[commands.x]", '"argv" is the command as a list'),
     ("[commands.x]\nargv = 'rm -r'", "argv is a list of texts"),

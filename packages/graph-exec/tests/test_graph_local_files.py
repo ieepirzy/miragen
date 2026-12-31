@@ -10,13 +10,14 @@ import shutil
 import threading
 import time
 import unicodedata
+from pathlib import Path
 
 import pytest
 
 from graph_exec import Limits, ToolCall, run_graph
 from graph_exec.local import files, procs
 from graph_exec.local.config import Command, Config
-from graph_exec.local.paths import Paths, Place, open_place
+from graph_exec.local.paths import MAX_LINKS, MAX_PATH, Paths, Place, Wrong, below, open_place, real
 from graph_exec.local.tools import LocalTools
 
 needs_rg = pytest.mark.usefixtures("ripgrep")
@@ -166,6 +167,71 @@ async def test_a_file_that_becomes_a_link_after_the_check_is_not_followed(world)
     (world / "src").symlink_to(world.parent / "outside")
     with pytest.raises(OSError):
         os.close(open_place(Place(world, ("src", "other.txt"))))
+
+
+def test_a_path_leads_where_the_system_says(tmp_path):
+    rnd = random.Random(1)
+    top = Path(os.path.realpath(tmp_path)) / "top"
+    folders = [top, top / "a", top / "a/b", top / "c"]
+    for folder in folders:
+        folder.mkdir()
+    (top / "a/file").write_text("")
+    names = ["a", "b", "c", "file", "nothing", "..", ".", "", *(f"l{i}" for i in range(12))]
+    for i in range(12):
+        text = "/".join(rnd.choices(names, k=rnd.randint(1, 4))).strip("/") or "."
+        rnd.choice(folders).joinpath(f"l{i}").symlink_to(rnd.choice(("", f"{top}/")) + text)
+    seen = {True: 0, False: 0}
+    for _ in range(3_000):
+        path = f"{top}/" + "/".join(rnd.choices(names, k=rnd.randint(1, 6)))
+        try:
+            found = real(path)
+        except Wrong:  # links in a circle
+            continue
+        assert str(found) == os.path.realpath(path), path
+        seen[found.exists()] += 1
+    assert min(seen.values()) > 200
+
+
+async def test_a_path_without_an_end_is_not_followed(tools, world):
+    """`os.path.realpath` would look at each part of it, whatever it takes."""
+    for number in range(MAX_LINKS):
+        (world / f"l{number}").symlink_to(f"l{number + 1}")
+    (world / f"l{MAX_LINKS}").write_text("the end\n")
+    assert (await call(tools, "read", path="l0")).text == "the end\n"
+    (world / "first").symlink_to("l0")
+    for tool, name in (("read", "first"), ("list", "first"), ("search", "first")):
+        result = await call(tools, tool, path=name, **({"pattern": "x"} if tool == "search" else {}))
+        assert result.status == ("failed" if tool in tools.names else "denied"), tool
+        assert tool not in tools.names or result.reason == f"that path leads through more than {MAX_LINKS} links"
+    result = await call(tools, "read", path="a/" * MAX_PATH)
+    assert (result.status, result.reason) == ("failed", f"that path is longer than {MAX_PATH} characters")
+
+
+async def test_what_links_say_has_an_end_too(tools, world):
+    """The path that comes out is no longer than the one that may come in, and to
+    find it takes no more steps than that one could have."""
+    (world / "d").mkdir()
+    (world / "d/there").write_text("there\n")
+    for number in range(9):
+        (world / f"d/m{number}").symlink_to("../d/" * 100 + f"m{number + 1}")  # 502 characters
+    (world / "d/m9").symlink_to("there")
+    assert (await call(tools, "read", path="d/m1")).text == "there\n"
+    for link, target in (("d/on", "../d/" * 100 + "m0"), ("d/up", f"{world}/d/m0")):
+        (world / link).symlink_to(target)
+    (world / "far").symlink_to("nothing/" * 300)
+    for path, reason in (("d/on", f"the links on that path have more than {MAX_PATH} characters together"),
+                         ("d/up", f"the links on that path have more than {MAX_PATH} characters together"),
+                         ("far/" + "x/" * 1_000, f"that path is longer than {MAX_PATH} characters with its links followed")):
+        result = await call(tools, "read", path=path)
+        assert (result.status, result.reason) == ("failed", reason), path
+    assert (await call(tools, "read", path="far")).reason == "there is no far"
+
+
+def test_what_is_below_a_folder():
+    for path, folder, parts in (("/a/b/c", "/a", ("b", "c")), ("/a", "/a", ()), ("/a", "/", ("a",)), ("/ab", "/a", None),
+                                ("/", "/a", None), ("/a/b", "/a/c", None)):
+        assert below(Path(path), Path(folder)) == parts, (path, folder)
+        assert Path(path).is_relative_to(folder) == (parts is not None)
 
 
 async def test_only_regular_files_are_opened(tools, world):

@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from graph_exec.limits import DEFAULT, Limits
-from graph_exec.local import files, procs
+from graph_exec.local import files, git, procs
 from graph_exec.local.config import Command, Config, ConfigError
 from graph_exec.local.paths import Paths, Refused, Wrong
 from graph_exec.protocol import ToolCall, ToolResult, ToolTraits
@@ -34,6 +35,8 @@ _ABOUT = {
     "search": "search {pattern, path?, glob?, files?, ignore_case?, context?}: ripgrep, "
               "path:line:text; files: true gives only paths. Without binary files and what "
               ".gitignore names",
+    "git": f"git {{args, cwd?}}: read-only {', '.join(git.COMMANDS)}; e.g. "
+           '{"args":["log","--oneline","-5"]}',
 }
 
 
@@ -47,13 +50,19 @@ class LocalTools:
             if file and self.paths.holds(file):
                 raise ConfigError(f"{file} is in a folder this server reads, or leads through one, "
                                   f"so the agent could change it: {move} outside")
-        self._rg, self.no_search = "", "rg (ripgrep) is not installed"
-        if found := shutil.which("rg"):
-            # A project's own .venv/bin can be on the PATH.
-            if self.paths.holds(at := Path(found).absolute()):
-                self.no_search = f"{at} is in a folder this server reads, so the agent could change it"
-            else:
-                self._rg, self.no_search = str(at), ""
+        self._rg, self.no_search = self._find("rg", "rg (ripgrep)")
+        self._git, self.no_git = self._find("git", "git")
+        if self._git and self.paths.holds(Path(tempfile.gettempdir()) / "x"):
+            # Its private folder would not be private.
+            self._git, self.no_git = "", "the temporary folder is in a folder this server reads"
+        self.no_wall = ""  # why git runs without Landlock
+        if self._git:
+            try:
+                self.no_wall = git.starts(self._git)
+                if self.no_wall and config.git_needs_landlock:
+                    raise Wrong(f"git_needs_landlock is set, and there is none: {self.no_wall}")
+            except Wrong as exc:
+                self._git, self.no_git, self.no_wall = "", str(exc), ""
         # Looked up once: later the agent could have put another one in its place.
         self._starts = {one.name: self._program(one) for one in config.commands}
         self._log = config.log
@@ -65,9 +74,19 @@ class LocalTools:
                         "list": ToolTraits(read_only=True, parameters=files.LIST)}
         if self._rg:
             self._traits["search"] = ToolTraits(read_only=True, parameters=files.SEARCH)
+        if self._git:
+            self._traits["git"] = ToolTraits(read_only=True, parameters=git.SCHEMA)
         for one in self.commands.values():
             self._traits[one.name] = ToolTraits(
                 read_only=one.read_only, parameters=_COMMAND if one.args or one.flags else _NO_ARGS)
+
+    def _find(self, name: str, what: str) -> tuple[str, str]:
+        """Where a program is that a tool of ours needs, or why it goes without."""
+        if (found := shutil.which(name)) is None:
+            return "", f"{what} is not installed"
+        if self.paths.holds(at := Path(found).absolute()):  # a project's own .venv/bin can be on the PATH
+            return "", f"{at} is in a folder this server reads, so the agent could change it"
+        return str(at), ""
 
     def _program(self, command: Command) -> str:
         """Where a command's program is."""
@@ -118,7 +137,7 @@ class LocalTools:
         async with contextlib.AsyncExitStack() as held:
             if command is not None and not command.read_only:
                 await held.enter_async_context(self._changing)
-            if command is not None or tool == "search":
+            if command is not None or tool in ("search", "git"):
                 await held.enter_async_context(self._programs)
             yield
 
@@ -162,6 +181,9 @@ class LocalTools:
             return await files.list_(self.paths, args)
         if tool == "search" and self._rg:
             return await files.search(self.paths, self._rg, self._env, args, keep)
+        if tool == "git" and self._git:
+            return await git.git(self.paths, self._git, _strings(args.get("args")),
+                                 str(args.get("cwd") or "."), keep, wall=not self.no_wall)
         if (command := self.commands.get(tool)) is not None:
             return await self._command(command, _strings(args.get("args")), keep)
         raise Refused(f"there is no tool '{tool}' here")

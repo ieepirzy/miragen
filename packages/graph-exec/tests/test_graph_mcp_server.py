@@ -23,6 +23,7 @@ from mcp.client.streamable_http import streamable_http_client
 from test_graph_local_commands import FAMILY, alive, pids
 
 from graph_exec import GraphError, mcp_server
+from graph_exec.local import git
 from graph_exec.local.config import Command, Config, ConfigError
 from graph_exec.local.tools import TOKEN_ENV
 from graph_exec.mcp_server import RECORD, build, main
@@ -360,6 +361,28 @@ def test_it_says_why_there_is_no_search(project, monkeypatch, capsys):
     (project / "rg").chmod(0o755)
     main(["--root", str(project)])
     assert f"without search: {project}/rg is in a folder this server reads" in capsys.readouterr().err
+
+
+def test_it_says_what_git_goes_without(project, monkeypatch, capsys):
+    async def serve(service):
+        return None
+
+    monkeypatch.setattr(mcp_server, "serve_stdio", serve)
+    monkeypatch.setattr(git, "starts", lambda program: "")
+    main(["--root", str(project)])
+    assert "git" not in capsys.readouterr().err
+    monkeypatch.setattr(git, "starts", lambda program: "only Linux has it")
+    main(["--root", str(project)])
+    said = capsys.readouterr().err
+    assert "git runs without Landlock" in said and "README" in said and said.strip().endswith("only Linux has it")
+    (file := project.parent / "graph.toml").write_text(f"roots = [{str(project)!r}]\ngit_needs_landlock = true\n")
+    main(["--config", str(file)])
+    said = capsys.readouterr().err
+    assert "without git: git_needs_landlock is set" in said and "git runs without" not in said
+    monkeypatch.setenv("PATH", str(project))
+    main(["--root", str(project)])
+    said = capsys.readouterr().err
+    assert "without git: git is not installed" in said and "Landlock" not in said
 
 
 def test_a_server_does_not_run_from_a_folder_it_reads(project):

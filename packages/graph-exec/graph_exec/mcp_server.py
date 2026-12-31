@@ -246,8 +246,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         service = build(config)
         if why := _in_reach(service.tools.paths):
             raise ConfigError(why)
-        if service.tools.no_search:
-            print(f"graph-exec-mcp: without search: {service.tools.no_search}", file=sys.stderr)
+        tools = service.tools
+        for what, why in (("without search", tools.no_search), ("without git", tools.no_git),
+                          ("git runs without Landlock, so more can lead it out of the folders (see the README)",
+                           tools.no_wall)):
+            if why:
+                print(f"graph-exec-mcp: {what}: {why}", file=sys.stderr)
         if asked.http:
             serve_http(service, asked.http)
         else:
