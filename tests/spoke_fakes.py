@@ -1,7 +1,7 @@
 """Strict fakes for the spoke's tests: a hub that validates every request
 body and every response it sends against MiraRun's published spoke contract
 (tests/contracts/spoke-api.openapi.json, copied from mirarun
-docs/contracts/spoke-api/openapi.json at d6060588), and enforces the hub's leases, write-once turn results and event
+docs/contracts/spoke-api/openapi.json at 06b05092), and enforces the hub's leases, write-once turn results and event
 cursors; plus a fake agent. tests/test_hub_contract.py runs the same client
 against the real router."""
 

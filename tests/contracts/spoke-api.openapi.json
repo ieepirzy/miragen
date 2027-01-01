@@ -49,6 +49,17 @@
             "title": "Delivery Id",
             "type": "string"
           },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
+          },
           "idempotency_key": {
             "title": "Idempotency Key",
             "type": "string"
@@ -124,6 +135,26 @@
         "title": "ClaimedDeliveryResponse",
         "type": "object"
       },
+      "ClaimedEnvironmentResponse": {
+        "description": "An agent's environment (ADR-066): the document as it was saved, and the\nhash of its canonical form (docs/contracts/edf/v1alpha2.schema.json).",
+        "properties": {
+          "document": {
+            "additionalProperties": true,
+            "title": "Document",
+            "type": "object"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha256",
+          "document"
+        ],
+        "title": "ClaimedEnvironmentResponse",
+        "type": "object"
+      },
       "ClaimedIntentResponse": {
         "properties": {
           "attempt": {
@@ -145,6 +176,17 @@
           "desired_state": {
             "title": "Desired State",
             "type": "string"
+          },
+          "environment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClaimedEnvironmentResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "null: the agent has none. Left out only when a generation stops or deletes an agent whose environment the hub lost: the spoke then leaves what is there as it is"
           },
           "generation": {
             "title": "Generation",
@@ -871,6 +913,10 @@
             "application/json": {
               "schema": {
                 "properties": {
+                  "capabilities": {
+                    "description": "list of strings: what the spoke can do now. A generation that is to run with an environment is handed out only to a claim that lists environment-v1alpha2",
+                    "title": "Capabilities"
+                  },
                   "limit": {
                     "default": 32,
                     "maximum": 32,
@@ -886,7 +932,7 @@
                     "type": "integer"
                   }
                 },
-                "title": "ClaimRequest",
+                "title": "ClaimIntentsRequest",
                 "type": "object"
               }
             }
@@ -1064,6 +1110,10 @@
                     "title": "Attempt",
                     "type": "integer"
                   },
+                  "environment_sha256": {
+                    "description": "string, ^[0-9a-f]{64}$",
+                    "title": "Environment Sha256"
+                  },
                   "exit_code": {
                     "anyOf": [
                       {
@@ -1106,6 +1156,10 @@
                       }
                     ],
                     "title": "K8S Namespace"
+                  },
+                  "network_level": {
+                    "description": "string, ^[a-z][a-z0-9-]{0,15}$",
+                    "title": "Network Level"
                   },
                   "oom_killed": {
                     "anyOf": [
@@ -1238,6 +1292,78 @@
           }
         },
         "summary": "Open Runs",
+        "tags": [
+          "spoke"
+        ]
+      }
+    },
+    "/api/spoke/v1/runs/{run_intent_id}/conversations/{sha256}": {
+      "put": {
+        "description": "The redacted conversation of a run this spoke launched, after the\nevent that announces its hash. Repeating it is safe. 404 when this\nhub keeps none.",
+        "operationId": "store_conversation_api_spoke_v1_runs__run_intent_id__conversations__sha256__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_intent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Run Intent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sha256",
+            "required": true,
+            "schema": {
+              "title": "Sha256",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Store Conversation",
         "tags": [
           "spoke"
         ]

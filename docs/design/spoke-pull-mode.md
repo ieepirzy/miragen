@@ -716,14 +716,17 @@ variables and the level `closed`.
   - That test uses the hub's own run-record and event-page parsers, and its
     turn-record checks, fed by miragen's own `RunStore` and event writer.
   - Last run against feat/workload-deliveries-wiring `42d015d`: 5 passed.
-- **Environments are newer than the published spec.** Until the hub's side is
-  built, these names are this side's proposal. All are optional, and a hub that
-  does not know them ignores them:
+- **Environments are in the published spec.** All of it is optional, and a hub
+  that does not know it ignores it:
   - in the claim of intents: `capabilities: ["environment-v1alpha2"]`, only when a
-    namespace takes environments. The heartbeat has it too, and says
-    `environment: {variables, setup, levels, classes}` for the namespace;
-  - in a claimed intent: `environment`, `null` or `{sha256, document}`;
+    namespace takes environments;
+  - in a claimed intent: `environment`, `null` or `{sha256, document}`. The hub
+    leaves it out only when a generation stops or deletes an agent whose
+    environment it lost: the marks on what is left then stay;
   - in an observation: `environment_sha256` and `network_level`.
+
+  Not in the spec yet: the heartbeat lists the capability too, and says
+  `environment: {variables, setup, levels, classes}` for the namespace.
 - **Settle means dispatched.** A `turn`'s or `answer`'s reply goes to
   `POST deliveries/{id}/result` once the turn has finished. A settle that
   carries one is refused.
