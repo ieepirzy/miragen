@@ -103,6 +103,7 @@ class StrictHub:
         # False: a hub from before the heartbeat route (MiraRun ADR-050), 404.
         self.heartbeat_route = True
         self.heartbeats: list[dict] = []
+        self.broken_environments: list[dict] = []  # see `offer_broken_environment`
         # What happens at the hub while a claim of deliveries waits for one.
         self.while_waiting: Callable[[], None] | None = None
 
@@ -117,6 +118,30 @@ class StrictHub:
             return status
         self.fail.pop(kind)
         return planned
+
+    def offer_broken_environment(self, intent: dict) -> None:
+        """The one way to send what the contract does not allow: an intent whose
+        `environment` breaks it, to show what the spoke does with one. All else
+        in the answer is still checked."""
+        self.broken_environments.append(intent)
+        self.intents.append(intent)
+
+    def _to_check(self, kind: str, payload: Any) -> Any:
+        """The answer without the environments that were offered as broken, each
+        of which has to be: an offer that keeps the contract needs no exception."""
+        if kind != "claim" or "intents" not in payload:
+            return payload
+        intents = []
+        for intent in payload["intents"]:
+            if intent in self.broken_environments:
+                try:
+                    _validate({"$ref": "#/components/schemas/ClaimedIntentResponse"}, intent, "")
+                except ContractViolation:
+                    intent = {k: v for k, v in intent.items() if k != "environment"}
+                else:
+                    raise AssertionError("this environment keeps the contract: offer it as usual")
+            intents.append(intent)
+        return {**payload, "intents": intents}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["authorization"].startswith("Bearer mrsp_")
@@ -142,7 +167,8 @@ class StrictHub:
             return _refuse(422, str(exc)[:300])
         response = self._route(path, parts, kind, body or {})
         payload = json.loads(response.content) if response.content else None
-        validate_response(request.method, full, response.status_code, payload)
+        validate_response(request.method, full, response.status_code,
+                          self._to_check(kind, payload))
         return response
 
     def _route(self, path: str, parts: list[str], kind: str, body: dict) -> httpx.Response:
