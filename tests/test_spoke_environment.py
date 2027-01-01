@@ -27,7 +27,7 @@ from tests import test_spoke_pull_mode
 from tests.spoke_fakes import ContractViolation
 from tests.test_kubernetes_workloads import NS, FakeKubernetes
 from tests.test_spoke_earlier_pod import LEASE, _later, _restart
-from tests.test_spoke_pull_mode import IMAGE, TENANT, World, _config
+from tests.test_spoke_pull_mode import IMAGE, OTHER, TENANT, World, _config
 
 VALUE = "a value nobody else may repeat"
 RUNNING = {"desired_state": "running", "instance_count": 1}
@@ -863,6 +863,121 @@ def test_a_resolve_tells_a_bad_document_from_a_place_that_takes_none():
     assert bad["resolution"] == "invalid" and "code" not in bad["errors"][0]
     off = _resolve(Place(namespaces=OFF), _document())["result"]
     assert off["resolution"] == "invalid" and off["errors"][0]["code"] == "spoke_refused"
+
+
+# -- asked beforehand ---------------------------------------------------------
+
+def _question(place: Place, environment: dict, **changes) -> dict:
+    """As the hub asks: what it would say of a generation that starts."""
+    fields = ("generation", "product", "namespace", "workload_class", "principal",
+              "instance_count", "network_labels")
+    intent = {**place.intent, **RUNNING, "generation": 7, **changes}
+    return {"check": "environment", "intent": {key: intent[key] for key in fields},
+            "environment": environment}
+
+
+def _ask(place: Place, payload: dict) -> dict:
+    delivery = place.deliver(place.intent, "resolve", payload=payload)
+    place.spoke.tick()
+    return place.hub.settled[delivery["delivery_id"]]
+
+
+TEMPLATE = {"image": IMAGE, "service_account_name": "agent-sandbox"}
+KEEPS = {**TEMPLATE, "storage_size": "10Gi"}
+PLACES = {
+    "takes it": _namespaces(),
+    "no environments": OFF,
+    "another class's image": _namespaces(environment={
+        "levels": ["closed"], "classes": ["ephemeral"]}),
+    "not this class": _namespaces(classes=["ephemeral"], environment={
+        "levels": ["closed"], "classes": ["ephemeral"]}),
+}
+# One that names an agent for a class of its own must run that class at all.
+WHERE = [(where, own) for where in PLACES for own in (False, True)
+         if not (own and where == "not this class")]
+
+
+@pytest.mark.parametrize("changes", [
+    {}, {"instance_count": 2}, {"network_labels": {"not.allowed/here": "yes"}},
+    {"principal": "agent.profile.somebody-else"}], ids=["as it is", "two", "label", "other"])
+@pytest.mark.parametrize("document", ["good", "another hash", "setup", "too deep"])
+@pytest.mark.parametrize("where, own_class", WHERE)
+def test_the_answer_beforehand_is_what_a_start_gets(where, document, changes, own_class):
+    """One place is asked and one is given it. Both say the same, word for
+    word, and only a yes is followed by a workload."""
+    offered = {"good": _given(), "another hash": {**_given(), "sha256": "0" * 64},
+               "setup": {"document": REFUSED["setup"], "sha256": "0" * 64},
+               "too deep": {"document": _nested(), "sha256": "0" * 64}}[document]
+
+    def place() -> Place:
+        there = Place()
+        classes = {"persistent": KEEPS, "ephemeral": TEMPLATE}
+        if own_class:
+            classes["builder"] = {**KEEPS, "base": "persistent", "principals": [
+                {"organization": str(TENANT), "principal": there.intent["principal"]}]}
+        there.spoke.config = _config(classes=classes, namespaces=PLACES[where])
+        return there
+
+    asked, given = place(), place()
+    answer = _ask(asked, _question(asked, offered, **changes))["result"]
+    assert (answer["generation"], answer["environment_sha256"]) == (7, offered["sha256"])
+    given.give(7, offered, **changes)
+    report = given.reports(7)[0]
+    refused = report["phase"] == "refused"
+    assert answer["accepted"] is not refused and (given.unit is None) is refused
+    assert answer.get("reason") == (report["reason"] if refused else None)
+    assert asked.written() == [] and asked.hub.reports == []
+
+
+def test_both_answers_word_for_word():
+    yes, no = Place(), Place(namespaces=OFF)
+    same = {"check": "environment", "generation": 7, "environment_sha256": _given()["sha256"]}
+    assert _ask(yes, _question(yes, _given()))["result"] == {**same, "accepted": True}
+    assert _ask(no, _question(no, _given()))["result"] == {
+        **same, "accepted": False,
+        "reason": "environment refused: this namespace runs no agent with an environment"}
+
+
+def test_an_agent_that_runs_is_left_as_it_is_when_the_spoke_is_asked():
+    place = Place()
+    place.give(1, None)
+    place.pod()
+    before, reports = copy.deepcopy(place.unit), len(place.hub.reports)
+    written = len(place.written())
+    assert _ask(place, _question(place, _given()))["result"]["accepted"] is True
+    assert place.unit == before and len(place.hub.reports) == reports
+    assert len(place.written()) == written and place.environments == {}
+
+
+def test_a_question_for_an_organization_that_is_not_served_is_a_no():
+    place = Place()
+    delivery = place.deliver(place.intent, "resolve", payload=_question(place, _given()))
+    delivery["organization_id"] = str(OTHER)
+    place.spoke.tick()
+    answer = place.hub.settled[delivery["delivery_id"]]["result"]
+    assert answer["accepted"] is False and "does not serve" in answer["reason"]
+
+
+@pytest.mark.parametrize("broken", [
+    {"intent": None}, {"intent": {}}, {"environment": None}, {"environment": "x"},
+    {"environment": {"document": {}}}, {"environment": {"sha256": 7, "document": {}}}])
+def test_a_question_that_can_not_be_read_gets_no_answer(broken):
+    place = Place()
+    settled = _ask(place, {**_question(place, _given()), **broken})
+    assert settled["status"] == "rejected" and "result" not in settled
+
+
+def test_the_answer_repeats_no_value(caplog):
+    place = Place()
+    settled = _ask(place, _question(place, {"document": REFUSED["setup"], "sha256": "0" * 64}))
+    assert settled["result"]["accepted"] is False
+    assert VALUE not in json.dumps(settled) and VALUE not in caplog.text
+
+
+def test_the_heartbeat_says_that_it_can_be_asked():
+    place = Place(namespaces=OFF)
+    place.spoke.tick()
+    assert "environment-check" in place.hub.heartbeats[-1]["capabilities"]
 
 
 def test_a_driver_error_about_the_file_names_no_content():

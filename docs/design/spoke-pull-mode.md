@@ -587,8 +587,16 @@ variables and the level `closed`.
   the pod template anew without the marks; the hub then has to give the
   environment again.
 - **A `resolve` of a v1alpha2 document** answers whether this namespace takes it,
-  and with which hash, before anybody gives it to an agent. It does not say
-  whether the agent's class takes one: the heartbeat lists the classes.
+  and with which hash. It does not know which agent it is for.
+- **The check before the giving.** A `resolve` whose payload says `check:
+  environment` asks for one agent: would this spoke start it with this
+  document? The answer comes from the code that starts one, so it covers the
+  namespace, the class (one of the agent's own included), the labels and the
+  document, and a no has the words of a `refused` report. It repeats the
+  generation and the hash of the question. Nothing is kept or changed, and the
+  agent need not run. What only the cluster can say shows at the start. The
+  heartbeat advertises `environment-check`; an older spoke finds no `edf` in
+  such a payload and settles it `rejected`.
 
 ## 5. Credentials
 

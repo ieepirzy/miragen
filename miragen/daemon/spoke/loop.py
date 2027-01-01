@@ -445,7 +445,7 @@ class Spoke:
     _next_heartbeat: float = 0.0
     _heartbeat_supported: bool = True
     # What the heartbeat reports beyond the base contract.
-    capabilities: tuple[str, ...] = ("resolve", "ack-after-pods-gone")
+    capabilities: tuple[str, ...] = ("resolve", "ack-after-pods-gone", "environment-check")
     version: str = field(default_factory=lambda: spoke_version())
     host_name: Callable[[], str] = socket.gethostname
     started_at: datetime | None = None
@@ -931,16 +931,34 @@ class Spoke:
             labels[key] = value
         return labels
 
+    def _start_refused(self, intent: ClaimedIntent) -> str | None:
+        """Why this spoke's own configuration does not let the intent run, its
+        environment apart. Asked at a start, and when the hub wants to know
+        beforehand (`_check_start`): a new reason belongs here."""
+        reason = self.config.allows(intent.namespace, intent.workload_class,
+                                    intent.organization_id, intent.principal)
+        if reason is not None:
+            return reason
+        if intent.workload_class == "persistent" and intent.instance_count > 1:
+            return "a persistent workload runs at most one instance"
+        labels = self._labels(intent, running=True)
+        return labels if isinstance(labels, str) else None
+
     def _environment(self, intent: ClaimedIntent,
                      found: Found) -> tuple[WorkloadEnvironment | None, str | None]:
         """The environment this generation's pod gets, None for none, and why
-        it can't be given what the hub says. Checked here, under this spoke's
-        own configuration, whatever the hub checked."""
+        it can't be given what the hub says."""
         if not intent.says_environment:
             # From a hub that does not know environments. Its silence takes
             # none away.
             return None, ("the hub did not say which environment"
                           if found.environment is not None else None)
+        return self._offered_environment(intent)
+
+    def _offered_environment(
+            self, intent: ClaimedIntent) -> tuple[WorkloadEnvironment | None, str | None]:
+        """What the hub names, checked here, under this spoke's own
+        configuration, whatever the hub checked. Asked beforehand too."""
         if intent.environment is None:
             return None, None
         reason = self.config.no_environments(intent.namespace, intent.workload_class,
@@ -1142,8 +1160,7 @@ class Spoke:
     def handle_intent(self, intent: ClaimedIntent) -> None:
         running = intent.desired_state == "running" and intent.instance_count > 0
         if running:
-            reason = self.config.allows(intent.namespace, intent.workload_class,
-                                        intent.organization_id, intent.principal)
+            reason = self._start_refused(intent)
         else:
             reason = self.config.allows_ending(intent.namespace, intent.workload_class)
         key, name = _key(intent), workload_name(intent.intent_id)
@@ -1167,9 +1184,6 @@ class Spoke:
             reason = self._not_theirs(intent, found, starts=running)
         if reason is not None:
             self._refuse(intent, reason)
-            return
-        if intent.workload_class == "persistent" and intent.instance_count > 1:
-            self._refuse(intent, "a persistent workload runs at most one instance")
             return
         # Without a template it is only stopped, as it is.
         template = self.config.template_for(
@@ -1633,6 +1647,9 @@ class Spoke:
         resolver. Settled `accepted` with the outcome either way; `rejected`
         only when the delivery itself is unusable."""
         payload = delivery.payload
+        if payload.get("check") == "environment":
+            self._check_start(delivery)
+            return
         tracked = self.workloads.get(_key(delivery))
         # The tracked workload's namespace when there is one; otherwise the
         # one the hub names, only if this spoke serves it for that tenant.
@@ -1667,6 +1684,32 @@ class Spoke:
             return
         self._settle(delivery, "accepted", f"resolved {result['resolved']['sha256'][:12]}",
                      result)
+
+    def _check_start(self, delivery: ClaimedDelivery) -> None:
+        """Whether this spoke would start the agent with an environment the
+        hub has not given it yet (MiraRun ADR-066 Decision 2): what a start is
+        refused for, by the same code, as far as this spoke's configuration
+        says. Nothing is kept or changed. The answer repeats the generation
+        and the hash, so that it can't be taken for another question's."""
+        asked, offered = delivery.payload.get("intent"), delivery.payload.get("environment")
+        try:
+            if not isinstance(offered["sha256"], str):
+                raise TypeError("sha256")
+            intent = ClaimedIntent.from_json({
+                "profile_name": "", "profile_sha256": "", "profile_yaml": "", **asked,
+                "organization_id": str(delivery.organization_id),
+                "intent_id": str(delivery.intent_id), "attempt": delivery.attempt,
+                "desired_state": "running", "environment": offered})
+        except (KeyError, TypeError, ValueError, AttributeError):
+            self._settle(delivery, "rejected", "the question about an environment can't be read")
+            return
+        reason = self._start_refused(intent) or self._offered_environment(intent)[1]
+        answer = {"check": "environment", "generation": intent.generation,
+                  "environment_sha256": offered["sha256"], "accepted": reason is None}
+        if reason is not None:
+            answer["reason"] = reason[:1024]
+        self._settle(delivery, "accepted", "it would start" if reason is None
+                     else f"it would not start: {reason}"[:1024], answer)
 
     def _check_environment(self, delivery: ClaimedDelivery, tracked: TrackedWorkload) -> str | None:
         """A launch's `environment` (ADR-050 D4): re-resolve its EDF under the

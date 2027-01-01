@@ -222,7 +222,12 @@ class StrictHub:
             # Settled means dispatched: only an accepted launch carries a
             # result, and a resolve its outcome (MiraRun ADR-050 D4).
             return _refuse(422, "only an accepted launch or resolve carries a result")
-        if claimed["kind"] == "resolve" and status == "accepted" and not (
+        if claimed["payload"].get("check") == "environment" and status == "accepted":
+            if not (result and result.get("check") == "environment"
+                    and isinstance(result.get("accepted"), bool)
+                    and ("reason" in result) is not result["accepted"]):
+                return _refuse(422, "not an answer to the question")
+        elif claimed["kind"] == "resolve" and status == "accepted" and not (
                 result and result.get("resolution") in ("resolved", "invalid")):
             return _refuse(422, "an accepted resolve needs its result.resolution")
         if len(json.dumps(result, separators=(",", ":"))) > MAX_SETTLE_RESULT_BYTES:
