@@ -1241,6 +1241,18 @@
               ],
               "default": null
             },
+            "cancel_requested_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "change_categories": {
               "anyOf": [
                 {
@@ -1933,6 +1945,18 @@
               "anyOf": [
                 {
                   "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "cancel_requested_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
                 },
                 {
                   "type": "null"
@@ -3121,6 +3145,18 @@
               ],
               "default": null
             },
+            "cancel_requested_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "change_categories": {
               "anyOf": [
                 {
@@ -3380,7 +3416,7 @@
     "repository": "ieepirzy/mirarun"
   },
   "vendored_from": {
-    "commit": "b0095c8bd05cabc4a149d7afe42af62a352c4623",
+    "commit": "84d0f65b303733d9ce3f792556cb1ba2e0597b1c",
     "path": "docs/contracts/miragen-api/consumer-contract.json",
     "repository": "ieepirzy/mirarun"
   }
