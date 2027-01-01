@@ -24,6 +24,7 @@ from miragen.daemon.spoke.loop import workload_name
 from miragen.daemon.spoke.resolve import EdfRefused, check_environment, source_sha256
 from miragen.edf_v1alpha2 import environment_sha256, validate_environment
 from tests import test_spoke_pull_mode
+from tests.spoke_fakes import ContractViolation
 from tests.test_kubernetes_workloads import NS, FakeKubernetes
 from tests.test_spoke_earlier_pod import LEASE, _later, _restart
 from tests.test_spoke_pull_mode import IMAGE, TENANT, World, _config
@@ -112,11 +113,15 @@ class Place(World):
         self.name = workload_name(UUID(self.intent["intent_id"]))
         self.kind = "jobs" if workload_class == "ephemeral" else "statefulsets"
 
-    def give(self, generation: int, environment, desired: dict = RUNNING, **changes) -> None:
+    def give(self, generation: int, environment, desired: dict = RUNNING, *,
+             breaks_contract: bool = False, **changes) -> None:
         offered = {**self.intent, "generation": generation, **desired, **changes}
         if environment is not SAYS_NOTHING:
             offered["environment"] = environment
-        self.hub.intents.append(offered)
+        if breaks_contract:
+            self.hub.offer_broken_environment(offered)
+        else:
+            self.hub.intents.append(offered)
         self.spoke.tick()
 
     def pod(self, uid: str = "pod-uid-1") -> dict:
@@ -286,6 +291,8 @@ REFUSED = {
     "no object": [VALUE],
     "nothing": None,
 }
+# A hub that keeps the contract sends neither.
+NOT_A_DOCUMENT = ("no object", "nothing")
 
 
 @pytest.mark.parametrize("why", list(REFUSED))
@@ -298,7 +305,8 @@ def test_a_document_that_cannot_be_given_whole_changes_nothing(workload_class, w
     place.pod()
     before = copy.deepcopy(place.k8s.objects)
     writes = len(place.written())
-    place.give(2, {"document": REFUSED[why], "sha256": good["sha256"]})
+    place.give(2, {"document": REFUSED[why], "sha256": good["sha256"]},
+               breaks_contract=why in NOT_A_DOCUMENT)
     (report,) = place.reports(2)
     assert report["phase"] == "refused" and report["reason"].startswith("environment refused: ")
     assert place.k8s.objects == before and len(place.written()) == writes
@@ -306,14 +314,25 @@ def test_a_document_that_cannot_be_given_whole_changes_nothing(workload_class, w
         assert VALUE not in text and "ghp_" not in text
 
 
-@pytest.mark.parametrize("offered", [
-    {"document": _document(), "sha256": "0" * 64}, {"document": _document()},
-    {"sha256": "0" * 64}, "environment", [], {}])
-def test_a_document_that_is_not_the_one_named_is_refused(offered):
+@pytest.mark.parametrize(("offered", "breaks_contract"), [
+    ({"document": _document(), "sha256": "0" * 64}, False), ({"document": _document()}, True),
+    ({"sha256": "0" * 64}, True), ("environment", True), ([], True), ({}, True)])
+def test_a_document_that_is_not_the_one_named_is_refused(offered, breaks_contract):
     place = Place()
-    place.give(1, offered)
+    place.give(1, offered, breaks_contract=breaks_contract)
     assert [body["phase"] for body in place.reports(1)] == ["refused"]
     assert place.written() == []
+
+
+def test_the_fake_hub_lets_only_a_broken_environment_through():
+    """So that no other answer of it goes unchecked."""
+    broken = {"document": None, "sha256": "0" * 64}
+    with pytest.raises(ContractViolation):
+        Place().give(1, broken)
+    with pytest.raises(ContractViolation):
+        Place().give(1, broken, breaks_contract=True, instance_count="one")
+    with pytest.raises(AssertionError, match="keeps the contract"):
+        Place().give(1, _given(), breaks_contract=True)
 
 
 def test_a_document_is_measured_before_anything_else_reads_it():
@@ -396,17 +415,20 @@ def test_without_the_key_nothing_starts_with_one_and_everything_ends(workload_cl
     assert place.k8s.objects["configmaps"] == {}
 
 
-@pytest.mark.parametrize("document", [None, REFUSED["setup"], [VALUE]])
-def test_a_stop_and_a_delete_never_look_at_the_document(document):
+@pytest.mark.parametrize(("document", "breaks_contract"), [
+    (None, True), (REFUSED["setup"], False), ([VALUE], True)])
+def test_a_stop_and_a_delete_never_look_at_the_document(document, breaks_contract):
     place = Place()
     place.give(1, _given())
     place.pod()
-    place.give(2, {"document": document, "sha256": "0" * 64}, STOPPED)
+    place.give(2, {"document": document, "sha256": "0" * 64}, STOPPED,
+               breaks_contract=breaks_contract)
     assert place.unit["spec"]["replicas"] == 0
     place.k8s.objects["pods"].clear()
     place.spoke.tick()
     assert place.reports(2)[-1]["phase"] == "stopped"
-    place.give(3, {"document": document, "sha256": "0" * 64}, DELETED)
+    place.give(3, {"document": document, "sha256": "0" * 64}, DELETED,
+               breaks_contract=breaks_contract)
     place.spoke.tick()
     assert place.reports(3)[-1]["phase"] == "deleted" and place.environments == {}
 
@@ -441,10 +463,12 @@ def test_the_hub_cannot_be_let_set_the_level():
         _config(network_label_keys=[NETWORK_LEVEL_LABEL])
 
 
-@pytest.mark.parametrize("environment", [{"document": None, "sha256": "0" * 64}, _given()])
-def test_a_first_generation_that_is_a_stop_is_stopped_whatever_the_document(environment):
+@pytest.mark.parametrize(("environment", "breaks_contract"), [
+    ({"document": None, "sha256": "0" * 64}, True), (_given(), False)])
+def test_a_first_generation_that_is_a_stop_is_stopped_whatever_the_document(
+        environment, breaks_contract):
     place = Place(namespaces=OFF)
-    place.give(1, environment, STOPPED)
+    place.give(1, environment, STOPPED, breaks_contract=breaks_contract)
     assert place.unit["spec"]["replicas"] == 0 and place.environments == {}
     assert place.reports(1)[-1]["phase"] == "stopped"
 

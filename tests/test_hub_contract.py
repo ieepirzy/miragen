@@ -73,7 +73,8 @@ class StubService:
             raise wd.SpokeCredentialInvalid("no")
         return self.spoke
 
-    def claim_intents(self, spoke, *, limit):
+    def claim_intents(self, spoke, *, limit, capabilities=frozenset()):
+        self.claimed_with = capabilities
         out, self.intents = self.intents[:limit], self.intents[limit:]
         return out
 
@@ -180,6 +181,33 @@ def test_intent_claim_ack_and_report_round_trip(world):
     kinds = [kind for kind, _ in service.calls]
     assert kinds == ["ack", "report"]
     assert service.calls[1][1]["phase"] == "running"
+
+
+def test_an_environment_round_trip(world):
+    # MiraRun ADR-066: the claim says what the spoke can do, the claimed intent
+    # carries the environment (null for none), and the report what the pod has.
+    from dataclasses import replace
+
+    environments = pytest.importorskip("mirarun.domain.agent_environments")
+    service, hub = world
+    for _ in range(3):
+        service.offer_intent()
+    document = {"apiVersion": "mirarun.io/v1alpha2"}
+    service.intents[1] = replace(service.intents[1], environment=environments.AgentEnvironment(
+        environments.NOT_APPLIED, True, uuid4(), "d" * 64, "closed", document))
+    service.intents[2] = replace(service.intents[2], says_environment=False)
+
+    none, given, lost = hub.claim_intents(8, capabilities=["environment-v1alpha2"])
+
+    assert service.claimed_with == {environments.ENVIRONMENT_CAPABILITY}
+    assert (none.says_environment, none.environment) == (True, None)
+    assert given.environment == {"sha256": "d" * 64, "document": document}
+    assert (lost.says_environment, lost.environment) == (False, None)
+    hub.report(given.organization_id, given.intent_id, Observation(
+        generation=1, attempt=1, phase="running", pod_uid="u-1",
+        environment_sha256="d" * 64, network_level="closed"))
+    reported = service.calls[-1][1]
+    assert (reported["environment_sha256"], reported["network_level"]) == ("d" * 64, "closed")
 
 
 def test_a_launch_claim_settle_and_event_push_round_trip(world, tmp_path):
