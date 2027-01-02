@@ -256,14 +256,14 @@ async def test_engineer_options_open_the_tool_set_and_load_settings(env, monkeyp
     o = FakeClient.instances[0].options
     view = snap.render(h, o, tmp_path)
     argv = view["argv"]
-    assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
-    assert argv[argv.index("--tools") + 1] == "default"
+    assert "--permission-mode=bypassPermissions" in argv
+    assert "--tools=default" in argv
     # User settings only: a worktree's .claude/settings.json is never loaded.
     assert "--setting-sources=user" in argv
     assert json.loads(argv[argv.index("--settings") + 1]) == {
         "disableAllHooks": False, "permissions": {"deny": ["WebFetch", "WebSearch"]}}
     assert "--strict-mcp-config" not in argv
-    assert "--append-system-prompt" in argv and "You are Mira." in argv
+    assert "--append-system-prompt=You are Mira." in argv
     assert json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["gw"]["headers"] == {
         "Authorization": "Bearer ${MIRAGEN_GATEWAY_TOKEN}"}
     assert o.can_use_tool is None and o.skills == "all"

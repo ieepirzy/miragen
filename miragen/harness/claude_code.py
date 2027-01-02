@@ -407,8 +407,7 @@ class ClaudeCodeHarness(MiraRunEnv):
         real = self.settings.cli_path or bundled_cli() or shutil.which("claude")
         if self.skills and not self.engineer and (bundled_cli() is None or real != bundled_cli()):
             # The locked posture's skill safety leans on the bundled CLI
-            # honouring disableSkillShellExecution (2.1.316 with the pinned
-            # claude-agent-sdk); a custom CLI (CLAUDE_BIN, PATH) is unverified.
+            # honouring disableSkillShellExecution; a custom CLI (CLAUDE_BIN, PATH) is unverified.
             raise ClaudeCodeHarnessError(
                 "spec.skills on the locked posture runs only on the CLI bundled with "
                 "claude-agent-sdk; unset CLAUDE_BIN (a custom CLI is refused)")
@@ -951,8 +950,8 @@ class ClaudeCodeHarness(MiraRunEnv):
             hooks={"PreCompact": [HookMatcher(hooks=[pre_compact])]},
             stderr=stderr.append,
             # Defence in depth: the pinned skills are already refused if they
-            # hold shell syntax; the CLI also never runs any (bundled CLI
-            # 2.1.316, claude-agent-sdk==0.2.176 pinned in pyproject).
+            # hold shell syntax; the CLI also never runs any (the one bundled
+            # with the claude-agent-sdk that pyproject pins).
             settings=self._gateway_settings({"disableSkillShellExecution": True}),
         )
 
