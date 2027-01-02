@@ -75,6 +75,7 @@ from pathlib import Path
 from typing import Any
 
 from miragen.claude_effort import profile_effort
+from miragen.harness import preflight
 from miragen.harness.base import (
     HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, cuttable,
     parse_harness_model, turn_timed_out, usage_so_far,
@@ -84,6 +85,7 @@ from miragen.harness.engineer import (
     remove_workdir, workspace_cwd, write_git_files,
 )
 from miragen.harness.gateway import ToolGateway, _capability_entries
+from miragen.harness.preflight import Check
 from miragen.harness.procs import (
     ADOPT_ORPHANS, Proc, end_process, ended, spawned, uncancelled, watching,
 )
@@ -274,6 +276,30 @@ class _Agent:
 def _cli(client: Any) -> Proc | None:
     """The CLI's process (the SDK keeps it private)."""
     return spawned(getattr(getattr(client, "_transport", None), "_process", None))
+
+
+def _not_passed(checks: list[Check]) -> list[Check]:
+    return [c for c in checks if c.required and c.result != "passed"]
+
+
+# What Claude Code says of an MCP server, for one that the gateway doesn't serve.
+_PLUGIN_SERVER: dict[str, tuple[preflight.Result, str | None]] = {
+    "connected": ("passed", None), "failed": ("failed", "not_connected"),
+    "needs-auth": ("failed", "needs_auth"), "pending": ("unknown", "pending"),
+    "disabled": ("skipped", "disabled")}
+
+
+def _plugin_servers(status: dict[str, Any]) -> list[Check]:
+    """The servers that plugins brought, from the last status: recorded as they
+    are then, never waited for, and never a reason to stop a turn."""
+    checks = []
+    for server in status.get("mcpServers") or []:
+        if server.get("name") != GATEWAY_SERVER:
+            result, reason = _PLUGIN_SERVER.get(
+                str(server.get("status")), ("unknown", "status_unreadable"))
+            checks.append(Check("plugin_server", result, reason,
+                                server=str(server.get("name")), required=False))
+    return checks
 
 
 def _run_token_digest(token: str | None) -> str | None:
@@ -544,7 +570,7 @@ class ClaudeCodeHarness(MiraRunEnv):
             "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",
             # Always ask the gateway for its tools. With a list cached by an
             # earlier process, Claude Code doesn't connect until the first
-            # call and reports "pending" meanwhile (_require_tools).
+            # call and reports "pending" meanwhile (_preflight).
             "MCP_DISCOVERY_CACHE": "0",
         }
         if self.tool_timeout_s:
@@ -749,75 +775,109 @@ class ClaudeCodeHarness(MiraRunEnv):
         if run_id is not None and self.on_run_event is not None:
             self.on_run_event(run_id, {"type": "tools.listed", **noted})
 
-    async def _require_tools(self, agent: _Agent, run_id: str | None) -> None:
-        """Fail the turn, before anything is sent to the model, unless Claude
-        Code is connected to the gateway and got tools from it. Without this
-        it answers without tools and reports success. A profile with no tools
-        is not checked.
+    def _note_preflight(self, run_id: str | None, checks: list[Check], took_s: float,
+                        *, started: bool) -> None:
+        """Record what the preflight found, in the log and the run's events."""
+        noted = preflight.event(checks, took_s, started=started)
+        logger.info("claude-code harness: preflight %s", json.dumps({"run_id": run_id, **noted}))
+        if run_id is not None and self.on_run_event is not None:
+            self.on_run_event(run_id, noted)
+
+    async def _preflight(self, agent: _Agent, run_id: str | None) -> None:
+        """Fail the turn, before anything is sent to the model, unless every
+        required server lists its tools with this turn's credential and Claude
+        Code is connected to the gateway and has the list. Without this it
+        answers without the tools and reports success. No tool is called, so
+        this does not say that a call will succeed.
 
         The caller has opened the gateway turn (before the process started, if
         it is new): the gateway lists an upstream with the turn's own
-        credential. If the list is empty, the gateway asks the upstreams that
-        failed once more, and Claude Code fetches the list again.
+        credential. Claude Code comes first: what its new process has just
+        made the gateway ask isn't asked twice.
 
-        A process keeps the list that it fetched when it started. If a server
-        was missing from it and is back, a later turn makes it fetch another.
-        A process that is still at it when the turn is stopped isn't used again:
-        it would get its list after the turn, so without the turn's credential.
+        A process keeps the list that it fetched when it started. If that isn't
+        the list that was checked, it fetches another. A process that
+        is still at it when the turn is stopped isn't used again: it would get
+        its list after the turn, so without the turn's credential.
 
         "failed" is waited on like "pending": Claude Code retries a refused
         connection or a 5xx for about 6 s and can still connect (seen on CLI
         2.1.316)."""
-        if not self.gateway.needs_tools:
-            return
-        seen, empty, began = "no status", False, time.monotonic()
+        began, needed = time.monotonic(), self.gateway.needs_tools
+        result, reason = ("unknown", "not_checked") if needed else ("skipped", "none_required")
+        problem: str | None = None  # of Claude Code and the gateway
+        cause: Exception | None = None
+        seen, status, server = "no status", {}, {}
+        connected = fetched_again = asked_again = False
         try:
             async with asyncio.timeout(TOOL_SERVER_WAIT_S):
-                if agent.has_tools and await self.gateway.lists_more(agent.instance):
-                    agent.has_tools = False
-                    await agent.client.reconnect_mcp_server(GATEWAY_SERVER)
-                while True:
-                    status = await agent.client.get_mcp_status()
-                    server = next((s for s in (status or {}).get("mcpServers") or []
+                if not needed:
+                    await self.gateway.check_servers(agent.instance)
+                while needed:
+                    status = await agent.client.get_mcp_status() or {}
+                    server = next((s for s in status.get("mcpServers") or []
                                    if s.get("name") == GATEWAY_SERVER), {})
-                    if server.get("status") == "connected":
-                        # Only an empty list counts: the field is optional.
-                        if server.get("tools") != []:
-                            agent.has_tools = True
-                            self._note_tools(run_id, server.get("tools"),
-                                             time.monotonic() - began)
-                            return
-                        if empty:
-                            break
-                        empty = True
-                        if not await self.gateway.list_again(agent.instance):
-                            break
-                        await agent.client.reconnect_mcp_server(GATEWAY_SERVER)
+                    connected = server.get("status") == "connected"
+                    if not connected:
+                        seen = str(server.get("status") or "not configured")
+                        if server.get("error"):
+                            seen += f": {str(server['error'])[:300]}"
+                        await asyncio.sleep(TOOL_SERVER_POLL_S)
                         continue
-                    seen = str(server.get("status") or "not configured")
-                    if server.get("error"):
-                        seen += f": {str(server['error'])[:300]}"
-                    await asyncio.sleep(TOOL_SERVER_POLL_S)
+                    await self.gateway.check_servers(agent.instance)
+                    found = _not_passed(self.gateway.server_checks(agent.instance))
+                    if found and not asked_again and not preflight.failed(found):
+                        asked_again = True  # unknown: its answer was lost
+                        continue
+                    if found:
+                        break
+                    # The gateway knows what this process fetched, so it doesn't
+                    # matter that `tools` is optional. An empty one does count.
+                    if server.get("tools") != [] and not self.gateway.lacks(agent.instance):
+                        agent.has_tools = True
+                        result, reason = "passed", None
+                        break
+                    if fetched_again:
+                        result, reason = "failed", "no_tools"
+                        problem = (f"the tool server '{GATEWAY_SERVER}' is connected but lists "
+                                   "no tools, or others than its servers have now")
+                        break
+                    fetched_again, agent.has_tools = True, False
+                    await agent.client.reconnect_mcp_server(GATEWAY_SERVER)
         except asyncio.CancelledError:
             agent.dead = agent.dead or not agent.has_tools
             raise
         except TimeoutError:
+            result, reason = "failed", "timeout" if connected else "not_connected"
+            problem = (f"the agent's tools could not be checked within {TOOL_SERVER_WAIT_S:.0f}s"
+                       if connected else
+                       f"the tool server '{GATEWAY_SERVER}' was not connected after "
+                       f"{TOOL_SERVER_WAIT_S:.0f}s ({seen})")
             agent.dead = True  # the next turn starts, and connects, a new process
-            if not empty:
-                raise ClaudeCodeHarnessError(
-                    f"the tool server '{GATEWAY_SERVER}' was not connected after "
-                    f"{TOOL_SERVER_WAIT_S:.0f}s ({seen}); no turn was started") from None
         except Exception as exc:
+            result, reason, cause = "failed", "status_unreadable", exc
+            problem = (f"could not read the tool server's status: {exc}; stderr: "
+                       f"{' | '.join(list(agent.stderr)[-5:])}")
             agent.dead = True
-            raise ClaudeCodeHarnessError(
-                f"could not read the tool server's status: {exc}; stderr: "
-                f"{' | '.join(list(agent.stderr)[-5:])}; no turn was started") from exc
-        agent.dead = True
-        silent = self.gateway.upstreams_without_tools(agent.instance)
-        raise ClaudeCodeHarnessError(
-            f"the tool server '{GATEWAY_SERVER}' is connected but lists no tools"
-            + (f" (none from: {', '.join(silent)})" if silent else "")
-            + "; no turn was started")
+        took_s = time.monotonic() - began
+        checks = [Check("agent_tools", result, reason, required=needed),
+                  *self.gateway.server_checks(agent.instance), *_plugin_servers(status)]
+        # What nobody could find out stops the turn like a failure. After another
+        # problem it only means that the servers weren't asked.
+        without = [c for c in _not_passed(checks) if c.check == "tool_server"
+                   and (c.result == "failed" or problem is None)]
+        started = problem is None and not without
+        self._note_preflight(run_id, checks, took_s, started=started)
+        if started:
+            if needed:
+                self._note_tools(run_id, server.get("tools"), took_s)
+            return
+        # One that has its tools is fine: only a server behind the gateway is not.
+        agent.dead = agent.dead or not agent.has_tools
+        if without:
+            named = f"the agent doesn't have all its tools: {', '.join(c.words() for c in without)}"
+            problem = f"{problem}; {named}" if problem else named
+        raise preflight.not_started(ClaudeCodeHarnessError, problem or "") from cause
 
     def _clear_run_tokens(self) -> None:
         """Remove run tokens a killed process left mid-turn. The harness is
@@ -1127,6 +1187,7 @@ class ClaudeCodeHarness(MiraRunEnv):
         client = self._client_factory(self._options(
             instance, cwd, resume=known, new_id=None if known else session_id, stderr=stderr,
             ephemeral=ephemeral))
+        self.gateway.forget_given(instance)
         try:
             await self._connect(client, instance)
         except BaseException as exc:
@@ -1380,7 +1441,7 @@ class ClaudeCodeHarness(MiraRunEnv):
                     await self._sync_mcp_run_token(agent, token)
                 with gateway_turn:
                     open_turn()
-                    await self._require_tools(agent, turn.run_id)
+                    await self._preflight(agent, turn.run_id)
                     try:
                         async with asyncio.timeout(self.settings.turn_timeout_s):
                             await agent.client.query(self._compose(turn))

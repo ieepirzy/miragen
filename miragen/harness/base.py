@@ -111,6 +111,8 @@ class HarnessResult:
 EXIT_ERROR = "error"
 EXIT_TIMEOUT = "timeout"
 EXIT_USAGE_LIMIT = "usage_limit"
+# Nothing was sent to the model (miragen/harness/preflight.py).
+EXIT_PREFLIGHT = "preflight_failed"
 
 
 def turn_timed_out(error: type[Exception], limit_s: float) -> Exception:

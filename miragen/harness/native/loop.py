@@ -58,12 +58,13 @@ class Turn:
                  gateway: ToolGateway, served: TurnLog, limits: Limits, instance: str,
                  timer: TurnTimer, effort: str | None = None,
                  on_answer: Callable[[], None] = lambda: None,
-                 on_tools: Callable[[list[str], list[str]], None] = lambda names, silent: None):
+                 on_tools: Callable[[list[str], list[str]], None] = lambda names, silent: None,
+                 on_checked: Callable[[bool, float], None] = lambda started, took_s: None):
         self.profile, self.parts, self.system, self.log = profile, parts, system, log
         self.gateway, self.served, self.limits = gateway, served, limits
         self.instance, self.model, self.timer = instance, parts.facts.model, timer
         self.effort, self.on_answer = effort or parts.effort, on_answer
-        self.on_tools = on_tools
+        self.on_tools, self.on_checked = on_tools, on_checked
         self.states = States(log, (served.secret_env or {}).values())
         self.hooks = Hooks(parts.hooks, self.states)
         self.clock = Clock(limits, served.approval_waits, profile.approval_timeout_s)
@@ -139,7 +140,13 @@ class Turn:
                     mirarun: dict[str, str] | None) -> None:
         self._check_limits()
         await self.catch_up()
-        tools, silent = await calls.list_tools(self.gateway, self.instance)
+        began = time.monotonic()
+        try:
+            tools, silent = await calls.list_tools(self.gateway, self.instance)
+        except Stopped:
+            self.on_checked(False, time.monotonic() - began)
+            raise
+        self.on_checked(True, time.monotonic() - began)
         self.on_tools([t["name"] for t in tools], silent)
         setup = {"system": self.system, "plugins": self.parts.described(), "tools": tools}
         if any((self.log.setup or {}).get(key) != value for key, value in setup.items()):

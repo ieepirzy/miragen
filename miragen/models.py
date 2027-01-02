@@ -662,7 +662,8 @@ class RunRecord(BaseModel):
     # on the agent-run record, not any job record — resume re-opens the thread
     # bound to this run. exit_reason qualifies non-succeeded terminal states
     # (e.g. 'budget', 'crash', 'abandoned'); a failed model-tier run has
-    # 'usage_limit', 'timeout' or, for anything else, 'error'.
+    # 'usage_limit', 'timeout', 'preflight_failed' (nothing was sent to the
+    # model) or, for anything else, 'error'.
     thread_id: Optional[str] = None
     workspace: Optional[str] = None
     exit_reason: Optional[str] = None
