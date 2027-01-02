@@ -98,9 +98,9 @@ codex = [
 claude-code = [
     # Pinned: the locked posture's options are snapshotted byte for byte
     # (tests/test_claude_code_engineer.py), and the SDK also pins the bundled
-    # CLI (2.1.316). Bump deliberately: diff the release, then regenerate the
+    # CLI (2.1.358). Bump deliberately: diff the release, then regenerate the
     # golden only if the change leaves the posture's meaning intact.
-    "claude-agent-sdk==0.2.176",
+    "claude-agent-sdk==0.2.205",
 ]
 # Grok Build client (MIT, in-repo). Install from monorepo path; also baked into
 # the published Docker image. Optional if you only use other backends.
