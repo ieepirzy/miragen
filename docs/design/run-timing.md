@@ -1,7 +1,8 @@
 # Run timing: comparable measurements across harnesses
 
-**Status:** implemented for pydantic-ai and Grok Build (issue #270). The other
-harnesses report wall time and leave the rest unknown.
+**Status:** implemented for pydantic-ai and Grok Build (issue #270). Claude Code
+reports a turn's elapsed time and effort. Codex reports wall time. What a
+harness does not report is left unknown.
 
 `RunRecord.timing` (`RunTiming`, `miragen/models.py`) says how a run's time was
 spent, in terms that mean the same under every harness. `GET /runs/{id}` serves
@@ -50,7 +51,9 @@ All integers, in milliseconds unless noted; all nullable.
 A `TurnTiming` has the metrics down to `partial`, for that turn, and
 `turn_id`, `started_at` (UTC), `turn_ms` (elapsed), `clock_id`,
 `clock_start_ms`, `harness`, `harness_revision`, `model` (as reported) and
-`effort`.
+`effort`. For Claude Code, `effort` is the level it was started with
+(`MIRAGEN_CLAUDE_EFFORT` or the profile's `Thinking`), and null when neither
+names one: Claude Code's own default is not reported.
 
 A measured request runs from sending it to the end of the response. Network
 time, provider queueing and the provider client's own retries are inside; for a
