@@ -278,6 +278,10 @@ def _cli(client: Any) -> Proc | None:
     return spawned(getattr(getattr(client, "_transport", None), "_process", None))
 
 
+def _not_passed(checks: list[Check]) -> list[Check]:
+    return [c for c in checks if c.required and c.result != "passed"]
+
+
 # What Claude Code says of an MCP server, for one that the gateway doesn't serve.
 _PLUGIN_SERVER: dict[str, tuple[preflight.Result, str | None]] = {
     "connected": ("passed", None), "failed": ("failed", "not_connected"),
@@ -791,8 +795,8 @@ class ClaudeCodeHarness(MiraRunEnv):
         credential. Claude Code comes first: what its new process has just
         made the gateway ask isn't asked twice.
 
-        A process keeps the list that it fetched when it started. If a server
-        was missing from it and answers now, it fetches another. A process that
+        A process keeps the list that it fetched when it started. If that isn't
+        the list that was checked, it fetches another. A process that
         is still at it when the turn is stopped isn't used again: it would get
         its list after the turn, so without the turn's credential.
 
@@ -804,7 +808,7 @@ class ClaudeCodeHarness(MiraRunEnv):
         problem: str | None = None  # of Claude Code and the gateway
         cause: Exception | None = None
         seen, status, server = "no status", {}, {}
-        connected = fetched_again = False
+        connected = fetched_again = asked_again = False
         try:
             async with asyncio.timeout(TOOL_SERVER_WAIT_S):
                 if not needed:
@@ -821,18 +825,22 @@ class ClaudeCodeHarness(MiraRunEnv):
                         await asyncio.sleep(TOOL_SERVER_POLL_S)
                         continue
                     await self.gateway.check_servers(agent.instance)
-                    if preflight.failed(self.gateway.server_checks(agent.instance)):
+                    found = _not_passed(self.gateway.server_checks(agent.instance))
+                    if found and not asked_again and not preflight.failed(found):
+                        asked_again = True  # unknown: its answer was lost
+                        continue
+                    if found:
                         break
-                    # Only an empty list counts: the field is optional.
+                    # The gateway knows what this process fetched, so it doesn't
+                    # matter that `tools` is optional. An empty one does count.
                     if server.get("tools") != [] and not self.gateway.lacks(agent.instance):
                         agent.has_tools = True
-                        if server.get("tools") is not None:
-                            result, reason = "passed", None
+                        result, reason = "passed", None
                         break
                     if fetched_again:
                         result, reason = "failed", "no_tools"
                         problem = (f"the tool server '{GATEWAY_SERVER}' is connected but lists "
-                                   "no tools, or not those of every server")
+                                   "no tools, or others than its servers have now")
                         break
                     fetched_again, agent.has_tools = True, False
                     await agent.client.reconnect_mcp_server(GATEWAY_SERVER)
@@ -854,7 +862,10 @@ class ClaudeCodeHarness(MiraRunEnv):
         took_s = time.monotonic() - began
         checks = [Check("agent_tools", result, reason, required=needed),
                   *self.gateway.server_checks(agent.instance), *_plugin_servers(status)]
-        without = [c for c in preflight.failed(checks) if c.check == "tool_server"]
+        # What nobody could find out stops the turn like a failure. After another
+        # problem it only means that the servers weren't asked.
+        without = [c for c in _not_passed(checks) if c.check == "tool_server"
+                   and (c.result == "failed" or problem is None)]
         started = problem is None and not without
         self._note_preflight(run_id, checks, took_s, started=started)
         if started:

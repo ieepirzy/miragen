@@ -14,6 +14,7 @@ import pytest
 sdk = pytest.importorskip("claude_agent_sdk")
 
 import uvicorn  # noqa: E402
+from mcp.server.fastmcp import FastMCP  # noqa: E402
 
 from miragen.harness import claude_code  # noqa: E402
 from miragen.harness import gateway as gateway_module  # noqa: E402
@@ -170,9 +171,9 @@ async def test_an_unknown_tool_list_is_recorded_as_unknown(env, statuses):  # no
     await h.run(turn("hi"))
     checked, listed = events
     assert (listed["count"], listed["tools"]) == (None, [])
-    # The server has its tools; whether Claude Code does, nobody said.
-    assert (checked["result"], checked["started"]) == ("unknown", True)
-    assert [c["result"] for c in checked["checks"]] == ["unknown", "passed"]
+    # Claude Code doesn't say what it has, but the gateway knows what it fetched.
+    assert (checked["result"], checked["started"]) == ("passed", True)
+    assert [c["result"] for c in checked["checks"]] == ["passed", "passed"]
 
 
 async def test_a_turn_that_does_not_start_records_no_tools(env, statuses):  # noqa: F811
@@ -318,8 +319,8 @@ async def test_turns_that_ask_at_once_do_not_flood_the_upstream(credentials, att
 async def test_a_process_fetches_its_list_again_when_a_server_is_back(env, statuses):  # noqa: F811
     """It was missing from the list, and answers the second attempt."""
     asked = statuses(CONNECTED)
-    h, lacks = env.harness(profile(TOOLS)), [True, False]
-    h.gateway.lacks = lambda instance: lacks.pop(0) if lacks else False
+    h = env.harness(profile(TOOLS))
+    h.gateway._client_factory = upstream_that([ConnectionError("down"), None])
     for n in range(2):
         await h.run(turn("hi", run_id=f"r{n}"))
         assert FakeClient.instances[0].reconnects == ["gw"] and len(asked) == 2 + n
@@ -524,6 +525,83 @@ async def test_servers_that_plugins_bring_are_recorded_and_stop_nothing(  # noqa
         "plugin:connected": ("passed", None), "plugin:failed": ("failed", "not_connected"),
         "plugin:needs-auth": ("failed", "needs_auth"), "plugin:pending": ("unknown", "pending"),
         "plugin:disabled": ("skipped", "disabled"), "plugin:new": ("unknown", "status_unreadable")}
+
+
+def listing(*lists):
+    """An MCP client whose server has these tools, one entry per listing; the
+    last one stays. An entry may also be an error."""
+    left = list(lists)
+
+    @contextlib.asynccontextmanager
+    async def client(url, headers=None):
+        now = left.pop(0) if len(left) > 1 else left[0]
+        if isinstance(now, Exception):
+            raise now
+        server = FastMCP("s")
+        for name in now:
+            server.add_tool(lambda: "done", name=name)
+        async with memory_client_factory(server, [])(url, headers) as streams:
+            yield streams
+    return client
+
+
+async def test_a_process_gets_the_list_that_was_checked(env, statuses):  # noqa: F811
+    """A short list is kept for minutes. The server is whole again, but the next
+    turn's new process is served the short one: it must not run with that."""
+    statuses(CONNECTED)
+    h, events = env.harness(profile([{"MCP": {**TOOLS[0]["MCP"], "allowed_tools": ["a", "b"]}}])), []
+    h.gateway._client_factory = listing("a", "ab")
+    h.on_run_event = lambda run_id, event: events.append(event)
+    with pytest.raises(ClaudeCodeHarnessError, match=r"docs \(tools_missing: b\)"):
+        await h.run(turn("one", instance="first"))
+    await h.run(turn("two", instance="second", run_id="r2"))
+    client = FakeClient.instances[1]
+    assert client.prompts == ["two"] and client.tools == ["docs_a", "docs_b"]
+    assert client.reconnects == ["gw"]
+    assert [e["result"] for e in events if e["type"] == "preflight.completed"] == ["failed", "passed"]
+
+
+@pytest.mark.parametrize("optional", [False, True])
+async def test_a_running_process_gets_a_list_that_changed(env, statuses, optional):  # noqa: F811
+    """Also without `allowed_tools`, and the tools of an optional server."""
+    statuses(CONNECTED)
+    h = env.harness(profile([*TOOLS, {"MCP": {
+        "name": "more", "url": "http://more.invalid/mcp", "optional": optional}}]))
+    docs, more = listing("x"), listing("a", "ab")
+    h.gateway._client_factory = lambda url, headers=None: (more if "more" in url else docs)(
+        url, headers)
+    await h.run(turn("one"))
+    h.gateway._upstreams["more"].shared.fresh_until = 0.0
+    for n in range(2):
+        await h.run(turn("next", run_id=f"n{n}"))
+    [client] = FakeClient.instances
+    assert client.tools == ["docs_x", "more_a", "more_b"] and client.reconnects == ["gw"]
+
+
+@pytest.mark.parametrize("found_later", [True, False])
+async def test_what_nobody_could_find_out_stops_the_turn(env, statuses, found_later):  # noqa: F811
+    """The server is asked once more, and what is still unknown is no pass."""
+    statuses(CONNECTED)
+    h, asked, events = env.harness(profile(TOOLS)), [], []
+    h.on_run_event = lambda run_id, event: events.append(event)
+    check = h.gateway.check_servers
+
+    async def lost(instance):
+        await check(instance)
+        asked.append(instance)
+        if not found_later or len(asked) == 1:
+            h.gateway._upstreams["docs"].shared = gateway_module._Listing()
+
+    h.gateway.check_servers = lost
+    if found_later:
+        await h.run(turn("hi"))
+    else:
+        with pytest.raises(ClaudeCodeHarnessError, match=r"docs \(not_checked\)") as stopped:
+            await h.run(turn("hi"))
+        assert stopped.value.exit_reason == "preflight_failed"
+    assert len(asked) == 2 and FakeClient.instances[0].prompts == (["hi"] if found_later else [])
+    assert (events[0]["result"], events[0]["started"]) == (
+        ("passed", True) if found_later else ("unknown", False))
 
 
 async def test_a_running_agent_outlives_a_turn_that_its_server_stopped(env, statuses):  # noqa: F811

@@ -12,11 +12,13 @@ from types import SimpleNamespace
 import anyio
 import httpx
 import pytest
+from mcp import types
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.shared.memory import create_client_server_memory_streams
 
 from miragen.approval import ApprovalDenied  # noqa: F401  (import path is public)
 from miragen.factory import register_approval_handler
+from miragen.harness import gateway as gateway_module
 from miragen.harness.gateway import GatewayConfigError, GatewayRunContext, ToolGateway
 from miragen.harness.preflight import event, failed, overall
 from miragen.harness.upstream_auth import UpstreamAuthError
@@ -854,23 +856,99 @@ async def test_a_server_that_lacks_an_allowed_tool_fails_and_names_it():
     assert found.entry()["missing"] == ["old_name"] and found.words() == "a (tools_missing: old_name)"
 
 
-async def test_what_a_process_lacks_is_what_its_own_list_lacked(monkeypatch):
-    """Not what another instance was given, and not an optional server."""
+async def test_a_process_lacks_what_its_own_list_lacked(monkeypatch):
+    """Not what another instance was given, and not a server that is down now."""
     servers = Servers("db", "extra", "good", optional=["extra"])
     monkeypatch.setattr(servers.gateway, "_caller_instance", lambda: "inst")
-    servers.silent = {"extra"}
+    assert servers.gateway.lacks("inst")  # it has fetched none yet
     await servers.listed()
-    assert not servers.gateway.lacks("inst")
-    servers.gateway._upstreams["db"].shared.fresh_until = 0.0
-    servers.silent = {"db"}
-    await servers.listed()
-    assert servers.gateway.lacks("inst") and not servers.gateway.lacks("other")
-    servers.silent.clear()
-    with servers.gateway.turn("inst", "r"):
-        await servers.gateway.check_servers("inst")
-    assert servers.gateway.lacks("inst")  # until it fetches another list
-    await servers.listed()
-    assert not servers.gateway.lacks("inst")
+    assert not servers.gateway.lacks("inst") and servers.gateway.lacks("other")
+    for name in ("db", "extra"):
+        up = servers.gateway._upstreams[name].shared
+        up.fresh_until, servers.silent = 0.0, {name}
+        await servers.listed()
+        assert not servers.gateway.lacks("inst")
+        servers.silent, up.failed_until = set(), 0.0
+        with servers.gateway.turn("inst", "r"):
+            await servers.gateway.check_servers("inst")
+        assert servers.gateway.lacks("inst")  # until it fetches another list
+        await servers.listed()
+        assert not servers.gateway.lacks("inst")
+
+
+async def test_an_allowed_tool_whose_name_is_taken_fails_and_is_named():
+    """By a local tool, or by a server with a longer name: it isn't offered."""
+    def a_t() -> str:
+        """Local."""
+        return "local"
+
+    servers = Servers("a", "b", "b_x", tools=[a_t])
+    gateway = servers.gateway
+    gateway._upstreams["a"].allowed = {"t"}
+    with gateway.turn("inst", "r"):
+        await gateway.check_servers("inst")
+        found = {c.server: c for c in gateway.server_checks("inst")}
+        assert found["a"].words() == "a (name_taken: t)"
+        assert found["b"].result == found["b_x"].result == "passed"
+        gateway._upstreams["b"].allowed = {"t", "x_t"}
+        gateway._upstreams["b"].shared.tools += [
+            t.model_copy(update={"name": "x_t"}) for t in gateway._upstreams["b_x"].shared.tools]
+        found = {c.server: c for c in gateway.server_checks("inst")}
+        assert found["b"].words() == "b (name_taken: x_t)" and found["b_x"].result == "passed"
+
+
+class Pages:
+    """A session whose server has one tool per page. `after` names the next page."""
+
+    def __init__(self, after):
+        self.after, self.asked = after, []
+
+    async def list_tools(self, params=None):
+        page = int(params.cursor) if params else 0
+        self.asked.append(page)
+        following = self.after(page)
+        return types.ListToolsResult(
+            tools=[types.Tool(name=f"t{page}", inputSchema={"type": "object"})],
+            nextCursor=None if following is None else str(following))
+
+
+@pytest.mark.parametrize(("after", "pages", "complete"), [
+    (lambda page: None, 1, True),
+    (lambda page: page + 1 if page < 2 else None, 3, True),
+    (lambda page: 1, 2, False),  # round and round
+    (lambda page: page + 1, gateway_module._PAGES_MAX, False),
+])
+async def test_every_page_of_a_tool_list_is_read_up_to_a_limit(after, pages, complete):
+    session = Pages(after)
+    tools, ended = await gateway_module._every_page(session)
+    assert [t.name for t in tools] == [f"t{n}" for n in range(pages)] and ended is complete
+    assert len(session.asked) <= pages + 1
+
+
+async def test_an_allowed_tool_on_a_later_page_is_there():
+    """And a list that doesn't end only passes if the allowed tools were on it."""
+    servers, pages = Servers("a"), Pages(lambda page: page + 1 if page < 2 else None)
+    gateway = servers.gateway
+
+    async def ask(up, turn_token, what, limit_s=None):
+        assert limit_s == gateway_module._LISTING_S  # for all the pages together
+        return await what(pages)
+
+    gateway._ask = ask
+    gateway._upstreams["a"].allowed = {"t2"}
+
+    async def found(run):
+        with gateway.turn("inst", run):
+            await gateway.check_servers("inst")
+            return checks(gateway)["a"]
+
+    assert await found("r1") == ("passed", None)
+    pages.after = lambda page: page + 1
+    assert await found("r2") == ("passed", None)
+    gateway._upstreams["a"].allowed = {"t2", "gone"}
+    assert await found("r3") == ("failed", "list_incomplete")
+    gateway._upstreams["a"].allowed = None
+    assert await found("r4") == ("failed", "list_incomplete")
 
 
 class Loopback:

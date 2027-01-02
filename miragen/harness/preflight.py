@@ -27,6 +27,8 @@ REASONS = frozenset({
     "timeout",
     "no_tools",         # it answered, and has none for this turn
     "tools_missing",    # it lacks names of `allowed_tools`
+    "list_incomplete",  # its list doesn't end, so what is on it isn't known
+    "name_taken",       # another server or a local tool has an allowed tool's name
     "listed_recently",  # not asked in this turn: it answered minutes ago
     "not_configured",   # optional, and left out: its credential is not set
     # the harness, and servers it has from elsewhere
@@ -55,7 +57,7 @@ class Check:
     server: str | None = None
     required: bool = True
     duration_ms: int | None = None
-    missing: tuple[str, ...] = ()  # names of `allowed_tools` the server lacks
+    missing: tuple[str, ...] = ()  # names of `allowed_tools` that the agent lacks
 
     def __post_init__(self) -> None:
         if (self.reason is None) != (self.result == "passed") or not (

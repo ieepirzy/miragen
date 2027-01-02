@@ -47,6 +47,8 @@ class FakeClient:
         self.prompts: list[str] = []
         self.reconnects: list[str] = []
         self.connected = self.disconnected = False
+        self.gateway: ToolGateway | None = None
+        self.tools: list[str] = []
         FakeClient.instances.append(self)
 
     @property
@@ -58,6 +60,15 @@ class FakeClient:
         path = self.home / "projects" / "-work-dir" / f"{self.session_id}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
+        await self.fetch_tools()
+
+    async def fetch_tools(self):
+        """As the process does: when it starts and when it reconnects, and it
+        goes by that list in between."""
+        if self.gateway is not None:
+            instance = self.gateway.instance_for(self.options.env["MIRAGEN_GATEWAY_TOKEN"])
+            with self.gateway._listing_for(instance):
+                self.tools = [t.name for t in (await self.gateway._list_tools_for(instance))[0]]
 
     async def query(self, prompt):
         self.prompts.append(prompt)
@@ -79,6 +90,7 @@ class FakeClient:
 
     async def reconnect_mcp_server(self, name):
         self.reconnects.append(name)
+        await self.fetch_tools()
 
     async def disconnect(self):
         self.disconnected = True
@@ -116,12 +128,16 @@ class Env:
         settings = ClaudeCodeSettings(claude_home=self.home, workdirs=self.tmp_path / "work",
                                       gateway_url="http://127.0.0.1:9/mcp/gateway/",
                                       cli_path="/usr/bin/env", **kw)
+
+        def client(options):
+            made = FakeClient(options, self.home, lambda c, p: self.script(c, p))
+            made.gateway = h.gateway
+            return made
+
         h = ClaudeCodeHarness(prof, ToolGateway(
             prof, native_capabilities=ClaudeCodeHarness.native_capabilities,
             upstream_client=self.upstream), settings,
-            served=self.served,
-                              client_factory=lambda o: FakeClient(o, self.home,
-                                                                  lambda c, p: self.script(c, p)))
+            served=self.served, client_factory=client)
         self.harnesses.append(h)
         return h
 

@@ -102,6 +102,12 @@ _CLIENTS_OWN_ERRORS = ("Connection closed", "Session terminated")
 # (`native_capabilities`); a profile naming them fails loudly.
 GATEWAY_CAPABILITIES = frozenset({"MCP"})
 
+# A tool list may come in pages. This many are read, in the time of one listing.
+_PAGES_MAX = 50
+# Of how many instances it is known what their processes were given. One that
+# is forgotten fetches its list again, so this is well above what runs at once.
+_GIVEN_MAX = 1000
+
 BindContext = Callable[[str | None, str | None], contextlib.AbstractContextManager]
 
 # (run_id, instance) of the gateway call in progress — read by the
@@ -146,6 +152,7 @@ class _Listing:
     failed_at: float = 0.0
     failure: str = "unreachable"  # why, as preflight.REASONS has it
     took_s: float = 0.0  # the last attempt
+    complete: bool = True  # every page of it was read
 
     @property
     def fresh(self) -> bool:
@@ -387,8 +394,9 @@ class ToolGateway:
         # Recent tool listings, per upstream (Mira#86): a harness attaches the
         # ones that happened during a turn (an agent's tools/list on spawn).
         self.listings: collections.deque[dict] = collections.deque(maxlen=200)
-        # instance -> the servers that failed in the last list its process fetched.
-        self._lacked: dict[str, frozenset[str]] = {}
+        # instance -> what each server had in the last list its process fetched.
+        # One that failed then is not in it.
+        self._given: dict[str, dict[str, frozenset[str]]] = {}
         self.server = Server("miragen-gateway")
         self.server.list_tools()(self._list_tools)
         self.server.call_tool(validate_input=True)(self._call_tool_handler)
@@ -528,10 +536,19 @@ class ToolGateway:
         return len(self.upstreams_without_tools(instance)) < len(self._upstreams)
 
     def lacks(self, instance: str) -> bool:
-        """Whether a required server failed in the list that the process of
-        ``instance`` fetched last: it goes by that list until it fetches another."""
-        return any(not self._upstreams[name].optional
-                   for name in self._lacked.get(instance, frozenset()))
+        """Whether the list that the process of ``instance`` fetched last is
+        another than the servers' lists now, by the names in them. The process
+        goes by its own until it fetches another, so a check of the servers
+        says nothing about it while the two differ: its list can be from a
+        cache, or from before a server was down, updated or asked with another
+        credential. A server that is down now has no list to compare."""
+        given = self._given.get(instance)
+        if given is None:
+            return True
+        with self._listing_for(instance):
+            listings = [(up.name, self._listing(up)) for up in self._upstreams.values()]
+        return any(given.get(name) != frozenset(t.name for t in listing.tools)
+                   for name, listing in listings if listing.fresh and not listing.down)
 
     async def check_servers(self, instance: str) -> None:
         """Ask the servers for their tools with the credential of this turn,
@@ -571,15 +588,34 @@ class ToolGateway:
         with self._listing_for(instance):
             listings = [(up, self._listing(up)) for up in self._upstreams.values()]
 
+        def owned(up: _Upstream, tool: str) -> bool:
+            """Whether a local tool or a server with a longer name has this
+            tool's name here, so that it isn't offered (see _resolve)."""
+            name = f"{up.name}_{tool}"
+            return name in self._local or any(
+                len(other.name) > len(up.name) and name.startswith(f"{other.name}_")
+                and name[len(other.name) + 1:] in {t.name for t in listing.tools}
+                for other, listing in listings)
+
         def check(up: _Upstream, listing: _Listing) -> Check:
             result, reason, missing = "unknown", "not_checked", ()
             asked = max(listing.listed_at, listing.failed_at) >= since
             if listing.down and (asked or now < listing.failed_until):
                 result, reason = "failed", listing.failure
             elif asked:
-                missing = tuple(sorted((up.allowed or set()) - {t.name for t in listing.tools}))
-                result, reason = (("failed", "no_tools") if not listing.tools else
-                                  ("failed", "tools_missing") if missing else ("passed", None))
+                allowed = up.allowed or set()
+                missing = tuple(sorted(allowed - {t.name for t in listing.tools}))
+                taken = tuple(sorted(n for n in allowed if owned(up, n)))
+                if not listing.complete and (missing or up.allowed is None):
+                    result, reason = "failed", "list_incomplete"
+                elif not listing.tools:
+                    result, reason = "failed", "no_tools"
+                elif missing:
+                    result, reason = "failed", "tools_missing"
+                elif taken:
+                    result, reason, missing = "failed", "name_taken", taken
+                else:
+                    result, reason = "passed", None
             elif listing.tools and listing.fresh:
                 # Not in this turn, so a required one is not said to be there.
                 result, reason = "skipped" if up.optional else "unknown", "listed_recently"
@@ -606,8 +642,8 @@ class ToolGateway:
             raise RuntimeError(f"{up.name} unreachable recently; backing off")
         began = time.monotonic()
         try:
-            listed = (await self._ask(up, turn_token, lambda session: session.list_tools(),
-                                      _OPTIONAL_LISTING_S if up.optional else _LISTING_S)).tools
+            listed, complete = await self._ask(
+                up, turn_token, _every_page, _OPTIONAL_LISTING_S if up.optional else _LISTING_S)
         except Exception as exc:
             listing.failed_at = time.monotonic()
             listing.failure, listing.took_s = _why(exc), listing.failed_at - began
@@ -619,7 +655,11 @@ class ToolGateway:
                 up.auth.invalidate()
             raise
         tools = [t for t in listed if up.allowed is None or t.name in up.allowed]
+        if not complete:
+            logger.warning("gateway: %s's tool list doesn't end; %d tools were read",
+                           up.name, len(listed))
         listing.tools, listing.listed, listing.refused = tools, True, False
+        listing.complete = complete
         listing.listed_at = time.monotonic()
         listing.took_s = listing.listed_at - began
         listing.fresh_until = listing.listed_at + _UPSTREAM_TOOLS_TTL_S
@@ -733,10 +773,7 @@ class ToolGateway:
     async def _list_tools(self) -> list[types.Tool]:
         caller = self._caller_instance()
         with self._listing_for(caller):
-            tools, failed = await self._list_tools_for(caller)
-            if caller is not None:
-                _remember(self._lacked, caller, failed)
-            return tools
+            return (await self._list_tools_for(caller))[0]
 
     async def tools_for(self, instance: str | None) -> tuple[list[types.Tool], frozenset[str]]:
         """The tools this instance's turn gets, listed with its credential, and the
@@ -775,7 +812,12 @@ class ToolGateway:
         # Fetch every upstream first: whether a name is shadowed depends on
         # what the other upstreams actually serve (see _resolve).
         ups = list(self._upstreams.values())
-        for up, tools in zip(ups, await asyncio.gather(*map(ask, ups)), strict=True):
+        listed = list(zip(ups, await asyncio.gather(*map(ask, ups)), strict=True))
+        if caller is not None:
+            _remember(self._given, caller, {
+                up.name: frozenset(t.name for t in tools)
+                for up, tools in listed if up.name not in failed}, limit=_GIVEN_MAX)
+        for up, tools in listed:
             for t in tools:
                 name = f"{up.name}_{t.name}"
                 if self._resolve(name, caller)[1] is not up:
@@ -1188,11 +1230,30 @@ def _failure(exc: Exception) -> str:
     return str(exc) if isinstance(exc, UpstreamCallError) else f"{type(exc).__name__}: {exc}"
 
 
-def _remember(entries: dict, key: str, value: Any) -> Any:
+async def _every_page(session: ClientSession) -> tuple[list[types.Tool], bool]:
+    """The tools on every page of a server's list, and whether it came to an
+    end: one that is too long, or goes round, is given up with what it had."""
+    tools: dict[str, types.Tool] = {}
+    cursors: set[str] = set()
+    params = None
+    for _ in range(_PAGES_MAX):
+        page = await session.list_tools(params=params)
+        for tool in page.tools:
+            tools.setdefault(tool.name, tool)
+        if not page.nextCursor:
+            return list(tools.values()), True
+        if page.nextCursor in cursors:
+            break
+        cursors.add(page.nextCursor)
+        params = types.PaginatedRequestParams(cursor=page.nextCursor)
+    return list(tools.values()), False
+
+
+def _remember(entries: dict, key: str, value: Any, *, limit: int | None = None) -> Any:
     """Store it as the newest entry, and drop the oldest beyond the limit."""
     entries.pop(key, None)
     entries[key] = value
-    while len(entries) > _LISTINGS_MAX:
+    while len(entries) > (limit or _LISTINGS_MAX):
         del entries[next(iter(entries))]
     return value
 

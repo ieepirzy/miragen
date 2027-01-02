@@ -263,7 +263,7 @@ without any change on the client side.
   - `can_use_tool` allows only `mcp__gw__*` and the enabled web tools; permission mode is `default` (never `bypassPermissions`, which would skip the callback).
   - Tool search is off (`ENABLE_TOOL_SEARCH=false`): it would defer gateway tools behind a built-in the harness removes.
   - Prompts are delivered verbatim (no `@path` expansion, no slash commands).
-- **Tools before the turn.** See [Preflight](#preflight). Claude Code is asked for its MCP status (`get_mcp_status`), and `gw` must be connected and have a list within 30 s. The gateway turn is open before a new process starts, so its first list is made with the turn's own credential. The gateway keeps a list, its age and the backoff per credential, until the turn ends. A process keeps the list it fetched when it started; if a required server was missing from it and answers the second attempt, `gw` is reconnected before the prompt is sent, and Claude Code fetches the new list. A process whose turn is stopped before it has its list isn't used again, because it would fetch the list without the turn's credential. One that has its list outlives a turn that a missing server stopped. Claude Code's tool-list cache is off (`MCP_DISCOVERY_CACHE=0`): with it, a healthy server stays `pending` until its first call. The tools a turn starts with go to the log and, as one `tools.listed` event per turn, to the run's events: the number of tools and their names (at most 200, 80 characters each), and how long the turn waited for them. Claude Code's own web tools are not in it.
+- **Tools before the turn.** See [Preflight](#preflight). Claude Code is asked for its MCP status (`get_mcp_status`), and `gw` must be connected and have a list within 30 s. The gateway turn is open before a new process starts, so its first list is made with the turn's own credential. The gateway keeps a list, its age and the backoff per credential, until the turn ends. A process keeps the list it fetched when it started. If the servers' lists have other tool names now (it got one that the gateway had kept, or a server was down, changed, or shows this turn's credential other tools), `gw` is reconnected before the prompt is sent, and Claude Code fetches the list that was checked. A process whose turn is stopped before it has its list isn't used again, because it would fetch the list without the turn's credential. One that has its list outlives a turn that a missing server stopped. Claude Code's tool-list cache is off (`MCP_DISCOVERY_CACHE=0`): with it, a healthy server stays `pending` until its first call. The tools a turn starts with go to the log and, as one `tools.listed` event per turn, to the run's events: the number of tools and their names (at most 200, 80 characters each), and how long the turn waited for them. Claude Code's own web tools are not in it.
 - **Subscription only.** The SDK merges the parent environment into the child's, so the CLI is launched through an exec wrapper (`<claude_home>/miragen-claude`) that keeps an allowlist. The child sees `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or a login in `CLAUDE_CONFIG_DIR`, and never `ANTHROPIC_API_KEY`, a base URL or the deployment's upstream MCP secrets.
 - **Sessions.** `<claude_home>/miragen-instances.json` maps each instance to its Claude Code session. It is separate from Grok's, so swapping back resumes Grok's own sessions. A (re)started process resumes with `--resume`. A missing session file starts a new session and reports `fresh`.
 - **Per-turn context** (the memory packet) rides the prompt. The system prompt is `spec.instructions` (plus voice guidance) and stays byte-stable, so the prompt cache holds. An instructions change takes effect when the process next starts: Claude Code takes the system prompt per launch, not per session.
@@ -287,6 +287,17 @@ tokens are spent. Starting it again is safe: nothing ran.
 - **Limits.** The servers are asked at the same time, 10 s each, an optional
   one 5 s. A required one that fails is asked once more. A list made since the
   turn began counts, an older one doesn't. All of it fits in 30 s.
+- **What is checked is what the agent has.** The gateway remembers which names
+  each process fetched. If they still differ from the checked lists after one
+  reconnect, the turn stops. Only names are compared: a changed description or
+  input schema reaches a running process when it starts again.
+- **Unknown is not good enough.** A required server that still has no result
+  after the second attempt stops the turn like a failed one, and reads `unknown`.
+- **Lists in pages** are read to the end, at most 50 pages and within the same
+  10 s. If a list doesn't end, the check passes only when every name in
+  `allowed_tools` was on it.
+- **A taken name.** An allowed tool isn't offered when a local tool or a server
+  with a longer name has its name. That fails the check as `name_taken`.
 - **Listing is all that is done.** No tool is called, since a call can have
   effects. A passed check means that the server answered, took the credential
   and offers the tool, not that a call will succeed.
@@ -301,7 +312,7 @@ One `preflight.completed` event per turn holds the result:
 | `checks[]` | `check`, `server`, `required`, `result`, `reason`, `duration_ms`, and `missing` (names from `allowed_tools`) |
 
 `check` is `tool_server` (a server behind the gateway), `agent_tools` (Claude
-Code is connected to the gateway and has a list) or `plugin_server` (one that a
+Code is connected to the gateway and has the lists that were checked) or `plugin_server` (one that a
 plugin brought: recorded as it is then, never waited for, never a reason to
 stop, and not looked at when no server is required). `reason` is a fixed word, listed in the module, and never an error's own
 text, which could hold an address. `unknown` is never turned into `passed`.
