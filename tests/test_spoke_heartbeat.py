@@ -21,7 +21,8 @@ def test_the_first_tick_sends_a_heartbeat_the_contract_accepts():
     assert world.hub.heartbeats == [{
         "version": "miragen 0.2.0 (abc123def456)",
         "address": "spoke-pod-1",
-        "namespaces": [{"namespace": NS, "classes": ["ephemeral", "persistent"]}],
+        "namespaces": [{"namespace": NS, "classes": ["ephemeral", "persistent"],
+                        "accesses": [{"code": "notes"}]}],
         "capabilities": ["resolve", "ack-after-pods-gone", "environment-check"],
         "started_at": world.spoke.started_at.isoformat(),
     }]

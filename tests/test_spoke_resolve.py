@@ -496,11 +496,11 @@ def test_the_edf_section_is_checked():
 
 def test_a_namespace_pins_the_runtime_class_its_pods_run_under():
     base = {"classes": ["ephemeral"], "organizations": [str(TENANT)]}
-    config = _config(namespaces={NS: {**base, "runtime_class": "gvisor"}})
+    config = _config(network_label_keys=None, namespaces={NS: {**base, "runtime_class": "gvisor"}})
     assert config.namespaces[NS].runtime_class == "gvisor"
     assert config.allows(NS, "ephemeral", TENANT) is None
     assert config.served_namespaces() == [
-        {"namespace": NS, "classes": ["ephemeral"], "runtime_class": "gvisor"}]
+        {"namespace": NS, "classes": ["ephemeral"], "runtime_class": "gvisor", "accesses": []}]
     # The persistent template in _config sets no RuntimeClass: a namespace
     # pinning one and allowing that class is refused at start.
     with pytest.raises(SpokeConfigInvalid, match="runtime_class"):
