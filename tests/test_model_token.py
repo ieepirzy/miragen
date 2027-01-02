@@ -113,6 +113,8 @@ async def test_the_harness_calls_the_gateway_with_the_helper_and_nothing_else(cc
     child = options.env
     assert child["ANTHROPIC_BASE_URL"] == f"{GATEWAY}/anthropic/anthropic-main"
     assert child["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"] == "60000"
+    # A renewed token never keeps a session from being continued.
+    assert child["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"] == "1"
     settings = json.loads(options.settings)
     # The helper the child runs really yields the current token.
     helped = await asyncio.to_thread(subprocess.run, settings["apiKeyHelper"], shell=True,
