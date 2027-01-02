@@ -303,7 +303,7 @@ One `preflight.completed` event per turn holds the result:
 `check` is `tool_server` (a server behind the gateway), `agent_tools` (Claude
 Code is connected to the gateway and has a list) or `plugin_server` (one that a
 plugin brought: recorded as it is then, never waited for, never a reason to
-stop). `reason` is a fixed word, listed in the module, and never an error's own
+stop, and not looked at when no server is required). `reason` is a fixed word, listed in the module, and never an error's own
 text, which could hold an address. `unknown` is never turned into `passed`.
 
 | Harness | |
