@@ -1241,6 +1241,18 @@
               ],
               "default": null
             },
+            "cancel_requested_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "change_categories": {
               "anyOf": [
                 {
@@ -1409,6 +1421,18 @@
             "status": {
               "minLength": 1,
               "type": "string"
+            },
+            "timing": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "tool_call_count": {
               "anyOf": [
@@ -1940,6 +1964,18 @@
               ],
               "default": null
             },
+            "cancel_requested_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "change_categories": {
               "anyOf": [
                 {
@@ -2108,6 +2144,18 @@
             "status": {
               "minLength": 1,
               "type": "string"
+            },
+            "timing": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "tool_call_count": {
               "anyOf": [
@@ -3121,6 +3169,18 @@
               ],
               "default": null
             },
+            "cancel_requested_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "change_categories": {
               "anyOf": [
                 {
@@ -3290,6 +3350,18 @@
               "minLength": 1,
               "type": "string"
             },
+            "timing": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "tool_call_count": {
               "anyOf": [
                 {
@@ -3380,7 +3452,7 @@
     "repository": "ieepirzy/mirarun"
   },
   "vendored_from": {
-    "commit": "b0095c8bd05cabc4a149d7afe42af62a352c4623",
+    "commit": "991130875ffc18c44dc9e7504ac1072062d03e5d",
     "path": "docs/contracts/miragen-api/consumer-contract.json",
     "repository": "ieepirzy/mirarun"
   }
