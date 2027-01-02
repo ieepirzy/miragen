@@ -366,6 +366,48 @@ def test_an_unsafe_class_of_its_own_stops_the_spoke(own, more, match):
         _config(**_with_own(own, **more))
 
 
+# -- what the heartbeat says agents can be let through to --------------------
+
+
+DOCS = {"network_label_keys": ["access.mirarun.io/docs"]}
+
+
+def _accesses(**changes):
+    return {place["namespace"]: place["accesses"]
+            for place in _config(**DOCS | changes).served_namespaces()}
+
+
+def test_the_heartbeat_says_which_accesses_agents_can_have():
+    world = World(**DOCS, network_label_names={"access.mirarun.io/docs": " Notes "})
+    world.spoke.tick()
+    assert world.hub.heartbeats[0]["namespaces"][0]["accesses"] == [
+        {"code": "docs", "name": "Notes"}]
+    # A config from before names loads, and an empty list is said.
+    assert _accesses() == {NS: [{"code": "docs"}]}
+    assert _accesses(network_label_keys=None) == {NS: []}
+    # A label without a code on the hub is still set, but not offered.
+    assert _accesses(network_label_keys=["team", "access.mirarun.io/a.b"]) == {NS: []}
+
+
+def test_an_access_of_named_agents_is_said_to_be_theirs_where_they_run():
+    changes = _with_own() | {"network_label_names": {OWN_LABEL: "Source code"}}
+    changes["namespaces"] |= {
+        "jobs-only": {"classes": ["ephemeral"], "organizations": [str(TENANT)]},
+        "elsewhere": {"classes": ["persistent"], "organizations": [str(OTHER)]}}
+    forge = {"code": "forge", "name": "Source code", "principals": [BUILDER]}
+    assert _accesses(**changes) == {
+        NS: [{"code": "docs"}, forge],
+        "jobs-only": [{"code": "docs"}], "elsewhere": [{"code": "docs"}]}
+
+
+@pytest.mark.parametrize("names", [
+    ["Notes"], {"access.mirarun.io/other": "Other"}, {"access.mirarun.io/docs": "n" * 81},
+    {"access.mirarun.io/docs": " "}, {"access.mirarun.io/docs": 7}, {7: "Seven"}])
+def test_a_bad_name_is_left_out_and_never_stops_the_spoke(names, caplog):
+    assert _accesses(network_label_names=names) == {NS: [{"code": "docs"}]}
+    assert "network_label_names" in caplog.text or "the name of" in caplog.text
+
+
 def test_a_class_of_its_own_runs_under_its_namespaces_runtime_class():
     changes = _with_own()
     changes["namespaces"][NS] |= {"classes": ["persistent"], "runtime_class": "gvisor"}
