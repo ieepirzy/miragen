@@ -552,6 +552,11 @@ class ClaudeCodeHarness(MiraRunEnv):
             base_url, _ = self._model_gateway()
             env["ANTHROPIC_BASE_URL"] = base_url
             env["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"] = str(HELPER_TTL_MS)
+            # The token is renewed all the time. Claude Code may stop before it
+            # continues a session of another API key, and its documentation
+            # doesn't say whether a renewed one counts as another. Every session
+            # in this home is the same workload's.
+            env["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"] = "1"
         elif os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
             env["CLAUDE_CODE_OAUTH_TOKEN"] = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
         env.update(self._mirarun_env(instance))
