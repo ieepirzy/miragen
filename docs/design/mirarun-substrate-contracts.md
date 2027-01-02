@@ -355,7 +355,9 @@ run workspace). An agent without the capability in `/health` answers 400.
 
 **A failed run is recorded the same way:** `output`, `tool_calls`, `usage` and
 a last event `turn.failed` with `error` and `usage`. Its `exit_reason` is
-`usage_limit`, `timeout`, or `error` for anything else.
+`usage_limit`, `timeout`, `preflight_failed` (the agent didn't have its tools, so
+nothing was sent to the model; the run's `preflight.completed` event says what
+was missing, see harnesses.md), or `error` for anything else.
 
 **Why `abandoned` and not a new status.** It has always been in the record's
 vocabulary as a final state, so clients from before this capability read it

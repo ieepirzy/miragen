@@ -20,6 +20,7 @@ from miragen.harness.claude_code import (  # noqa: E402
 from miragen.harness.gateway import ToolGateway  # noqa: E402
 from miragen.harness.served import ServedLedger  # noqa: E402
 from miragen.models import AgentProfile  # noqa: E402
+from tests.test_tool_gateway import memory_client_factory, upstream_server  # noqa: E402
 
 
 def profile(capabilities=None, **extra) -> AgentProfile:
@@ -106,6 +107,8 @@ class Env:
         self.served = ServedLedger(tmp_path / "runs" / "harness" / "served.json")
         self.script = echo
         self.harnesses: list[ClaudeCodeHarness] = []
+        # Every MCP server of a profile answers, unless a test says otherwise.
+        self.upstream = memory_client_factory(upstream_server(), [])
         FakeClient.instances = []
 
     def harness(self, prof=None, **kw) -> ClaudeCodeHarness:
@@ -114,7 +117,8 @@ class Env:
                                       gateway_url="http://127.0.0.1:9/mcp/gateway/",
                                       cli_path="/usr/bin/env", **kw)
         h = ClaudeCodeHarness(prof, ToolGateway(
-            prof, native_capabilities=ClaudeCodeHarness.native_capabilities), settings,
+            prof, native_capabilities=ClaudeCodeHarness.native_capabilities,
+            upstream_client=self.upstream), settings,
             served=self.served,
                               client_factory=lambda o: FakeClient(o, self.home,
                                                                   lambda c, p: self.script(c, p)))

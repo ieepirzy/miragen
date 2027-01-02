@@ -68,6 +68,7 @@ from miragen.approval import (
     decide_approval,
     with_approver_note,
 )
+from miragen.harness.preflight import Check
 from miragen.harness.threads import tracked_threads
 from miragen.harness.upstream_auth import OAuthUpstream, UpstreamAuthError
 from miragen.models import AgentProfile, ToolCallRecord
@@ -139,11 +140,21 @@ class _Listing:
     failed_until: float = 0.0
     refused: bool = False  # the server has said 401 or 403, and nothing better since
     asked_at: float = 0.0  # when list_again was last done
-    asking: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)  # list_again
+    # list_again and check_servers: one attempt at a time.
+    asking: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    listed_at: float = 0.0
+    failed_at: float = 0.0
+    failure: str = "unreachable"  # why, as preflight.REASONS has it
+    took_s: float = 0.0  # the last attempt
 
     @property
     def fresh(self) -> bool:
         return time.monotonic() < self.fresh_until
+
+    @property
+    def down(self) -> bool:
+        """It failed the last time it was asked."""
+        return self.failed_at > self.listed_at
 
 
 @dataclass
@@ -225,6 +236,7 @@ class TurnLog:
     # name. In memory only, never in repr, cleared when the turn ends.
     secret_env: dict[str, str] | None = field(default=None, repr=False)
     stopped: bool = False  # the run was stopped: no call may start
+    opened: float = field(default_factory=time.monotonic)
     # Set by a harness that runs its loop in this process: told, in the task of
     # the call, that the call is about to run, with the approver's note. Raising
     # keeps it from running. Such a harness tells the model the note and the time
@@ -312,6 +324,7 @@ class ToolGateway:
         self._in_flight: set[_InFlight] = set()  # whichever turn they are of, ended ones too
         self._cut: dict[str, set[asyncio.Task]] = {}   # run_id -> calls a stop cancelled
         self._upstreams: dict[str, _Upstream] = {}
+        self._not_configured: list[str] = []  # optional ones without a credential
         self._local: dict[str, _LocalTool] = {}
         self._tz = ZoneInfo(profile.timezone) if profile.timezone else None
 
@@ -337,6 +350,7 @@ class ToolGateway:
                 if not token and optional:
                     logger.warning("gateway: optional MCP '%s' skipped (%s is not set)",
                                    name, cfg["bearer_token_env"])
+                    self._not_configured.append(name)
                     continue
             auth = None
             if cfg.get("oauth"):
@@ -348,6 +362,7 @@ class ToolGateway:
                 except ValueError as exc:
                     if optional:
                         logger.warning("gateway: optional MCP '%s' skipped (%s)", name, exc)
+                        self._not_configured.append(name)
                         continue
                     raise GatewayConfigError(f"MCP '{name}': {exc}") from exc
             allowed = cfg.get("allowed_tools")
@@ -372,9 +387,8 @@ class ToolGateway:
         # Recent tool listings, per upstream (Mira#86): a harness attaches the
         # ones that happened during a turn (an agent's tools/list on spawn).
         self.listings: collections.deque[dict] = collections.deque(maxlen=200)
-        # instance -> the servers that failed in the last list its process
-        # fetched, and when they may be asked again for it (lists_more).
-        self._lacked: dict[str, tuple[frozenset[str], float]] = {}
+        # instance -> the servers that failed in the last list its process fetched.
+        self._lacked: dict[str, frozenset[str]] = {}
         self.server = Server("miragen-gateway")
         self.server.list_tools()(self._list_tools)
         self.server.call_tool(validate_input=True)(self._call_tool_handler)
@@ -513,35 +527,91 @@ class ToolGateway:
             await asyncio.gather(*(ask(up) for up in self._upstreams.values() if not up.optional))
         return len(self.upstreams_without_tools(instance)) < len(self._upstreams)
 
-    async def lists_more(self, instance: str) -> bool:
-        """Whether the process of ``instance``, which keeps the list it fetched
-        when it started, would get more tools now and lose none: a server that
-        failed then is back. For a required server only, and at most once per
-        _UPSTREAM_BACKOFF_S, whatever the turn's credential: one that is still
-        down must not slow every turn."""
-        lacked, ask_after = self._lacked.get(instance, (frozenset(), 0.0))
-        if time.monotonic() < ask_after or all(
-                self._upstreams[name].optional for name in lacked):
-            return False
-        with self._listing_for(instance):
-            _, now = await self._list_tools_for(instance)
-        self._lacked[instance] = lacked, time.monotonic() + _UPSTREAM_BACKOFF_S
-        return now < lacked  # a part of them, so none that the process has is missing
+    def lacks(self, instance: str) -> bool:
+        """Whether a required server failed in the list that the process of
+        ``instance`` fetched last: it goes by that list until it fetches another."""
+        return any(not self._upstreams[name].optional
+                   for name in self._lacked.get(instance, frozenset()))
 
-    async def _upstream_tools(self, up: _Upstream, *, again: bool = False) -> list[types.Tool]:
+    async def check_servers(self, instance: str) -> None:
+        """Ask the servers for their tools with the credential of this turn,
+        which must be open. ``server_checks`` says what came of it.
+
+        A required server that has answered since the turn began isn't asked
+        again. One that fails is asked once more, its failure to the agent's
+        own process included. Turns that share a credential share an attempt.
+        An optional one is not worth a wait in every turn: it is asked only if
+        it has neither answered nor failed in the last minutes."""
+        since = self._active[instance].opened
+
+        async def ask(up: _Upstream) -> None:
+            listing = self._listing(up)
+            if up.optional and (listing.fresh or time.monotonic() < listing.failed_until):
+                return
+            for _ in range(1 if up.optional or listing.failed_at >= since else 2):
+                began = time.monotonic()
+                async with listing.asking:
+                    if listing.listed_at >= since and not listing.down:
+                        return
+                    if listing.failed_at >= began:
+                        continue  # another turn has just tried
+                    try:
+                        await self._upstream_tools(up, anew=True)
+                        return
+                    except Exception as exc:
+                        logger.warning("gateway: checking %s failed: %s",
+                                       up.name, type(exc).__name__)
+
+        with self._listing_for(instance):
+            await asyncio.gather(*map(ask, self._upstreams.values()))
+
+    def server_checks(self, instance: str) -> list[Check]:
+        """What is known of each server in this turn, which must be open."""
+        since, now = self._active[instance].opened, time.monotonic()
+        with self._listing_for(instance):
+            listings = [(up, self._listing(up)) for up in self._upstreams.values()]
+
+        def check(up: _Upstream, listing: _Listing) -> Check:
+            result, reason, missing = "unknown", "not_checked", ()
+            asked = max(listing.listed_at, listing.failed_at) >= since
+            if listing.down and (asked or now < listing.failed_until):
+                result, reason = "failed", listing.failure
+            elif asked:
+                missing = tuple(sorted((up.allowed or set()) - {t.name for t in listing.tools}))
+                result, reason = (("failed", "no_tools") if not listing.tools else
+                                  ("failed", "tools_missing") if missing else ("passed", None))
+            elif listing.tools and listing.fresh:
+                # Not in this turn, so a required one is not said to be there.
+                result, reason = "skipped" if up.optional else "unknown", "listed_recently"
+            return Check("tool_server", result, reason, server=up.name, required=not up.optional,
+                         duration_ms=round(listing.took_s * 1000) if asked else None,
+                         missing=missing)
+
+        return [check(up, listing) for up, listing in listings] + [
+            Check("tool_server", "skipped", "not_configured", server=name, required=False)
+            for name in self._not_configured]
+
+    async def _upstream_tools(self, up: _Upstream, *, again: bool = False,
+                              anew: bool = False) -> list[types.Tool]:
+        """The server's tools. ``again``: whatever its backoff. ``anew``: also
+        when a list is there, and only to check it: the calling instance's
+        process still goes by the list it has."""
         # Read together: a turn may open or end while the server is asked, and
         # what one credential was shown is not for the others.
         listing, turn_token = self._listing(up), self._turn_token(up)
-        if listing.tools and listing.fresh:
+        if listing.tools and listing.fresh and not anew:
             self._show(up, listing)
             return listing.tools
-        if not again and time.monotonic() < listing.failed_until:
+        if not (again or anew) and time.monotonic() < listing.failed_until:
             raise RuntimeError(f"{up.name} unreachable recently; backing off")
+        began = time.monotonic()
         try:
             listed = (await self._ask(up, turn_token, lambda session: session.list_tools(),
                                       _OPTIONAL_LISTING_S if up.optional else _LISTING_S)).tools
         except Exception as exc:
-            listing.failed_until = time.monotonic() + _UPSTREAM_BACKOFF_S
+            listing.failed_at = time.monotonic()
+            listing.failure, listing.took_s = _why(exc), listing.failed_at - began
+            listing.failed_until = listing.failed_at + _UPSTREAM_BACKOFF_S
             listing.refused = listing.refused or any(
                 _status(cause) in (401, 403) for cause in _causes(exc))
             # That the server is slow says nothing about the sign-in.
@@ -550,8 +620,11 @@ class ToolGateway:
             raise
         tools = [t for t in listed if up.allowed is None or t.name in up.allowed]
         listing.tools, listing.listed, listing.refused = tools, True, False
-        listing.fresh_until = time.monotonic() + _UPSTREAM_TOOLS_TTL_S
-        self._show(up, listing)
+        listing.listed_at = time.monotonic()
+        listing.took_s = listing.listed_at - began
+        listing.fresh_until = listing.listed_at + _UPSTREAM_TOOLS_TTL_S
+        if not anew:
+            self._show(up, listing)
         return tools
 
     async def _ask(self, up: _Upstream, turn_token: str | None,
@@ -662,8 +735,7 @@ class ToolGateway:
         with self._listing_for(caller):
             tools, failed = await self._list_tools_for(caller)
             if caller is not None:
-                _remember(self._lacked, caller,
-                          (failed, time.monotonic() + _UPSTREAM_BACKOFF_S))
+                _remember(self._lacked, caller, failed)
             return tools
 
     async def tools_for(self, instance: str | None) -> tuple[list[types.Tool], frozenset[str]]:
@@ -1056,6 +1128,19 @@ def _causes(exc: BaseException) -> list[BaseException]:
 
 def _status(exc: BaseException) -> int | None:
     return exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+
+
+def _why(exc: BaseException) -> str:
+    """Why a server didn't list its tools, as a word from preflight.REASONS:
+    the error's own text can name an address."""
+    causes = _causes(exc)
+    if any(isinstance(cause, UpstreamAuthError) for cause in causes):
+        return "no_credential"
+    if any(_status(cause) in (401, 403) for cause in causes):
+        return "refused"
+    if any(isinstance(cause, (TimeoutError, httpx.TimeoutException)) for cause in causes):
+        return "timeout"
+    return "unreachable"
 
 
 def _refused(exc: BaseException) -> bool:

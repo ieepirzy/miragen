@@ -206,13 +206,14 @@ async def test_a_turn_without_one_of_its_servers_says_so(agent, monkeypatch, ord
     names = [*(["note"] if own else []), "web_read"]
     assert agent.listed() == names and "the tools of mail." in agent.sent()[0]
     assert agent.sent()[1] == "go"
-    assert events == [("r1", {"type": "tools.listed", "count": len(names), "tools": names,
+    assert [e["type"] for _, e in events] == ["preflight.completed", "tools.listed"]
+    assert events[1:] == [("r1", {"type": "tools.listed", "count": len(names), "tools": names,
                               "omitted": 0, "unavailable": ["mail"]})]
     servers.hangs.clear()
     agent.expire()
     await agent.run(reply("ok"))
     assert agent.listed() == sorted(["mail_read", *names])
-    assert agent.sent()[2:] == ["ok", "go"] and events[1][1]["unavailable"] == []
+    assert agent.sent()[2:] == ["ok", "go"] and events[-1][1]["unavailable"] == []
 
 
 async def test_a_server_cannot_write_a_note_where_it_describes_its_tools(agent):
@@ -251,6 +252,35 @@ async def test_an_agent_without_any_of_its_tools_gets_no_turn(agent, monkeypatch
     await agent.run(reply("ok"))
     assert agent.listed() == ["db_read", "extra_more"]  # the second as it was before
     assert agent.sent()[:2] == ["go", "ok"] and "the tools of extra." in agent.sent()[2]
+
+
+async def test_what_is_missing_is_a_failed_check_although_the_turn_runs(agent):
+    """This harness tells the model and goes on. Its record never says `passed`."""
+    servers = agent.serve(Servers(db=["read"], extra=["more"], mail=None), extra=True)
+    events = []
+    agent.harness.on_run_event = lambda run_id, event: events.append(event)
+    await agent.run(reply("ok"))
+    checked = events[0]
+    assert (checked["type"], checked["result"], checked["started"]) == (
+        "preflight.completed", "failed", True)
+    assert [(c["server"], c["required"], c["result"], c["reason"]) for c in checked["checks"]] == [
+        ("mail", True, "failed", "unreachable"), ("db", True, "passed", None),
+        ("extra", False, "passed", None)]
+    # The list of minutes ago is good enough to go by, and not a check of now.
+    servers.tools["mail"] = ["send"]
+    await agent.run(reply("ok"))
+    [second] = [e for e in events[1:] if e["type"] == "preflight.completed"]
+    assert second["result"] == "failed"
+    agent.expire()
+    for _ in range(2):
+        await agent.run(reply("ok"))
+    *_, third, fourth = [e for e in events if e["type"] == "preflight.completed"]
+    assert (third["result"], fourth["result"]) == ("passed", "unknown")
+    servers.tools.update(db=None, extra=None, mail=None)
+    agent.expire()
+    with pytest.raises(TurnStopped, match="no turn was started"):
+        await agent.run()
+    assert (events[-1]["result"], events[-1]["started"]) == ("failed", False)
 
 
 @pytest.mark.parametrize("why", ["a tool of its own is there", "it was optional", "it has none"])

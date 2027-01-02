@@ -22,6 +22,7 @@ from miragen.harness.base import (
     TaskStream, TurnStopped, cuttable,
 )
 from miragen.harness.gateway import ToolGateway, TurnLog
+from miragen.harness import preflight
 from miragen.harness.native import log as logs
 from miragen.harness.native import parts
 from miragen.harness.native.calls import check_defaults, serve
@@ -183,10 +184,17 @@ class NativeHarness:
                     "type": "tools.listed", "count": len(names),
                     "tools": [name[:TOOL_NAME_MAX] for name in names[:TOOLS_LISTED_MAX]],
                     "omitted": max(0, len(names) - TOOLS_LISTED_MAX), "unavailable": silent})
+
+        def checked(started: bool, took_s: float) -> None:
+            """Here a turn starts as long as there is any tool. What is missing
+            is a failed check all the same."""
+            if turn.run_id is not None and self.on_run_event is not None:
+                self.on_run_event(turn.run_id, preflight.event(
+                    self.gateway.server_checks(key), took_s, started=started))
         try:
             async with self._session(key, folder, keep=folder == self.settings.session(key)) as log:
                 work = self._work(key, log, served, timer, effort=turn.effort, on_answer=settled,
-                                  on_tools=listed)
+                                  on_tools=listed, on_checked=checked)
                 output = await work.run(turn.prompt, turn.extra_instructions, turn.mirarun)
             return output
         finally:

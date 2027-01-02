@@ -263,12 +263,55 @@ without any change on the client side.
   - `can_use_tool` allows only `mcp__gw__*` and the enabled web tools; permission mode is `default` (never `bypassPermissions`, which would skip the callback).
   - Tool search is off (`ENABLE_TOOL_SEARCH=false`): it would defer gateway tools behind a built-in the harness removes.
   - Prompts are delivered verbatim (no `@path` expansion, no slash commands).
-- **Tools before the turn.** If the profile has tools, a turn first asks Claude Code for its MCP status (`get_mcp_status`). It fails, with nothing sent to the model, when `gw` isn't connected within 30 s or is connected with an empty tool list. Before it fails on an empty list, the gateway asks the servers that failed once more, whatever their backoff. A profile with no tools, or only `optional` MCP servers, is not checked. The gateway asks its servers at the same time and gives each 10 s to list its tools, an `optional` one 5 s. One that takes longer counts as failed, so a server that never answers doesn't cost the agent the tools of the others. The gateway turn is open before a new process starts, so its first list is made with the turn's own credential. The gateway keeps a list, its age and the backoff per credential, until the turn ends. If only some of the MCP servers behind the gateway are down, the turn runs with the tools of the others. A process keeps the list it fetched when it started, so at a later turn, at most once per two minutes, the gateway asks again if a required server was missing from it. When that server is back, `gw` is reconnected before the prompt is sent, and Claude Code fetches the new list. That waits as long as another server is down that the process has the tools of, also an `optional` one: the new list would lack them. A process whose turn is stopped before it has its list isn't used again, because it would fetch the list without the turn's credential. Claude Code's tool-list cache is off (`MCP_DISCOVERY_CACHE=0`): with it, a healthy server stays `pending` until its first call. What the check found goes to the log and, as one `tools.listed` event per turn, to the run's events: the number of tools and their names (at most 200, 80 characters each), nothing else about them, and the seconds the turn waited for them (`waited_s`). Claude Code's own web tools are not in it.
+- **Tools before the turn.** See [Preflight](#preflight). Claude Code is asked for its MCP status (`get_mcp_status`), and `gw` must be connected and have a list within 30 s. The gateway turn is open before a new process starts, so its first list is made with the turn's own credential. The gateway keeps a list, its age and the backoff per credential, until the turn ends. A process keeps the list it fetched when it started; if a required server was missing from it and answers the second attempt, `gw` is reconnected before the prompt is sent, and Claude Code fetches the new list. A process whose turn is stopped before it has its list isn't used again, because it would fetch the list without the turn's credential. One that has its list outlives a turn that a missing server stopped. Claude Code's tool-list cache is off (`MCP_DISCOVERY_CACHE=0`): with it, a healthy server stays `pending` until its first call. The tools a turn starts with go to the log and, as one `tools.listed` event per turn, to the run's events: the number of tools and their names (at most 200, 80 characters each), and how long the turn waited for them. Claude Code's own web tools are not in it.
 - **Subscription only.** The SDK merges the parent environment into the child's, so the CLI is launched through an exec wrapper (`<claude_home>/miragen-claude`) that keeps an allowlist. The child sees `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or a login in `CLAUDE_CONFIG_DIR`, and never `ANTHROPIC_API_KEY`, a base URL or the deployment's upstream MCP secrets.
 - **Sessions.** `<claude_home>/miragen-instances.json` maps each instance to its Claude Code session. It is separate from Grok's, so swapping back resumes Grok's own sessions. A (re)started process resumes with `--resume`. A missing session file starts a new session and reports `fresh`.
 - **Per-turn context** (the memory packet) rides the prompt. The system prompt is `spec.instructions` (plus voice guidance) and stays byte-stable, so the prompt cache holds. An instructions change takes effect when the process next starts: Claude Code takes the system prompt per launch, not per session.
 - **Lifecycle.** Claude Code compacts on its own. By default that happens near the model's full window (sonnet: 967k, observed), so a persistent agent sets `MIRAGEN_CLAUDE_AUTO_COMPACT_WINDOW` (→ `CLAUDE_CODE_AUTO_COMPACT_WINDOW`; 100000 is Claude Code's floor and compacts at 67k, observed via `get_context_usage`). Its PreCompact hook reaches the memory plane as `context.compacting`. There is no miragen compaction/rotation policy and no handoff note here. `POST /instances/{name}/rotate` starts a new session (the plane sees `context.closed`), and `DELETE /instances/{name}` removes the process, mapping, session files and working directory.
 - **Clock order** as for Grok: with gated tools, `MCP_TOOL_TIMEOUT` is `approval_timeout_s + 120` s and the turn timeout is raised above it.
+
+### Preflight
+
+Before anything is sent to the model, a turn checks that the agent can reach
+the tools its profile gives it (`miragen/harness/preflight.py`). If it can't,
+the run ends as `failed` with `exit_reason: preflight_failed`, and no model
+tokens are spent. Starting it again is safe: nothing ran.
+
+- **A required server** is every MCP server that isn't `optional`. In each turn
+  it has to list its tools with that turn's credential, and every name in its
+  `allowed_tools` must be there. One that doesn't stops the turn and is named,
+  with the tools it lacks. So a profile should mark as `optional` what its
+  agent can do without: a conversation also stops for a required server.
+- **An optional server** that is missing is recorded, and the turn starts. It
+  isn't asked again while its last list or failure is minutes old.
+- **Limits.** The servers are asked at the same time, 10 s each, an optional
+  one 5 s. A required one that fails is asked once more. A list made since the
+  turn began counts, an older one doesn't. All of it fits in 30 s.
+- **Listing is all that is done.** No tool is called, since a call can have
+  effects. A passed check means that the server answered, took the credential
+  and offers the tool, not that a call will succeed.
+
+One `preflight.completed` event per turn holds the result:
+
+| Field | |
+|---|---|
+| `result` | `failed` if a required check failed, `unknown` if one is unknown, else `passed`; `skipped` if nothing was required |
+| `started` | whether the turn went on |
+| `duration_ms`, `omitted` | the whole time; checks beyond the 50 that the event holds |
+| `checks[]` | `check`, `server`, `required`, `result`, `reason`, `duration_ms`, and `missing` (names from `allowed_tools`) |
+
+`check` is `tool_server` (a server behind the gateway), `agent_tools` (Claude
+Code is connected to the gateway and has a list) or `plugin_server` (one that a
+plugin brought: recorded as it is then, never waited for, never a reason to
+stop). `reason` is a fixed word, listed in the module, and never an error's own
+text, which could hold an address. `unknown` is never turned into `passed`.
+
+| Harness | |
+|---|---|
+| Claude Code | as above |
+| native | records the same event. A turn starts as long as there is any tool, so a missing required server reads `result: failed`, `started: true` ([why](native-harness.md)) |
+| Grok, Codex | no check yet (#334) |
+| PydanticAI | not served by the gateway; no check yet |
 
 ### Pinning a model
 

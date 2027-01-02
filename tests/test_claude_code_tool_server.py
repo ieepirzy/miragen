@@ -143,7 +143,8 @@ async def test_the_tools_of_a_turn_are_recorded_by_name_only(env, statuses, capl
     many[0]["name"] = "x" * 500
     statuses(PENDING, {**CONNECTED, "tools": many, "config": {"url": "http://SECRET"}})
     h, events = env.harness(profile(TOOLS)), []
-    h.on_run_event = lambda run_id, event: events.append((run_id, event))
+    h.on_run_event = lambda run_id, event: (
+        event["type"] == "tools.listed" and events.append((run_id, event)))
     with caplog.at_level("INFO", logger="miragen.harness.claude_code"):
         await h.run(turn("hi", run_id="r1"))
         [line] = [r.getMessage() for r in caplog.records if "tools listed" in r.getMessage()]
@@ -167,7 +168,11 @@ async def test_an_unknown_tool_list_is_recorded_as_unknown(env, statuses):  # no
     h, events = env.harness(profile(TOOLS)), []
     h.on_run_event = lambda run_id, event: events.append(event)
     await h.run(turn("hi"))
-    assert [(e["count"], e["tools"]) for e in events] == [(None, [])]
+    checked, listed = events
+    assert (listed["count"], listed["tools"]) == (None, [])
+    # The server has its tools; whether Claude Code does, nobody said.
+    assert (checked["result"], checked["started"]) == ("unknown", True)
+    assert [c["result"] for c in checked["checks"]] == ["unknown", "passed"]
 
 
 async def test_a_turn_that_does_not_start_records_no_tools(env, statuses):  # noqa: F811
@@ -176,7 +181,7 @@ async def test_a_turn_that_does_not_start_records_no_tools(env, statuses):  # no
     h.on_run_event = lambda run_id, event: events.append(event)
     with pytest.raises(ClaudeCodeHarnessError, match="lists no tools"):
         await h.run(turn("hi"))
-    assert events == []
+    assert [(e["type"], e["started"]) for e in events] == [("preflight.completed", False)]
 
 
 async def test_the_tools_are_in_the_events_the_api_serves(  # noqa: F811
@@ -198,15 +203,17 @@ async def test_the_tools_are_in_the_events_the_api_serves(  # noqa: F811
     async with AsyncClient(transport=ASGITransport(app=app_module.app), base_url="http://t") as c:
         run_id = (await c.post("/run", json={"prompt": "hi"})).json()["run_id"]
         page = (await c.get(f"/runs/{run_id}/events", params={"after": 0})).json()
-    first, *rest = page["events"]
+    checked, first, *rest = page["events"]
+    assert (checked["type"], checked["seq"], checked["result"]) == (
+        "preflight.completed", 1, "passed")
     assert (first["type"], first["seq"], first["count"], first["tools"]) == (
-        "tools.listed", 1, 1, ["docs_search"])
+        "tools.listed", 2, 1, ["docs_search"])
     assert "tools.listed" not in [e["type"] for e in rest] and rest[-1]["type"] == "turn.completed"
 
 
 async def test_a_connected_server_without_tools_ends_the_run(env, statuses):  # noqa: F811
     statuses({**CONNECTED, "tools": []})
-    with pytest.raises(ClaudeCodeHarnessError, match=r"lists no tools \(none from: docs\)"):
+    with pytest.raises(ClaudeCodeHarnessError, match="lists no tools"):
         await env.harness(profile(TOOLS)).run(turn("hi"))
     assert FakeClient.instances[0].prompts == [] and FakeClient.instances[0].disconnected
 
@@ -259,13 +266,14 @@ async def test_an_outage_after_an_earlier_success_does_not_end_the_run(env, stat
     assert len(client.asked) == 3 and FakeClient.instances[0].reconnects == ["gw"]
 
 
-async def test_an_ordinary_turn_does_not_ask_again(env, statuses):  # noqa: F811
+async def test_an_ordinary_turn_asks_each_server_once(env, statuses):  # noqa: F811
     statuses(CONNECTED)
     h = env.harness(profile(TOOLS))
-    h.gateway._client_factory = client = upstream_that([ConnectionError("down")])
-    await h.gateway._list_tools()
-    await h.run(turn("hi"))
-    assert len(client.asked) == 1 and FakeClient.instances[0].reconnects == []
+    h.gateway._client_factory = client = upstream_that([None])
+    for n in range(3):
+        await h.run(turn("hi", run_id=f"r{n}"))
+        assert len(client.asked) == n + 1
+    assert len(FakeClient.instances) == 1 and FakeClient.instances[0].reconnects == []
 
 
 async def test_the_second_attempt_shares_the_time_limit(env, statuses):  # noqa: F811
@@ -275,9 +283,9 @@ async def test_the_second_attempt_shares_the_time_limit(env, statuses):  # noqa:
     async def never(instance):
         await asyncio.Event().wait()
 
-    h.gateway.list_again = never
+    h.gateway.check_servers = never
     async with asyncio.timeout(5):
-        with pytest.raises(ClaudeCodeHarnessError, match="lists no tools"):
+        with pytest.raises(ClaudeCodeHarnessError, match="could not be checked within"):
             await h.run(turn("hi"))
     assert FakeClient.instances[0].prompts == []
 
@@ -307,24 +315,15 @@ async def test_turns_that_ask_at_once_do_not_flood_the_upstream(credentials, att
         assert len(client.asked) == attempts + 1
 
 
-async def test_a_process_fetches_its_list_again_when_there_is_more(env, statuses):  # noqa: F811
-    """Not one that has just started: it is fetching its first."""
-    statuses(CONNECTED)
-    h, more = env.harness(profile(TOOLS)), [True, False]
-
-    async def lists_more(instance):
-        assert instance == "chat" and "chat" in h.gateway._active
-        await asyncio.sleep(0.05)
-        return more.pop(0)
-
-    h.gateway.lists_more = lists_more
-    reconnects, waited = [], []
-    h.on_run_event = lambda run_id, event: waited.append(event["waited_s"])
-    for i in range(3):
-        await h.run(turn(f"{i}", run_id=f"r{i}"))
-        reconnects.append(list(FakeClient.instances[0].reconnects))
-    assert reconnects == [[], ["gw"], ["gw"]] and len(FakeClient.instances) == 1
-    assert len(waited) == 3 and min(waited[1:]) >= 0.05
+async def test_a_process_fetches_its_list_again_when_a_server_is_back(env, statuses):  # noqa: F811
+    """It was missing from the list, and answers the second attempt."""
+    asked = statuses(CONNECTED)
+    h, lacks = env.harness(profile(TOOLS)), [True, False]
+    h.gateway.lacks = lambda instance: lacks.pop(0) if lacks else False
+    for n in range(2):
+        await h.run(turn("hi", run_id=f"r{n}"))
+        assert FakeClient.instances[0].reconnects == ["gw"] and len(asked) == 2 + n
+    assert len(FakeClient.instances) == 1
 
 
 @pytest.mark.parametrize("stopped_at", ["asking the servers", "reconnecting", "a status after it"])
@@ -337,22 +336,24 @@ async def test_a_stop_while_the_list_is_fetched_again(env, statuses, monkeypatch
         waiting.set()
         await asyncio.Event().wait()
 
-    async def lists_more(instance):
-        return True
+    async def reconnect(self, name):
+        monkeypatch.setattr(FakeClient, "get_mcp_status", hang)
 
     await h.run(turn("one"))
     with monkeypatch.context() as patch:
-        patch.setattr(h.gateway, "lists_more", hang if stopped_at == "asking the servers" else lists_more)
-        if stopped_at == "reconnecting":
-            patch.setattr(FakeClient, "reconnect_mcp_server", hang)
-        elif stopped_at == "a status after it":
-            patch.setattr(FakeClient, "get_mcp_status", hang)
+        if stopped_at == "asking the servers":
+            patch.setattr(h.gateway, "check_servers", hang)
+        else:
+            patch.setattr(h.gateway, "lacks", lambda instance: True)
+            patch.setattr(FakeClient, "reconnect_mcp_server",
+                          hang if stopped_at == "reconnecting" else reconnect)
         run = asyncio.create_task(h.run(turn("two", run_id="r2")))
         async with asyncio.timeout(5):
             await waiting.wait()
             run.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await run
+    statuses(CONNECTED)
     assert (await h.run(turn("three", run_id="r3"))).output == "echo: three"
     # While the servers are only being asked, the process still has its list.
     assert len(FakeClient.instances) == (1 if stopped_at == "asking the servers" else 2)
@@ -424,6 +425,120 @@ async def test_the_check_runs_inside_the_gateway_turn(env, statuses, monkeypatch
     assert seen == [{"DOCS_TOKEN": "t"}]
 
 
+# ── every server, not just any ───────────────────────────────────────────────
+
+def several(**servers):
+    """Profile capabilities, and an MCP client for them. Per server: what it
+    raises, or None when it answers. A name that starts with `opt` is optional."""
+    up = memory_client_factory(upstream_server(), [])
+
+    @contextlib.asynccontextmanager
+    async def client(url, headers=None):
+        if error := servers[url.split("/")[2].partition(".")[0]]:
+            raise error
+        async with up(url, headers) as streams:
+            yield streams
+    return [{"MCP": {"name": name, "url": f"http://{name}.invalid/mcp",
+                     "optional": name.startswith("opt")}} for name in servers], client
+
+
+DOWN = ConnectionError("http://10.1.2.3/SECRET refused")
+
+
+@pytest.fixture
+def launched(env, statuses, tmp_path, monkeypatch):  # noqa: F811
+    """A run through the app: its record, its events, and the prompts that
+    reached Claude Code, which are all that can reach the model."""
+    from httpx import ASGITransport, AsyncClient
+
+    import miragen.app as app_module
+    from miragen.runs import RunStore
+
+    async def launch(capabilities, client, status=CONNECTED):
+        statuses(status)
+        env.upstream = client
+        h = env.harness(profile(capabilities))
+        store = RunStore(root=tmp_path / "runs")
+        for name, value in {"HISTORIES_DIR": tmp_path / "histories", "_profile": h.profile,
+                            "_agent": None, "_harness": h, "_run_store": store}.items():
+            monkeypatch.setattr(app_module, name, value)
+        app_module._connect_run_events(h)
+        transport = ASGITransport(app=app_module.app, raise_app_exceptions=False)
+        async with AsyncClient(transport=transport, base_url="http://t") as c:
+            await c.post("/run", json={"prompt": "hi"})
+            [summary] = store.list()
+            record = store.get(summary.run_id)
+            page = (await c.get(f"/runs/{record.run_id}/events", params={"after": 0})).json()
+        return record, page["events"], [p for client in FakeClient.instances for p in client.prompts]
+    return launch
+
+
+async def test_one_missing_required_server_stops_the_run_before_any_model_request(launched):
+    record, events, prompts = await launched(*several(docs=None, search=DOWN, optional=None))
+    assert prompts == []
+    assert (record.status, record.exit_reason) == ("failed", "preflight_failed")
+    assert record.error == ("the agent doesn't have all its tools: search (unreachable); "
+                            "no turn was started")
+    assert [e["type"] for e in events] == ["preflight.completed", "turn.failed"]
+    checked = events[0]
+    assert (checked["result"], checked["started"]) == ("failed", False)
+    assert [(c["check"], c.get("server"), c["required"], c["result"], c["reason"])
+            for c in checked["checks"]] == [
+        ("tool_server", "search", True, "failed", "unreachable"),
+        ("agent_tools", None, True, "unknown", "not_checked"),
+        ("tool_server", "docs", True, "passed", None),
+        ("tool_server", "optional", False, "passed", None)]
+    assert "SECRET" not in json.dumps(events) and "10.1.2.3" not in json.dumps(events)
+
+
+async def test_a_missing_optional_server_is_recorded_and_the_run_starts(launched):
+    record, events, prompts = await launched(*several(docs=None, optional=DOWN))
+    assert prompts == ["hi"] and (record.status, record.exit_reason) == ("succeeded", None)
+    checked = events[0]
+    assert (checked["result"], checked["started"]) == ("passed", True)
+    assert [c["reason"] for c in checked["checks"] if c["result"] == "failed"] == ["unreachable"]
+
+
+async def test_a_profile_without_required_tools_says_that_nothing_was_checked(launched):
+    record, events, prompts = await launched(*several(optional=DOWN), status=FAILED)
+    assert prompts == ["hi"] and record.status == "succeeded"
+    assert (events[0]["result"], events[0]["started"]) == ("skipped", True)
+
+
+async def test_servers_that_plugins_bring_are_recorded_and_stop_nothing(  # noqa: F811
+        env, statuses, monkeypatch):
+    statuses(CONNECTED)
+
+    async def get_mcp_status(self):
+        return {"mcpServers": [CONNECTED, *(
+            {"name": f"plugin:{state}", "status": state, "error": "SECRET"}
+            for state in ("connected", "failed", "needs-auth", "pending", "disabled", "new"))]}
+
+    monkeypatch.setattr(FakeClient, "get_mcp_status", get_mcp_status)
+    h, events = env.harness(profile(TOOLS)), []
+    h.on_run_event = lambda run_id, event: events.append(event)
+    assert (await h.run(turn("hi"))).output == "echo: hi"
+    assert events[0]["result"] == "passed" and "SECRET" not in repr(events)
+    assert {c["server"]: (c["result"], c["reason"]) for c in events[0]["checks"]
+            if c["check"] == "plugin_server"} == {
+        "plugin:connected": ("passed", None), "plugin:failed": ("failed", "not_connected"),
+        "plugin:needs-auth": ("failed", "needs_auth"), "plugin:pending": ("unknown", "pending"),
+        "plugin:disabled": ("skipped", "disabled"), "plugin:new": ("unknown", "status_unreadable")}
+
+
+async def test_a_running_agent_outlives_a_turn_that_its_server_stopped(env, statuses):  # noqa: F811
+    """Its process has its tools; only the server is away. The next turn goes on."""
+    statuses(CONNECTED)
+    h = env.harness(profile(TOOLS))
+    h.gateway._client_factory = upstream_that([None, DOWN, DOWN, None])
+    await h.run(turn("one"))
+    with pytest.raises(ClaudeCodeHarnessError, match=r"docs \(unreachable\)") as stopped:
+        await h.run(turn("two", run_id="r2"))
+    assert stopped.value.exit_reason == "preflight_failed"
+    assert (await h.run(turn("three", run_id="r3"))).output == "echo: three"
+    assert [c.prompts for c in FakeClient.instances] == [["one", "three"]]
+
+
 # ── the real CLI ────────────────────────────────────────────────────────────
 
 @contextlib.asynccontextmanager
@@ -482,7 +597,7 @@ async def test_the_real_cli_has_only_the_web_tools_the_profile_names(
 @pytest.mark.parametrize(("case", "error"), [
     ("connected", None),
     ("refused", r"'gw' was not connected after .*\(failed: "),
-    ("empty", r"lists no tools \(none from: docs\)"),
+    ("empty", r"docs \(unreachable\)"),
     ("back again", None),
 ])
 async def test_what_the_real_cli_reports(tmp_path, monkeypatch, case, error):
@@ -507,21 +622,23 @@ async def test_what_the_real_cli_reports(tmp_path, monkeypatch, case, error):
         h = ClaudeCodeHarness(prof, gateway, ClaudeCodeSettings(
             claude_home=tmp_path / "home", workdirs=tmp_path / "work", gateway_url=url))
         noted = []
-        h.on_run_event = lambda run_id, event: noted.append((run_id, event["count"], event["tools"]))
+        h.on_run_event = lambda run_id, event: event["type"] == "tools.listed" and noted.append(
+            (run_id, event["count"], event["tools"]))
         # Twice: the second process must not report a tool list cached by the first.
         for _ in range(2 if case == "connected" else 1):
-            agent = await h._agent_for("chat", ephemeral=False)
-            try:
-                with gateway.turn("chat", "r1"):
+            with gateway.turn("chat", "r1"):
+                agent = await h._agent_for("chat", ephemeral=False)
+                try:
                     if error is None:
-                        await h._require_tools(agent, "r1")
+                        await h._preflight(agent, "r1")
                     else:
                         with pytest.raises(ClaudeCodeHarnessError, match=error):
-                            await h._require_tools(agent, "r1")
-            finally:
-                agent.reserved -= 1
-                await h._drop("chat")
-        assert len(asked) == {"refused": 0, "connected": 1}.get(case, 2)
+                            await h._preflight(agent, "r1")
+                finally:
+                    agent.reserved -= 1
+                    await h._drop("chat")
+        # Once per turn, or once more after a failure.
+        assert len(asked) == {"refused": 0}.get(case, 2)
         # The names as the CLI reports them.
         listed = [t.name for t in await gateway._list_tools()] if error is None else []
         assert noted == [("r1", len(listed), listed)] * {"connected": 2, "back again": 1}.get(case, 0)
@@ -531,23 +648,23 @@ async def test_what_the_real_cli_reports(tmp_path, monkeypatch, case, error):
 @pytest.mark.skipif(bundled_cli() is None, reason="no CLI bundled with claude-agent-sdk")
 @pytest.mark.parametrize("names", [("silent", "docs"), ("docs", "silent"), ("refusing", "docs")])
 async def test_the_real_cli_gets_the_tools_of_a_server_that_is_back(tmp_path, monkeypatch, names):
-    """One server accepts the connection and never answers, or refuses it: the
-    others' tools are there. In the third turn it is back, and the same process
-    has them all."""
+    """One server accepts the connection and never answers, or refuses it, when
+    the new process asks. It answers the second attempt, and the process, which
+    had the tools of the other one only, gets them all before its first turn."""
     monkeypatch.setattr(gateway_module, "_LISTING_S", 1.0)
-    monkeypatch.setattr(gateway_module, "_UPSTREAM_BACKOFF_S", 0.0)
     for name in ("HTTP_PROXY", "HTTPS_PROXY"):
         monkeypatch.setenv(name, "http://127.0.0.1:1")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
-    up, down = memory_client_factory(upstream_server(), []), True
+    up, down = memory_client_factory(upstream_server(), []), [True]
 
     @contextlib.asynccontextmanager
     async def upstream(url, headers=None):
-        if "silent" in url and down:
+        if "docs" not in url and down:
+            down.pop()
+            if "refusing" in url:
+                raise ConnectionError("down")
             await asyncio.Event().wait()
-        if "refusing" in url and down:
-            raise ConnectionError("down")
         async with up(url, headers) as streams:
             yield streams
 
@@ -557,25 +674,23 @@ async def test_the_real_cli_gets_the_tools_of_a_server_that_is_back(tmp_path, mo
         h = ClaudeCodeHarness(prof, gateway, ClaudeCodeSettings(
             claude_home=tmp_path / "home", workdirs=tmp_path / "work", gateway_url=url))
         noted = []
-        h.on_run_event = lambda run_id, event: noted.append(event["tools"])
-        agent = await h._agent_for("chat", ephemeral=False)
-        try:
-            for i in range(3):
-                down = i < 2
-                with gateway.turn("chat", f"r{i}"):
-                    await h._require_tools(agent, f"r{i}")
-            # What the model gets, by the first message of a turn.
-            async with asyncio.timeout(30):
-                await agent.client.query("hi")
-                async for message in agent.client.receive_messages():
-                    if isinstance(message, sdk.SystemMessage) and message.subtype == "init":
-                        break
-        finally:
-            agent.reserved -= 1
-            await h._drop("chat")
-            await h.aclose()
-    docs, everything = (sorted(f"{name}_{tool}" for name in some
-                               for tool in ("lookup", "delete_everything"))
-                        for some in (["docs"], names))
-    assert [sorted(tools) for tools in noted] == [docs, docs, everything]
+        h.on_run_event = lambda run_id, event: noted.append(event)
+        with gateway.turn("chat", "r"):
+            agent = await h._agent_for("chat", ephemeral=False)
+            try:
+                await h._preflight(agent, "r")
+                # What the model gets, by the first message of a turn.
+                async with asyncio.timeout(30):
+                    await agent.client.query("hi")
+                    async for message in agent.client.receive_messages():
+                        if isinstance(message, sdk.SystemMessage) and message.subtype == "init":
+                            break
+            finally:
+                agent.reserved -= 1
+                await h._drop("chat")
+                await h.aclose()
+    checked, listed = noted
+    assert (checked["result"], checked["started"]) == ("passed", True)
+    everything = sorted(f"{name}_{tool}" for name in names for tool in ("lookup", "delete_everything"))
+    assert sorted(listed["tools"]) == everything
     assert {t for t in message.data["tools"] if "gw" in t} == {f"mcp__gw__{t}" for t in everything}

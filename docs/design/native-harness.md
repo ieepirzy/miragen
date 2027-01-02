@@ -955,7 +955,9 @@ the servers that failed are asked once more.
 
 **When only some are missing, the turn runs, and says so**: a note tells the model
 which servers it is without, so that it does not report "nothing new in your mail";
-and the run's `tools.listed` event names them, beside the tools the turn has. A server
+and the run's `tools.listed` event names them, beside the tools the turn has. In its
+`preflight.completed` event ([Preflight](harnesses.md#preflight)) each is a failed check,
+with `started: true`. A server
 that does not answer keeps the tools it showed before, and its calls fail and say why.
 But only those that it showed the same credential: a turn with fewer rights is not
 shown what another one may do. They are kept in memory, so not over a restart, and not
