@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from miragen.claude_effort import LEVELS, levels_of
 from miragen.edf import resolve_edf
+from miragen.harness.claude_code import ClaudeCodeHarnessError
 from miragen.models import AgentProfile
 from miragen.profile_contract import SUPPORTED_PROFILE_CONTRACTS
+from miragen.runs import RunStore
 from tests.test_claude_code_harness import (  # noqa: F401
-    FakeClient, env, profile, turn,
+    FakeClient, env, profile, result, turn,
 )
 from tests.test_edf_model_tier import model_tier_edf
 
@@ -114,3 +118,55 @@ def test_an_edf_still_resolves_for_a_model_without_levels():
                    if isinstance(c, dict))
     with pytest.raises(ValueError, match="takes no effort level"):
         _resolved("claude-code:claude-haiku-4-5", "high")
+
+
+def _recorded(tmp_path, timings):
+    """The run record of a turn with these timings, as read back from disk."""
+    store = RunStore(tmp_path / "records")
+    record = store.start(agent_name="mira", trigger="http", prompt="hi")
+    store.finish(record, status="succeeded", timings=timings)
+    return store.get(record.run_id)
+
+
+@pytest.mark.parametrize(
+    ("thinking", "deployment", "level"),
+    [({"effort": "medium"}, None, "medium"), ({"effort": "high"}, "low", "high"),
+     (None, "low", "low"), (None, None, None)],
+)
+async def test_the_record_has_the_level_claude_code_was_started_with(
+    env, tmp_path, thinking, deployment, level,  # noqa: F811
+):
+    prof = _with(thinking) if thinking else profile()
+    done = await env.harness(prof, effort=deployment).run(turn("hi"))
+    record = _recorded(tmp_path, done.timings)
+    (recorded,) = record.timing.turns
+    assert recorded.effort == level == FakeClient.instances[-1].options.effort
+    assert recorded.harness == "claude-code" and recorded.turn_ms is not None
+    # Nothing else was measured: unknown, not zero, and no waterfall.
+    assert recorded.model_request_ms is recorded.tool_ms is recorded.provider_api_ms is None
+    assert record.timings is None
+
+
+async def test_a_failed_turn_has_it_too(env):  # noqa: F811
+    env.script = lambda c, p: [result(c.session_id, is_error=True)]
+    with pytest.raises(ClaudeCodeHarnessError) as failed:
+        await env.harness(_with({"effort": "medium"})).run(turn("hi"))
+    assert failed.value.timings["turn"]["effort"] == "medium"
+
+
+async def test_a_cut_turn_has_it_too(env):  # noqa: F811
+    started = asyncio.Event()
+
+    async def waits():
+        started.set()
+        await asyncio.Event().wait()
+        yield
+
+    env.script = lambda c, p: waits()
+    run = asyncio.create_task(env.harness(_with({"effort": "medium"})).run(turn("hi")))
+    await started.wait()
+    env.script = lambda c, p: [result(c.session_id)]
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError) as cut:
+        await run
+    assert cut.value.timings["turn"]["effort"] == "medium"

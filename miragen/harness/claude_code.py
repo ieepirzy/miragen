@@ -89,6 +89,7 @@ from miragen.harness.procs import (
 )
 from miragen.harness.served import ServedLedger
 from miragen.harness.shell_env import CLAUDE_ENV_FILE, ShellEnvError, shell_env_file
+from miragen.harness.timing import TurnTimer
 from miragen.memory.claude_code import SCRUBBED_ENV, WORKER_ENV
 from miragen.models import AgentProfile, CallUsage, RunUsage, anthropic_usage_fields
 from miragen.skills import qualified as qualified_skill
@@ -1283,6 +1284,20 @@ class ClaudeCodeHarness(MiraRunEnv):
         return turn.prompt
 
     async def _turn(self, turn: HarnessTurn, on_text: Callable[[str], None] | None) -> HarnessResult:
+        """The turn, and for its record the effort Claude Code was started
+        with: however the turn ends, its timings say it."""
+        timer = TurnTimer(NAME)
+        timer.effort = self.settings.effort
+        try:
+            result = await self._slotted(turn, on_text)
+        except BaseException as exc:
+            exc.timings = {"turn": timer.turn().model_dump(mode="json")}  # type: ignore[attr-defined]
+            raise
+        result.timings = {"turn": timer.turn().model_dump(mode="json")}
+        return result
+
+    async def _slotted(self, turn: HarnessTurn,
+                       on_text: Callable[[str], None] | None) -> HarnessResult:
         instance, ephemeral = self._key(turn)
         if not self.engineer:
             return await self._turn_in(turn, instance, ephemeral, None, on_text)

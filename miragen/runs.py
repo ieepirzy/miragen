@@ -616,14 +616,14 @@ def _with_dispatch(timings: dict | None, run_started: datetime) -> dict | None:
 
 def _take_turn(timings: dict | None) -> tuple[dict | None, TurnTiming]:
     """The harness's TurnTiming, carried under `turn` in its timings, and the
-    timings without it (its id stays, to join the spans to the turn). A turn
-    nothing measured gets one with every metric None, so that the run's totals
-    show the gap."""
+    timings without it (its id stays, to join the spans to the turn), None when
+    that was all. A turn nothing measured gets one with every metric None, so
+    that the run's totals show the gap."""
     if isinstance(timings, dict) and "turn" in timings:
         rest = {k: v for k, v in timings.items() if k != "turn"}
         try:
             turn = TurnTiming.model_validate(timings["turn"])
-            return {**rest, "turn_id": turn.turn_id}, turn
+            return ({**rest, "turn_id": turn.turn_id} if rest else None), turn
         except ValueError:   # measurement never fails a finish
             timings = rest
     return timings, TurnTiming(turn_id=uuid.uuid4().hex)
