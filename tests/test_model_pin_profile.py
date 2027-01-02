@@ -34,8 +34,8 @@ def _launch(prof, root: Path) -> dict:
 
 
 def _model_arg(argv: list[str]) -> str:
-    i = argv.index("--model")
-    return argv[i + 1]
+    [model] = [arg.partition("=")[2] for arg in argv if arg.startswith("--model=")]
+    return model
 
 
 def test_the_example_profile_pins_opus_4_8_in_engineer_posture(tmp_path, hermetic):  # noqa: F811
@@ -51,7 +51,7 @@ def test_the_example_profile_pins_opus_4_8_in_engineer_posture(tmp_path, hermeti
     # No fallback model: an overloaded Opus 4.8 fails the turn rather than
     # silently switching models.
     assert view["options"]["fallback_model"] is None
-    assert "--fallback-model" not in view["argv"]
+    assert not any(arg.startswith("--fallback-model") for arg in view["argv"])
 
 
 def test_a_full_model_id_passes_through_the_locked_posture_too(tmp_path, hermetic):  # noqa: F811

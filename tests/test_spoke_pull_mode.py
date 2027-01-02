@@ -55,7 +55,7 @@ def _config(**changes):
         },
         "namespaces": {NS: {"classes": ["ephemeral", "persistent"],
                             "organizations": [str(TENANT)]}},
-        "network_label_keys": ["access.mirarun.io/loimi"],
+        "network_label_keys": ["access.mirarun.io/notes"],
     }
     raw.update(changes)
     return parse_config(raw)
@@ -217,7 +217,7 @@ def _image(pod):
 def test_a_named_agent_gets_its_own_class():
     world = World(**_with_own())
     intent = world.offer(workload_class="persistent", principal=BUILDER,
-                         network_labels={OWN_LABEL: "granted", "access.mirarun.io/loimi": "true"})
+                         network_labels={OWN_LABEL: "granted", "access.mirarun.io/notes": "true"})
     world.spoke.tick()
     pod = _applied(world, intent)
     assert _image(pod) == OWN_IMAGE
@@ -356,7 +356,7 @@ def test_after_a_restart_an_agents_own_class_says_whether_it_has_a_model_token()
     (_own(storage_size=None), {}, "builder.storage_size"),
     (_own(image="registry.invalid/other@sha256:" + "c" * 64), {}, "not in images"),
     (_own(typo=1), {}, "unknown keys"),
-    (_own(network_label_keys=["access.mirarun.io/loimi"]), {}, "carried by others"),
+    (_own(network_label_keys=["access.mirarun.io/notes"]), {}, "carried by others"),
     (_own(), {"second": _own(network_label_keys=None)}, "already has a class"),
     (_own(), {"second": _own(principals=[
         {"organization": str(TENANT), "principal": "agent.profile.other"}])}, "carried by others"),
@@ -364,6 +364,49 @@ def test_after_a_restart_an_agents_own_class_says_whether_it_has_a_model_token()
 def test_an_unsafe_class_of_its_own_stops_the_spoke(own, more, match):
     with pytest.raises(SpokeConfigInvalid, match=match):
         _config(**_with_own(own, **more))
+
+
+# -- what the heartbeat says agents can be let through to --------------------
+
+
+DOCS = {"network_label_keys": ["access.mirarun.io/docs"]}
+
+
+def _accesses(**changes):
+    return {place["namespace"]: place["accesses"]
+            for place in _config(**DOCS | changes).served_namespaces()}
+
+
+def test_the_heartbeat_says_which_accesses_agents_can_have():
+    world = World(**DOCS, network_label_names={"access.mirarun.io/docs": " Notes "})
+    world.spoke.tick()
+    assert world.hub.heartbeats[0]["namespaces"][0]["accesses"] == [
+        {"code": "docs", "name": "Notes"}]
+    # A config from before names loads, and an empty list is said.
+    assert _accesses() == {NS: [{"code": "docs"}]}
+    assert _accesses(network_label_keys=None) == {NS: []}
+    # A label without a code on the hub is still set, but not offered.
+    assert _accesses(network_label_keys=["team", "access.mirarun.io/a.b"]) == {NS: []}
+
+
+def test_an_access_of_named_agents_is_said_to_be_theirs_where_they_run():
+    changes = _with_own() | {"network_label_names": {OWN_LABEL: "Source code"}}
+    changes["namespaces"] |= {
+        "jobs-only": {"classes": ["ephemeral"], "organizations": [str(TENANT)]},
+        "elsewhere": {"classes": ["persistent"], "organizations": [str(OTHER)]}}
+    forge = {"code": "forge", "name": "Source code", "principals": [BUILDER]}
+    assert _accesses(**changes) == {
+        NS: [{"code": "docs"}, forge],
+        "jobs-only": [{"code": "docs"}], "elsewhere": [{"code": "docs"}]}
+
+
+@pytest.mark.parametrize("names", [
+    ["Notes"], {"access.mirarun.io/other": "Other"}, {"access.mirarun.io/docs": "n" * 81},
+    {"access.mirarun.io/docs": " "}, {"access.mirarun.io/docs": 7}, {7: "Seven"},
+    {"access.mirarun.io/docs": "No\x00tes"}, {"access.mirarun.io/docs": "No\ntes"}])
+def test_a_bad_name_is_left_out_and_never_stops_the_spoke(names, caplog):
+    assert _accesses(network_label_names=names) == {NS: [{"code": "docs"}]}
+    assert "network_label_names" in caplog.text or "the name of" in caplog.text
 
 
 def test_a_class_of_its_own_runs_under_its_namespaces_runtime_class():

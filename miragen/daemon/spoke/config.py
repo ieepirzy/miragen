@@ -55,6 +55,8 @@ off (docs/design/spoke-pull-mode.md §3). Nothing here ever comes from the hub.
                                           #   gives the variables to the agent
     network_label_keys:                   # hub labels the spoke will set on a pod
       - access.mirarun.io/loimi
+    network_label_names:                  # optional: what people read on the hub
+      access.mirarun.io/forge: Source code
     heartbeat:                            # optional
       interval_seconds: 30
       address: spoke.example:8080         # shown by the hub, never dialled;
@@ -90,7 +92,12 @@ _LABEL_KEY = re.compile(r"^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?[A-Za-z0-9]([
 # `.` or `..` segment, escape, query or backslash, which a client or a server
 # could read as a path outside the prefix.
 _PLAIN_PATH = re.compile(r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+)*/?")
+# The labels the hub grants as an agent's accesses, and the longest name it
+# takes for one.
+ACCESS_PREFIX = "access.mirarun.io/"
+MAX_ACCESS_NAME = 80
 _TOP_KEYS = frozenset({"hub", "poll", "images", "classes", "namespaces", "network_label_keys",
+                       "network_label_names",
                        "agent_timeout_seconds", "heartbeat"})
 # A principal as the hub writes it on an intent, in full: never a pattern.
 _PRINCIPAL = re.compile(r"[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+")
@@ -207,6 +214,8 @@ class SpokeConfig:
     namespaces: dict[str, NamespacePolicy]
     images: frozenset[str]
     network_label_keys: frozenset[str] = frozenset()
+    # For people, by label key. Never decides anything.
+    network_label_names: dict[str, str] = field(default_factory=dict)
     principal_classes: tuple[PrincipalClass, ...] = ()
     interval_seconds: float = 5.0
     max_backoff_seconds: float = 60.0
@@ -239,16 +248,39 @@ class SpokeConfig:
         return value
 
     def served_namespaces(self) -> list[dict[str, Any]]:
-        """What the heartbeat reports: each namespace and its classes."""
+        """What the heartbeat reports: each namespace, its classes, and what
+        its agents can be let through to."""
         return [
             {"namespace": name, "classes": sorted(policy.classes),
              **({"runtime_class": policy.runtime_class} if policy.runtime_class else {}),
              **({"environment": {"variables": True, "setup": False,
                                  "levels": sorted(policy.environment.levels),
                                  "classes": sorted(policy.environment.classes)}}
-                if policy.environment else {})}
+                if policy.environment else {}),
+             "accesses": self._accesses(policy)}
             for name, policy in sorted(self.namespaces.items())
         ]
+
+    def _accesses(self, policy: NamespacePolicy) -> list[dict[str, Any]]:
+        """The grant labels a pod there may carry, as the hub offers them to
+        people: the code after `ACCESS_PREFIX`, the name, and the only agents
+        that can have it where a class keeps the label to its own. The hub's
+        choice decides nothing: `label_keys_for` does, for every intent."""
+        offered: dict[str, set[str] | None] = {key: None for key in self.network_label_keys}
+        for own in self.principal_classes:
+            principals = {principal for organization, principal in own.principals
+                          if organization in policy.organizations}
+            if own.base in policy.classes and principals:
+                offered |= {key: principals for key in own.network_label_keys}
+        out = []
+        for key, only in sorted(offered.items()):
+            code = key.removeprefix(ACCESS_PREFIX)
+            if code == key or not _DNS1123.fullmatch(code):
+                continue  # a label, but not one the hub has a code for
+            name = self.network_label_names.get(key)
+            out.append({"code": code, **({"name": name} if name else {}),
+                        **({"principals": sorted(only)} if only is not None else {})})
+        return out
 
     def takes_environments(self) -> bool:
         return any(policy.environment is not None for policy in self.namespaces.values())
@@ -466,6 +498,9 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         namespaces=namespaces,
         images=images,
         network_label_keys=label_keys,
+        network_label_names=_label_names(
+            raw.get("network_label_names"),
+            label_keys.union(*(own.network_label_keys for own in own_classes))),
         principal_classes=tuple(own_classes),
         interval_seconds=float(poll.get("interval_seconds", 5)),
         max_backoff_seconds=float(poll.get("max_backoff_seconds", 60)),
@@ -478,6 +513,28 @@ def parse_config(raw: dict[str, Any]) -> SpokeConfig:
         heartbeat_seconds=max(5.0, min(float(heartbeat.get("interval_seconds", 30)), 300.0)),
         heartbeat_address=address,
     )
+
+
+def _label_names(raw: Any, keys: frozenset[str]) -> dict[str, str]:
+    """A name is only shown, so a bad one is left out and never stops the
+    spoke: the hub then shows the code."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        logger.warning("spoke config: ignoring network_label_names, which is not a mapping")
+        return {}
+    names = {}
+    for key, name in raw.items():
+        if key not in keys:
+            logger.warning("spoke config: ignoring the name of %r, which is not in any"
+                           " network_label_keys", key)
+        elif (not isinstance(name, str) or not 0 < len(name.strip()) <= MAX_ACCESS_NAME
+              or not name.strip().isprintable()):
+            logger.warning("spoke config: ignoring the name of %r: 1 to %d printable characters",
+                           key, MAX_ACCESS_NAME)
+        else:
+            names[key] = name.strip()
+    return names
 
 
 def _label_keys(where: str, raw: Any) -> frozenset[str]:

@@ -370,6 +370,16 @@ Annotated in the module docstring of `miragen/daemon/spoke/config.py`:
   workloads whose organization is not on the list.
 - **`network_label_keys`**. None may begin with `miragen.io/`: those are the
   spoke's own.
+- **`network_label_names`** (optional): a name for people by label key, at most
+  80 characters, for a key in any `network_label_keys`. It is only shown, so a
+  bad one is logged and left out.
+
+  The heartbeat says in each namespace's `accesses` which
+  `access.mirarun.io/<code>` labels its agents can have: `{code, name,
+  principals}`. `name` is left out when there is none, and `principals` names
+  the only agents that can have it, for a label of a class of its own. An older
+  hub ignores the field. What the hub offers from it decides nothing: every
+  intent's labels are checked here as before.
 - **`poll`**: `interval_seconds`, `max_backoff_seconds`, `claim_limit`.
 - **`heartbeat`** (optional): `interval_seconds` (5 to 300, default 30) and
   `address` (default: the host name).
