@@ -1187,6 +1187,7 @@ class ClaudeCodeHarness(MiraRunEnv):
         client = self._client_factory(self._options(
             instance, cwd, resume=known, new_id=None if known else session_id, stderr=stderr,
             ephemeral=ephemeral))
+        self.gateway.forget_given(instance)
         try:
             await self._connect(client, instance)
         except BaseException as exc:

@@ -578,6 +578,25 @@ async def test_a_running_process_gets_a_list_that_changed(env, statuses, optiona
     assert client.tools == ["docs_x", "more_a", "more_b"] and client.reconnects == ["gw"]
 
 
+async def test_a_new_process_does_not_pass_on_the_list_of_the_one_before(  # noqa: F811
+        env, statuses, monkeypatch):
+    """It has fetched nothing, and Claude Code doesn't say what tools it has."""
+    statuses({"name": "gw", "status": "connected"})
+    h, events = env.harness(profile(TOOLS)), []
+    h.on_run_event = lambda run_id, event: events.append(event)
+    await h.run(turn("one"))
+    await h._drop("chat")
+
+    async def nothing(self):
+        pass
+
+    monkeypatch.setattr(FakeClient, "fetch_tools", nothing)
+    with pytest.raises(ClaudeCodeHarnessError, match="lists no tools"):
+        await h.run(turn("two", run_id="r2"))
+    assert [c.prompts for c in FakeClient.instances] == [["one"], []]
+    assert [e["result"] for e in events if e["type"] == "preflight.completed"] == ["passed", "failed"]
+
+
 @pytest.mark.parametrize("found_later", [True, False])
 async def test_what_nobody_could_find_out_stops_the_turn(env, statuses, found_later):  # noqa: F811
     """The server is asked once more, and what is still unknown is no pass."""

@@ -535,6 +535,11 @@ class ToolGateway:
             await asyncio.gather(*(ask(up) for up in self._upstreams.values() if not up.optional))
         return len(self.upstreams_without_tools(instance)) < len(self._upstreams)
 
+    def forget_given(self, instance: str) -> None:
+        """A new process starts for ``instance``, and has fetched no list yet:
+        what the one before it was given says nothing about it."""
+        self._given.pop(instance, None)
+
     def lacks(self, instance: str) -> bool:
         """Whether the list that the process of ``instance`` fetched last is
         another than the servers' lists now, by the names in them. The process
