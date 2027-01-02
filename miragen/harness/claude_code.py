@@ -74,6 +74,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from miragen.claude_effort import profile_effort
 from miragen.harness.base import (
     HarnessResult, HarnessTurn, InstanceBusyError, MiraRunEnv, TaskStream, cuttable,
     parse_harness_model, turn_timed_out, usage_so_far,
@@ -333,7 +334,7 @@ def purge_instance(settings: ClaudeCodeSettings, instance: str) -> list[str]:
 
 class ClaudeCodeHarness(MiraRunEnv):
     name = NAME
-    native_capabilities = frozenset(NATIVE_CAPABILITIES)
+    native_capabilities = frozenset({*NATIVE_CAPABILITIES, "Thinking"})
 
     def __init__(
         self,
@@ -368,6 +369,9 @@ class ClaudeCodeHarness(MiraRunEnv):
         harness = profile.spec.harness
         if harness is not None and harness.turn_timeout_s is not None:
             settings.turn_timeout_s = float(harness.turn_timeout_s)
+        # The profile's own level wins over the deployment's, like its timeout.
+        settings.effort = (profile_effort(self.model or "", profile.spec.capabilities)
+                           or settings.effort)
         # Clock order, as in the Grok harness: approval wait < Claude Code's
         # MCP tool timeout < this harness's turn timeout.
         self.tool_timeout_s: int | None = (
