@@ -528,8 +528,9 @@ def _label_names(raw: Any, keys: frozenset[str]) -> dict[str, str]:
         if key not in keys:
             logger.warning("spoke config: ignoring the name of %r, which is not in any"
                            " network_label_keys", key)
-        elif not isinstance(name, str) or not 0 < len(name.strip()) <= MAX_ACCESS_NAME:
-            logger.warning("spoke config: ignoring the name of %r: 1 to %d characters",
+        elif (not isinstance(name, str) or not 0 < len(name.strip()) <= MAX_ACCESS_NAME
+              or not name.strip().isprintable()):
+            logger.warning("spoke config: ignoring the name of %r: 1 to %d printable characters",
                            key, MAX_ACCESS_NAME)
         else:
             names[key] = name.strip()

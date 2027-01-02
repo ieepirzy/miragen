@@ -402,7 +402,8 @@ def test_an_access_of_named_agents_is_said_to_be_theirs_where_they_run():
 
 @pytest.mark.parametrize("names", [
     ["Notes"], {"access.mirarun.io/other": "Other"}, {"access.mirarun.io/docs": "n" * 81},
-    {"access.mirarun.io/docs": " "}, {"access.mirarun.io/docs": 7}, {7: "Seven"}])
+    {"access.mirarun.io/docs": " "}, {"access.mirarun.io/docs": 7}, {7: "Seven"},
+    {"access.mirarun.io/docs": "No\x00tes"}, {"access.mirarun.io/docs": "No\ntes"}])
 def test_a_bad_name_is_left_out_and_never_stops_the_spoke(names, caplog):
     assert _accesses(network_label_names=names) == {NS: [{"code": "docs"}]}
     assert "network_label_names" in caplog.text or "the name of" in caplog.text
