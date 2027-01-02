@@ -9,6 +9,7 @@ from typing import Annotated, Any, Literal, Optional, Union
 from apscheduler.triggers.cron import CronTrigger as _APCronTrigger
 
 from miragen import model_rates
+from miragen.claude_effort import profile_effort
 from miragen.profile_contract import format_api_version, parse_api_version
 
 # A credential a profile may be granted by name (AgentProfile.credentials):
@@ -1801,6 +1802,8 @@ class AgentProfile(_ProfileModel):
         drops the default (exclude_if on the field), so a profile that
         never declared it, or declared `internal`, dumps back to contract 1."""
         harness = self.spec.harness if self.spec is not None else None
+        if self._claude_code_effort() is not None:
+            return 10
         if self.spec is not None and (self.spec.native is not None
                                       or self.spec.model.startswith("native:")):
             return 9
@@ -1825,6 +1828,12 @@ class AgentProfile(_ProfileModel):
             return 3
         return 1
 
+    def _claude_code_effort(self) -> Optional[str]:
+        if self.spec is None or not self.spec.model.startswith("claude-code:"):
+            return None
+        return profile_effort(
+            self.spec.model.removeprefix("claude-code:"), self.spec.capabilities)
+
     @property
     def canonical_sha256(self) -> Optional[str]:
         """Which profile this is (load_profile). None: not loaded from a document."""
@@ -1847,6 +1856,11 @@ class AgentProfile(_ProfileModel):
         return v
 
     @model_validator(mode="after")
+    def validate_claude_code_effort(self) -> "AgentProfile":
+        self._claude_code_effort()  # raises on a level the model doesn't have
+        return self
+
+    @model_validator(mode="after")
     def validate_contract_not_understated(self) -> "AgentProfile":
         if self.api_version is None:
             return self
@@ -1860,7 +1874,8 @@ class AgentProfile(_ProfileModel):
                 "spec.harness a v4 one, spec.harness.subagent_model: pin a v5 one, "
                 "credentials a v6 one, spec.skills a v7 one, "
                 "spec.harness.turn_timeout_s a v8 one, "
-                "a native: model and spec.native a v9 one) — "
+                "a native: model and spec.native a v9 one, "
+                "the Thinking capability with a claude-code: model a v10 one) — "
                 "a profile must not understate its runtime requirement"
             )
         return self

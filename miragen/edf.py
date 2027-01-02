@@ -34,6 +34,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
+from miragen.claude_effort import levels_of
 from miragen.models import AgentProfile
 
 EDF_API_VERSION = "mirarun.io/v1alpha1"
@@ -576,7 +577,13 @@ def _resolve_model_tier_spec(
         capabilities.append("WebSearch")
     # reasoningEffort is a first-class EDF field for both tiers; the model
     # tier expresses it as a configured capability rather than a run flag.
-    capabilities.append({"Thinking": {"effort": spec.executor.reasoning_effort}})
+    # Not its default on a Claude Code model that takes no effort level: the
+    # document didn't ask for one, and the profile would be refused.
+    claude = spec.executor.model.partition("claude-code:")
+    if "reasoning_effort" in spec.executor.model_fields_set or not (
+        claude[1] and not claude[0] and not levels_of(claude[2])
+    ):
+        capabilities.append({"Thinking": {"effort": spec.executor.reasoning_effort}})
     for server in mcp_servers:
         # bearer_token_env is carried as the indirection it already is on the
         # executor tier: the capability resolves the name against this run's

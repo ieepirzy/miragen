@@ -543,7 +543,7 @@ Built-in capabilities map directly to PydanticAI:
 |---|---|---|
 | `WebSearch` | — | Uses native model search where available |
 | `WebFetch` | `local: bool` | Fetches URLs |
-| `Thinking` | `effort: low\|medium\|high` | Extended reasoning |
+| `Thinking` | `effort: low\|medium\|high` | Extended reasoning. With a `claude-code:` model it is the effort Claude Code runs at: `low`, `medium`, `high`, `xhigh` or `max`, as far as the model has it |
 | `ImageGeneration` | `fallback_model: str` | Image generation |
 | `MCP` | `url: str`, `name: str` | Attach an MCP server |
 | `Peer` | `agents: list[str]`, `timeout_s: int` (default 120) | Injects `call_agent(agent, prompt)` — swarm-to-swarm calls, restricted to an explicit allowlist |

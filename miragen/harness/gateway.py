@@ -97,7 +97,8 @@ _NEVER_CONNECTED = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _CLIENTS_OWN_ERRORS = ("Connection closed", "Session terminated")
 # Capabilities a gateway harness can carry. Others (WebSearch, Thinking, Peer,
 # custom PydanticAI capabilities) configure PydanticAI itself and mean
-# nothing to a foreign harness; a profile naming them fails loudly.
+# nothing to a foreign harness, unless it names them as its own
+# (`native_capabilities`); a profile naming them fails loudly.
 GATEWAY_CAPABILITIES = frozenset({"MCP"})
 
 BindContext = Callable[[str | None, str | None], contextlib.AbstractContextManager]
