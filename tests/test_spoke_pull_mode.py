@@ -55,7 +55,7 @@ def _config(**changes):
         },
         "namespaces": {NS: {"classes": ["ephemeral", "persistent"],
                             "organizations": [str(TENANT)]}},
-        "network_label_keys": ["access.mirarun.io/loimi"],
+        "network_label_keys": ["access.mirarun.io/notes"],
     }
     raw.update(changes)
     return parse_config(raw)
@@ -217,7 +217,7 @@ def _image(pod):
 def test_a_named_agent_gets_its_own_class():
     world = World(**_with_own())
     intent = world.offer(workload_class="persistent", principal=BUILDER,
-                         network_labels={OWN_LABEL: "granted", "access.mirarun.io/loimi": "true"})
+                         network_labels={OWN_LABEL: "granted", "access.mirarun.io/notes": "true"})
     world.spoke.tick()
     pod = _applied(world, intent)
     assert _image(pod) == OWN_IMAGE
@@ -356,7 +356,7 @@ def test_after_a_restart_an_agents_own_class_says_whether_it_has_a_model_token()
     (_own(storage_size=None), {}, "builder.storage_size"),
     (_own(image="registry.invalid/other@sha256:" + "c" * 64), {}, "not in images"),
     (_own(typo=1), {}, "unknown keys"),
-    (_own(network_label_keys=["access.mirarun.io/loimi"]), {}, "carried by others"),
+    (_own(network_label_keys=["access.mirarun.io/notes"]), {}, "carried by others"),
     (_own(), {"second": _own(network_label_keys=None)}, "already has a class"),
     (_own(), {"second": _own(principals=[
         {"organization": str(TENANT), "principal": "agent.profile.other"}])}, "carried by others"),
